@@ -112,19 +112,19 @@ pub fn Verdict.line(v: Verdict) -> str {
 /// Reads each text in 16 bits, then with every kind of 8-bit step this `Gpu` was given, and prints how the
 /// readings compare. Takes at most `most` tokens of a text.
 pub fn judge(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native } fails { GpuFailure } {
-    let (bytes, prompt) = (mem.gpu[0].bytes, mem.gpu[0].prompt.clone())
+    let (eight, prompt) = (mem.gpu[0].eight, mem.gpu[0].prompt.clone())
     for (name, text) in texts {
         let ids = m.vocab.encode(text, true)
         ids.truncate(most)
         if ids.len() < 2 { continue }
-        mem.gpu[0].bytes = 0
+        mem.gpu[0].eight = Pick.none()
         mem.gpu[0].prompt = Prompt.none()
         let plain = m.sit(d, mut mem, ids, SCORED, [])?
         std.sys.Stdio.eprintln("blama: $name, ${ids.len()} tokens in 16 bits: surprise ${places_of(weigh(plain, plain).before, 4)}")
-        if bytes != 0 {
-            mem.gpu[0].bytes = bytes
+        if eight.tall is .Some(_) || eight.short is .Some(_) {
+            mem.gpu[0].eight = eight
             let v = weigh(plain, m.sit(d, mut mem, ids, FEW, plain)?)
-            mem.gpu[0].bytes = 0
+            mem.gpu[0].eight = Pick.none()
             std.sys.Stdio.eprintln("blama:   --round, $FEW at a time: ${v.line()}")
         }
         let bulk = prompt.bulk != 0 || prompt.shapes.len() > 0
@@ -134,6 +134,6 @@ pub fn judge(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u
             std.sys.Stdio.eprintln("blama:   ${if !bulk { "--together" } else if prompt.together == 0 { "--bulk" } else { "--bulk --together" }}, $SCORED at a time: ${v.line()}")
         }
     }
-    mem.gpu[0].bytes = bytes
+    mem.gpu[0].eight = eight
     mem.gpu[0].prompt = prompt
 }

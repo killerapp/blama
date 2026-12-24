@@ -9,9 +9,11 @@
 // needs weights where all 256 of a block share one scale and one offset, and has the next block's numbers
 // on their way while it multiplies. With so few vectors, almost all of the time goes into fetching weights,
 // so nothing may hold that up: there are two places for a block, one to multiply from and one to fill, and
-// all of a workgroup waits just once a block. A workgroup makes TALL rows for all 16 vectors. LANES parts of it
+// all of a workgroup waits just once a block. A workgroup makes TALL rows for all WIDE vectors. LANES parts of it
 // each take every LANES-th block of those rows, which keeps more reads under way where a matrix has too few
 // rows to keep the whole card busy.
+// With JOIN it does WIDE / 2 vectors that split.comp has cut into two of 8 bits each, which keeps about 15
+// bits of every number. The two halves count as vectors of their own until their results are added at the end.
 layout(constant_id = 0) const uint GROUP = 128; // invocations in a workgroup
 layout(constant_id = 1) const uint TALL = 64;
 layout(constant_id = 2) const uint LANES = 1;
@@ -19,15 +21,18 @@ layout(constant_id = 3) const uint EDGE = 16;
 layout(constant_id = 4) const uint DEEP = 32; // columns the hardware adds up at a time; at most 32
 layout(constant_id = 5) const uint SUB = 32; // invocations in a subgroup
 layout(constant_id = 6) const uint DOWN = 1; // tiles from top to bottom in a subgroup's share
+layout(constant_id = 7) const uint WIDE = 16; // vectors of 8 bits
+layout(constant_id = 8) const bool JOIN = false;
 layout(local_size_x_id = 0) in;
 layout(set = 0, binding = 0) buffer Work { float w[]; };
 layout(set = 0, binding = 0) readonly buffer Packed { uvec4 p[]; };
 layout(set = 1, binding = 0) readonly buffer Blocks { uvec4 d[]; };
-// `cols` is a multiple of 256. `stride` counts 16-bit halves. `x`, a multiple of 4, is what pack.comp wrote,
-// for 16 vectors.
+// `cols` is a multiple of 256. `stride` counts 16-bit halves. `x`, a multiple of 4, is what pack.comp or
+// split.comp wrote, for WIDE vectors.
 layout(push_constant) uniform P { uint cols, rows, stride, x, y, count; };
 
-const uint WIDE = 16;
+const bool GATHER = LANES != 1 || JOIN; // whether results meet in shared memory
+const uint MADE = JOIN ? WIDE / 2 : WIDE;
 const uint SUBS = GROUP / SUB / LANES; // subgroups in a lane
 const uint ACROSS = (TALL / EDGE) * (WIDE / EDGE) / SUBS / DOWN;
 const uint SUBS_DOWN = TALL / EDGE / DOWN;
@@ -44,7 +49,7 @@ shared uint weights[2 * ROWS * 32]; // a block of every row, two weights a byte
 shared uint vectors[2 * VECS * 64]; // the same 256 columns of every vector
 shared vec2 scales[2 * ROWS];
 shared vec2 about[2 * VECS]; // the step of every vector's block, and the block's sum
-shared float part[LANES != 1 ? ROWS * WIDE : 1];
+shared float part[GATHER ? ROWS * WIDE : 1];
 
 #define Sums coopmat<int, gl_ScopeSubgroup, EDGE, EDGE, gl_MatrixUseAccumulator>
 #define Weights(T) coopmat<T, gl_ScopeSubgroup, EDGE, DEEP, gl_MatrixUseA>
@@ -182,18 +187,22 @@ void main() {
                 uint r = (top + i) * EDGE + spot / EDGE;
                 uint v = (left + j) * EDGE + spot % EDGE;
                 float mine = total[(i * ACROSS + j) * HELD + e];
-                if (LANES != 1) part[(lane * TALL + r) * WIDE + v] = mine;
+                if (GATHER) part[(lane * TALL + r) * WIDE + v] = mine;
                 else if (r0 + r < rows && v < count) w[y + v * rows + r0 + r] = mine;
             }
         }
     }
-    if (LANES != 1) {
+    if (GATHER) {
         barrier();
-        [[unroll]] for (uint i = me; i < TALL * WIDE; i += GROUP) {
+        [[unroll]] for (uint i = me; i < TALL * MADE; i += GROUP) {
+            uint at = i / MADE * WIDE + i % MADE;
             float sum = 0.0;
-            [[unroll]] for (uint l = 0; l < LANES; l++) sum += part[l * TALL * WIDE + i];
-            uint r = r0 + i / WIDE;
-            uint v = i % WIDE;
+            [[unroll]] for (uint l = 0; l < LANES; l++) {
+                sum += part[l * TALL * WIDE + at];
+                if (JOIN) sum += part[l * TALL * WIDE + at + MADE];
+            }
+            uint r = r0 + i / MADE;
+            uint v = i % MADE;
             if (r < rows && v < count) w[y + v * rows + r] = sum;
         }
     }

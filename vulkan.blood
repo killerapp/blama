@@ -137,6 +137,8 @@ pub struct Graphics {
     pub adds: bool
     /// Every shape and mix of number types its matrix hardware offers, in words.
     pub offers: Vec<str>
+    /// The card and the exact driver, in words that change when either does.
+    pub mark: str
 }
 
 /// Hardware that multiplies `edge` by `edge` matrices whole, each held by `sub` invocations. A
@@ -318,10 +320,13 @@ pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { Gpu
         std.ffi.MutPtr.from_raw<u64>(about + 8).write(subgroup)
         Call.v2(v.fun(c"vkGetPhysicalDeviceProperties2")?, phys, about)
         let sub = peek<Subgroup>(subgroup)
+        let mark = "${std.text.from_utf8_lossy(name.clone())}, vendor ${peek<u32>(at + 8)}, device ${peek<u32>(at + 12)}, driver ${peek<u32>(at + 4)}, Vulkan ${peek<u32>(at)}, build"
+        // Drivers change these 16 bytes with every build.
+        for j: u64 in 0..4 { mark.push(" ${peek<u32>(at + 276 + j * 4)}") }
         cards.push(Graphics {
             // fast.comp makes room for subgroups of 4 or more. 4 is also the bit for adding.
             adds: sub.size >= 4 && sub.stages & COMPUTE != 0 && sub.can & 4 != 0,
-            tiles, offers, phys, name: std.text.from_utf8_lossy(name), kind: peek<u32>(at + 16), memory,
+            mark, tiles, offers, phys, name: std.text.from_utf8_lossy(name), kind: peek<u32>(at + 16), memory,
             largest: peek<u32>(at + 324).to_u64(), tick: peek<f32>(at + 720),
             group: std.num.min(peek<u32>(at + 528), peek<u32>(at + 532)),
         })
@@ -341,6 +346,8 @@ pub struct Device {
     pub group: u32, pub real: bool
     pub tiles: Option<TileShape>
     pub adds: bool
+    /// `Graphics.mark` of the card.
+    pub mark: str
     /// For timing steps on the card's own clock: how long a tick is, how many bits it counts in, and,
     /// once that is on, where times are noted down. Each list of commands has its own half, and
     /// `names` says what each time in it is the end of.
@@ -362,7 +369,7 @@ pub fn Device.dry() -> Device needs { Native } {
     }
     Device {
         nest: Nest { base: 0, used: 0 }, call: none, dev: 0, queue: 0, cmds: [0, 0], fences: [0, 0], sent: [false, false], now: 0, cmd: 0,
-        shape: 0, layout: 0, pool: 0, types: [], largest: std.u64.MAX, group: 1024, real: true, tiles: .None, adds: true, tick: 0.0, bits: 0, stamps: 0, names: [[], []], spent: [],
+        shape: 0, layout: 0, pool: 0, types: [], largest: std.u64.MAX, group: 1024, real: true, tiles: .None, adds: true, mark: "", tick: 0.0, bits: 0, stamps: 0, names: [[], []], spent: [],
         dry: true, acts: [], made: 0, pairs: Map.new(),
     }
 }
@@ -478,7 +485,7 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
     let size = v.nest.put(PoolSize { kind: 7, n: sets * 2 })
     let sets_info = v.nest.put(SetPool { kind: 33, next: 0, flags: 0, sets, sizes: 1, size })
     check(Call.r4(call.set_pool, dev, sets_info, 0, out), what)?
-    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest, group: card.group, real: card.kind != 4, tiles: card.tiles, adds: card.adds, tick: card.tick, bits: peek<u32>(list + family.to_u64() * 24 + 8), stamps: 0, names: [[], []], spent: [], dry: false, acts: [], made: 0, pairs: Map.new() }
+    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest, group: card.group, real: card.kind != 4, tiles: card.tiles, adds: card.adds, mark: card.mark.clone(), tick: card.tick, bits: peek<u32>(list + family.to_u64() * 24 + 8), stamps: 0, names: [[], []], spent: [], dry: false, acts: [], made: 0, pairs: Map.new() }
     d.start()?
     d
 }

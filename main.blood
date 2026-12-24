@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --round WAY,SUBGROUPS,TILES to check guesses with 8-bit matrix hardware (--bench N shows which are right and fast), --bulk GROUP,ROWS,VECTORS to read prompts with 8-bit matrix hardware, --together to do their attention on matrix hardware (--bench-prompts N times both), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text, --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once, --layout N to check them with a certain shader instead of trying them all when starting (--bench lists them), --no-guess to read one token at a time, and --ctx N to set aside room for a conversation of N tokens.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk auto or GROUP,ROWS,VECTORS to read prompts with 8-bit matrix hardware, --together to do their attention on matrix hardware (--bench-prompts N times both), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text, --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once, --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, and --ctx N to set aside room for a conversation of N tokens.\n"
 
 struct BadUse { why: str }
 
@@ -49,6 +49,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let profile = false
     let guess = true
     let rounded: Vec<u32> = []
+    let eight = false
+    let again = false
     let bulk: Vec<u32> = []
     let together = false
     let drafter = ""
@@ -69,6 +71,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         if a == "--no-guess" { guess = false; continue }
         if a == "--gpu" { gpu = true; continue }
         if a == "--together" { together = true; continue }
+        if a == "--try-again" { again = true; continue }
         if a == "--gpus" {
             let n: u64 = 0
             for c in gpu_list()? {
@@ -99,9 +102,10 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
             effort = e
         }
         else if a == "--drafter" { drafter = v }
+        else if a == "--round" && v == "auto" { eight = true }
         else if a == "--round" {
             for p in v.split(",") { rounded.push(std.num.parse_u32(p)?) }
-            if rounded.len() != 3 || rounded[0] > 7 || rounded[1] == 0 || rounded[1] > 16 || rounded[2] == 0 || rounded[2] > 4 { fail BadUse { why: "--round needs three numbers, such as 0,4,1" } }
+            if rounded.len() != 3 || rounded[0] > 7 || rounded[1] == 0 || rounded[1] > 16 || rounded[2] == 0 || rounded[2] > 4 { fail BadUse { why: "--round needs auto or three numbers, such as 6,8,2" } }
         }
         else if a == "--bulk" {
             // One 0 stands for `auto`.
@@ -132,19 +136,24 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         defer unmap(move more)
         let r = Drafter.load(more.view_of(), m)?
         let g = Gpu.open(m, d, gpu_layers, card, room, r.size(), rounded)?
-        if bulk.len() > 0 || together { g.hurry(m, d, bulk, together)? }
         g.attach(move r, more.view_of())?
         gpus.push(move g)
     } else if gpu {
         let g = Gpu.open(m, d, gpu_layers, card, room, 0, rounded)?
-        if bulk.len() > 0 || together { g.hurry(m, d, bulk, together)? }
         gpus.push(move g)
     }
-    // One sure token is read along with the guesses.
-    if gpus.len() > 0 && (guess || layout != "auto") {
-        gpus[0].tune(m, if layout == "auto" { .None } else { .Some(std.num.parse_u64(layout)?) }, std.num.min(guesses, FEW - 1) + 1, profile)?
+    if gpus.len() > 0 {
+        let before = std.sys.Clock.now()
+        // One sure token is read along with the guesses.
+        gpus[0].tune(m, d, Wishes {
+            layout: if layout == "auto" { .None } else { .Some(std.num.parse_u64(layout)?) }, n: if guess { std.num.min(guesses, FEW - 1) + 1 } else { 0 },
+            eight, again, loud: profile, notes: notes_folder(),
+        })?
+        if bulk.len() > 0 || together { gpus[0].hurry(m, d, bulk, together)? }
+        gpus[0].warm(m)?
+        gpus[0].size_up(m, profile)?
+        if profile { std.sys.Stdio.eprintln("blama: ${tenth((std.sys.Clock.now() - before).to_f64() / 1e9)} s of checks and warming up in all") }
     }
-    if gpus.len() > 0 { gpus[0].warm(m)?; gpus[0].size_up(m, profile)? }
     let mem = Memory.new(m, move gpus)
     if judged.len() > 0 {
         let texts: Vec<(str, str)> = []
