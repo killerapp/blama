@@ -243,7 +243,7 @@ pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part need
         }
         let to = std.num.min(r.at + s.mem.stride(), r.ids.len())
         r.next = if to == r.ids.len() && to - r.at == 1 { r.ahead.read(s.model, d, mut s.mem, r.ids, if r.ear.guides() { 0 } else { r.taste.needs_top() })? }
-            else { After { tops: Tops { ids: [], scores: [] }, all: s.model.read(d, mut s.mem, r.ids[r.at..to], false)? } }
+            else { After { tops: Tops { ids: [], scores: [] }, all: s.model.read(d, mut s.mem, r.ids[r.at..to], false, std.slice.to_vec(r.ids[to..std.num.min(to + s.mem.stride(), r.ids.len())]))? } }
         for i in r.at..to { s.seen.push(r.ids[i]) }
         r.at = to
         if r.made == 0 { r.ready = std.sys.Clock.now() }

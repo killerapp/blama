@@ -510,6 +510,7 @@ priv fn Gpu.prepare(mut g: Gpu, s: Shape, pipe: u64, past: u64, heads: u64, src:
 
 /// Makes what was recorded finish before what comes next. `what` names it for `--profile`.
 pub fn Gpu.step(mut g: Gpu, what: str) needs { Native } {
+    g.mend()
     g.d.mark(what)
     g.d.settle()
     g.holds = (0, 0, 0)
@@ -527,13 +528,16 @@ pub fn Gpu.spent(mut g: Gpu) -> Vec<(str, u64)> {
 /// Runs this GPU's layers on `x`, which holds `n` tokens that follow `start` earlier ones, and
 /// answers scores for every token, or for the last one only. With `brief` set, it answers that many of the
 /// likeliest tokens for each instead: their numbers, as bits, and then their scores, highest first.
-pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool) -> Vec<f32> needs { Native } fails { GpuFailure } {
+/// If `prompt.coming` has more tokens to read, nobody needs scores for these. Then it answers none, may leave
+/// the card at work, and prepares those next tokens from `d`, the model's file.
+pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool, d: [u8]) -> Vec<f32> needs { Native } fails { GpuFailure } {
     let s = m.shape
     let glimmer = s.family == .MuseGlimmer
     assert n > 0 && n <= BATCH
     g.grow(m, start + n)?
     let p = g.at
     let kv = s.kv_heads * s.head
+    let more = g.prompt.coming.len() > 0
 
     let angles: Vec<f32> = Vec.with_capacity(n * s.head)
     for t in 0..n {
@@ -576,7 +580,8 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
                 s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), start.to_u32(), window.to_u32(),
                 p.q.to_u32(), p.mixed.to_u32(), 0, 0, 0, p.open.to_u32(), n.to_u32(),
             ], s.heads, (n + ASKING - 1) / ASKING)
-            g.step("attention")
+            // If this was all, the longer wait below is enough.
+            if more && l + 1 == s.layers { g.d.mark("attention") } else { g.step("attention") }
             t = n
         }
         if g.recall.asks != 0 && n <= FEW {
@@ -593,6 +598,8 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
             g.step("attention")
             t += now
         }
+        // The last layer's keys and values are all that later tokens need of it.
+        if l + 1 == s.layers && more { break }
         // Nothing after the last layer's attention looks at other tokens. So where only the last token's
         // scores are wanted, the rest of that layer is for it alone, as in llama.cpp.
         let skip: u64 = if l + 1 == s.layers && !all { n - 1 } else { 0 }
@@ -606,15 +613,28 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         g.mul(y.gate, on.gate, a, p.gate, many)
         g.bend(y, on, [(.Up, a, p.up), (.Gate, a, p.gate)], many)
         g.step("weights")
-        g.each(g.silu, many * s.hidden, p.up, p.gate)
+        let rounded = many == n && g.gate_and_round(y, on.down, many)
+        if !rounded { g.each(g.silu, many * s.hidden, p.up, p.gate) }
         g.step("feed-forward gate")
+        if rounded { g.holds = (p.up, many, y.down.cols) }
         g.mul(y.down, on.down, p.up, p.o, many)
         g.bend(y, on, [(.Down, p.up, p.o)], many)
         g.step("weights")
         g.gather(s, p.o, if glimmer { .Some(on.ffn_post) } else { .None }, if l + 1 < s.layers { g.layers[l + 1 - g.first].attn_norm } else { g.out_norm }, skip, many)
         g.step("adding and norms")
         let stretch: u64 = if n > 32 { 1 } else { STRETCH }
-        if (l - g.first) % stretch == stretch - 1 { g.d.send()? }
+        if (l - g.first) % stretch == stretch - 1 {
+            g.d.send()?
+            if more { g.look_ahead(m, d, l - g.first + 1, g.layers.len()) }
+        }
+    }
+    if more {
+        g.inform(m, start, n)?
+        // The next read writes to the stage before it waits for anything. By then the card has to be done with
+        // what this one put there: that was in the first list, and `send` waits for all but the last two.
+        if n == BATCH && g.layers.len() >= 4 { g.d.hand_over(); g.d.send()? } else { g.d.finish()? }
+        g.look_ahead(m, d, 1, 1)
+        return []
     }
     let from: u64 = if all { 0 } else { n - 1 }
     let count = n - from

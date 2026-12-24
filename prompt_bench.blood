@@ -112,7 +112,7 @@ pub fn bench_prompts(card: u64) needs { std.sys.Host, Native } fails { GpuFailur
 }
 
 /// Q4_K weights with one scale and one offset for each block, as in Meta's Glimmer files.
-priv fn even_weights(size: u64, mut seed: u64) -> Vec<u8> {
+pub fn even_weights(size: u64, mut seed: u64) -> Vec<u8> {
     let bytes: Vec<u8> = []
     for _i in 0..size / 8 { seed = random_step(seed); for k: u64 in 0..8 { bytes.push(((seed >> (k * 8)) & 255).to_u8()) } }
     for b in 0..size / 144 {
