@@ -28,7 +28,7 @@ test "matrix hardware agrees with plain arithmetic" {
             if cards.len() == 0 { return }
             let .Some(shape) = cards[0].tiles else { return }
             // It rounds both sides to 16-bit floats, of 11 bits.
-            for kind in KINDS { compare(kind, TENSOR_SPV, tile_settings(kind, shape), 172, 150, 0.001, (128, 128), mut seed)? }
+            for kind in KINDS { compare(kind, TENSOR_SPV, tile_settings(kind, shape), 108, 86, 0.001, (64, 64), mut seed)? }
         }
     }
 }

@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --round to let matrix hardware round to 8 bits, --profile to see where its time goes, --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once, --no-guess to read one token at a time, and --ctx N to set aside room for a conversation of N tokens.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --no-round to keep it from rounding to 8 bits, --profile to see where its time goes, --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once, --no-guess to read one token at a time, and --ctx N to set aside room for a conversation of N tokens.\n"
 
 struct BadUse { why: str }
 
@@ -48,7 +48,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let gpu = false
     let profile = false
     let guess = true
-    let rounded = false
+    let rounded = true
     let drafter = ""
     let guesses: u64 = 7
     let gpu_layers: Option<u64> = .None
@@ -63,7 +63,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         if a == "--tokens" { raw = true; ids_only = true; continue }
         if a == "--profile" { gpu = true; profile = true; continue }
         if a == "--no-guess" { guess = false; continue }
-        if a == "--round" { gpu = true; rounded = true; continue }
+        if a == "--no-round" { rounded = false; continue }
         if a == "--gpu" { gpu = true; continue }
         if a == "--gpus" {
             let n: u64 = 0
