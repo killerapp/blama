@@ -314,8 +314,8 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false) -> Gpu needs { Native
     Gpu {
         d, first: 0, layers, bends, out, out_norm: span(mut norms, s.width), room, at, base, work, fixed, stage,
         muls: mul.clone(), many: mul.clone(), few: mul.clone(), tiled: Vec.filled(KINDS.len(), 0), fast: (WEIGHTS, WEIGHTS),
-        quick: .None, brief: 0, top_one: (LISTS + 1, CHOOSE + 1), top_many: (LISTS + TOPS, CHOOSE + TOPS),
-        pack: PACK, bytes: 0, byte_rows: 1, packed: at.packed, holds: (0, 0, 0), uneven: [], prompt, draft: [],
+        one: (.None, .None), quick: .None, split: 0, fine: .None, brief: 0, top_one: (LISTS + 1, CHOOSE + 1), top_many: (LISTS + TOPS, CHOOSE + TOPS),
+        rounded: [], pack: PACK, bytes: 0, byte_rows: 1, packed: at.packed, holds: (0, 0, 0), uneven: [], prompt, draft: [],
         norm: NORM, norm_wide: NORM, keep: KEEP, attend: ATTEND, add: ADD, silu: ADD, finals: FINALS, join: JOIN, asks: ASKS, answers: ANSWERS,
     }
 }

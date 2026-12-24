@@ -217,8 +217,6 @@ pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails {
             past: g.d.pair(keys, values)?, keys, values,
         })
         for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_blend, y.ffn_blend] { g.ready(t.kind)? }
-        let on = layers[i]
-        for (t, set) in [(y.q, on.q), (y.k, on.k), (y.v, on.v), (y.o, on.o), (y.up, on.up), (y.gate, on.gate), (y.down, on.down)] { g.note(d, t, set) }
     }
     g.ready(r.fuse.kind)?
     g.ready(r.gate.kind)?
@@ -231,7 +229,6 @@ pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails {
     g.d.finish()?
     let fuse = place(mut g.d, g.stage, d, r.fuse)?
     let gate = place(mut g.d, g.stage, d, r.gate)?
-    g.note(d, r.fuse, fuse)
     let sides = (r.head / 32).to_u32()
     g.draft = [Draft {
         layers, fuse, fuse_norm, out_norm, gate, at, work, kept: Kept { from: 0, held: 0 },
@@ -242,8 +239,17 @@ pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails {
     }]
 }
 
-/// Remembers whether weights are among those bytes.comp can't do.
-priv fn Gpu.note(mut g: Gpu, d: [u8], t: Tensor, set: u64) { if g.bytes != 0 && !flat(d, t) { g.uneven.push(set) } }
+/// The weights of the drafter that `Gpu.mul` multiplies, and where they are on the card.
+pub fn Draft.weights(a: Draft) -> Vec<(Tensor, u64)> {
+    let all = [(a.r.fuse, a.fuse), (a.r.gate, a.gate)]
+    for i in 0..a.layers.len() {
+        let y = a.r.layers.get_view(i)
+        let .Some(y) = y else { break }
+        let on = a.layers[i]
+        for p in [(y.q, on.q), (y.k, on.k), (y.v, on.v), (y.o, on.o), (y.up, on.up), (y.gate, on.gate), (y.down, on.down), (y.attn_blend, on.attn_blend), (y.ffn_blend, on.ffn_blend)] { all.push(p) }
+    }
+    all
+}
 
 /// Builds the shaders for one more number format.
 priv fn Gpu.ready(mut g: Gpu, kind: Kind) needs { Native } fails { GpuFailure } {

@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Looks for Q4_K blocks with more than one scale or offset, which bytes.comp, bulk.comp and fine.comp can't
+// do. Every invocation looks at one block, and notes at `y` when it is such a block. `flat` in gpu.blood is
+// the same on the CPU.
+layout(constant_id = 0) const uint UNUSED = 0;
+layout(set = 0, binding = 0) buffer Marks { uint found[]; };
+layout(set = 1, binding = 0) readonly buffer Words { uint d[]; };
+layout(push_constant) uniform P { uint count, y; };
+void main() {
+    uint i = nth();
+    if (i >= count) return;
+    uvec3 w = uvec3(d[i * 36 + 1], d[i * 36 + 2], d[i * 36 + 3]);
+    // The first four scales and offsets are the lower 6 bits of a byte each. The others have 4 bits in the
+    // last word, and 2 at the top of those bytes.
+    uvec2 s = w.xy & 63;
+    bool even = w.xy == (s | (s >> 4) << 6) * 0x1010101u && w.z == ((s.x & 15) | (s.y & 15) << 4) * 0x1010101u;
+    if (!even) atomicOr(found[y], 1u);
+}
