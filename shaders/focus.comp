@@ -1,0 +1,71 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define WORK coherent
+#include "common.glsl"
+// Does what attend.comp does, four numbers at a time and with every invocation busy on its own
+// remembered tokens. Needs heads of 32, 64, 128 or 256 numbers.
+layout(constant_id = 0) const uint SIDES = 4; // a head's numbers / 32
+layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
+layout(set = 1, binding = 0) readonly buffer Keys { vec4 keys[]; };
+layout(set = 1, binding = 1) readonly buffer Values { vec4 values[]; };
+layout(push_constant) uniform P { uint head, heads, share, kw, start, window, q, dst, tmp, first; };
+const uint LANES = 64 / SIDES;
+shared float part[64];
+shared vec4 blend[512];
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint t = first + gl_WorkGroupID.y;
+    uint last = start + t;
+    uint from = window != 0 && last >= window ? last + 1 - window : 0;
+    uint g = (h / share) * head;
+    uint at = (t * heads + h) * head;
+    uint ask = (q + at) / 4;
+    // `tmp` has room for every remembered token, for each workgroup of this dispatch.
+    uint mine = tmp + (gl_WorkGroupID.y * heads + h) * (start + first + gl_NumWorkGroups.y);
+    float scale = 1.0 / sqrt(float(head));
+    float top = -1e38;
+    vec4 asked[SIDES * 8];
+    for (uint i = 0; i < SIDES * 8; i++) asked[i] = w4[ask + i];
+    for (uint p = from + me; p <= last; p += 64) {
+        float s = 0.0;
+        uint k = (p * kw + g) / 4;
+        for (uint i = 0; i < SIDES * 8; i++) s += dot(asked[i], keys[k + i]);
+        s *= scale;
+        w[mine + p] = s;
+        top = max(top, s);
+    }
+    part[me] = top;
+    barrier();
+    for (uint i = 0; i < 64; i++) top = max(top, part[i]);
+    barrier();
+    float sum = 0.0;
+    for (uint p = from + me; p <= last; p += 64) {
+        float e = exp(w[mine + p] - top);
+        w[mine + p] = e;
+        sum += e;
+    }
+    part[me] = sum;
+    memoryBarrierBuffer();
+    barrier();
+    sum = 0.0;
+    for (uint i = 0; i < 64; i++) sum += part[i];
+    // Each lane blends its own tokens, and each side its own 32 numbers of them.
+    uint lane = me / SIDES;
+    uint side = me % SIDES;
+    vec4 mix_[8];
+    for (uint i = 0; i < 8; i++) mix_[i] = vec4(0.0);
+    for (uint p = from + lane; p <= last; p += LANES) {
+        float a = w[mine + p];
+        uint v = (p * kw + g) / 4 + side * 8;
+        for (uint i = 0; i < 8; i++) mix_[i] += a * values[v + i];
+    }
+    for (uint i = 0; i < 8; i++) blend[me * 8 + i] = mix_[i];
+    barrier();
+    if (me < SIDES * 8) {
+        vec4 v = vec4(0.0);
+        for (uint l = 0; l < LANES; l++) v += blend[(l * SIDES + me / 8) * 8 + me % 8];
+        v /= sum;
+        for (uint i = 0; i < 4; i++) w[dst + at + me * 4 + i] = v[i];
+    }
+}

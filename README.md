@@ -44,7 +44,7 @@ On a CPU with AVX-512 VNNI (Intel Ice Lake, AMD Zen 4, or newer), build with `BL
 
 The GPU multiplies by full-precision vectors, where the CPU first rounds them to 8 bits. Scores from the two therefore differ slightly for packed formats, and the GPU's are the closer ones.
 
-`--bench N` times card N's matrix steps by themselves on random weights, for tuning the shaders.
+`--bench N` times card N's matrix steps by themselves on random weights, for tuning the shaders. `--profile` runs a prompt while waiting for every step by itself, and prints where the time went; the run as a whole is slower for it.
 
 ### With a LoRA
 

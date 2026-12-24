@@ -308,7 +308,7 @@ priv fn attend(a: Look, q: [f32], keys: [f32], values: [f32], c: u64, mut out: [
 /// Reads `tokens` after what `mem` holds. Answers next-token scores for every token read, or for
 /// the last one only. Takes at most `BATCH` tokens, or
 /// `SCORED` for all their scores.
-pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) -> Vec<f32> needs { std.tasks.Tasks, Native } fails { GpuFailure } {
+pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
     let s = m.shape
     let n = tokens.len()
     let glimmer = s.family == .MuseGlimmer
@@ -376,7 +376,7 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) 
         norm_all(mut tail, s.width, m.out_norm, s.eps)
         mul(d, m.out, tail, n - from)
     }
-    if glimmer {
+    if glimmer && mem.gpu.len() == 0 {
         for i in 0..scores.len() {
             let v = scores[i] * s.logit_scale
             scores[i] = if s.logit_cap > 0.0 { (v / s.logit_cap).tanh() * s.logit_cap } else { v }
@@ -386,7 +386,7 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) 
 }
 
 /// Reads a whole prompt a few tokens at a time and answers the scores for what comes next.
-pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32> needs { std.tasks.Tasks, Native } fails { GpuFailure } {
+pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
     let scores: Vec<f32> = []
     let at: u64 = 0
     while at < ids.len() {

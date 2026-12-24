@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, and --ctx N to set aside room for a conversation of N tokens.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --profile to see where its time goes, and --ctx N to set aside room for a conversation of N tokens.\n"
 
 struct BadUse { why: str }
 
@@ -46,6 +46,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let raw = false
     let ids_only = false
     let gpu = false
+    let profile = false
     let gpu_layers: Option<u64> = .None
     let card: Option<u64> = .None
     let room = ROOM
@@ -56,6 +57,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         i += 1
         if a == "--raw" { raw = true; continue }
         if a == "--tokens" { raw = true; ids_only = true; continue }
+        if a == "--profile" { gpu = true; profile = true; continue }
         if a == "--gpu" { gpu = true; continue }
         if a == "--gpus" {
             let n: u64 = 0
@@ -109,6 +111,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         for t in ids { line.push(" $t") }
         std.sys.Stdio.write_out("$line\n")?
     }
+    if profile { mem.gpu[0].watch = true }
     let t0 = std.sys.Clock.now()
     let scores: Vec<f32> = []
     let read: u64 = 0
@@ -126,6 +129,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     }
     if dump != "" { std.sys.Fs.write(dump, every)? }
     let t1 = std.sys.Clock.now()
+    if profile { tell_times(mut mem.gpu[0], "reading the prompt") }
     let words = m.shape.words
     let made: u64 = 0
     let line = "greedy"
@@ -148,6 +152,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         scores = m.read(d, mut mem, [next], false)?
     }
     let t2 = std.sys.Clock.now()
+    if profile { tell_times(mut mem.gpu[0], "writing") }
     std.sys.Stdio.write_out(if ids_only { "$line\n" } else { "\n" })?
     let fast = ids.len().to_f64() * 1e9 / (t1 - t0).to_f64()
     let slow = made.to_f64() * 1e9 / (t2 - t1).to_f64()
@@ -160,6 +165,14 @@ pub fn today() -> str needs { std.sys.Clock } {
     let now = std.sys.Clock.wall()
     let t = std.time.local(now) catch { std.sys.IoError { .. } => std.time.utc(now) }
     std.time.format_civil(t, "%Y-%m-%d")
+}
+
+/// Prints where the GPU's time went, and starts over.
+priv fn tell_times(mut g: Gpu, what: str) needs { std.sys.Stdio } {
+    let line = "blama: $what:"
+    for s in g.spent { line.push(" ${s.0} ${tenth(s.1.to_f64() / 1e6)} ms;") }
+    std.sys.Stdio.eprintln(line)
+    g.spent = []
 }
 
 pub fn tenth(x: f64) -> str { let n = (x * 10.0).to_u64(); "${n / 10}.${n % 10}" }
