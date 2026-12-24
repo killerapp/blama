@@ -44,6 +44,8 @@ On a CPU with AVX-512 VNNI (Intel Ice Lake, AMD Zen 4, or newer), build with `BL
 
 The GPU multiplies by full-precision vectors, where the CPU first rounds them to 8 bits. Scores from the two therefore differ slightly for packed formats, and the GPU's are the closer ones.
 
+NVIDIA cards with tensor cores (RTX 20 and later) read prompts of 32 tokens or more on those, through `VK_KHR_cooperative_matrix`. They round weights and vectors to 16-bit floats, as llama.cpp does. Other cards, and older drivers, use ordinary shaders; `--gpus` says "matrix hardware" where it is used.
+
 `--bench N` times card N's matrix steps by themselves on random weights, for tuning the shaders. `--profile` runs a prompt while waiting for every step by itself, and prints where the time went; the run as a whole is slower for it.
 
 ### With a LoRA
@@ -82,7 +84,7 @@ Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` se
 blood test
 ```
 
-`dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying. `gpu_tests.blood` does the same on the first card Vulkan offers, and passes without checking anything when there is none.
+`dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying. `gpu_tests.blood` does the same on the first card Vulkan offers, and passes without checking anything when there is none. Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26.3), so that shader can be checked without a card.
 
 `tools/compare.py` writes small random models in every format, then compares whole-model scores with the same weights unpacked, and a LoRA with the same LoRA already added to the weights: `pip install gguf numpy`, then `python tools/compare.py ./blama --card 0`.
 

@@ -28,9 +28,20 @@ pub fn bench_card(card: u64) needs { std.sys.Host, Native } fails { GpuFailure }
     }
     for shape in [(4u32, 1u32), (4, 2), (8, 1), (8, 2), (16, 1)] {
         let pipe = dev.pipeline(MANY_SPV, [12, shape.0, shape.1])?
-        for n: u64 in [128u64, 512] {
+        for n: u64 in [32u64, 128, 512] {
             // Slow cards would take minutes over the larger ones.
             if timed(mut dev, pipe, base, set, t, shape.0.to_u64() * 8, shape.1.to_u64() * 32, n, "$n vectors, ${shape.0} by ${shape.1 * 4} an invocation")? > 1000000000 { break }
+        }
+    }
+    // The same on matrix hardware: invocations, rows and vectors of a workgroup, and spare room.
+    if c.tiles is .Some(tiles) {
+        std.sys.Stdio.eprintln("matrix hardware: ${tiles.edge} by ${tiles.edge} tiles, ${tiles.sub} invocations each, ${tiles.shared} bytes shared")
+        for shape in [(128u32, 128u32, 128u32, 2u32), (128, 128, 128, 0), (128, 128, 128, 4), (256, 128, 128, 2), (128, 64, 128, 2), (128, 128, 64, 2), (128, 64, 64, 2), (256, 128, 256, 2), (256, 256, 128, 2)] {
+            if (shape.1 + shape.2) * (8 + shape.3) * 8 + shape.0 / tiles.sub * tiles.edge * tiles.edge * 4 > tiles.shared { continue }
+            let pipe = dev.pipeline(TENSOR_SPV, tile_shape(.Q4_K, tiles, shape.0, shape.1, shape.2, shape.3))?
+            for n: u64 in [32u64, 128, 512] {
+                if timed(mut dev, pipe, base, set, t, shape.1.to_u64(), shape.2.to_u64(), n, "$n vectors, ${shape.1} by ${shape.2} for ${shape.0} invocations, ${shape.3} spare")? > 1000000000 { break }
+            }
         }
     }
     // What a layer costs besides its weights.

@@ -47,6 +47,11 @@ pub shareable extern service Call {
 @repr(C) @derive(Copy) priv struct InstanceInfo { kind: u32, next: u64, flags: u32, app: u64, layers: u32, layer_names: u64, exts: u32, ext_names: u64 }
 @repr(C) @derive(Copy) priv struct QueueInfo { kind: u32, next: u64, flags: u32, family: u32, n: u32, rank: u64 }
 @repr(C) @derive(Copy) priv struct Half16 { kind: u32, next: u64, storage: u32, uniform: u32, push: u32, inout: u32 }
+@repr(C) @derive(Copy) priv struct Small { kind: u32, next: u64, half: u32, byte: u32 }
+@repr(C) @derive(Copy) priv struct Order { kind: u32, next: u64, on: u32, all: u32, chains: u32 }
+@repr(C) @derive(Copy) priv struct Tiles { kind: u32, next: u64, on: u32, checked: u32 }
+@repr(C) @derive(Copy) priv struct Tile { kind: u32, next: u64, m: u32, n: u32, k: u32, a: u32, b: u32, c: u32, out: u32, capped: u32, scope: u32 }
+@repr(C) @derive(Copy) priv struct Subgroup { kind: u32, next: u64, size: u32, stages: u32, can: u32, quads: u32 }
 @repr(C) @derive(Copy) priv struct DeviceInfo { kind: u32, next: u64, flags: u32, queues: u32, queue_info: u64, layers: u32, layer_names: u64, exts: u32, ext_names: u64, features: u64 }
 @repr(C) @derive(Copy) priv struct BufferInfo { kind: u32, next: u64, flags: u32, size: u64, usage: u32, sharing: u32, families: u32, family: u64 }
 @repr(C) @derive(Copy) priv struct Needs { size: u64, align: u64, types: u32 }
@@ -114,7 +119,16 @@ priv struct Calls {
 }
 
 /// One graphics card the driver offers.
-pub struct Graphics { priv phys: u64, pub name: str, pub kind: u32, pub memory: u64, priv largest: u64 }
+pub struct Graphics {
+    priv phys: u64, pub name: str, pub kind: u32, pub memory: u64, priv largest: u64
+    /// What its matrix hardware works on, if blama can use that.
+    pub tiles: Option<TileShape>
+}
+
+/// Hardware that multiplies `edge` by `edge` matrices whole, each held by `sub` invocations. A
+/// workgroup has `shared` bytes in common.
+@derive(Copy)
+pub struct TileShape { pub edge: u32, pub sub: u32, pub shared: u32 }
 
 pub fn Graphics.what(c: Graphics) -> str {
     match c.kind { 1 => "built-in graphics", 2 => "graphics card", 3 => "virtual GPU", 4 => "software, runs on the CPU", _ => "other" }
@@ -158,6 +172,75 @@ pub fn Vulkan.open() -> Vulkan needs { Native } fails { GpuFailure } {
     v
 }
 
+/// What tensor.comp needs from the driver, beyond Vulkan 1.1.
+priv const TILE_EXTENSIONS: [std.ffi.CStr; 3] = [c"VK_KHR_cooperative_matrix", c"VK_KHR_vulkan_memory_model", c"VK_KHR_shader_float16_int8"]
+
+/// Whether the driver has every one of `TILE_EXTENSIONS`.
+priv fn Vulkan.extended(mut v: Vulkan, phys: u64) -> bool needs { Native } fails { GpuFailure } {
+    let list = v.fun(c"vkEnumerateDeviceExtensionProperties")?
+    let n = v.nest.put<u32>(0)
+    if Call.r4(list, phys, 0, n, 0) != 0 { return false }
+    // Each is a name of up to 256 bytes and a version.
+    let size = peek<u32>(n).to_u64() * 260
+    if size > NEST / 2 { return false }
+    let at = v.nest.room(size)
+    if Call.r4(list, phys, 0, n, at) != 0 { return false }
+    let found: u64 = 0
+    for i in 0..peek<u32>(n).to_u64() {
+        for want in TILE_EXTENSIONS {
+            let name = want.as_ptr()
+            let j: u64 = 0
+            while j < 256 && peek<u8>(at + i * 260 + j) == peek<u8>(name + j) && peek<u8>(name + j) != 0 { j += 1 }
+            if peek<u8>(at + i * 260 + j) == 0 && peek<u8>(name + j) == 0 { found += 1 }
+        }
+    }
+    found == TILE_EXTENSIONS.len()
+}
+
+/// The matrix hardware of a card, if tensor.comp can use it: square tiles of 16-bit floats, added up
+/// in 32 bits. `kind` and `maker` come from the card's description.
+priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32) -> Option<TileShape> needs { Native } fails { GpuFailure } {
+    // Only tried on NVIDIA cards and in software. Other makers' cards may change their subgroup size
+    // from one shader to the next, which tensor.comp doesn't expect.
+    if maker != 0x10de && kind != 4 { return .None }
+    if !v.extended(phys)? { return .None }
+    let small = v.nest.put(Small { kind: 1000082000, next: 0, half: 0, byte: 0 })
+    let order = v.nest.put(Order { kind: 1000211000, next: small, on: 0, all: 0, chains: 0 })
+    let tiles = v.nest.put(Tiles { kind: 1000506000, next: order, on: 0, checked: 0 })
+    let ask = v.nest.room(240)
+    std.ffi.MutPtr.from_raw<u32>(ask).write(1000059000)
+    std.ffi.MutPtr.from_raw<u64>(ask + 8).write(tiles)
+    Call.v2(v.fun(c"vkGetPhysicalDeviceFeatures2")?, phys, ask)
+    if peek<Small>(small).half == 0 || peek<Order>(order).on == 0 || peek<Tiles>(tiles).on == 0 { return .None }
+
+    let subgroup = v.nest.put(Subgroup { kind: 1000094000, next: 0, size: 0, stages: 0, can: 0, quads: 0 })
+    let about = v.nest.room(1024)
+    std.ffi.MutPtr.from_raw<u32>(about).write(1000059001)
+    std.ffi.MutPtr.from_raw<u64>(about + 8).write(subgroup)
+    Call.v2(v.fun(c"vkGetPhysicalDeviceProperties2")?, phys, about)
+    let sub = peek<Subgroup>(subgroup).size
+    let shared = peek<u32>(about + 16 + 512)
+    // What `tile_settings` asks for.
+    if shared < 24576 { return .None }
+
+    let list = v.fun(c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR")?
+    let n = v.nest.put<u32>(0)
+    if Call.r3(list, phys, n, 0) != 0 { return .None }
+    let count = peek<u32>(n).to_u64()
+    if count > 256 { return .None }
+    let size = std.mem.size_of<Tile>()
+    let at = v.nest.room(count * size)
+    for i in 0..count { std.ffi.MutPtr.from_raw<Tile>(at + i * size).write(Tile { kind: 1000506001, next: 0, m: 0, n: 0, k: 0, a: 0, b: 0, c: 0, out: 0, capped: 0, scope: 0 }) }
+    if Call.r3(list, phys, n, at) != 0 { return .None }
+    for i in 0..count {
+        let t = peek<Tile>(at + i * size)
+        // Types: 0 is a 16-bit float, 1 a 32-bit one. Scope 3 is a subgroup.
+        let fits = t.a == 0 && t.b == 0 && t.c == 1 && t.out == 1 && t.capped == 0 && t.scope == 3
+        if fits && t.m == t.n && t.m == t.k && (t.m == 16 || t.m == 8) && (sub == 8 || sub == 16 || sub == 32) { return .Some(TileShape { edge: t.m, sub, shared }) }
+    }
+    .None
+}
+
 /// Every graphics card, in the driver's order.
 pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { GpuFailure } {
     let list = v.fun(c"vkEnumeratePhysicalDevices")?
@@ -187,8 +270,9 @@ pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { Gpu
             let size = peek<u64>(mem + 264 + h * 16)
             if peek<u32>(mem + 272 + h * 16) & 1 != 0 && size > memory { memory = size }
         }
+        let tiles = v.tiles(phys, peek<u32>(at + 16), peek<u32>(at + 8))?
         cards.push(Graphics {
-            phys, name: std.text.from_utf8_lossy(name), kind: peek<u32>(at + 16), memory,
+            tiles, phys, name: std.text.from_utf8_lossy(name), kind: peek<u32>(at + 16), memory,
             largest: peek<u32>(at + 324).to_u64(),
         })
     }
@@ -203,6 +287,7 @@ pub struct Device {
     priv shape: u64, priv layout: u64, priv pool: u64
     priv types: Vec<u32>
     pub largest: u64
+    pub tiles: Option<TileShape>
 }
 
 /// Buffer uses: shader storage, copy source, copy target.
@@ -232,8 +317,19 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
 
     let rank = v.nest.put<f32>(1.0)
     let queue_info = v.nest.put(QueueInfo { kind: 2, next: 0, flags: 0, family, n: 1, rank })
-    let half = v.nest.put(Half16 { kind: 1000083000, next: 0, storage: 1, uniform: 0, push: 0, inout: 0 })
-    let info = v.nest.put(DeviceInfo { kind: 3, next: half, flags: 0, queues: 1, queue_info, layers: 0, layer_names: 0, exts: 0, ext_names: 0, features: 0 })
+    // Matrix hardware needs 16-bit arithmetic and Vulkan's newer rules for the order of memory use.
+    let more: u64 = 0
+    let ext_names: u64 = 0
+    if card.tiles is .Some(_) {
+        let small = v.nest.put(Small { kind: 1000082000, next: 0, half: 1, byte: 0 })
+        let order = v.nest.put(Order { kind: 1000211000, next: small, on: 1, all: 0, chains: 0 })
+        more = v.nest.put(Tiles { kind: 1000506000, next: order, on: 1, checked: 0 })
+        ext_names = v.nest.room(TILE_EXTENSIONS.len() * 8)
+        for i in 0..TILE_EXTENSIONS.len() { std.ffi.MutPtr.from_raw<u64>(ext_names + i * 8).write(TILE_EXTENSIONS[i].as_ptr()) }
+    }
+    let exts: u32 = if more == 0 { 0 } else { TILE_EXTENSIONS.len().to_u32() }
+    let half = v.nest.put(Half16 { kind: 1000083000, next: more, storage: 1, uniform: 0, push: 0, inout: 0 })
+    let info = v.nest.put(DeviceInfo { kind: 3, next: half, flags: 0, queues: 1, queue_info, layers: 0, layer_names: 0, exts, ext_names, features: 0 })
     let out = v.nest.put<u64>(0)
     check(Call.r4(v.fun(c"vkCreateDevice")?, card.phys, info, 0, out), "opening ${card.name}")?
     let dev = peek<u64>(out)
@@ -288,7 +384,7 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
     let size = v.nest.put(PoolSize { kind: 7, n: sets * 2 })
     let sets_info = v.nest.put(SetPool { kind: 33, next: 0, flags: 0, sets, sizes: 1, size })
     check(Call.r4(call.set_pool, dev, sets_info, 0, out), what)?
-    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest }
+    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest, tiles: card.tiles }
     d.start()?
     d
 }

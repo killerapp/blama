@@ -70,7 +70,7 @@ def scores(blama, folder, model, options):
     out = os.path.join(folder, 'scores.bin')
     r = subprocess.run([blama, os.path.join(folder, model), '-p', PROMPT, '--raw', '-n', '1', '--dump', out, *options], capture_output=True)
     if r.returncode: sys.exit(f"{model}: {r.stderr.decode(errors='replace')}")
-    return np.fromfile(out, np.float32).reshape(-1, 300)
+    return np.fromfile(out, np.float32).reshape(-1, 300), b'matrix hardware' in r.stderr
 
 if __name__ == '__main__':
     if len(sys.argv) < 2: sys.exit(__doc__)
@@ -85,11 +85,13 @@ if __name__ == '__main__':
                 plain = {}
                 for label, more, flags in (('', {}, []), (' + LoRA', adds, ['--lora', extra])):
                     write(os.path.join(folder, 'plain.gguf'), fam, t, True, *shape, adds=more)
-                    want, got = scores(blama, folder, 'plain.gguf', []), scores(blama, folder, 'packed.gguf', options + flags)
+                    (want, _), (got, tiled) = scores(blama, folder, 'plain.gguf', []), scores(blama, folder, 'packed.gguf', options + flags)
                     plain[label] = want
                     off = float(abs(got - want).max() / want.std())
                     same = int((got.argmax(1) == want.argmax(1)).sum())
-                    close = off < 1e-3 or not options
+                    # Matrix hardware works on 16-bit floats. Weights this random make much of that: rounding
+                    # the same numbers in the other shader moves scores by up to 0.03.
+                    close = off < (0.05 if tiled else 1e-3) or not options
                     bad += not close
                     print(f'{fam:13}{t.name + label:12} largest difference {off:.1e} of the spread, same top choice {same}/{len(want)}{"" if close else "  TOO FAR"}', flush=True)
                 if abs(plain[''] - plain[' + LoRA']).max() < 0.1 * plain[''].std(): sys.exit('the test LoRA changes too little to prove anything')

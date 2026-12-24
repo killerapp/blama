@@ -6,6 +6,8 @@ pub const BATCH: u64 = 512
 pub const SCORED: u64 = 32
 /// From this many vectors on, a matrix is multiplied by several of them together.
 priv const MANY: u64 = 5
+/// From this many on, matrix hardware is used where there is some.
+priv const TILED: u64 = 32
 /// How much of a model crosses to the GPU at a time.
 priv const STAGE: u64 = 67108864
 /// Remembered tokens to make room for, unless told otherwise. The room doubles when a conversation
@@ -43,8 +45,9 @@ pub struct Gpu {
     priv at: Places
     priv base: u64
     priv work: Buffer, priv fixed: Buffer, priv stage: Buffer
-    /// For each of `KINDS`: one vector at a time, and many together.
-    priv muls: Vec<u64>, priv many: Vec<u64>
+    /// For each of `KINDS`: one vector at a time, many together, and many on matrix hardware (0
+    /// without it).
+    priv muls: Vec<u64>, priv many: Vec<u64>, priv tiled: Vec<u64>
     /// Q4_K times one vector.
     priv fast: u64
     priv norm: u64, priv rotate: u64, priv keep: u64, priv attend: u64, priv add: u64, priv silu: u64, priv sigmoid: u64, priv finals: u64
@@ -187,6 +190,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     // Only the formats this model uses.
     let muls: Vec<u64> = Vec.filled(KINDS.len(), 0)
     let many: Vec<u64> = Vec.filled(KINDS.len(), 0)
+    let tiled: Vec<u64> = Vec.filled(KINDS.len(), 0)
     let fast: u64 = 0
     for i in 0..KINDS.len() {
         let kind = KINDS[i]
@@ -200,18 +204,33 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         if used {
             muls[i] = dev.pipeline(MUL_SPV, [kind.ggml()])?
             many[i] = dev.pipeline(MANY_SPV, [kind.ggml(), 8, 2])?
+            if c.tiles is .Some(shape) { tiled[i] = dev.pipeline(TENSOR_SPV, tile_settings(kind, shape))? }
             if kind == .Q4_K { fast = dev.pipeline(FAST_SPV, [8])? }
         }
     }
     let (at, _) = places(m, room)
-    std.sys.Stdio.eprintln("blama: ${count} of ${s.layers} layers on ${c.name} (${c.what()})")
+    std.sys.Stdio.eprintln("blama: ${count} of ${s.layers} layers on ${c.name} (${c.what()}${if c.tiles is .Some(_) { ", matrix hardware" } else { "" }})")
     Gpu {
-        first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls, many, fast,
+        first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls, many, tiled, fast,
         base: dev.pair(work, fixed)?,
         norm: dev.pipeline(NORM_SPV, [0])?, rotate: dev.pipeline(ROTATE_SPV, [0])?, keep: dev.pipeline(KEEP_SPV, [0])?, attend: if s.head == 32 || s.head == 64 || s.head == 128 || s.head == 256 { dev.pipeline(FOCUS_SPV, [(s.head / 32).to_u32()])? } else { dev.pipeline(ATTEND_SPV, [0])? },
         add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, sigmoid: dev.pipeline(EACH_SPV, [2])?, finals: dev.pipeline(EACH_SPV, [3])?,
         d: dev, watch: false, spent: [], clock: 0,
     }
+}
+
+/// tensor.comp's settings: 128 rows by 128 vectors a workgroup, in square shares.
+pub fn tile_settings(kind: Kind, t: TileShape) -> [u32; 8] {
+    tile_shape(kind, t, 128, 128, 128, 2)
+}
+
+/// The same for `tall` rows by `wide` vectors, made by `group` invocations.
+pub fn tile_shape(kind: Kind, t: TileShape, group: u32, tall: u32, wide: u32, pad: u32) -> [u32; 8] {
+    let share = (tall / t.edge) * (wide / t.edge) / (group / t.sub)
+    // As square as it gets, and no taller than the workgroup's part.
+    let down: u32 = 1
+    while down * down < share && down * 2 <= tall / t.edge { down *= 2 }
+    [kind.ggml(), group, tall, wide, t.edge, t.sub, down, pad]
 }
 
 /// Appends `part` and answers where it starts.
@@ -274,7 +293,9 @@ priv fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs {
     for i in 0..KINDS.len() { if KINDS[i] == t.kind { k = i } }
     let push: [u32; 6] = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), x.to_u32(), y.to_u32(), n.to_u32()]
     let even = t.cols % 32 == 0 && x % 4 == 0
-    if even && n >= MANY { g.d.run(g.many[k], g.base, set, push, (t.rows + 63) / 64, (n + 63) / 64) }
+    // Whole tiles are written at once, which needs results that start on 16 bytes.
+    if even && n >= TILED && g.tiled[k] != 0 && t.rows % 4 == 0 && y % 4 == 0 { g.d.run(g.tiled[k], g.base, set, push, (t.rows + 127) / 128, (n + 127) / 128) }
+    else if even && n >= MANY { g.d.run(g.many[k], g.base, set, push, (t.rows + 63) / 64, (n + 63) / 64) }
     else { g.d.run(if even && t.kind == .Q4_K { g.fast } else { g.muls[k] }, g.base, set, push, (t.rows + 7) / 8, n) }
 }
 
