@@ -113,7 +113,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let read: u64 = 0
     let every: Vec<u8> = []
     while read < ids.len() {
-        let to = std.num.min(read + BATCH, ids.len())
+        let to = std.num.min(read + (if dump != "" { SCORED } else { mem.stride() }), ids.len())
         scores = m.read(d, mut mem, ids[read..to], dump != "")?
         if dump != "" {
             for v in scores {

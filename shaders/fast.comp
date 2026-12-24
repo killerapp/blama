@@ -1,0 +1,57 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Q4_K matrix times one vector, read in the largest pieces the format allows. A workgroup takes
+// ROWS rows, cut into pieces of 64 weights that are dealt out evenly.
+layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
+layout(set = 1, binding = 0) readonly buffer Weights { uvec4 d[]; };
+layout(push_constant) uniform P { uint cols, rows, stride, x, y; };
+const uint ROWS = 8;
+shared float part[ROWS * 64];
+
+uint byte_at(uvec4 head, uint i) { return (head[1 + (i >> 2)] >> ((i & 3) * 8)) & 255; }
+// Scale and floor of the block's weights g*32 .. g*32+32.
+vec2 scales(uvec4 head, uint g) {
+    vec2 all = unpackHalf2x16(head.x);
+    if (g < 4) return all * vec2(byte_at(head, g) & 63, byte_at(head, 4 + g) & 63);
+    uint both = byte_at(head, 4 + g);
+    return all * vec2((both & 15) | ((byte_at(head, g - 4) >> 6) << 4), (both >> 4) | ((byte_at(head, g) >> 6) << 4));
+}
+vec4 nibbles(uint t) { return vec4(t & 15, (t >> 8) & 15, (t >> 16) & 15, (t >> 24) & 15); }
+
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint first = gl_WorkGroupID.x * ROWS;
+    uint v = gl_WorkGroupID.y;
+    uint pieces = cols / 64;
+    uint from = (x + v * cols) / 4;
+    float sum[ROWS];
+    for (uint r = 0; r < ROWS; r++) sum[r] = 0.0;
+    uint end = min(ROWS, rows - first) * pieces;
+    for (uint n = me; n < end; n += 64) {
+        uint r = n / pieces;
+        uint p = n % pieces;
+        uint b = ((first + r) * (cols / 256) + p / 4) * 9;
+        uint g = (p & 3) * 2;
+        uvec4 head = d[b];
+        vec2 low = scales(head, g), high = scales(head, g + 1);
+        uint at = from + p * 16;
+        vec2 dots = vec2(0.0), all = vec2(0.0);
+        for (uint i = 0; i < 2; i++) {
+            uvec4 q = d[b + 1 + g + i];
+            for (uint j = 0; j < 4; j++) {
+                vec4 a = w4[at + i * 4 + j], c = w4[at + 8 + i * 4 + j];
+                dots += vec2(dot(nibbles(q[j]), a), dot(nibbles(q[j] >> 4), c));
+                all += vec2(dot(a, vec4(1.0)), dot(c, vec4(1.0)));
+            }
+        }
+        sum[r] += dot(dots, vec2(low.x, high.x)) - dot(all, vec2(low.y, high.y));
+    }
+    for (uint r = 0; r < ROWS; r++) part[r * 64 + me] = sum[r];
+    barrier();
+    if (me < ROWS && first + me < rows) {
+        float s = 0.0;
+        for (uint i = 0; i < 64; i++) s += part[me * 64 + i];
+        w[y + v * rows + first + me] = s;
+    }
+}

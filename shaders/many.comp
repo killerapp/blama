@@ -1,0 +1,94 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Matrix times many vectors at once, so that weights are read and unpacked for several vectors
+// together. A workgroup makes 32 by 32 results; each invocation makes 4 by 4 of them.
+layout(constant_id = 0) const uint KIND = 0; // ggml's own type numbers
+layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
+layout(set = 1, binding = 0) readonly buffer Halves { uint16_t h[]; };
+layout(set = 1, binding = 0) readonly buffer Words { uint d[]; };
+// `cols` is a multiple of 32, and `x` of 4. `stride` counts 16-bit halves.
+layout(push_constant) uniform P { uint cols, rows, stride, x, y, count; };
+
+float half_at(uint i) { return unpackHalf2x16(uint(h[i])).x; }
+uint byte_at(uint word, uint i) { return (d[word + (i >> 2)] >> ((i & 3) * 8)) & 255; }
+vec4 signed_(uint t) { return vec4(ivec4(int(t) << 24, int(t) << 16, int(t) << 8, int(t)) >> 24); }
+uint pair(uint i) { return uint(h[i]) | (uint(h[i + 1]) << 16); }
+vec4 nibbles(uint t) { return vec4(t & 15, (t >> 8) & 15, (t >> 16) & 15, (t >> 24) & 15); }
+// Bits 0, 1, 2 and 3 of t, each worth `worth`.
+vec4 bits(uint t, float worth) { return vec4(t & 1, (t >> 1) & 1, (t >> 2) & 1, (t >> 3) & 1) * worth; }
+
+// What weights c*32 .. c*32+32 are multiplied by, and what is then taken off.
+vec2 scales(uint row, uint c) {
+    if (KIND == 8) return vec2(half_at(row + c * 17), 0.0);
+    if (KIND == 2) return half_at(row + c * 9) * vec2(1.0, 8.0);
+    if (KIND == 6) return half_at(row + c * 11) * vec2(1.0, 16.0);
+    if (KIND == 12 || KIND == 13) {
+        uint b = row / 2 + (c >> 3) * (KIND == 13 ? 44 : 36);
+        uint g = c & 7;
+        vec2 all = unpackHalf2x16(d[b]);
+        b++;
+        if (g < 4) return all * vec2(byte_at(b, g) & 63, byte_at(b, 4 + g) & 63);
+        uint both = byte_at(b, 4 + g);
+        return all * vec2((both & 15) | ((byte_at(b, g - 4) >> 6) << 4), (both >> 4) | ((byte_at(b, g) >> 6) << 4));
+    }
+    return vec2(1.0, 0.0);
+}
+
+// Weights c*32+j*4 .. +4, before scaling.
+vec4 four(uint row, uint c, uint j) {
+    if (KIND == 12) return nibbles(d[row / 2 + (c >> 3) * 36 + 4 + ((c & 7) >> 1) * 8 + j] >> ((c & 1) * 4));
+    if (KIND == 13) {
+        uint b = row / 2 + (c >> 3) * 44;
+        uint g = c & 7;
+        uint top = d[b + 4 + j] >> g;
+        return nibbles(d[b + 12 + (g >> 1) * 8 + j] >> ((g & 1) * 4)) + vec4(top & 1, (top >> 8) & 1, (top >> 16) & 1, (top >> 24) & 1) * 16.0;
+    }
+    if (KIND == 0) {
+        uint a = row / 2 + c * 32 + j * 4;
+        return uintBitsToFloat(uvec4(d[a], d[a + 1], d[a + 2], d[a + 3]));
+    }
+    if (KIND == 1) {
+        uint a = row + c * 32 + j * 4;
+        return vec4(half_at(a), half_at(a + 1), half_at(a + 2), half_at(a + 3));
+    }
+    if (KIND == 8) return signed_(pair(row + c * 17 + 1 + j * 2));
+    if (KIND == 2) return nibbles(pair(row + c * 9 + 1 + (j & 3) * 2) >> (j & 4));
+    if (KIND == 6) {
+        uint b = row + c * 11;
+        return nibbles(pair(b + 3 + (j & 3) * 2) >> (j & 4)) + bits(pair(b + 1) >> (j * 4), 16.0);
+    }
+    // Q6_K has a scale for every 16 weights.
+    uint b = row + (c >> 3) * 105;
+    uint g = c & 7;
+    uint t = pair(b + (g >> 2) * 32 + (g & 1) * 16 + j * 2) >> ((g & 2) * 2);
+    uint u = pair(b + 64 + (g >> 2) * 16 + j * 2) >> ((g & 3) * 2);
+    vec4 v = nibbles(t) + vec4(u & 3, (u >> 8) & 3, (u >> 16) & 3, (u >> 24) & 3) * 16.0 - 32.0;
+    uint k = uint(h[b + 96 + g]) >> (j < 4 ? 0 : 8);
+    return v * half_at(b + 104) * float(int(k << 24) >> 24);
+}
+
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * 32 + (me & 7) * 4;
+    uint v0 = gl_WorkGroupID.y * 32 + (me >> 3) * 4;
+    if (r0 >= rows || v0 >= count) return;
+    // Past the last row or vector, the last one is done again and not written.
+    uvec4 row = min(uvec4(r0, r0 + 1, r0 + 2, r0 + 3), rows - 1) * stride;
+    uvec4 vec = (x + min(uvec4(v0, v0 + 1, v0 + 2, v0 + 3), count - 1) * cols) / 4;
+    vec4 sum[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+    for (uint c = 0; c < cols / 32; c++) {
+        vec2 s0 = scales(row.x, c), s1 = scales(row.y, c), s2 = scales(row.z, c), s3 = scales(row.w, c);
+        for (uint j = 0; j < 8; j++) {
+            uint at = c * 8 + j;
+            // One vector per column, so that a product with it gives all four sums.
+            mat4 xs = mat4(w4[vec.x + at], w4[vec.y + at], w4[vec.z + at], w4[vec.w + at]);
+            sum[0] += (four(row.x, c, j) * s0.x - s0.y) * xs;
+            sum[1] += (four(row.y, c, j) * s1.x - s1.y) * xs;
+            sum[2] += (four(row.z, c, j) * s2.x - s2.y) * xs;
+            sum[3] += (four(row.w, c, j) * s3.x - s3.y) * xs;
+        }
+    }
+    for (uint v = 0; v < 4 && v0 + v < count; v++)
+        for (uint r = 0; r < 4 && r0 + r < rows; r++) w[y + (v0 + v) * rows + r0 + r] = sum[r][v];
+}

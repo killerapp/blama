@@ -1,7 +1,11 @@
 namespace blama
 
 /// Most tokens the GPU reads at once.
-pub const BATCH: u64 = 32
+pub const BATCH: u64 = 256
+/// Most tokens it answers scores for at once, because each has one for every word.
+pub const SCORED: u64 = 32
+/// From this many vectors on, a matrix is multiplied by several of them together.
+priv const MANY: u64 = 5
 /// How much of a model crosses to the GPU at a time.
 priv const STAGE: u64 = 67108864
 /// Remembered tokens to make room for, unless told otherwise. The room doubles when a conversation
@@ -39,7 +43,10 @@ pub struct Gpu {
     priv at: Places
     priv base: u64
     priv work: Buffer, priv fixed: Buffer, priv stage: Buffer
-    priv muls: Vec<u64>
+    /// For each of `KINDS`: one vector at a time, and many together.
+    priv muls: Vec<u64>, priv many: Vec<u64>
+    /// Q4_K times one vector.
+    priv fast: u64
     priv norm: u64, priv rotate: u64, priv keep: u64, priv attend: u64, priv add: u64, priv silu: u64, priv sigmoid: u64
 }
 
@@ -80,7 +87,7 @@ priv fn places(m: Model, room: u64) -> (Places, u64) {
     let gate = next; next += BATCH * s.hidden
     let o = next; next += BATCH * s.width
     let angles = next; next += BATCH * s.head
-    let scores = next; next += BATCH * s.words
+    let scores = next; next += SCORED * s.words
     // What a LoRA adds. Matrices that are used side by side may each have one.
     let rank: u64 = 0
     let tall: u64 = 0
@@ -143,7 +150,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     let norms: Vec<f32> = []
     let out_norm = tuck(mut norms, m.out_norm)
     let work = dev.buffer(floats * 4, false)?
-    let stage = dev.buffer(std.num.max(STAGE, BATCH * std.num.max(s.words, s.width + s.head) * 4), true)?
+    let stage = dev.buffer(std.num.max(STAGE, std.num.max(SCORED * s.words, BATCH * (s.width + s.head)) * 4), true)?
     let out = place(mut dev, stage, d, m.out)?
     let first = s.layers - count
     let placed: Vec<Placed> = []
@@ -177,6 +184,8 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
 
     // Only the formats this model uses.
     let muls: Vec<u64> = Vec.filled(KINDS.len(), 0)
+    let many: Vec<u64> = Vec.filled(KINDS.len(), 0)
+    let fast: u64 = 0
     for i in 0..KINDS.len() {
         let kind = KINDS[i]
         let used = m.out.kind == kind
@@ -186,12 +195,16 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
             if kind == .F32 && y.bends.len() > 0 { used = true }
             for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_gate ?? y.q] { if t.kind == kind { used = true } }
         }
-        if used { muls[i] = dev.pipeline(MUL_SPV, kind.ggml())? }
+        if used {
+            muls[i] = dev.pipeline(MUL_SPV, kind.ggml())?
+            many[i] = dev.pipeline(MANY_SPV, kind.ggml())?
+            if kind == .Q4_K { fast = dev.pipeline(FAST_SPV, 0)? }
+        }
     }
     let (at, _) = places(m, room)
     std.sys.Stdio.eprintln("blama: ${count} of ${s.layers} layers on ${c.name} (${c.what()})")
     Gpu {
-        first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls,
+        first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls, many, fast,
         base: dev.pair(work, fixed)?,
         norm: dev.pipeline(NORM_SPV, 0)?, rotate: dev.pipeline(ROTATE_SPV, 0)?, keep: dev.pipeline(KEEP_SPV, 0)?, attend: dev.pipeline(ATTEND_SPV, 0)?,
         add: dev.pipeline(EACH_SPV, 0)?, silu: dev.pipeline(EACH_SPV, 1)?, sigmoid: dev.pipeline(EACH_SPV, 2)?,
@@ -255,9 +268,12 @@ priv fn Gpu.grow(mut g: Gpu, m: Model, need: u64) needs { Native } fails { GpuFa
 }
 
 priv fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { Native } {
-    let pipe: u64 = 0
-    for i in 0..KINDS.len() { if KINDS[i] == t.kind { pipe = g.muls[i] } }
-    g.d.run(pipe, g.base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), x.to_u32(), y.to_u32()], (t.rows + 7) / 8, n)
+    let k: u64 = 0
+    for i in 0..KINDS.len() { if KINDS[i] == t.kind { k = i } }
+    let push: [u32; 6] = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), x.to_u32(), y.to_u32(), n.to_u32()]
+    let even = t.cols % 32 == 0 && x % 4 == 0
+    if even && n >= MANY { g.d.run(g.many[k], g.base, set, push, (t.rows + 31) / 32, (n + 31) / 32) }
+    else { g.d.run(if even && t.kind == .Q4_K { g.fast } else { g.muls[k] }, g.base, set, push, (t.rows + 7) / 8, n) }
 }
 
 /// Adds a LoRA's adjustment to what `Gpu.mul` put at `out`. Waits for that result first.
@@ -375,10 +391,12 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         if glimmer { g.rms(s.width, p.o, p.o, .Some(on.ffn_post), 1e-8, n); g.d.settle() }
         g.each(g.add, n * s.width, p.x, p.o)
         g.d.settle()
-        if (l - g.first) % STRETCH == STRETCH - 1 { g.d.finish()? }
+        let stretch: u64 = if n > 32 { 1 } else { STRETCH }
+        if (l - g.first) % stretch == stretch - 1 { g.d.finish()? }
     }
     let from: u64 = if all { 0 } else { n - 1 }
     let count = n - from
+    assert count <= SCORED
     g.rms(s.width, p.x + from * s.width, p.a, .Some(g.out_norm), s.eps, count)
     g.d.settle()
     g.mul(m.out, g.out, p.a, p.scores, count)

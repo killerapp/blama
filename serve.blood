@@ -241,7 +241,7 @@ pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part need
             r.at = same
             if r.made == 0 { r.reused = same }
         }
-        let to = std.num.min(r.at + BATCH, r.ids.len())
+        let to = std.num.min(r.at + s.mem.stride(), r.ids.len())
         r.scores = s.model.read(d, mut s.mem, r.ids[r.at..to], false)?
         for i in r.at..to { s.seen.push(r.ids[i]) }
         r.at = to

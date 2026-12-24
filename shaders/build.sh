@@ -10,7 +10,7 @@ out="$tmp/spirv.blood"
     echo "// Made by shaders/build.sh from the .comp files. Don't edit by hand."
     echo "namespace blama"
 } > "$out"
-for name in mul norm rotate keep attend each; do
+for name in mul fast many norm rotate keep attend each; do
     glslangValidator -V --target-env vulkan1.1 -Os "$name.comp" -o "$tmp/$name.spv" > /dev/null
     spirv-val --target-env vulkan1.1 "$tmp/$name.spv"
     words=$(($(wc -c < "$tmp/$name.spv") / 4))

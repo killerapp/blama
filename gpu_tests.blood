@@ -8,7 +8,12 @@ test "GPU kernels agree with plain arithmetic" {
         provide { Sys, Call } {
             let cards = gpu_list() catch { GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
-            for kind in KINDS { compare(kind, mut seed)? }
+            for kind in KINDS {
+                compare(kind, MUL_SPV, 3, mut seed)?
+                // One full group of vectors and part of another.
+                compare(kind, MANY_SPV, 37, mut seed)?
+            }
+            compare(.Q4_K, FAST_SPV, 3, mut seed)?
         }
     }
 }
@@ -19,15 +24,14 @@ priv fn pick(mut seed: u64, n: u64) -> u64 {
     (seed >> 11) % n
 }
 
-priv fn compare(kind: Kind, mut seed: u64) needs { Native } fails { GpuFailure } {
+priv fn compare(kind: Kind, code: [u32], n: u64, mut seed: u64) needs { Native } fails { GpuFailure } {
     let v = Vulkan.open()?
     let cards = v.cards()?
     let card = cards.get_view(0)
     let .Some(card) = card else { return }
     let dev = v.device(card, 4)?
-    // 11 rows leave the last group of 8 part-filled, and 3 vectors check the strides.
-    let t = Tensor { kind, at: 0, cols: 512, rows: 11 }
-    let n: u64 = 3
+    // 43 rows leave the last group of 8 or 32 part-filled.
+    let t = Tensor { kind, at: 0, cols: 512, rows: 43 }
     let w: Vec<u8> = []
     for _i in 0..t.size() { w.push(pick(mut seed, 256).to_u8()) }
     // Keep every scale small and finite.
@@ -40,9 +44,9 @@ priv fn compare(kind: Kind, mut seed: u64) needs { Native } fails { GpuFailure }
     let x: Vec<f32> = []
     for _i in 0..t.cols * n { x.push((pick(mut seed, 2001).to_i64() - 1000).to_f32() / 250.0) }
 
-    let stage = dev.buffer(65536, true)?
+    let stage = dev.buffer(262144, true)?
     let weights = dev.buffer(padded(t.size()), false)?
-    let work = dev.buffer(65536, false)?
+    let work = dev.buffer(262144, false)?
     stage.write(0, w)
     dev.carry(stage, 0, weights, 0, padded(t.size()))
     dev.finish()?
@@ -52,8 +56,8 @@ priv fn compare(kind: Kind, mut seed: u64) needs { Native } fails { GpuFailure }
     let out = x.len()
     let base = dev.pair(work, work)?
     let set = dev.pair(weights, weights)?
-    let mul = dev.pipeline(MUL_SPV, kind.ggml())?
-    dev.run(mul, base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), 0, out.to_u32()], (t.rows + 7) / 8, n)
+    let mul = dev.pipeline(code, kind.ggml())?
+    dev.run(mul, base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), 0, out.to_u32(), n.to_u32()], (t.rows + 7) / 8, n)
     dev.settle()
     dev.carry(work, out * 4, stage, 0, t.rows * n * 4)
     dev.finish()?
