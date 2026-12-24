@@ -98,6 +98,23 @@ pub fn bench_card(card: u64) needs { std.sys.Host, Native } fails { GpuFailure }
                         let _ = bed.timed(pipe, (shape.1 * tiles.edge).to_u64(), 16, 16, "way $how, ${shape.0} subgroups by ${shape.1}", true)?
                     }
                 }
+                // round.comp, with vectors in 8 bits.
+                for shape in ROUND_SHAPES {
+                    let .Some(settings) = round_settings(tiles, c.group, shape) else { continue }
+                    let pipe = bed.dev.pipeline(ROUND_SPV, settings)?
+                    let _ = bed.timed(pipe, shape.tall.to_u64(), 16, 16, "round.comp, ${shape.tall} rows for ${shape.group} invocations, ${shape.lanes} at a time", true)?
+                }
+                // And with vectors cut in two halves of 8 bits, which keeps about 15.
+                for n in [8u32, 16] {
+                    let cut = bed.dev.pipeline(SPLIT_SPV, [0])?
+                    bed.dev.run(cut, bed.base, 0, [t.cols.to_u32(), 0, bed.packed().to_u32(), n, n], t.cols / 256, n.to_u64())
+                    bed.dev.hand_over()
+                    for shape in SPLIT_SHAPES {
+                        let .Some(settings) = split_settings(tiles, c.group, shape, n) else { continue }
+                        let pipe = bed.dev.pipeline(ROUND_SPV, settings)?
+                        let _ = bed.timed(pipe, shape.tall.to_u64(), n.to_u64(), n.to_u64(), "$n vectors in two halves, ${shape.tall} rows for ${shape.group} invocations, ${shape.lanes} at a time", true)?
+                    }
+                }
             }
         }
     }

@@ -33,6 +33,10 @@ priv const SWISH: u64 = 17
 priv const STREAM: u64 = 18
 priv const MEND: u64 = 19
 priv const TILE: u64 = 128 * 64
+/// split.comp, and round.comp for 16 vectors in 8 bits and for 8 cut in two.
+priv const CUT: u64 = 20
+priv const ROUND: u64 = 21
+priv const HALVES: u64 = 22
 
 /// Numbers `from .. to` of a buffer, which are read, written or both.
 @derive(Copy)
@@ -68,6 +72,13 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
     } else if pipe == PACK {
         reads(mut out, on[0], p[1], p[3] * p[0])
         writes(mut out, on[0], p[2], p[4] * (p[0] / 4 + p[0] / 256 * 2))
+    } else if pipe == CUT {
+        reads(mut out, on[0], p[1], p[3] * p[0])
+        writes(mut out, on[0], p[2], p[4] * 2 * (p[0] / 4 + p[0] / 256 * 2))
+    } else if pipe == ROUND || pipe == HALVES {
+        reads(mut out, on[2], 0, p[1] * p[2] / 2)
+        reads(mut out, on[0], p[3], 16 * (p[0] / 4 + p[0] / 256 * 2))
+        writes(mut out, on[0], p[4], p[5] * p[1])
     } else if pipe == BULK {
         reads(mut out, on[2], 0, p[1] * p[2] / 2)
         reads(mut out, on[0], p[3], p[6] * (p[0] / 4 + p[0] / 256 * 2))
@@ -407,13 +418,19 @@ priv fn Gpu.helped(mut g: Gpu, m: Model) needs { Native } fails { GpuFailure } {
 }
 
 /// A round of `n - 1` guesses after `start` tokens, of which the drafter remembers the last `held`: it
-/// guesses, the model reads them after the sure token, and the drafter guesses again.
-priv fn round_of(n: u64, start: u64, held: u64, without: Option<u64>) -> Plan needs { Native } fails { GpuFailure } {
+/// guesses, the model reads them after the sure token, and the drafter guesses again. `way` is ROUND or
+/// HALVES for the shaders `Gpu.tune` may choose, or 0.
+priv fn round_of(n: u64, start: u64, held: u64, without: Option<u64>, way: u64 = 0) -> Plan needs { Native } fails { GpuFailure } {
     let s = glimmer(4)
     let m = hollow(s, false)
     let g = on_paper(m, std.num.max(ROOM, start + n))?
     g.helped(m)?
     g.brief = 1
+    if way != 0 {
+        let l = Option.Some(Placing { pipe: way, rows: 32, vectors: if way == ROUND { 16 } else { 8 }, whole: false })
+        g.split = CUT
+        if way == ROUND { g.eight = Pick { tall: l, short: l } } else { g.twice = Pick { tall: l, short: l } }
+    }
     g.draft[0].kept = Kept { from: start - held, held }
     let file: Vec<u8> = Vec.filled(m.embed.stride(), 0)
     let _ = g.guess(m, file, 0, start, n - 1)?
@@ -559,6 +576,31 @@ test "the same for rounds of guesses, of every size" {
     } }
 }
 
+test "the same for rounds with 8-bit vectors, whole or cut in two" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        for (way, n) in [(ROUND, 5u64), (ROUND, 16), (HALVES, 5), (HALVES, 8)] {
+            let p = round_of(n, 789, 789, .None, way)?
+            // They are in use: rounding takes waits of its own.
+            assert p.waits > round_of(n, 789, 789, .None)?.waits
+            walk(move p).assert_proved()
+        }
+    } }
+}
+
+test "rounds with 8-bit vectors have no more spare waits than others" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let plain = spare_waits(0)?.len()
+        for way in [ROUND, HALVES] { assert spare_waits(way)?.len() == plain }
+    } }
+}
+
+/// The waits of a round of 8 that nothing needs.
+priv fn spare_waits(way: u64) -> Vec<u64> needs { Native } fails { GpuFailure } {
+    let out: Vec<u64> = []
+    for i in 0..round_of(8, 789, 789, .None, way)?.waits { if walk(round_of(8, 789, 789, .Some(i), way)?) is .Proved { .. } { out.push(i) } }
+    out
+}
+
 /// Three batches of a prompt, the first of which overflows the drafter's room, and then guesses.
 test "the same for a long prompt with a drafter" {
     provide { std.Unsafe } { provide { Sys, Call } {
@@ -631,8 +673,12 @@ test "shaders touch only what the proofs say" {
         if cards[0].tiles is .Some(shape) { tried(WEIGHTS, TENSOR_SPV, tile_settings(.Q4_K, shape), eleven, 1, 1, head)? }
         // Rounded vectors go to 24576. They are made here from whatever is there.
         tried(PACK, PACK_SPV, [0], [512, 64, 24576, 11, 16], 2, 16, head)?
+        tried(CUT, SPLIT_SPV, [0], [512, 64, 24576, 7, 8], 2, 8, head)?
         tried(SWISH, SWISH_SPV, [0], [512, 64, 24576, 11, 16, 6400], 2, 16, head)?
         if cards[0].tiles is .Some(shape) {
+            let small = RoundShape { group: 32, tall: 32, lanes: 1 }
+            if round_settings(shape, cards[0].group, small) is .Some(s) { tried(ROUND, ROUND_SPV, s, [512, 44, 144, 24576, 16384, 11], 2, 1, head)? }
+            if split_settings(shape, cards[0].group, small, 8) is .Some(s) { tried(HALVES, ROUND_SPV, s, [512, 44, 144, 24576, 16384, 7], 2, 1, head)? }
             if bulk_settings(shape, 64, 32, 32) is .Some(s) { tried(BULK, BULK_SPV, s, [512, 44, 144, 24576, 16384, 21, 32], 2, 1, head)? }
             if bulk_settings(shape, 128, 128, 64) is .Some(s) {
                 // 44 rows and 21 vectors make one tile of two blocks, for one workgroup and for two.
@@ -712,8 +758,8 @@ priv fn tried(pipe: u64, code: [u32], settings: [u32], push: [u32], x: u64, y: u
         }
     }
     let seed: u64 = 11
-    let before = noise(mut seed, pipe == WEIGHTS || pipe == BULK || pipe == STREAM)
-    let other = noise(mut seed, pipe == WEIGHTS || pipe == BULK || pipe == STREAM)
+    let before = noise(mut seed, pipe == WEIGHTS || pipe == BULK || pipe == STREAM || pipe == ROUND || pipe == HALVES)
+    let other = noise(mut seed, pipe == WEIGHTS || pipe == BULK || pipe == STREAM || pipe == ROUND || pipe == HALVES)
     for i in 0..before.len() { if read[i] { other[i] = before[i] } }
     let after = d.once(stage, four, sets, shader, push, x, y, before)?
     let again = d.once(stage, four, sets, shader, push, x, y, other)?

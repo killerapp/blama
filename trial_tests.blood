@@ -22,7 +22,6 @@ test "a wrong shader is never used on the card, however fast it is" {
         let asked: Vec<Vec<Question>> = [g.questions(m, d, FINE)?, g.questions(m, d, COARSE)?]
         g.check_usual(asked[0])?
         g.pack = g.d.pipeline(PACK_SPV, [0])?
-        g.rouse(m, 8)?
 
         let one = Role { step: .One, tall: false }
         let few = Role { step: .Few, tall: false }
@@ -47,7 +46,7 @@ test "a wrong shader is never used on the card, however fast it is" {
             // The wrong one comes first, then there is no other.
             let races: Vec<(Vec<Layout>, str)> = [([half_done(a), b.clone()], b.tag()), ([half_done(a), half_done(b)], "-")]
             for (list, want) in races {
-                let shop = Shop { notes: Notes.open("", "a card", true), built: Map.new(), loud: false }
+                let shop = Shop { notes: Notes.open("", "a card", true), built: Map.new(), loud: false, roused: false }
                 let _ = g.settle_role(m, role, list, asked[k], n, mut shop)?
                 assert shop.notes.picks.len() == 1 && shop.notes.picks[0].1 == want
                 assert shop.notes.bad.contains(a.tag())
@@ -56,7 +55,7 @@ test "a wrong shader is never used on the card, however fast it is" {
                 g.put(role, .None)
             }
             // It was right once, and is not any more: another driver, or a card that is failing.
-            let shop = Shop { notes: Notes.open("", "a card", true), built: Map.new(), loud: false }
+            let shop = Shop { notes: Notes.open("", "a card", true), built: Map.new(), loud: false, roused: false }
             shop.notes.picks = [(role.name(), a.tag(), 1)]
             let _ = g.settle_role(m, role, [half_done(a), b.clone()], asked[k], n, mut shop)?
             assert shop.notes.picks.len() == 1 && shop.notes.picks[0].1 == b.tag()

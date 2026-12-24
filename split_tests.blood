@@ -1,0 +1,57 @@
+/// The same as round_tests.blood for vectors that split.comp has cut in two halves of 8 bits: each result is
+/// the right sum for the one half plus the right sum for the other, and nothing else.
+namespace blama
+
+/// `size` has the columns, rows and vectors of the whole step, and `n` is how many vectors there is room for.
+priv fn split_bench(t: TileShape, shape: RoundShape, n: u32, deal: u64, size: (u64, u64, u64)) -> Bench_ {
+    // Without settings, the proof fails.
+    let settings: Vec<u32> = []
+    if split_settings(t, 1024, shape, n) is .Some(s) { settings = s.to_vec() }
+    Bench_ {
+        code: words_of(ROUND_SPV), settings, card: PaperCard { sub: t.sub.to_u64(), deal, mixed: deal == 3 },
+        cols: size.0, rows: size.1, count: size.2, tall: shape.tall.to_u64(), wide: n.to_u64(), padded: n.to_u64() * 2, turns: false, halves: true,
+    }
+}
+
+priv fn split_way(i: u64, n: u32) needs { std.test.Asserts } {
+    let shape = SPLIT_SHAPES[i]
+    let tall = shape.tall.to_u64()
+    let all: Vec<Bench_> = []
+    if split_settings(RTX, 1024, shape, n) is .Some(_) {
+        for (deal, size) in [(0u64, (256u64, tall, n.to_u64())), (1, (768, tall + 13, n.to_u64() - 3)), (3, (1024, tall, n.to_u64()))] { all.push(split_bench(RTX, shape, n, deal, size)) }
+    }
+    if split_settings(MESA, 1024, shape, n) is .Some(_) { all.push(split_bench(MESA, shape, n, 3, (768, tall - 3, 5))) }
+    // Shapes with room for more on neither card would only pass here because nothing was tried.
+    assert all.len() > 0
+    proof(move all).assert_proved()
+}
+
+test "8 vectors in halves, shape 0, are right on paper" { split_way(0, 8) }
+test "8 vectors in halves, shape 2, are right on paper" { split_way(2, 8) }
+test "8 vectors in halves, shape 5, are right on paper" { split_way(5, 8) }
+test "8 vectors in halves, shape 6, are right on paper" { split_way(6, 8) }
+test "8 vectors in halves, shape 7, are right on paper" { split_way(7, 8) }
+test "8 vectors in halves, shape 8, are right on paper" { split_way(8, 8) }
+test "16 vectors in halves, shape 0, are right on paper" { split_way(0, 16) }
+// Some shapes have too many invocations for the tiles of 8 vectors.
+test "16 vectors in halves, shape 1, are right on paper" { split_way(1, 16) }
+test "16 vectors in halves, shape 2, are right on paper" { split_way(2, 16) }
+test "16 vectors in halves, shape 3, are right on paper" { split_way(3, 16) }
+test "16 vectors in halves, shape 4, are right on paper" { split_way(4, 16) }
+test "16 vectors in halves, shape 7, are right on paper" { split_way(7, 16) }
+
+test "the proof for halves notices one that is left out" {
+    let checks: Vec<verify.BreakVerdict> = []
+    // As if vectors weren't cut: the halves count as vectors of their own.
+    let whole = split_bench(RTX, SPLIT_SHAPES[2], 8, 0, (512, 32, 8))
+    whole.settings[8] = 0
+    checks.push(verify.breaks("halves that aren't added", proof([whole]), .{}))
+    // Without the wait before they are.
+    let barrier: u32 = 4 << 16 | 224
+    let b = split_bench(RTX, SPLIT_SHAPES[2], 8, 0, (512, 32, 8))
+    let last: u64 = 0
+    for i in 5..b.code.len() { if b.code[i] == barrier { last = i } }
+    for j in 0..4 { b.code[last + j] = 1 << 16 }
+    checks.push(verify.breaks("without the last barrier", proof([b]), .{}))
+    verify.assert_all_break(checks)
+}

@@ -67,20 +67,21 @@ pub fn Gpu.tune(mut g: Gpu, m: Model, d: [u8], w: Wishes) needs { Native, std.sy
     for list in [one.view_of(), few.view_of(), twice.view_of(), bytes.view_of()] { for l in list { tags.push(l.tag()) } }
     let key = "${g.d.mark}, shaders ${shaders_mark(tags)}, ${w.n} vectors"
     for q in all { if q.t.kind == .Q4_K { key.push(", ${q.t.cols} by ${q.t.rows}") } }
-    let shop = Shop { notes: Notes.open(w.notes, key, w.again), built: Map.new(), loud: w.loud }
+    let shop = Shop { notes: Notes.open(w.notes, key, w.again), built: Map.new(), loud: w.loud, roused: false }
     if !g.d.real {
         // Software drivers take minutes to build the larger ones, and gain nothing from them.
         let tiles = g.d.tiles
         one.retain { l => l.group(tiles) <= 32 }
         few.retain { l => l.group(tiles) <= 64 }
         twice.retain { l => l.group(tiles) <= 32 }
-        bytes.retain { l => l.group(tiles) <= if l.family == 0 { 32 } else { 16 } }
+        // Nor can they show which ways of bytes.comp a real driver gets wrong.
+        bytes.retain { l => l.group(tiles) <= 32 && l.family == 0 }
     }
     let tried: u64 = 0
-    let race = g.d.real || w.again
+    // A software driver that was made to try them once keeps what was found.
+    let race = g.d.real || w.again || shop.notes.picks.len() > 0
     let n = w.n
     if race {
-        g.rouse(m, std.num.max(n, 1))?
         if g.d.adds { for tall in [true, false] { tried += g.settle_role(m, Role { step: .One, tall }, one, all, 1, mut shop)? } }
     }
     if w.layout is .Some(i) {
@@ -96,7 +97,10 @@ pub fn Gpu.tune(mut g: Gpu, m: Model, d: [u8], w: Wishes) needs { Native, std.sy
             tried += g.settle_role(m, plain, few, all, n, mut shop)?
             tried += g.settle_role(m, cut, twice, all, n, mut shop)?
             // Both were timed on the same matrices.
-            if shop.notes.picked(plain.name()) is .Some(a) { if shop.notes.picked(cut.name()) is .Some(b) { if a.0 != "-" && b.1 >= a.1 { g.put(cut, .None) } } }
+            if shop.notes.picked(plain.name()) is .Some(a) { if shop.notes.picked(cut.name()) is .Some(b) { if a.0 != "-" && b.1 >= a.1 {
+                g.put(cut, .None)
+                if w.loud { std.sys.Stdio.eprintln("blama: ${plain.name()} is faster than ${cut.name()}, so that isn't used") }
+            } } }
         }
     }
     if g.rounded.len() == 3 || (w.eight && race) {
@@ -183,30 +187,35 @@ pub fn Gpu.matrices(g: Gpu, m: Model, i: u64) -> Vec<Haul> {
     all
 }
 
-/// One question for every size and kind of matrix the model has on this card, each with vectors of `grid`
+/// One question for every size and kind of matrix the model and its drafter have on this card, each with vectors of `grid`
 /// steps. The plainest shader answers them, and that is checked in turn against plain arithmetic.
 pub fn Gpu.questions(mut g: Gpu, m: Model, d: [u8], grid: u64) -> Vec<Question> needs { Native } fails { GpuFailure } {
     let all: Vec<(Tensor, u64)> = []
     // By turns from the first and the last layer.
     for i in [0u64, g.layers.len() - 1] { for p in g.matrices(m, i) { all.push((p.t, p.set)) } }
     all.push((m.out, g.out))
+    // The drafter's come after `ours`. They are in another file, so only the card can answer for them.
+    let ours = all.len()
+    if g.draft.len() > 0 { for p in g.draft[0].weights() { all.push(p) } }
     let out: Vec<Question> = []
     let seed: u64 = grid
-    for (t, set) in all {
+    for i in 0..all.len() {
+        let (t, set) = all[i]
         let known = false
         for q in out { if q.t.kind == t.kind && q.t.cols == t.cols && q.t.rows == t.rows && g.uneven.contains(q.set) == g.uneven.contains(set) { known = true } }
-        if known { continue }
+        let (to, count) = (answers_at(t, ASKED), ASKED * t.rows + 2 * EDGE)
+        if known || (i >= ours && (to + count > g.at.packed || (count + ASKED * t.cols) * 4 > g.stage.size)) { continue }
         let x = steps(t.cols, ASKED, grid, mut seed)
         g.stage.write_f32(0, x)
         g.d.carry(g.stage, 0, g.work, 0, x.len() * 4)
         g.d.hand_over()
         let k: u64 = 0
-        for i in 0..KINDS.len() { if KINDS[i] == t.kind { k = i } }
-        let to = answers_at(t, ASKED)
+        for j in 0..KINDS.len() { if KINDS[j] == t.kind { k = j } }
         // Always mul.comp, whatever `Gpu.mul` would take.
         g.d.run(g.muls[k], g.base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), 0, to.to_u32(), ASKED.to_u32()], (t.rows + 7) / 8, ASKED)
         let right = g.fetch(to, ASKED * t.rows)?
         for r in [0u64, t.rows / 2, t.rows - 1] {
+            if i >= ours { break }
             let row: Vec<f32> = []
             read_row(d, t, r, mut row)
             for v in [0u64, ASKED - 1] {
@@ -354,6 +363,7 @@ pub fn Gpu.settle_role(mut g: Gpu, m: Model, role: Role, list: Vec<Layout>, all:
     for l in list { families.push(l.family); tags.push(l.tag()) }
     let race = Race.new(families)
     race.rule_out(tags, shop.notes.bad)
+    if !shop.roused { g.rouse(m, std.num.max(n, 8))?; shop.roused = true }
     let tried: u64 = 0
     while true {
         let now = race.next()
@@ -372,7 +382,7 @@ pub fn Gpu.settle_role(mut g: Gpu, m: Model, role: Role, list: Vec<Layout>, all:
             .Vet { i } => {
                 let right = g.try_layout(role, list[i], mut shop) && g.vet(role, all, n)?
                 if !right { shop.notes.wrong(tags[i]) }
-                if shop.loud { std.sys.Stdio.eprintln("blama: $name $i, ${tags[i]}: ${if right { "right every time, and used" } else { "WRONG for some weights" }}") }
+                if shop.loud { std.sys.Stdio.eprintln("blama: $name $i, ${tags[i]}: ${if right { "right every time, and the fastest" } else { "WRONG for some weights" }}") }
                 (right, 0u64)
             }
             .Done => break,
@@ -388,8 +398,8 @@ pub fn Gpu.settle_role(mut g: Gpu, m: Model, role: Role, list: Vec<Layout>, all:
 }
 
 /// What a round of trying needs at hand: the notes, and every shader built so far by its tag, or none where
-/// the driver refused.
-pub struct Shop { notes: Notes, built: Map<str, Option<Placing>>, loud: bool }
+/// the driver refused. `roused` tells whether the card is awake (see `Gpu.rouse`).
+pub struct Shop { notes: Notes, built: Map<str, Option<Placing>>, loud: bool, roused: bool }
 
 /// Puts `l` in `role`, or answers false if the driver can't build it.
 priv fn Gpu.try_layout(mut g: Gpu, role: Role, l: Layout, mut shop: Shop) -> bool needs { Native } {

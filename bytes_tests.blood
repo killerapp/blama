@@ -19,6 +19,8 @@ pub struct Bench_ {
     tall: u64, wide: u64, padded: u64
     /// Whether workgroups take turns, as in shaders/turns.glsl.
     turns: bool
+    /// Whether each vector was cut in two, as split.comp does: `padded` counts both halves.
+    halves: bool = false
 }
 
 pub fn Bench_.groups(b: Bench_) -> u64 { (b.rows + b.tall - 1) / b.tall * ((b.count + b.wide - 1) / b.wide) }
@@ -47,17 +49,19 @@ pub fn Bench_.prove(b: Bench_, g: u64) -> u64 fails { Fault } {
         if at < out { broken<()>("a result among the vectors")? }
         let (r, v) = ((at - out) % b.rows, (at - out) / b.rows)
         if r < r0 || r >= r1 || v < v0 || v >= v1 { broken<()>("a result of another workgroup")? }
-        p.right(p.work[at], r * stride / 2, GAP + v * words, about + v * blocks * 2, 0, blocks)?
+        p.right(p.work[at], r * stride / 2, GAP + v * words, about + v * blocks * 2, 0, blocks, if b.halves { b.padded / 2 * words } else { 0 }, if b.halves { b.padded * blocks } else { 0 })?
     }
     if p.written.len() != (r1 - r0) * (v1 - v0) { broken<()>("results are missing")? }
     p.written.len()
 }
 
 /// Checks that `value` is the row of weights at `row` times the vector at `vector`, whose blocks' steps
-/// and totals are at `about`. Only blocks `from .. to` may count, and all of them must. Exact up to the rounding of floating-point steps: their order isn't checked.
-pub fn Paper.right(p: Paper, value: u64, row: u64, vector: u64, about: u64, from: u64, to: u64) fails { Fault } {
-    let plus: Vec<bool> = Vec.filled(to, false)
-    let minus: Vec<bool> = Vec.filled(to, false)
+/// and totals are at `about`. Only blocks `from .. to` may count, and all of them must. With `about_on`, the
+/// vector that is `on` further, with steps and totals `about_on` further, must be added too. Exact up to the rounding of floating-point steps: their order isn't checked.
+pub fn Paper.right(p: Paper, value: u64, row: u64, vector: u64, about: u64, from: u64, to: u64, on: u64 = 0, about_on: u64 = 0) fails { Fault } {
+    let halves: u64 = if about_on != 0 { 2 } else { 1 }
+    let plus: Vec<bool> = Vec.filled(to * halves, false)
+    let minus: Vec<bool> = Vec.filled(to * halves, false)
     let rest: Vec<(u64, bool)> = [(value, true)]
     while rest.len() > 0 {
         let (v, more) = rest[rest.len() - 1]
@@ -89,6 +93,8 @@ pub fn Paper.right(p: Paper, value: u64, row: u64, vector: u64, about: u64, from
         }
         let .Some(step) = step else { broken<()>("a product without its step")?; return }
         let place = part_word(step)
+        let half: u64 = if halves == 2 && place >= about + about_on { 1 } else { 0 }
+        let about = about + half * about_on
         if part_buffer(step) != 0 || place < about + from * 2 || place >= about + to * 2 || step != part_of(0, place, 0, FULL) { broken<()>("the step of another vector")? }
         let b = (place - about) / 2
         if (place - about) % 2 != yes(!more) { broken<()>("step and total are swapped")? }
@@ -96,16 +102,16 @@ pub fn Paper.right(p: Paper, value: u64, row: u64, vector: u64, about: u64, from
         if scale != .Some(part_of(1, block, 0, FULL)) || most != .Some(part_of(1, block + (if more { 1 } else { 2 }), 0, 63)) { broken<()>("the scale of another block")? }
         if count != (if more { 4 } else { 3 }) { broken<()>("a product of too many things")? }
         if more {
-            if plus[b] { broken<()>("a block counts twice")? }
-            plus[b] = true
+            if plus[half * to + b] { broken<()>("a block counts twice")? }
+            plus[half * to + b] = true
             let .Some(sum) = sum else { broken<()>("a block without its products")?; return }
-            p.block_right(sum, block, vector + b * 64)?
+            p.block_right(sum, block, vector + half * on + b * 64)?
         } else {
-            if minus[b] || sum is .Some(_) { broken<()>("an offset counts twice")? }
-            minus[b] = true
+            if minus[half * to + b] || sum is .Some(_) { broken<()>("an offset counts twice")? }
+            minus[half * to + b] = true
         }
     }
-    for b in from..to { if !plus[b] || !minus[b] { broken<()>("a block is missing")? } }
+    for h in 0..halves { for b in from..to { if !plus[h * to + b] || !minus[h * to + b] { broken<()>("a block is missing")? } } }
 }
 
 /// Checks that `sum` adds up the 256 weights of a block, each times its own column, once.
