@@ -1,0 +1,77 @@
+namespace blama
+
+/// Every number format: the GPU must agree with unpacking each row and multiplying. Runs on the
+/// first card Vulkan offers, a software one included, and passes when there is none.
+test "GPU kernels agree with plain arithmetic" {
+    let seed: u64 = 7
+    provide { std.Unsafe } {
+        provide { Sys, Call } {
+            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+            if cards.len() == 0 { return }
+            for kind in KINDS { compare(kind, mut seed)? }
+        }
+    }
+}
+
+/// The test runner's own random source can't be used in a test that talks to a driver.
+priv fn pick(mut seed: u64, n: u64) -> u64 {
+    seed = random_step(seed)
+    (seed >> 11) % n
+}
+
+priv fn compare(kind: Kind, mut seed: u64) needs { Native } fails { GpuFailure } {
+    let v = Vulkan.open()?
+    let cards = v.cards()?
+    let card = cards.get_view(0)
+    let .Some(card) = card else { return }
+    let dev = v.device(card, 4)?
+    // 11 rows leave the last group of 8 part-filled, and 3 vectors check the strides.
+    let t = Tensor { kind, at: 0, cols: 512, rows: 11 }
+    let n: u64 = 3
+    let w: Vec<u8> = []
+    for _i in 0..t.size() { w.push(pick(mut seed, 256).to_u8()) }
+    // Keep every scale small and finite.
+    for b in 0..t.size() / kind.size() {
+        let at = b * kind.size()
+        let spots = match kind { .F32 => [at + 3, at + 3], .F16 => [at + 1, at + 1], .Q6_K => [at + 209, at + 209], .Q4_K | .Q5_K => [at + 1, at + 3], _ => [at + 1, at + 1] }
+        for p in spots { w[p] = (w[p] & 3) | 0x2c }
+        if kind == .F32 { w[at + 3] = 0x3d }
+    }
+    let x: Vec<f32> = []
+    for _i in 0..t.cols * n { x.push((pick(mut seed, 2001).to_i64() - 1000).to_f32() / 250.0) }
+
+    let stage = dev.buffer(65536, true)?
+    let weights = dev.buffer(padded(t.size()), false)?
+    let work = dev.buffer(65536, false)?
+    stage.write(0, w)
+    dev.carry(stage, 0, weights, 0, padded(t.size()))
+    dev.finish()?
+    stage.write_f32(0, x)
+    dev.carry(stage, 0, work, 0, x.len() * 4)
+    dev.settle()
+    let out = x.len()
+    let base = dev.pair(work, work)?
+    let set = dev.pair(weights, weights)?
+    let mul = dev.pipeline(MUL_SPV, kind.ggml())?
+    dev.run(mul, base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), 0, out.to_u32()], (t.rows + 7) / 8, n)
+    dev.settle()
+    dev.carry(work, out * 4, stage, 0, t.rows * n * 4)
+    dev.finish()?
+    let got: Vec<f32> = Vec.filled(t.rows * n, 0.0)
+    stage.read_f32(0, mut got.items.slice_mut(0, t.rows * n))
+
+    for r in 0..t.rows {
+        let plain: Vec<f32> = []
+        read_row(w, t, r, mut plain)
+        for i in 0..n {
+            let want: f64 = 0.0
+            let size: f64 = 1.0
+            for c in 0..t.cols {
+                let part = plain[c].to_f64() * x[i * t.cols + c].to_f64()
+                want += part
+                size += part.abs()
+            }
+            assert (got[i * t.rows + r].to_f64() - want).abs() <= size * 0.00001
+        }
+    }
+}

@@ -135,20 +135,23 @@ pub fn Model.load(d: [u8]) -> Model fails { Unsupported } {
 }
 
 /// Everything the model remembers of the conversation so far.
-pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>> }
+///
+/// Layers that run on a GPU keep their part there. Room on a GPU is for one conversation, so a
+/// `Memory` that has a GPU is rewound and used again, not replaced. `gpu` holds one GPU or none.
+pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>>, pub gpu: Vec<Gpu> }
 
-pub fn Memory.new(m: Model) -> Memory {
+pub fn Memory.new(m: Model, move gpu: Vec<Gpu>) -> Memory {
     let keys: Vec<Vec<f32>> = []
     let values: Vec<Vec<f32>> = []
     for _i in 0..m.shape.layers { keys.push([]); values.push([]) }
-    Memory { len: 0, keys, values }
+    Memory { len: 0, keys, values, gpu: move gpu }
 }
 
-/// Forgets everything after the first `n` tokens.
+/// Forgets everything after the first `n` tokens. A GPU just writes over what it forgot.
 pub fn Memory.rewind(mut mem: Memory, m: Model, n: u64) {
     if n >= mem.len { return }
     let w = m.shape.kv_heads * m.shape.head
-    for l in 0..m.shape.layers { mem.keys[l].truncate(n * w); mem.values[l].truncate(n * w) }
+    for l in 0..mem.keys.len() { mem.keys[l].truncate(n * w); mem.values[l].truncate(n * w) }
     mem.len = n
 }
 
@@ -214,8 +217,8 @@ priv fn attend(a: Look, q: [f32], keys: [f32], values: [f32], c: u64, mut out: [
 }
 
 /// Reads `tokens` after what `mem` holds. Answers next-token scores for every token read, or for
-/// the last one only.
-pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+/// the last one only. Takes at most `BATCH` tokens.
+pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) -> Vec<f32> needs { std.tasks.Tasks, Native } fails { GpuFailure } {
     let s = m.shape
     let n = tokens.len()
     let glimmer = s.family == .MuseGlimmer
@@ -224,7 +227,8 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) 
     let x: Vec<f32> = Vec.with_capacity(n * s.width)
     for t in tokens { read_row(d, m.embed, t.to_u64(), mut x) }
     if glimmer { norm_all(mut x, s.width, [], s.eps) }
-    for l in 0..s.layers {
+    let here: u64 = if mem.gpu.len() > 0 { mem.gpu[0].first } else { s.layers }
+    for l in 0..here {
         let y = m.layers.get_view(l)
         let .Some(y) = y else { break }
         let a = x.clone()
@@ -274,10 +278,14 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) 
         axpy(mut x.items.slice_mut(0, n * s.width), 1.0, down)
     }
     mem.len = start + n
-    let from: u64 = if all { 0 } else { n - 1 }
-    let tail = std.slice.to_vec(x[from * s.width..n * s.width])
-    norm_all(mut tail, s.width, m.out_norm, s.eps)
-    let scores = mul(d, m.out, tail, n - from)
+    let scores: Vec<f32> = if mem.gpu.len() > 0 {
+        mem.gpu[0].read(m, x, start, n, all)?
+    } else {
+        let from: u64 = if all { 0 } else { n - 1 }
+        let tail = std.slice.to_vec(x[from * s.width..n * s.width])
+        norm_all(mut tail, s.width, m.out_norm, s.eps)
+        mul(d, m.out, tail, n - from)
+    }
     if glimmer {
         for i in 0..scores.len() {
             let v = scores[i] * s.logit_scale
@@ -288,12 +296,12 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) 
 }
 
 /// Reads a whole prompt a few tokens at a time and answers the scores for what comes next.
-pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32> needs { std.tasks.Tasks } {
+pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32> needs { std.tasks.Tasks, Native } fails { GpuFailure } {
     let scores: Vec<f32> = []
     let at: u64 = 0
     while at < ids.len() {
-        let to = std.num.min(at + 32, ids.len())
-        scores = m.read(d, mut mem, ids[at..to], false)
+        let to = std.num.min(at + BATCH, ids.len())
+        scores = m.read(d, mut mem, ids[at..to], false)?
         at = to
     }
     scores
@@ -333,7 +341,7 @@ pub fn Taste.pick(mut t: Taste, scores: [f32]) -> u32 {
 }
 
 @overflow(wrap)
-priv fn random_step(seed: u64) -> u64 {
+pub fn random_step(seed: u64) -> u64 {
     let z = seed + 0x9e3779b97f4a7c15
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
     z = (z ^ (z >> 27)) * 0x94d049bb133111eb

@@ -1,0 +1,129 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Matrix times vectors. A workgroup takes ROWS rows of one vector; each invocation takes every
+// 64th run of 32 weights in those rows, and the partial sums are added up at the end.
+layout(constant_id = 0) const uint KIND = 0; // ggml's own type numbers
+layout(set = 1, binding = 0) readonly buffer Weights { uint16_t d[]; };
+layout(push_constant) uniform P { uint cols, rows, stride, x, y; };
+const uint ROWS = 8;
+shared float part[ROWS * 64];
+
+float half_at(uint i) { return unpackHalf2x16(uint(d[i])).x; }
+uint byte_at(uint base, uint i) { return (uint(d[base + i / 2]) >> ((i & 1) * 8)) & 255; }
+float signed_(uint b) { return float(int(b << 24) >> 24); }
+
+// Weights c*32 .. c*32+32 of the row whose data starts at `row`, times the matching part of x.
+float run(uint row, uint c, uint xs) {
+    float sum = 0.0;
+    if (KIND == 0) {
+        uint n = min(32, cols - c * 32);
+        for (uint i = 0; i < n; i++) {
+            uint a = row + (c * 32 + i) * 2;
+            sum += uintBitsToFloat(uint(d[a]) | (uint(d[a + 1]) << 16)) * w[xs + i];
+        }
+        return sum;
+    }
+    if (KIND == 1) {
+        uint n = min(32, cols - c * 32);
+        for (uint i = 0; i < n; i++) sum += half_at(row + c * 32 + i) * w[xs + i];
+        return sum;
+    }
+    if (KIND == 8) { // Q8_0
+        uint b = row + c * 17;
+        for (uint i = 0; i < 16; i++) {
+            uint t = uint(d[b + 1 + i]);
+            sum += signed_(t) * w[xs + i * 2] + signed_(t >> 8) * w[xs + i * 2 + 1];
+        }
+        return sum * half_at(b);
+    }
+    if (KIND == 2) { // Q4_0
+        uint b = row + c * 9;
+        for (uint i = 0; i < 8; i++) {
+            uint t = uint(d[b + 1 + i]);
+            uint q = xs + i * 2;
+            sum += (float(t & 15) - 8.0) * w[q] + (float((t >> 8) & 15) - 8.0) * w[q + 1]
+                 + (float((t >> 4) & 15) - 8.0) * w[q + 16] + (float(t >> 12) - 8.0) * w[q + 17];
+        }
+        return sum * half_at(b);
+    }
+    if (KIND == 6) { // Q5_0
+        uint b = row + c * 11;
+        uint top = uint(d[b + 1]) | (uint(d[b + 2]) << 16);
+        for (uint i = 0; i < 8; i++) {
+            uint t = uint(d[b + 3 + i]);
+            uint q = xs + i * 2;
+            uint h = top >> (i * 2);
+            sum += (float((t & 15) | ((h & 1) << 4)) - 16.0) * w[q]
+                 + (float(((t >> 8) & 15) | ((h & 2) << 3)) - 16.0) * w[q + 1]
+                 + (float(((t >> 4) & 15) | (((h >> 16) & 1) << 4)) - 16.0) * w[q + 16]
+                 + (float((t >> 12) | (((h >> 16) & 2) << 3)) - 16.0) * w[q + 17];
+        }
+        return sum * half_at(b);
+    }
+    uint g = c & 7;
+    if (KIND == 14) { // Q6_K
+        uint b = row + (c >> 3) * 105;
+        uint low = b + (g >> 2) * 32 + (g & 1) * 16;
+        uint high = b + 64 + (g >> 2) * 16;
+        uint up = (g & 2) * 2;
+        uint hs = (g & 3) * 2;
+        float s0 = 0.0, s1 = 0.0;
+        for (uint i = 0; i < 16; i++) {
+            uint t = uint(d[low + i]) >> up;
+            uint h = uint(d[high + i]) >> hs;
+            float v = (float((t & 15) | ((h & 3) << 4)) - 32.0) * w[xs + i * 2]
+                    + (float(((t >> 8) & 15) | (((h >> 8) & 3) << 4)) - 32.0) * w[xs + i * 2 + 1];
+            if (i < 8) s0 += v; else s1 += v;
+        }
+        uint k = uint(d[b + 96 + g]);
+        return half_at(b + 104) * (signed_(k) * s0 + signed_(k >> 8) * s1);
+    }
+    // Q4_K and Q5_K
+    bool five = KIND == 13;
+    uint b = row + (c >> 3) * (five ? 88 : 72);
+    uint scale, floor_;
+    if (g < 4) {
+        scale = byte_at(b + 2, g) & 63;
+        floor_ = byte_at(b + 2, 4 + g) & 63;
+    } else {
+        uint both = byte_at(b + 2, 4 + g);
+        scale = (both & 15) | ((byte_at(b + 2, g - 4) >> 6) << 4);
+        floor_ = (both >> 4) | ((byte_at(b + 2, g) >> 6) << 4);
+    }
+    uint at = b + (five ? 24 : 8) + (g >> 1) * 16;
+    uint up = (g & 1) * 4;
+    float all = 0.0;
+    for (uint i = 0; i < 16; i++) {
+        uint t = uint(d[at + i]) >> up;
+        uint n0 = t & 15, n1 = (t >> 8) & 15;
+        if (five) {
+            uint h = uint(d[b + 8 + i]) >> g;
+            n0 |= (h & 1) << 4;
+            n1 |= ((h >> 8) & 1) << 4;
+        }
+        float x0 = w[xs + i * 2], x1 = w[xs + i * 2 + 1];
+        sum += float(n0) * x0 + float(n1) * x1;
+        all += x0 + x1;
+    }
+    return half_at(b) * float(scale) * sum - half_at(b + 1) * float(floor_) * all;
+}
+
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint first = gl_WorkGroupID.x * ROWS;
+    uint v = gl_WorkGroupID.y;
+    uint runs = (cols + 31) / 32;
+    for (uint r = 0; r < ROWS; r++) {
+        float sum = 0.0;
+        if (first + r < rows)
+            for (uint c = me; c < runs; c += 64) sum += run((first + r) * stride, c, x + v * cols + c * 32);
+        part[r * 64 + me] = sum;
+    }
+    barrier();
+    if (me < ROWS && first + me < rows) {
+        float sum = 0.0;
+        for (uint i = 0; i < 64; i++) sum += part[me * 64 + i];
+        w[y + v * rows + first + me] = sum;
+    }
+}

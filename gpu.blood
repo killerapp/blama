@@ -1,0 +1,339 @@
+namespace blama
+
+/// Most tokens the GPU reads at once.
+pub const BATCH: u64 = 32
+/// How much of a model crosses to the GPU at a time.
+priv const STAGE: u64 = 67108864
+/// Remembered tokens to make room for at first. The room doubles when a conversation outgrows it.
+priv const ROOM: u64 = 2048
+/// Layers per submission, so that slow cards answer before the system gives up on them.
+priv const STRETCH: u64 = 8
+
+/// Where one layer's parts are on the GPU. The weights are ready-made buffer pairs.
+@derive(Copy)
+priv struct Placed {
+    q: u64, k: u64, v: u64, o: u64, up: u64, gate: u64, down: u64, attn_gate: u64
+    attn_norm: u64, ffn_norm: u64, attn_post: u64, ffn_post: u64, q_norm: u64, k_norm: u64
+    past: u64, keys: Buffer, values: Buffer
+}
+
+/// Where each step keeps its numbers in the working buffer, counted in floats.
+@derive(Copy)
+priv struct Places {
+    x: u64, a: u64, q: u64, k: u64, v: u64, mixed: u64, open: u64, up: u64, gate: u64, o: u64
+    angles: u64, scores: u64, look: u64, looks: u64
+}
+
+/// The last layers of a model, and what turns their result into scores, held on a GPU.
+pub struct Gpu {
+    priv d: Device
+    /// The first layer that runs here. The CPU runs the ones before it.
+    pub first: u64
+    priv layers: Vec<Placed>
+    priv out: u64, priv out_norm: u64
+    priv room: u64
+    priv at: Places
+    priv base: u64
+    priv work: Buffer, priv fixed: Buffer, priv stage: Buffer
+    priv muls: Vec<u64>
+    priv norm: u64, priv rotate: u64, priv keep: u64, priv attend: u64, priv add: u64, priv silu: u64, priv sigmoid: u64
+}
+
+pub fn Kind.ggml(k: Kind) -> u32 {
+    match k { .F32 => 0, .F16 => 1, .Q4_0 => 2, .Q5_0 => 6, .Q8_0 => 8, .Q4_K => 12, .Q5_K => 13, .Q6_K => 14 }
+}
+pub const KINDS: [Kind; 8] = [.F32, .F16, .Q4_0, .Q5_0, .Q8_0, .Q4_K, .Q5_K, .Q6_K]
+
+pub fn Tensor.size(t: Tensor) -> u64 { t.stride() * t.rows }
+
+/// Whole 4-byte words, which is what Vulkan copies.
+pub fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+priv fn Layer.size(y: Layer) -> u64 {
+    let gate: u64 = match y.attn_gate { .Some(g) => g.size(), .None => 0 }
+    y.q.size() + y.k.size() + y.v.size() + y.o.size() + y.up.size() + y.gate.size() + y.down.size() + gate
+}
+
+priv fn places(s: Shape, room: u64) -> (Places, u64) {
+    let all = s.heads * s.head
+    let kv = s.kv_heads * s.head
+    let next: u64 = 0
+    let x = next; next += BATCH * s.width
+    let a = next; next += BATCH * s.width
+    let q = next; next += BATCH * all
+    let k = next; next += BATCH * kv
+    let v = next; next += BATCH * kv
+    let mixed = next; next += BATCH * all
+    let open = next; next += BATCH * all
+    let up = next; next += BATCH * s.hidden
+    let gate = next; next += BATCH * s.hidden
+    let o = next; next += BATCH * s.width
+    let angles = next; next += BATCH * s.head
+    let scores = next; next += BATCH * s.words
+    // Attention needs a number per head, new token and remembered token. Long conversations share
+    // a limited space by taking fewer new tokens at a time.
+    let looks = std.num.min(BATCH * s.heads * room, std.num.max(16777216, s.heads * room))
+    let look = next; next += looks
+    (Places { x, a, q, k, v, mixed, open, up, gate, o, angles, scores, look, looks }, next)
+}
+
+/// Every card Vulkan offers.
+pub fn gpu_list() -> Vec<Graphics> needs { Native } fails { GpuFailure } {
+    let v = Vulkan.open()?
+    v.cards()?
+}
+
+/// Puts the last layers of `m` on a GPU: `layers` of them, or as many as should fit.
+/// `card` is a position in `gpu_list`; without one, the best real graphics card is used.
+pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
+    let s = m.shape
+    let v = Vulkan.open()?
+    let cards = v.cards()?
+    let best: Option<u64> = card
+    if card is .None {
+        for want in [2u32, 3, 1] {
+            for i in 0..cards.len() { if best is .None && cards[i].kind == want { best = .Some(i) } }
+        }
+    }
+    let .Some(best) = best else { fail GpuFailure { what: "no graphics card found (see --gpus)" } }
+    if best >= cards.len() { fail GpuFailure { what: "there is no GPU $best (see --gpus)" } }
+    let c = cards.get_view(best)
+    let .Some(c) = c else { fail GpuFailure { what: "there is no GPU $best (see --gpus)" } }
+
+    let kv = s.kv_heads * s.head
+    let (_, floats) = places(s, ROOM)
+    let count: u64 = match layers {
+        .Some(n) => std.num.min(n, s.layers),
+        .None => {
+            // Leave a tenth of the card for the screen and other programs.
+            let left = c.memory / 10 * 9
+            let used = floats * 4 + STAGE + m.out.size()
+            let n: u64 = 0
+            while n < s.layers {
+                used += m.layers[s.layers - 1 - n].size() + ROOM * kv * 8
+                if used > left { break }
+                n += 1
+            }
+            if n == 0 { fail GpuFailure { what: "${c.name} is too small for this model" } }
+            n
+        }
+    }
+    let dev = v.device(c, (s.layers * 9 + 2).to_u32())?
+
+    let norms: Vec<f32> = []
+    let out_norm = tuck(mut norms, m.out_norm)
+    let work = dev.buffer(floats * 4, false)?
+    let stage = dev.buffer(std.num.max(STAGE, BATCH * std.num.max(s.words, s.width + s.head) * 4), true)?
+    let out = place(mut dev, stage, d, m.out)?
+    let first = s.layers - count
+    let placed: Vec<Placed> = []
+    for i in first..s.layers {
+        let y = m.layers.get_view(i)
+        let .Some(y) = y else { break }
+        let keys = dev.buffer(ROOM * kv * 4, false)?
+        let values = dev.buffer(ROOM * kv * 4, false)?
+        placed.push(Placed {
+            q: place(mut dev, stage, d, y.q)?, k: place(mut dev, stage, d, y.k)?, v: place(mut dev, stage, d, y.v)?, o: place(mut dev, stage, d, y.o)?,
+            up: place(mut dev, stage, d, y.up)?, gate: place(mut dev, stage, d, y.gate)?, down: place(mut dev, stage, d, y.down)?,
+            attn_gate: match y.attn_gate { .Some(g) => place(mut dev, stage, d, g)?, .None => 0 },
+            attn_norm: tuck(mut norms, y.attn_norm), ffn_norm: tuck(mut norms, y.ffn_norm),
+            attn_post: tuck(mut norms, y.attn_post), ffn_post: tuck(mut norms, y.ffn_post),
+            q_norm: tuck(mut norms, y.q_norm), k_norm: tuck(mut norms, y.k_norm),
+            past: dev.pair(keys, values)?, keys, values,
+        })
+    }
+    let fixed = dev.buffer(norms.len() * 4, false)?
+    assert norms.len() * 4 <= stage.size
+    stage.write_f32(0, norms)
+    dev.carry(stage, 0, fixed, 0, norms.len() * 4)
+    dev.finish()?
+
+    // Only the formats this model uses.
+    let muls: Vec<u64> = Vec.filled(KINDS.len(), 0)
+    for i in 0..KINDS.len() {
+        let kind = KINDS[i]
+        let used = m.out.kind == kind
+        for l in first..s.layers {
+            let y = m.layers.get_view(l)
+            let .Some(y) = y else { break }
+            for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_gate ?? y.q] { if t.kind == kind { used = true } }
+        }
+        if used { muls[i] = dev.pipeline(MUL_SPV, kind.ggml())? }
+    }
+    let (at, _) = places(s, ROOM)
+    std.sys.Stdio.eprintln("blama: ${count} of ${s.layers} layers on ${c.name} (${c.what()})")
+    Gpu {
+        first, layers: placed, out, out_norm, room: ROOM, at, work, fixed, stage, muls,
+        base: dev.pair(work, fixed)?,
+        norm: dev.pipeline(NORM_SPV, 0)?, rotate: dev.pipeline(ROTATE_SPV, 0)?, keep: dev.pipeline(KEEP_SPV, 0)?, attend: dev.pipeline(ATTEND_SPV, 0)?,
+        add: dev.pipeline(EACH_SPV, 0)?, silu: dev.pipeline(EACH_SPV, 1)?, sigmoid: dev.pipeline(EACH_SPV, 2)?,
+        d: dev,
+    }
+}
+
+/// Appends `part` and answers where it starts.
+priv fn tuck(mut all: Vec<f32>, part: Vec<f32>) -> u64 {
+    let at = all.len()
+    all.append_copy(part)
+    at
+}
+
+/// Copies a weight matrix from the model file to the GPU as it is.
+priv fn place(mut dev: Device, stage: Buffer, d: [u8], t: Tensor) -> u64 needs { Native } fails { GpuFailure } {
+    let size = t.size()
+    let b = dev.buffer(padded(size), false)?
+    let done: u64 = 0
+    while done < size {
+        let n = std.num.min(size - done, STAGE)
+        stage.write(0, d[t.at + done..t.at + done + n])
+        dev.carry(stage, 0, b, done, padded(n))
+        dev.finish()?
+        done += n
+    }
+    dev.pair(b, b)?
+}
+
+/// Makes room for `need` remembered tokens.
+priv fn Gpu.grow(mut g: Gpu, s: Shape, need: u64) needs { Native } fails { GpuFailure } {
+    if need <= g.room { return }
+    let room = g.room
+    while room < need { room *= 2 }
+    let kv = s.kv_heads * s.head * 4
+    for i in 0..g.layers.len() {
+        let y = g.layers[i]
+        let keys = g.d.buffer(room * kv, false)?
+        let values = g.d.buffer(room * kv, false)?
+        g.d.carry(y.keys, 0, keys, 0, g.room * kv)
+        g.d.carry(y.values, 0, values, 0, g.room * kv)
+        g.d.finish()?
+        g.d.repair(y.past, keys, values)
+        g.d.drop_buffer(y.keys)
+        g.d.drop_buffer(y.values)
+        y.keys = keys
+        y.values = values
+        g.layers[i] = y
+    }
+    // Nothing in the working buffer outlives one read.
+    let (at, floats) = places(s, room)
+    if floats * 4 > g.work.size {
+        let work = g.d.buffer(floats * 4, false)?
+        g.d.repair(g.base, work, g.fixed)
+        g.d.drop_buffer(g.work)
+        g.work = work
+    }
+    g.at = at
+    g.room = room
+}
+
+priv fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { Native } {
+    let pipe: u64 = 0
+    for i in 0..KINDS.len() { if KINDS[i] == t.kind { pipe = g.muls[i] } }
+    g.d.run(pipe, g.base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), x.to_u32(), y.to_u32()], (t.rows + 7) / 8, n)
+}
+
+/// Normalizes `n` vectors; `by` is where the weights are, if there are any.
+priv fn Gpu.rms(mut g: Gpu, width: u64, src: u64, dst: u64, by: Option<u64>, eps: f32, n: u64) needs { Native } {
+    let scaled: u32 = if by is .Some(_) { 1 } else { 0 }
+    g.d.run(g.norm, g.base, 0, [width.to_u32(), src.to_u32(), dst.to_u32(), scaled, (by ?? 0).to_u32(), eps.to_bits()], n, 1)
+}
+
+priv fn Gpu.each(mut g: Gpu, pipe: u64, count: u64, a: u64, b: u64) needs { Native } {
+    g.d.run(pipe, g.base, 0, [count.to_u32(), a.to_u32(), b.to_u32()], (count + 63) / 64, 1)
+}
+
+priv fn Gpu.turn(mut g: Gpu, s: Shape, heads: u64, at: u64, n: u64) needs { Native } {
+    g.d.run(g.rotate, g.base, 0, [s.head.to_u32(), heads.to_u32(), n.to_u32(), at.to_u32(), g.at.angles.to_u32()], (n * heads * (s.head / 2) + 63) / 64, 1)
+}
+
+/// Runs this GPU's layers on `x`, which holds `n` tokens that follow `start` earlier ones, and
+/// answers raw scores for every token, or for the last one only.
+pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool) -> Vec<f32> needs { Native } fails { GpuFailure } {
+    let s = m.shape
+    let glimmer = s.family == .MuseGlimmer
+    assert n > 0 && n <= BATCH
+    g.grow(s, start + n)?
+    let p = g.at
+    let kv = s.kv_heads * s.head
+    let wide = s.heads * s.head
+
+    let angles: Vec<f32> = Vec.with_capacity(n * s.head)
+    for t in 0..n {
+        for i in 0..s.head / 2 {
+            let (sin, cos) = std.f32.sin_cos((start + t).to_f32() * m.turn[i])
+            angles.push(sin)
+            angles.push(cos)
+        }
+    }
+    g.stage.write_f32(0, x)
+    g.stage.write_f32(x.len() * 4, angles)
+    g.d.carry(g.stage, 0, g.work, p.x * 4, x.len() * 4)
+    g.d.carry(g.stage, x.len() * 4, g.work, p.angles * 4, angles.len() * 4)
+    g.d.settle()
+
+    for l in g.first..s.layers {
+        let y = m.layers.get_view(l)
+        let .Some(y) = y else { break }
+        let on = g.layers[l - g.first]
+        g.rms(s.width, p.x, p.a, .Some(on.attn_norm), s.eps, n)
+        g.d.settle()
+        g.mul(y.q, on.q, p.a, p.q, n)
+        g.mul(y.k, on.k, p.a, p.k, n)
+        g.mul(y.v, on.v, p.a, p.v, n)
+        if y.attn_gate is .Some(gate) { g.mul(gate, on.attn_gate, p.a, p.open, n) }
+        g.d.settle()
+        if glimmer {
+            g.rms(s.head, p.q, p.q, .Some(on.q_norm), s.eps, n * s.heads)
+            g.rms(s.head, p.k, p.k, .Some(on.k_norm), s.eps, n * s.kv_heads)
+            g.d.settle()
+        }
+        if !glimmer || y.sliding {
+            g.turn(s, s.heads, p.q, n)
+            g.turn(s, s.kv_heads, p.k, n)
+            g.d.settle()
+        }
+        g.d.run(g.keep, g.base, on.past, [(n * kv).to_u32(), p.k.to_u32(), p.v.to_u32(), (start * kv).to_u32()], (n * kv + 63) / 64, 1)
+        g.d.settle()
+        let window: u64 = if y.sliding { s.window } else { 0 }
+        let some = std.num.min(n, std.num.max(p.looks / (s.heads * (start + n)), 1))
+        let t: u64 = 0
+        while t < n {
+            let now = std.num.min(some, n - t)
+            g.d.run(g.attend, g.base, on.past, [
+                s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), start.to_u32(), window.to_u32(),
+                p.q.to_u32(), p.mixed.to_u32(), p.look.to_u32(), t.to_u32(),
+            ], s.heads, now)
+            g.d.settle()
+            t += now
+        }
+        if glimmer { g.each(g.sigmoid, n * wide, p.mixed, p.open); g.d.settle() }
+        g.mul(y.o, on.o, p.mixed, p.o, n)
+        g.d.settle()
+        if glimmer { g.rms(s.width, p.o, p.o, .Some(on.attn_post), 1e-8, n); g.d.settle() }
+        g.each(g.add, n * s.width, p.x, p.o)
+        g.d.settle()
+        g.rms(s.width, p.x, p.a, .Some(on.ffn_norm), s.eps, n)
+        g.d.settle()
+        g.mul(y.up, on.up, p.a, p.up, n)
+        g.mul(y.gate, on.gate, p.a, p.gate, n)
+        g.d.settle()
+        g.each(g.silu, n * s.hidden, p.up, p.gate)
+        g.d.settle()
+        g.mul(y.down, on.down, p.up, p.o, n)
+        g.d.settle()
+        if glimmer { g.rms(s.width, p.o, p.o, .Some(on.ffn_post), 1e-8, n); g.d.settle() }
+        g.each(g.add, n * s.width, p.x, p.o)
+        g.d.settle()
+        if (l - g.first) % STRETCH == STRETCH - 1 { g.d.finish()? }
+    }
+    let from: u64 = if all { 0 } else { n - 1 }
+    let count = n - from
+    g.rms(s.width, p.x + from * s.width, p.a, .Some(g.out_norm), s.eps, count)
+    g.d.settle()
+    g.mul(m.out, g.out, p.a, p.scores, count)
+    g.d.settle()
+    g.d.carry(g.work, p.scores * 4, g.stage, 0, count * s.words * 4)
+    g.d.finish()?
+    let scores: Vec<f32> = Vec.filled(count * s.words, 0.0)
+    g.stage.read_f32(0, mut scores.items.slice_mut(0, count * s.words))
+    scores
+}

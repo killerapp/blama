@@ -35,9 +35,12 @@ pub service Chat {
     fn complete(ask: Ask) -> Answer fails { std.Malformed, std.sys.IoError }
 }
 
+/// The model, and what it remembers while it answers.
+pub struct Seat { pub model: Model, pub mem: Memory }
+
 /// Answers with the model in `path`. The lock keeps replies one at a time: two at once would only
 /// slow each other down.
-pub layer ChatLive(move model: std.sync.Shared<std.sync.Mutex<Model>>, move path: str): Chat needs { std.tasks.Tasks, std.sys.Fs } {
+pub layer ChatLive(move seat: std.sync.Shared<std.sync.Mutex<Seat>>, move path: str): Chat needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, Native } {
     fn models() -> Cards { Cards { object: "list", data: [Card { id: model_name(path), object: "model" }] } }
 
     fn complete(ask: Ask) -> Answer fails { std.Malformed, std.sys.IoError } {
@@ -45,7 +48,12 @@ pub layer ChatLive(move model: std.sync.Shared<std.sync.Mutex<Model>>, move path
         if ask.messages.len() == 0 || (ask.stream ?? false) { fail std.Malformed { at: 0 } }
         let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
         defer unmap(move map)
-        std.sync.Shared.with_mutex(model, { m => reply(m, map.view_of(), ask, model_name(path)) })
+        try { std.sync.Shared.with_mutex(seat, { mut s => reply(mut s, map.view_of(), ask, model_name(path))? }) } catch {
+            GpuFailure { what } => {
+                std.sys.Stdio.eprintln("blama: GPU: $what")
+                fail std.sys.IoError { path: "the GPU", kind: .Other { code: 0 } }
+            }
+        }
     }
 }
 
@@ -54,15 +62,15 @@ priv fn model_name(path: str) -> str {
     parts[parts.len() - 1].replace(".gguf", "")
 }
 
-fn reply(m: Model, d: [u8], ask: Ask, move name: str) -> Answer needs { std.tasks.Tasks } {
-    let ids = m.vocab.encode(chat_prompt(m, ask.messages), true)
+fn reply(mut s: Seat, d: [u8], ask: Ask, move name: str) -> Answer needs { std.tasks.Tasks, Native } fails { GpuFailure } {
+    let ids = s.model.vocab.encode(chat_prompt(s.model, ask.messages), true)
     let taste = Taste {
         heat: (ask.temperature ?? 0.0).to_f32(), top_p: (ask.top_p ?? 0.95).to_f32(), seed: ask.seed ?? 1,
     }
     let limit = ask.max_tokens ?? 512
-    let mem = Memory.new(m)
-    let scores = m.read_all(d, mut mem, ids)
-    let ear = Listener.new(m, true)
+    s.mem.rewind(s.model, 0)
+    let scores = s.model.read_all(d, mut s.mem, ids)?
+    let ear = Listener.new(s.model, true)
     let answer = std.bytes.Bytes.new()
     let thought = std.bytes.Bytes.new()
     let bit = std.bytes.Bytes.new()
@@ -71,10 +79,10 @@ fn reply(m: Model, d: [u8], ask: Ask, move name: str) -> Answer needs { std.task
     while made < limit {
         let next = taste.pick(scores)
         made += 1
-        if m.vocab.stops.contains(next) { why = "stop"; break }
+        if s.model.vocab.stops.contains(next) { why = "stop"; break }
         bit.clear()
-        match ear.hear(m, next, mut bit) { .Answer => answer.push_bytes(bit), .Thought => thought.push_bytes(bit), .Nothing => () }
-        scores = m.read(d, mut mem, [next], false)
+        match ear.hear(s.model, next, mut bit) { .Answer => answer.push_bytes(bit), .Thought => thought.push_bytes(bit), .Nothing => () }
+        scores = s.model.read(d, mut s.mem, [next], false)?
     }
     let message = Said { role: "assistant", content: std.text.from_utf8_lossy(answer.view_of()), reasoning_content: std.text.from_utf8_lossy(thought.view_of()) }
     Answer {

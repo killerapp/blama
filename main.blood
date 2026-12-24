@@ -1,22 +1,39 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, and --card N to pick one.\n"
 
 struct BadUse { why: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        try { run()?; 0 } catch {
-            BadUse { why } => { std.sys.Stdio.eprintln("blama: $why\n$USAGE"); 2 }
-            Unsupported { what } => { std.sys.Stdio.eprintln("blama: can't run this model: $what"); 1 }
-            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("blama: can't read or write $path"); 1 }
-            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => { std.sys.Stdio.eprintln("blama: the API routes clash"); 1 }
-            std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("blama: an option needs a number\n$USAGE"); 2 }
+    // Raw memory first: calling a driver through its address needs it.
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call } {
+            try {
+                if run()? is .Some(job) {
+                    let Job { seat, path, port } = move job
+                    provide { ChatLive(move std.sync.Shared.new_mutex(move seat), move path), Chat.App } {
+                        std.sys.Stdio.eprintln("blama: chat API at http://127.0.0.1:$port/v1 (Ctrl-C to stop)")
+                        http.serve(port)?
+                    }
+                }
+                0
+            } catch {
+                BadUse { why } => { std.sys.Stdio.eprintln("blama: $why\n$USAGE"); 2 }
+                Unsupported { what } => { std.sys.Stdio.eprintln("blama: can't run this model: $what"); 1 }
+                GpuFailure { what } => { std.sys.Stdio.eprintln("blama: GPU: $what"); 1 }
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("blama: can't read or write $path"); 1 }
+                http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => { std.sys.Stdio.eprintln("blama: the API routes clash"); 1 }
+                std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("blama: an option needs a number\n$USAGE"); 2 }
+            }
         }
     }
 }
 
-fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConflict, Unsupported, std.sys.IoError, std.Malformed, std.Overflow } {
+/// What `--serve` asks for.
+struct Job { seat: Seat, path: str, port: u16 }
+
+/// Does what the command line says, except serving, which it hands back.
+fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { BadUse, GpuFailure, Unsupported, std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
     let path = ""
     let prompt = ""
@@ -25,6 +42,9 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConfl
     let port: u64 = 0
     let raw = false
     let ids_only = false
+    let gpu = false
+    let gpu_layers: Option<u64> = .None
+    let card: Option<u64> = .None
     let taste = Taste {}
     let i: u64 = 0
     while i < args.len() {
@@ -32,6 +52,12 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConfl
         i += 1
         if a == "--raw" { raw = true; continue }
         if a == "--tokens" { raw = true; ids_only = true; continue }
+        if a == "--gpu" { gpu = true; continue }
+        if a == "--gpus" {
+            let n: u64 = 0
+            for c in gpu_list()? { std.sys.Stdio.write_out("$n: ${c.name}, ${c.what()}, ${c.memory / 1048576} MB\n")?; n += 1 }
+            return .None
+        }
         if !a.starts_with("-") { path = a; continue }
         if i >= args.len() { fail BadUse { why: "$a needs a value" } }
         let v = args[i].clone()
@@ -43,6 +69,8 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConfl
         else if a == "--top-k" { taste.top_k = std.num.parse_u64(v)? }
         else if a == "--top-p" { taste.top_p = std.num.parse_f64(v)?.to_f32() }
         else if a == "--seed" { taste.seed = std.num.parse_u64(v)? }
+        else if a == "--gpu-layers" { gpu = true; gpu_layers = .Some(std.num.parse_u64(v)?) }
+        else if a == "--card" { gpu = true; card = .Some(std.num.parse_u64(v)?) }
         else if a == "--dump" { dump = v }
         else if a == "--serve" { port = std.num.parse_u64(v)? }
         else { fail BadUse { why: "unknown option $a" } }
@@ -53,13 +81,12 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConfl
     defer unmap(move map)
     let d = map.view_of()
     let m = Model.load(d)?
+    let gpus: Vec<Gpu> = []
+    if gpu { gpus.push(Gpu.open(m, d, gpu_layers, card)?) }
+    let mem = Memory.new(m, move gpus)
     if port > 0 {
         if port > 65535 { fail BadUse { why: "--serve needs a port below 65536" } }
-        provide { ChatLive(move std.sync.Shared.new_mutex(m), move path), Chat.App } {
-            std.sys.Stdio.eprintln("blama: chat API at http://127.0.0.1:$port/v1 (Ctrl-C to stop)")
-            http.serve(port.to_u16())?
-        }
-        return
+        return .Some(Job { seat: Seat { model: move m, mem: move mem }, path: move path, port: port.to_u16() })
     }
     let text = if raw { prompt } else { chat_prompt(m, [Turn { role: "user", content: prompt }]) }
     let ids = m.vocab.encode(text, true)
@@ -69,14 +96,13 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConfl
         for t in ids { line.push(" $t") }
         std.sys.Stdio.write_out("$line\n")?
     }
-    let mem = Memory.new(m)
     let t0 = std.sys.Clock.now()
     let scores: Vec<f32> = []
     let read: u64 = 0
     let every: Vec<u8> = []
     while read < ids.len() {
-        let to = std.num.min(read + 32, ids.len())
-        scores = m.read(d, mut mem, ids[read..to], dump != "")
+        let to = std.num.min(read + BATCH, ids.len())
+        scores = m.read(d, mut mem, ids[read..to], dump != "")?
         if dump != "" {
             for v in scores {
                 let w = v.to_bits()
@@ -105,13 +131,14 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConfl
             std.sys.Stdio.write_out(out)?
         }
         made += 1
-        scores = m.read(d, mut mem, [next], false)
+        scores = m.read(d, mut mem, [next], false)?
     }
     let t2 = std.sys.Clock.now()
     std.sys.Stdio.write_out(if ids_only { "$line\n" } else { "\n" })?
     let fast = ids.len().to_f64() * 1e9 / (t1 - t0).to_f64()
     let slow = made.to_f64() * 1e9 / (t2 - t1).to_f64()
     std.sys.Stdio.eprintln("blama: prompt ${tenth(fast)} tok/s, generate ${tenth(slow)} tok/s")
+    .None
 }
 
 priv fn tenth(x: f64) -> str { let n = (x * 10.0).to_u64(); "${n / 10}.${n % 10}" }

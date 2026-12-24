@@ -1,0 +1,19 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Scales each vector to unit root-mean-square, then by fixed_[by..] when `scaled`.
+layout(push_constant) uniform P { uint width, src, dst, scaled, by; float eps; };
+shared float part[64];
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint at = gl_WorkGroupID.x * width;
+    float sum = 0.0;
+    for (uint i = me; i < width; i += 64) { float v = w[src + at + i]; sum += v * v; }
+    part[me] = sum;
+    barrier();
+    sum = 0.0;
+    for (uint i = 0; i < 64; i++) sum += part[i];
+    float k = 1.0 / sqrt(sum / float(width) + eps);
+    for (uint i = me; i < width; i += 64)
+        w[dst + at + i] = w[src + at + i] * k * (scaled != 0 ? fixed_[by + i] : 1.0);
+}

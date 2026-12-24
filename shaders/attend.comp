@@ -1,0 +1,50 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define WORK coherent
+#include "common.glsl"
+// One head's answer for one token per workgroup: a blend of the values it finds most relevant.
+layout(set = 1, binding = 0) readonly buffer Keys { float keys[]; };
+layout(set = 1, binding = 1) readonly buffer Values { float values[]; };
+layout(push_constant) uniform P { uint head, heads, share, kw, start, window, q, dst, tmp, first; };
+shared float part[64];
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint t = first + gl_WorkGroupID.y;
+    uint last = start + t;
+    uint from = window != 0 && last >= window ? last + 1 - window : 0;
+    uint g = (h / share) * head;
+    uint ask = q + (t * heads + h) * head;
+    // `tmp` has room for every remembered token, for each workgroup of this dispatch.
+    uint mine = tmp + (gl_WorkGroupID.y * heads + h) * (start + first + gl_NumWorkGroups.y);
+    float scale = 1.0 / sqrt(float(head));
+    float top = -1e38;
+    for (uint p = from + me; p <= last; p += 64) {
+        float s = 0.0;
+        uint k = p * kw + g;
+        for (uint i = 0; i < head; i++) s += w[ask + i] * keys[k + i];
+        s *= scale;
+        w[mine + p] = s;
+        top = max(top, s);
+    }
+    part[me] = top;
+    barrier();
+    for (uint i = 0; i < 64; i++) top = max(top, part[i]);
+    barrier();
+    float sum = 0.0;
+    for (uint p = from + me; p <= last; p += 64) {
+        float e = exp(w[mine + p] - top);
+        w[mine + p] = e;
+        sum += e;
+    }
+    part[me] = sum;
+    memoryBarrierBuffer();
+    barrier();
+    sum = 0.0;
+    for (uint i = 0; i < 64; i++) sum += part[i];
+    for (uint i = me; i < head; i += 64) {
+        float v = 0.0;
+        for (uint p = from; p <= last; p++) v += w[mine + p] * values[p * kw + g + i];
+        w[dst + (t * heads + h) * head + i] = v / sum;
+    }
+}
