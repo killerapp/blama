@@ -1,0 +1,147 @@
+namespace blama
+
+/// A way to multiply Q4_K weights by the few vectors of a round of guesses: a shader and its settings,
+/// before it is built. Which one is fastest depends on how many reads a card keeps under way and how it
+/// shares out its memory. No driver tells, so `Gpu.tune` tries them.
+pub struct Layout {
+    pub name: str
+    priv how: Make
+    /// Rows and vectors a workgroup makes.
+    pub rows: u64, pub vectors: u64
+}
+
+@derive(Copy)
+priv enum Make {
+    /// many.comp and crowd.comp with these settings.
+    Many { tall: u32, wide: u32, down: u32 }
+    Crowd { group: u32, tall: u32, wide: u32, down: u32 }
+    /// tensor.comp: invocations, rows, vectors, and columns at a time / 32.
+    Tiles { group: u32, tall: u32, wide: u32, runs: u32 }
+}
+
+/// A layout that is ready to run. `whole` ones write 16 bytes at a time.
+@derive(Copy)
+pub struct Placing { pub pipe: u64, pub rows: u64, pub vectors: u64, pub whole: bool }
+
+/// Every layout a card can run, in a fixed order, so that a number always means the same one on a card.
+/// `group` is the most invocations it takes in a workgroup.
+pub fn layouts(tiles: Option<TileShape>, group: u32) -> Vec<Layout> {
+    let all: Vec<Layout> = []
+    for (tall, wide) in [(4u32, 2u32), (2, 2)] {
+        all.push(Layout { name: "$tall rows by ${wide * 4} vectors an invocation", how: .Many { tall, wide, down: 32 }, rows: (tall * 32).to_u64(), vectors: (wide * 8).to_u64() })
+    }
+    for (size, tall, wide, down) in [(64u32, 1u32, 4u32, 64u32), (64, 2, 4, 64), (64, 1, 2, 32), (64, 2, 2, 32), (64, 4, 2, 32), (128, 1, 2, 64), (128, 2, 2, 64), (128, 1, 4, 128)] {
+        if size > group { continue }
+        all.push(Layout { name: "$tall rows by ${wide * 4} vectors an invocation, $size of them, big reads", how: .Crowd { group: size, tall, wide, down }, rows: (tall * down).to_u64(), vectors: (size / down * wide * 4).to_u64() })
+    }
+    if tiles is .Some(t) {
+        for (size, tall, wide, runs) in [(128u32, 64u32, 64u32, 1u32), (128, 64, 16, 1), (128, 64, 16, 2), (128, 64, 16, 4), (128, 128, 16, 2), (256, 128, 16, 1), (256, 128, 16, 2), (64, 32, 16, 2), (64, 32, 16, 4)] {
+            let shared = (tall + wide) * (8 * runs + 2) * 8 + size / t.sub * t.edge * t.edge * 4
+            // Every subgroup needs the same number of whole tiles.
+            let share = (tall / t.edge) * (wide / t.edge)
+            if size > group || shared > t.shared || size % t.sub != 0 || share % (size / t.sub) != 0 { continue }
+            all.push(Layout { name: "$tall by $wide on matrix hardware for $size invocations, ${runs * 32} columns at a time", how: .Tiles { group: size, tall, wide, runs }, rows: tall.to_u64(), vectors: wide.to_u64() })
+        }
+    }
+    all
+}
+
+pub fn Layout.on_tiles(l: Layout) -> bool { l.how is .Tiles { .. } }
+
+/// The shader and its settings.
+pub fn Layout.parts(l: Layout, tiles: Option<TileShape>) -> (Vec<u32>, Vec<u32>) {
+    let q = Kind.Q4_K.ggml()
+    match l.how {
+        .Many { tall, wide, down } => (std.slice.to_vec(MANY_SPV), [q, tall, wide, down]),
+        .Crowd { group, tall, wide, down } => (std.slice.to_vec(CROWD_SPV), [group, tall, wide, down]),
+        .Tiles { group, tall, wide, runs } => {
+            // `layouts` only offers these where there is such hardware.
+            let .Some(t) = tiles else { return ([], []) }
+            let (s, last) = tile_runs(.Q4_K, t, group, tall, wide, 2, runs)
+            let settings = std.slice.to_vec(s)
+            settings.push(last)
+            (std.slice.to_vec(TENSOR_SPV), settings)
+        }
+    }
+}
+
+pub fn Layout.build(l: Layout, mut d: Device) -> Placing needs { Native } fails { GpuFailure } {
+    let (code, settings) = l.parts(d.tiles)
+    Placing { pipe: d.pipeline(code, settings)?, rows: l.rows, vectors: l.vectors, whole: l.on_tiles() }
+}
+
+/// How much faster a layout must be to replace one tried before it. Two that are nearly as fast would
+/// otherwise take turns from one start to the next, and with them the last digits of every score.
+priv const CLEARLY: f64 = 1.05
+
+/// Settles how to multiply Q4_K by `n` vectors, a round of guesses: as layout `want`, or, on a real card,
+/// as the fastest that gives the right answers for this model's own weights. `loud` tells how each one did.
+pub fn Gpu.tune(mut g: Gpu, m: Model, want: Option<u64>, n: u64, loud: bool) needs { Native, std.sys.Stdio, std.sys.Clock } fails { GpuFailure } {
+    let all = layouts(g.d.tiles, g.d.group)
+    if want is .Some(i) {
+        if i >= all.len() { fail GpuFailure { what: "there are only ${all.len()} layouts for this card, from 0 on" } }
+        g.quick = .Some(all[i].build(mut g.d)?)
+        return
+    }
+    if n < MANY || n > FEW || !g.d.real || g.layers.len() == 0 { return }
+    let t = m.layers[g.first].up
+    let last = m.layers[m.shape.layers - 1].up
+    if t.kind != .Q4_K || last.kind != .Q4_K || t.cols != last.cols || t.rows != last.rows { return }
+    // Two layers' weights by turns, so that the card's own quick memory can't hold them all.
+    let sets = [g.layers[0].up, g.layers[g.layers.len() - 1].up]
+    let (src, right, out) = (g.at.a, g.at.gate, g.at.up)
+    let x: Vec<f32> = []
+    let seed: u64 = 7
+    for _i in 0..n * t.cols { seed = random_step(seed); x.push((seed >> 40).to_f32() / 8388608.0 - 1.0) }
+    g.stage.write_f32(0, x)
+    g.d.carry(g.stage, 0, g.work, src * 4, x.len() * 4)
+    g.d.hand_over()
+    let plain = g.d.pipeline(MUL_SPV, [t.kind.ggml()])?
+    let push: [u32; 6] = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), src.to_u32(), right.to_u32(), n.to_u32()]
+    g.d.run(plain, g.base, sets[1], push, (t.rows + 7) / 8, n)
+    let good = g.fetch(right, n * t.rows)?
+    push[4] = out.to_u32()
+    let best: f64 = 0.0
+    let taken: u64 = 0
+    for i in 0..all.len() {
+        let l = all[i].build(mut g.d)?
+        let (high, wide) = ((t.rows + l.rows - 1) / l.rows, (n + l.vectors - 1) / l.vectors)
+        // What the layout before left there must not pass for this one's answers.
+        let none: Vec<f32> = Vec.filled(n * t.rows, 0.0)
+        g.stage.write_f32(0, none)
+        g.d.carry(g.stage, 0, g.work, out * 4, none.len() * 4)
+        g.d.hand_over()
+        g.d.run(l.pipe, g.base, sets[1], push, high, wide)
+        let off = apart(g.fetch(out, n * t.rows)?, good)
+        let speed: f64 = 0.0
+        let times: u64 = 8
+        // Long enough for the card to speed up and for the clock to matter little.
+        while speed == 0.0 {
+            let clock = std.sys.Clock.now()
+            for j in 0..times { g.d.run(l.pipe, g.base, sets[j % 2], push, high, wide); g.d.settle() }
+            g.d.finish()?
+            let took = std.sys.Clock.now() - clock
+            if took > 20000000 || times >= 512 { speed = (t.cols * t.rows * n * times).to_f64() / std.num.max(took, 1).to_f64() }
+            times *= 2
+        }
+        let fine = off < 0.01
+        if loud { std.sys.Stdio.eprintln("blama: layout $i, ${all[i].name}: ${tenth(speed)} billion weights/s for $n vectors, ${if fine { "right" } else { "WRONG" }}") }
+        if fine && speed > best * CLEARLY { best = speed; taken = i; g.quick = .Some(l) }
+    }
+    // Trying them was not part of answering anything.
+    let _ = g.spent()
+    if g.quick is .Some(_) { std.sys.Stdio.eprintln("blama: batches of up to $FEW tokens use layout $taken, ${all[taken].name} (${tenth(best)} billion weights/s)") }
+}
+
+/// The largest difference between `got` and `good`, as a share of the usual size of `good`.
+pub fn apart(got: Vec<f32>, good: Vec<f32>) -> f64 {
+    let far: f64 = 0.0
+    let size: f64 = 0.0
+    for i in 0..good.len() {
+        let d = (got[i] - good[i]).to_f64().abs()
+        // Written this way round, it also catches what isn't a number.
+        if !(d <= far) { far = if d >= 0.0 { d } else { std.f64.INFINITY } }
+        size += good[i].to_f64() * good[i].to_f64()
+    }
+    far / std.f64.sqrt(size / good.len().to_f64())
+}

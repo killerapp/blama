@@ -400,15 +400,25 @@ pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32
 /// How to choose the next token. A `heat` of 0 always takes the likeliest.
 pub struct Taste { pub heat: f32 = 0.0, pub top_k: u64 = 40, pub top_p: f32 = 0.95, pub seed: u64 = 1 }
 
+/// The likeliest tokens and their scores, highest first and the earlier of equals.
+pub struct Tops { pub ids: Vec<u32>, pub scores: Vec<f32> }
+
+/// How many of the likeliest tokens a choice is made from.
+pub fn Taste.needs_top(t: Taste) -> u64 { if t.heat <= 0.0 { 1 } else { t.top_k } }
+
 pub fn Taste.pick(mut t: Taste, scores: [f32]) -> u32 {
+    if t.heat > 0.0 { return t.choose(tops_of(scores, t.top_k)) }
     let best: u64 = 0
     for i in 0..scores.len() { if scores[i] > scores[best] { best = i } }
-    if t.heat <= 0.0 { return best.to_u32() }
-    // The `top_k` best, kept sorted by insertion.
+    best.to_u32()
+}
+
+/// The `n` best, kept sorted by insertion.
+pub fn tops_of(scores: [f32], n: u64) -> Tops {
     let ids: Vec<u64> = []
     for i in 0..scores.len() {
-        if ids.len() == t.top_k && scores[i] <= scores[ids[ids.len() - 1]] { continue }
-        if ids.len() == t.top_k { ids.truncate(t.top_k - 1) }
+        if ids.len() == n && scores[i] <= scores[ids[ids.len() - 1]] { continue }
+        if ids.len() == n { ids.truncate(n - 1) }
         ids.push(i)
         let j = ids.len() - 1
         while j > 0 && scores[ids[j - 1]] < scores[ids[j]] {
@@ -418,16 +428,24 @@ pub fn Taste.pick(mut t: Taste, scores: [f32]) -> u32 {
             j -= 1
         }
     }
+    let out = Tops { ids: [], scores: [] }
+    for i in ids { out.ids.push(i.to_u32()); out.scores.push(scores[i]) }
+    out
+}
+
+/// Chooses among the likeliest tokens, at least `needs_top` of them if there are that many.
+pub fn Taste.choose(mut t: Taste, from: Tops) -> u32 {
+    if t.heat <= 0.0 { return from.ids[0] }
     let p: Vec<f32> = []
-    for i in ids { p.push(scores[i] / t.heat) }
+    for i in 0..std.num.min(t.top_k, from.ids.len()) { p.push(from.scores[i] / t.heat) }
     softmax(mut p)
     let kept: u64 = 0
     let sum: f32 = 0.0
     while kept < p.len() && sum < t.top_p { sum += p[kept]; kept += 1 }
     t.seed = random_step(t.seed)
     let aim = (t.seed >> 11).to_f64().to_f32() / 9007199254740992.0 * sum
-    for i in 0..kept { aim -= p[i]; if aim <= 0.0 { return ids[i].to_u32() } }
-    ids[kept - 1].to_u32()
+    for i in 0..kept { aim -= p[i]; if aim <= 0.0 { return from.ids[i] } }
+    from.ids[kept - 1]
 }
 
 @overflow(wrap)

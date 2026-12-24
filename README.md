@@ -46,7 +46,9 @@ The GPU multiplies by full-precision vectors, where the CPU first rounds them to
 
 NVIDIA cards with tensor cores (RTX 20 and later) read prompts of 5 tokens or more on those, through `VK_KHR_cooperative_matrix`. They round weights and vectors to 16-bit floats, as llama.cpp does. Other cards, and older drivers, use ordinary shaders; `--gpus` says "matrix hardware" where it is used.
 
-On a GPU, blama guesses the next tokens when the text repeats something from earlier in the conversation, and checks up to 15 guesses in one go. Only guesses the model would have written itself are kept. `--no-guess` turns this off.
+On a GPU, blama guesses the next tokens when the text repeats something from earlier in the conversation, and checks up to 15 guesses in one go. Only guesses the model would have written itself are kept. `--no-guess` turns this off. With a temperature above 0, matrix hardware's rounding to 16 bits can very occasionally tip a choice the other way.
+
+Which shader checks a handful of Q4_K guesses fastest depends on the card, so blama tries each on the model's own weights when it starts on a real card, drops any whose answers are off, and keeps the fastest. `--profile` prints what it found, `--layout N` picks one by hand, and `--bench N` lists their numbers. The card also looks for the likeliest tokens itself, so that only those have to be copied back.
 
 `--round WAY,SUBGROUPS,TILES` rounds vectors to 8 bits while checking guesses, as llama.cpp and blama do on the CPU, and multiplies them on 8-bit matrix hardware. It is off unless asked for: the first version skipped half the rows on an RTX 4090. There are eight ways to do it, and `--bench N` says which ones card N gets right, and how fast they are. `bytes_tests.blood` runs the compiled shader on a card made of Blood code, with the 4090's matrix sizes and unknown weights, and finds all eight right for the sizes it tries. That says nothing about the driver, so the benchmark still decides. It only works for Q4_K weights where each block of 256 has a single scale and offset, as in all the blocks sampled from Meta's Glimmer file; blama checks every block while loading and does the others the usual way.
 
@@ -92,7 +94,9 @@ blood test
 
 `dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying. `gpu_tests.blood` does the same on the first card Vulkan offers, and passes without checking anything when there is none.
 
-`order_tests.blood` proves that the GPU may start and finish the steps of a token in any order its waits allow without changing what a step reads, and that no wait can go. It runs the real code for all of Muse Glimmer on a device that only takes notes, so it needs no card, and lets Blood's `verify` package try every order. The proof rests on a table of what each shader reads and writes, which a last test checks on a card.
+`order_tests.blood` proves that the GPU may start and finish the steps of a token in any order its waits allow without changing what a step reads, and that no wait can go. It runs the real code for all of Muse Glimmer on a device that only takes notes, so it needs no card, and lets Blood's `verify` package try every order. The proof rests on a table of what each shader reads and writes, which a last test checks on a card. The same is proved for rounds of 1 to 15 guesses with Glimmer's drafter.
+
+`rollback_tests.blood` proves that wrong guesses leave no trace in a small conversation: `verify` walks through every order of rounds, right and wrong guesses, and edits to earlier text, with memories of a few tokens. Another test runs the shaders on a small random model after different wrong guesses, and wants the same bits as without any.
 
 Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26.3), so that shader can be checked without a card.
 
@@ -108,6 +112,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `gpu.blood`: the transformer on a graphics card
 - `guess.blood`: guessing tokens ahead
 - `draft.blood`: Glimmer's drafter, on the GPU
+- `layout.blood`: the ways to check a few guesses at once, and choosing the fastest
 - `vulkan.blood`: calling the Vulkan driver
 - `shaders/`: the GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
 - `chat.blood`: conversation formats

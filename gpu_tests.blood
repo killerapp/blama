@@ -33,6 +33,23 @@ test "matrix hardware agrees with plain arithmetic" {
     }
 }
 
+/// Every layout `Gpu.tune` may choose, odd ones out by turns so that no test takes long.
+test "layouts for guesses agree with plain arithmetic, even" { provide { std.Unsafe } { provide { Sys, Call } { check_layouts(0)? } } }
+test "layouts for guesses agree with plain arithmetic, odd" { provide { std.Unsafe } { provide { Sys, Call } { check_layouts(1)? } } }
+
+priv fn check_layouts(turn: u64) needs { Native } fails { GpuFailure } {
+    let seed: u64 = 11 + turn
+    let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    if cards.len() == 0 { return }
+    let all = layouts(cards[0].tiles, cards[0].group)
+    for i in 0..all.len() {
+        if i % 2 != turn { continue }
+        let (code, settings) = all[i].parts(cards[0].tiles)
+        // Fewer vectors than there is room for, and rows left over.
+        compare(.Q4_K, code, settings, 140, 11, if all[i].on_tiles() { 0.001 } else { 0.00001 }, (all[i].rows, all[i].vectors), mut seed)?
+    }
+}
+
 /// The same with vectors rounded to 8 bits. Does nothing on a card that can't.
 test "8-bit matrix hardware agrees with plain arithmetic" {
     let seed: u64 = 9
@@ -244,6 +261,59 @@ test "a card and the paper card skip the same rows in the first version" {
             let .Some(t) = cards[0].tiles else { return }
             // One subgroup takes two rows of tiles for 16 vectors, but lays them side by side.
             paper_agrees(OLD_BYTES_SPV, [t.sub, 2 * t.edge, 16, t.edge, t.deep, t.sub, 1], 2 * t.edge.to_u64(), 16, false)?
+        }
+    }
+}
+
+/// Tokens chosen on the card are those the CPU would choose, ties included.
+test "the highest numbers are found on the card" {
+    let seed: u64 = 10
+    provide { std.Unsafe } {
+        provide { Sys, Call } {
+            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+            if cards.len() == 0 { return }
+            // Fewer than one workgroup looks through, exactly as many, and a few times that and some more.
+            for width: u64 in [300u64, 4096, 13001] {
+                for best: u64 in [1u64, 16, 40] {
+                    // Few different numbers, so that many are equal.
+                    for many: u64 in [17u64, 100000] { find_best(width, best, many, mut seed)? }
+                }
+            }
+        }
+    }
+}
+
+priv fn find_best(width: u64, best: u64, many: u64, mut seed: u64) needs { Native } fails { GpuFailure } {
+    let v = Vulkan.open()?
+    let cards = v.cards()?
+    let card = cards.get_view(0)
+    let .Some(card) = card else { return }
+    let dev = v.device(card, 1)?
+    let n: u64 = 3
+    let x: Vec<f32> = []
+    for _i in 0..width * n { x.push((pick(mut seed, many).to_i64() - (many / 2).to_i64()).to_f32() / 64.0) }
+    let stage = dev.buffer(1048576, true)?
+    let work = dev.buffer(1048576, false)?
+    let base = dev.pair(work, work)?
+    stage.write_f32(0, x)
+    dev.carry(stage, 0, work, 0, x.len() * 4)
+    dev.hand_over()
+    let (first, second) = dev.best_of(best)?
+    let lists = x.len()
+    let dst = lists + n * lists_size(width, best)
+    dev.run(first, base, 0, [width.to_u32(), 0, lists.to_u32()], (width + 4095) / 4096, n)
+    dev.settle()
+    dev.run(second, base, 0, [width.to_u32(), lists.to_u32(), dst.to_u32()], 1, n)
+    dev.hand_over()
+    dev.carry(work, dst * 4, stage, 0, n * best * 8)
+    dev.finish()?
+    let got: Vec<f32> = Vec.filled(n * best * 2, 0.0)
+    stage.read_f32(0, mut got.items.slice_mut(0, n * best * 2))
+    for i in 0..n {
+        let want = tops_of(x[i * width..(i + 1) * width], best)
+        for j in 0..best {
+            assert got[i * best * 2 + j].to_bits() == want.ids[j]
+            assert got[i * best * 2 + best + j] == want.scores[j]
         }
     }
 }

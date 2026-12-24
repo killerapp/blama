@@ -1,8 +1,8 @@
 namespace blama
 
 /// Proves that the card may start and finish the steps of `Gpu.read` in any order its waits allow, and
-/// still every step reads the same numbers. `Gpu.read` itself runs here, for the real sizes of Muse
-/// Glimmer, on a device that only takes notes. `verify` then walks through every order in which the
+/// still every step reads the same numbers. So may the drafter's steps in `Gpu.guess` and `Gpu.inform`.
+/// They themselves run here, for the real sizes of Muse Glimmer, on a device that only takes notes. `verify` then walks through every order in which the
 /// steps can begin and end. What the proof takes from elsewhere:
 /// - `touches` says which numbers each shader reads and writes. The last test here checks that by
 ///   running them, on the first card Vulkan offers.
@@ -15,6 +15,15 @@ priv const FINALS: u64 = 5
 priv const JOIN: u64 = 6
 priv const ASKS: u64 = 7
 priv const ANSWERS: u64 = 8
+priv const KEEP: u64 = 9
+priv const TURN: u64 = 10
+priv const LAY: u64 = 11
+priv const BLEND: u64 = 12
+/// Attention without a gate.
+priv const LOOK: u64 = 13
+/// best.comp's steps, plus how many numbers they look for.
+priv const LISTS: u64 = 1000
+priv const CHOOSE: u64 = 2000
 
 /// Numbers `from .. to` of a buffer, which are read, written or both.
 @derive(Copy)
@@ -38,7 +47,7 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
         reads(mut out, on[0], p[1], x * p[0])
         writes(mut out, on[0], p[2], x * p[0])
         if p[3] != 0 { reads(mut out, on[1], p[4], p[0]) }
-    } else if pipe == ATTEND {
+    } else if pipe == ATTEND || pipe == LOOK {
         let (heads, first, last) = (p[1], p[9], p[4] + p[9] + y)
         let (at, n) = (first * heads * head, y * heads * head)
         reads(mut out, on[2], 0, last * p[3])
@@ -46,7 +55,7 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
         reads(mut out, on[0], p[6] + at, n)
         both(mut out, on[0], p[8], y * heads * last)
         writes(mut out, on[0], p[7] + at, n)
-        if gated { reads(mut out, on[0], p[11] + at, n) }
+        if gated && pipe == ATTEND { reads(mut out, on[0], p[11] + at, n) }
     } else if pipe == ADD {
         both(mut out, on[0], p[1], p[0])
         reads(mut out, on[0], p[2], p[0])
@@ -58,6 +67,29 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
         writes(mut out, on[0], p[3], x * p[0])
         if p[4] != 0 { reads(mut out, on[1], p[5], p[0]) }
         reads(mut out, on[1], p[6], p[0])
+    } else if pipe == KEEP {
+        reads(mut out, on[0], p[1], p[0])
+        reads(mut out, on[0], p[2], p[0])
+        writes(mut out, on[2], p[3], p[0])
+        writes(mut out, on[3], p[3], p[0])
+    } else if pipe == TURN {
+        both(mut out, on[0], p[3], p[2] * p[1] * p[0])
+        reads(mut out, on[0], p[4], p[2] * p[0])
+    } else if pipe == LAY {
+        reads(mut out, on[0], p[2], p[0])
+        for i in 0..p[0] / p[1] { writes(mut out, on[2], p[3] + i * p[4], p[1]) }
+    } else if pipe == BLEND {
+        let shares = p[7] * (p[1] / GROUP)
+        reads(mut out, on[0], p[2], p[0])
+        reads(mut out, on[1], p[4], p[7] * p[1])
+        for i in 0..p[0] / p[1] { reads(mut out, on[0], p[5] + i * p[6], shares) }
+        writes(mut out, on[0], p[3], p[0])
+    } else if pipe >= CHOOSE {
+        reads(mut out, on[0], p[1], y * lists_size(p[0], pipe - CHOOSE))
+        writes(mut out, on[0], p[2], y * (pipe - CHOOSE) * 2)
+    } else if pipe >= LISTS {
+        reads(mut out, on[0], p[1], y * p[0])
+        writes(mut out, on[0], p[2], y * lists_size(p[0], pipe - LISTS))
     } else {
         assert pipe == ASKS || pipe == ANSWERS
         let n = x * y * head
@@ -258,17 +290,72 @@ priv fn on_paper(m: Model, room: u64) -> Gpu needs { Native } fails { GpuFailure
     Gpu {
         d, first: 0, layers, bends, out, out_norm: span(mut norms, s.width), room, at, base, work, fixed, stage,
         muls: mul.clone(), many: mul.clone(), few: mul.clone(), tiled: Vec.filled(KINDS.len(), 0), fast: (WEIGHTS, WEIGHTS),
+        quick: .None, brief: 0, top_one: (LISTS + 1, CHOOSE + 1), top_many: (LISTS + TOPS, CHOOSE + TOPS),
         pack: 0, bytes: 0, byte_rows: 1, packed: at.packed, holds: (0, 0, 0), uneven: [], draft: [],
-        norm: NORM, norm_wide: NORM, keep: 0, attend: ATTEND, add: ADD, silu: ADD, finals: FINALS, join: JOIN, asks: ASKS, answers: ANSWERS,
+        norm: NORM, norm_wide: NORM, keep: KEEP, attend: ATTEND, add: ADD, silu: ADD, finals: FINALS, join: JOIN, asks: ASKS, answers: ANSWERS,
     }
 }
 
 /// What `Gpu.read` asks of the card for `n` tokens after `start` others. `without` leaves out one wait.
-priv fn noted(s: Shape, lora: bool, start: u64, n: u64, without: Option<u64>) -> Plan needs { Native } fails { GpuFailure } {
+priv fn noted(s: Shape, lora: bool, start: u64, n: u64, without: Option<u64>) -> Plan needs { Native } fails { GpuFailure } { noted_brief(s, lora, start, n, 0, without)? }
+
+/// The same when only the `brief` likeliest tokens are wanted.
+priv fn noted_brief(s: Shape, lora: bool, start: u64, n: u64, brief: u64, without: Option<u64>) -> Plan needs { Native } fails { GpuFailure } {
     let m = hollow(s, lora)
     let g = on_paper(m, std.num.max(ROOM, start + n))?
+    g.brief = brief
     let _ = g.read(m, Vec.filled(n * s.width, 0.0), start, n, false)?
     plan(g.d, g.stage, s.head, s.family == .MuseGlimmer, without)
+}
+
+/// Gives `g` a drafter like Glimmer's, with two layers.
+priv fn Gpu.helped(mut g: Gpu, m: Model) needs { Native } fails { GpuFailure } {
+    let (width, hidden, heads, kv_heads, head): (u64, u64, u64, u64, u64) = (m.shape.width, 13312, 32, 8, 128)
+    let blend = mat(2 * TAPS * (width / GROUP), width)
+    let layers: Vec<DraftLayer> = []
+    for _i in 0..2 { layers.push(DraftLayer {
+        q: mat(heads * head, width), k: mat(kv_heads * head, width), v: mat(kv_heads * head, width), o: mat(width, heads * head),
+        up: mat(hidden, width), gate: mat(hidden, width), down: mat(width, hidden), attn_blend: blend, ffn_blend: blend,
+        attn_base: [], ffn_base: [], attn_norm: [], ffn_norm: [], q_norm: [], k_norm: [],
+    }) }
+    let pair = Tensor { kind: .F32, at: 0, cols: 256, rows: m.shape.words }
+    let r = Drafter {
+        block: 16, top: 16, taps: [0, 1, 2, 3, 3], mask: 0, width, hidden, heads, kv_heads, head, window: 2048, eps: 1e-5, turn: Vec.filled(head / 2, 0.5),
+        fuse: mat(width, 5 * width), fuse_norm: [], out_norm: [], layers, gate: mat(256, width), before: pair, after: pair, pairs: Vec.filled(1024, 0),
+    }
+    let (at, floats) = r.room()
+    let (work, fixed) = (g.d.buffer(floats * 4, false)?, g.d.buffer(1 << 30, false)?)
+    let (norms, placed): (u64, Vec<DraftPlaced>) = (0, [])
+    for _i in 0..2 {
+        let (keys, values) = (g.d.buffer((DRAFT_ROOM + 32) * kv_heads * head * 4, false)?, g.d.buffer((DRAFT_ROOM + 32) * kv_heads * head * 4, false)?)
+        placed.push(DraftPlaced {
+            q: weights(mut g.d)?, k: weights(mut g.d)?, v: weights(mut g.d)?, o: weights(mut g.d)?, up: weights(mut g.d)?, gate: weights(mut g.d)?, down: weights(mut g.d)?,
+            attn_blend: weights(mut g.d)?, ffn_blend: weights(mut g.d)?,
+            attn_base: span(mut norms, 2 * TAPS * width), ffn_base: span(mut norms, 2 * TAPS * width), attn_norm: span(mut norms, width), ffn_norm: span(mut norms, width),
+            q_norm: span(mut norms, head), k_norm: span(mut norms, head), past: g.d.pair(keys, values)?, keys, values,
+        })
+    }
+    g.draft = [Draft {
+        layers: placed, fuse: weights(mut g.d)?, fuse_norm: span(mut norms, width), out_norm: span(mut norms, width), gate: weights(mut g.d)?, at, work,
+        kept: Kept { from: 0, held: 0 }, base: g.d.pair(work, fixed)?, alone: g.d.pair(work, work)?,
+        lay: LAY, turn: TURN, look: LOOK, conv: BLEND, best: (LISTS + r.top, CHOOSE + r.top), r: move r,
+    }]
+}
+
+/// A round of `n - 1` guesses after `start` tokens, of which the drafter remembers the last `held`: it
+/// guesses, the model reads them after the sure token, and the drafter guesses again.
+priv fn round_of(n: u64, start: u64, held: u64, without: Option<u64>) -> Plan needs { Native } fails { GpuFailure } {
+    let s = glimmer(4)
+    let m = hollow(s, false)
+    let g = on_paper(m, std.num.max(ROOM, start + n))?
+    g.helped(m)?
+    g.brief = 1
+    g.draft[0].kept = Kept { from: start - held, held }
+    let file: Vec<u8> = Vec.filled(m.embed.stride(), 0)
+    let _ = g.guess(m, file, 0, start, n - 1)?
+    let _ = g.read(m, Vec.filled(n * s.width, 0.0), start, n, true)?
+    let _ = g.guess(m, file, 0, start + n - 1, n - 1)?
+    plan(g.d, g.stage, s.head, true, without)
 }
 
 /// Muse Glimmer 1.5 30B, with as many of its layers as asked for.
@@ -303,6 +390,40 @@ test "the same for batches, a LoRA, and Llama-style models" {
     } }
 }
 
+test "the same when only the likeliest tokens are wanted" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        for brief in [1u64, TOPS] { for n in [1u64, 16] {
+            walk(noted_brief(glimmer(2), false, 789, n, brief, .None)?).assert_proved()
+            walk(noted_brief(smol(), true, 100, n, brief, .None)?).assert_proved()
+        } }
+    } }
+}
+
+test "the same for rounds of guesses, of every size" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        for n in 2..=16u64 { walk(round_of(n, 789, 789, .None)?).assert_proved() }
+        // Here the drafter has no room left, and moves what it still needs to the front.
+        for n in [2u64, 9, 16] { walk(round_of(n, 9000, DRAFT_ROOM - 1, .None)?).assert_proved() }
+    } }
+}
+
+/// Three batches of a prompt, the first of which overflows the drafter's room, and then guesses.
+test "the same for a long prompt with a drafter" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let s = glimmer(4)
+        let m = hollow(s, false)
+        let g = on_paper(m, 12000)?
+        g.helped(m)?
+        g.brief = 1
+        g.draft[0].kept = Kept { from: 0, held: DRAFT_ROOM - 100 }
+        let start = DRAFT_ROOM - 100
+        for (from, n) in [(start, BATCH), (start + BATCH, BATCH), (start + 2 * BATCH, 100u64)] { let _ = g.read(m, Vec.filled(n * s.width, 0.0), from, n, false)? }
+        let file: Vec<u8> = Vec.filled(m.embed.stride(), 0)
+        let _ = g.guess(m, file, 0, start + 2 * BATCH + 100, 15)?
+        walk(plan(g.d, g.stage, s.head, true, .None)).assert_proved()
+    } }
+}
+
 /// Also shows that the proofs above would notice a missing wait.
 test "every wait is needed" {
     provide { std.Unsafe } { provide { Sys, Call } {
@@ -314,6 +435,27 @@ test "every wait is needed" {
             }
             verify.assert_all_break(checks)
         }
+    } }
+}
+
+/// The same for the likeliest tokens and the drafter. One wait is spare here: `Gpu.fetch` waits for the
+/// likeliest tokens, though `Gpu.inform` has just waited for them. Without a drafter it is needed.
+test "every wait of a round of guesses is needed" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let waits = noted_brief(smol(), false, 789, 3, 1, .None)?.waits
+        let checks: Vec<verify.BreakVerdict> = []
+        for i in 0..waits {
+            checks.push(verify.breaks("without wait $i", walk(noted_brief(smol(), false, 789, 3, 1, .Some(i))?), op: .Some("memory"), kind: .Some(.Custom("race"))))
+        }
+        verify.assert_all_break(checks)
+        let spare: u64 = 0
+        for i in 0..round_of(3, 9000, DRAFT_ROOM - 1, .None)?.waits {
+            match walk(round_of(3, 9000, DRAFT_ROOM - 1, .Some(i))?) {
+                .Violated { .. } => (),
+                _ => spare += 1,
+            }
+        }
+        assert spare == 1
     } }
 }
 
@@ -335,6 +477,20 @@ test "shaders touch only what the proofs say" {
         tried(WEIGHTS, MANY_SPV, [q4, 8, 2, 8], eleven, 1, 1, head)?
         tried(WEIGHTS, MANY_SPV, [q4, 4, 2, 32], eleven, 1, 1, head)?
         if cards[0].tiles is .Some(shape) { tried(WEIGHTS, TENSOR_SPV, tile_settings(.Q4_K, shape), eleven, 1, 1, head)? }
+        for l in layouts(cards[0].tiles, cards[0].group) {
+            let (code, settings) = l.parts(cards[0].tiles)
+            tried(WEIGHTS, code, settings, eleven, (43 + l.rows) / l.rows, (10 + l.vectors) / l.vectors, head)?
+        }
+        for n: u64 in [1u64, 16, TOPS] {
+            tried(LISTS + n, BEST_SPV, [n.to_u32(), 0], [5000, 100, 20000], 2, 3, head)?
+            tried(CHOOSE + n, BEST_SPV, [n.to_u32(), 1], [5000, 100, 20000], 1, 3, head)?
+        }
+        tried(KEEP, KEEP_SPV, [0], [1000, 100, 2000, 640], 16, 1, head)?
+        tried(TURN, ROTATE_SPV, [1], [64, 4, 3, 4096, 200], 6, 1, head)?
+        tried(LAY, LAY_SPV, [0], [600, 200, 100, 5200, 1000], 10, 1, head)?
+        tried(BLEND, CONV_SPV, [GROUP.to_u32()], [768, 256, 100, 5000, 512, 9000, 64, 2], 12, 1, head)?
+        let block: [u32; 11] = [64, 4, 2, 128, 70, 9, 512, 4096, 8192, 0, 3]
+        tried(LOOK, FOCUS_SPV, [2], block, 4, 3, head)?
         let eps: u32 = 0x3727c5ac
         for group in [64u32, wide] {
             for scaled: u32 in 0..2 {

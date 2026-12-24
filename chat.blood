@@ -276,10 +276,13 @@ pub fn Listener.hear(mut s: Listener, m: Model, id: u32, mut out: std.bytes.Byte
     s.part
 }
 
+/// Whether `guide` may rule out tokens now.
+pub fn Listener.guides(s: Listener) -> bool { s.labelled && s.in_label }
+
 /// While a label is being written, rules out every token that would make it one that doesn't
 /// exist, such as a tool that wasn't offered.
 pub fn Listener.guide(s: Listener, m: Model, mut scores: [f32]) {
-    if !s.labelled || !s.in_label { return }
+    if !s.guides() { return }
     let whole: Vec<str> = []
     // After a call, only more calls can follow.
     if s.tool == "" {
