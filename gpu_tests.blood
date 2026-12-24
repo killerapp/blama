@@ -33,6 +33,46 @@ test "matrix hardware agrees with plain arithmetic" {
     }
 }
 
+/// The same with vectors rounded to 8 bits. Does nothing on a card that can't.
+test "8-bit matrix hardware agrees with plain arithmetic" {
+    let seed: u64 = 9
+    provide { std.Unsafe } {
+        provide { Sys, Call } {
+            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+            if cards.len() == 0 { return }
+            let .Some(shape) = cards[0].tiles else { return }
+            if shape.deep == 0 { return }
+            // One subgroup a workgroup, since bigger ones take software drivers long to build. The last
+            // workgroup is part-filled.
+            compare(.Q4_K, BYTES_SPV, byte_settings(shape, shape.sub, 16, 16), 48, 22, 0.00001, (16, 16), mut seed)?
+        }
+    }
+}
+
+test "blocks with one scale are told from others" {
+    let w: Vec<u8> = Vec.filled(288, 0)
+    let t = Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 1 }
+    assert flat(w, t)
+    even_out(mut w)
+    assert flat(w, t)
+    for i: u64 in [148u64, 151, 155, 156, 159] {
+        let v = w.clone()
+        v[i] = v[i] ^ 128
+        assert !flat(v, t)
+    }
+}
+
+/// Gives every block of Q4_K one scale, 37 times the block's own, and one offset, 53 times.
+priv fn even_out(mut w: Vec<u8>) {
+    for b in 0..w.len() / 144 {
+        for i: u64 in 0..4 {
+            w[b * 144 + 4 + i] = 37 | 2 << 6
+            w[b * 144 + 8 + i] = 53 | 3 << 6
+            w[b * 144 + 12 + i] = 5 | 5 << 4
+        }
+    }
+}
+
 /// The test runner's own random source can't be used in a test that talks to a driver.
 priv fn pick(mut seed: u64, n: u64) -> u64 {
     seed = random_step(seed)
@@ -57,12 +97,14 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
         if kind == .F32 { w[at + 3] = 0x3d }
         if kind == .BF16 { w[at + 1] = 0x3d }
     }
+    let bytes = code == BYTES_SPV
+    if bytes { even_out(mut w) }
     let x: Vec<f32> = []
     for _i in 0..t.cols * n { x.push((pick(mut seed, 2001).to_i64() - 1000).to_f32() / 250.0) }
 
-    let stage = dev.buffer(524288, true)?
+    let stage = dev.buffer(1048576, true)?
     let weights = dev.buffer(padded(t.size()), false)?
-    let work = dev.buffer(524288, false)?
+    let work = dev.buffer(1048576, false)?
     stage.write(0, w)
     dev.carry(stage, 0, weights, 0, padded(t.size()))
     dev.finish()?
@@ -70,10 +112,23 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
     dev.carry(stage, 0, work, 0, x.len() * 4)
     dev.hand_over()
     let out = x.len()
+    let padded = (n + 15) / 16 * 16
+    // Rounded vectors go after the result.
+    let packed = out + t.rows * n
     let base = dev.pair(work, work)?
     let set = dev.pair(weights, weights)?
     let mul = dev.pipeline(code, settings)?
-    dev.run(mul, base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), 0, out.to_u32(), n.to_u32()], (t.rows + group.0 - 1) / group.0, (n + group.1 - 1) / group.1)
+    if bytes {
+        let pack = dev.pipeline(PACK_SPV, [0])?
+        dev.run(pack, base, 0, [t.cols.to_u32(), 0, packed.to_u32(), n.to_u32(), padded.to_u32()], t.cols / 256, padded)
+        dev.settle()
+        for b in 0..x.len() / 256 {
+            let peak: f32 = 0.0
+            for i in b * 256..b * 256 + 256 { peak = std.num.max(peak, x[i].abs()) }
+            for i in b * 256..b * 256 + 256 { x[i] = (x[i] / (peak / 127.0)).round() * (peak / 127.0) }
+        }
+    }
+    dev.run(mul, base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), if bytes { packed.to_u32() } else { 0 }, out.to_u32(), n.to_u32(), padded.to_u32()], (t.rows + group.0 - 1) / group.0, (n + group.1 - 1) / group.1)
     dev.hand_over()
     dev.carry(work, out * 4, stage, 0, t.rows * n * 4)
     dev.finish()?

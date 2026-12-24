@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --profile to see where its time goes, --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once, --no-guess to read one token at a time, and --ctx N to set aside room for a conversation of N tokens.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --round to let matrix hardware round to 8 bits, --profile to see where its time goes, --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once, --no-guess to read one token at a time, and --ctx N to set aside room for a conversation of N tokens.\n"
 
 struct BadUse { why: str }
 
@@ -48,6 +48,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let gpu = false
     let profile = false
     let guess = true
+    let rounded = false
     let drafter = ""
     let guesses: u64 = 7
     let gpu_layers: Option<u64> = .None
@@ -62,6 +63,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         if a == "--tokens" { raw = true; ids_only = true; continue }
         if a == "--profile" { gpu = true; profile = true; continue }
         if a == "--no-guess" { guess = false; continue }
+        if a == "--round" { gpu = true; rounded = true; continue }
         if a == "--gpu" { gpu = true; continue }
         if a == "--gpus" {
             let n: u64 = 0
@@ -112,10 +114,10 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
         defer unmap(move more)
         let r = Drafter.load(more.view_of(), m)?
-        let g = Gpu.open(m, d, gpu_layers, card, room, r.size())?
+        let g = Gpu.open(m, d, gpu_layers, card, room, r.size(), rounded)?
         g.attach(move r, more.view_of())?
         gpus.push(move g)
-    } else if gpu { gpus.push(Gpu.open(m, d, gpu_layers, card, room, 0)?) }
+    } else if gpu { gpus.push(Gpu.open(m, d, gpu_layers, card, room, 0, rounded)?) }
     let mem = Memory.new(m, move gpus)
     if port > 0 {
         if port > 65535 { fail BadUse { why: "--serve needs a port below 65536" } }

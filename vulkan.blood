@@ -135,9 +135,10 @@ pub struct Graphics {
 }
 
 /// Hardware that multiplies `edge` by `edge` matrices whole, each held by `sub` invocations. A
-/// workgroup has `shared` bytes in common.
+/// workgroup has `shared` bytes in common. For 8-bit whole numbers it adds up `deep` products at a time,
+/// or can't do them if that is 0.
 @derive(Copy)
-pub struct TileShape { pub edge: u32, pub sub: u32, pub shared: u32 }
+pub struct TileShape { pub edge: u32, pub sub: u32, pub shared: u32, pub deep: u32 }
 
 pub fn Graphics.what(c: Graphics) -> str {
     match c.kind { 1 => "built-in graphics", 2 => "graphics card", 3 => "virtual GPU", 4 => "software, runs on the CPU", _ => "other" }
@@ -221,6 +222,7 @@ priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32, mut offers
     std.ffi.MutPtr.from_raw<u64>(ask + 8).write(tiles)
     Call.v2(v.fun(c"vkGetPhysicalDeviceFeatures2")?, phys, ask)
     if peek<Small>(small).half == 0 || peek<Order>(order).on == 0 || peek<Tiles>(tiles).on == 0 { return .None }
+    let small_too = peek<Small>(small).byte != 0
 
     let subgroup = v.nest.put(Subgroup { kind: 1000094000, next: 0, size: 0, stages: 0, can: 0, quads: 0 })
     let about = v.nest.room(1024)
@@ -249,7 +251,18 @@ priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32, mut offers
         let t = peek<Tile>(at + i * size)
         // Types: 0 is a 16-bit float, 1 a 32-bit one. Scope 3 is a subgroup.
         let fits = t.a == 0 && t.b == 0 && t.c == 1 && t.out == 1 && t.capped == 0 && t.scope == 3
-        if fits && t.m == t.n && t.m == t.k && (t.m == 16 || t.m == 8) && (sub == 8 || sub == 16 || sub == 32) { return .Some(TileShape { edge: t.m, sub, shared }) }
+        if fits && t.m == t.n && t.m == t.k && (t.m == 16 || t.m == 8) && (sub == 8 || sub == 16 || sub == 32) {
+            let deep: u32 = 0
+            let unsigned = false
+            for j in 0..count {
+                let u = peek<Tile>(at + j * size)
+                if u.scope != 3 || u.capped != 0 { continue }
+                // Types: 3 is an 8-bit whole number, 5 a 32-bit one and 7 an 8-bit one without a sign.
+                if u.a == 3 && u.b == 3 && u.c == 5 && u.out == 5 && u.m == t.m && u.n == t.m && (u.k == 8 || u.k == 16 || u.k == 32) { deep = std.num.max(deep, u.k) }
+                if u.a == 7 { unsigned = true }
+            }
+            return .Some(TileShape { edge: t.m, sub, shared, deep: if small_too && unsigned { deep } else { 0 } })
+        }
     }
     .None
 }
@@ -350,7 +363,7 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
     let more: u64 = 0
     let ext_names: u64 = 0
     if card.tiles is .Some(_) {
-        let small = v.nest.put(Small { kind: 1000082000, next: 0, half: 1, byte: 0 })
+        let small = v.nest.put(Small { kind: 1000082000, next: 0, half: 1, byte: if card.tiles is .Some(t) { if t.deep > 0 { 1 } else { 0 } } else { 0 } })
         let order = v.nest.put(Order { kind: 1000211000, next: small, on: 1, all: 0, chains: 0 })
         more = v.nest.put(Tiles { kind: 1000506000, next: order, on: 1, checked: 0 })
         ext_names = v.nest.room(TILE_EXTENSIONS.len() * 8)

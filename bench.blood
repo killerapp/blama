@@ -51,6 +51,24 @@ pub fn bench_card(card: u64) needs { std.sys.Host, Native } fails { GpuFailure }
             }
         }
     }
+    // The same with vectors rounded to 8 bits: invocations, rows and vectors of a workgroup.
+    let tiles = c.tiles ?? TileShape { edge: 0, sub: 0, shared: 0, deep: 0 }
+    if tiles.deep > 0 {
+        std.sys.Stdio.eprintln("8-bit matrix hardware: ${tiles.edge} by ${tiles.edge} tiles, ${tiles.deep} columns at a time")
+        for shape in [(128u32, 128u32, 16u32), (64, 32, 16), (32, 64, 16), (128, 256, 16), (128, 128, 64), (128, 64, 64), (128, 64, 128), (256, 128, 128), (64, 64, 32)] {
+            let pipe = dev.pipeline(BYTES_SPV, byte_settings(tiles, shape.0, shape.1, shape.2))?
+            for n: u64 in [16u64, 32, 128, 512] {
+                // Shapes for a few vectors waste nothing on them, and the others would.
+                if n < shape.2.to_u64() { continue }
+                if timed(mut dev, pipe, base, set, t, shape.1.to_u64(), shape.2.to_u64(), n, "$n vectors, ${shape.1} by ${shape.2} for ${shape.0} invocations")? > 1000000000 { break }
+            }
+        }
+        let pack = dev.pipeline(PACK_SPV, [0])?
+        let clock = std.sys.Clock.now()
+        for _i in 0..100 { dev.run(pack, base, 0, [t.cols.to_u32(), 0, (t.cols * 512).to_u32(), 512, 512], t.cols / 256, 512); dev.settle() }
+        dev.finish()?
+        std.sys.Stdio.eprintln("rounding 512 vectors: ${((std.sys.Clock.now() - clock) / 100000).to_f64() / 1000.0} ms")
+    }
     // What a layer costs besides its weights.
     let each = dev.pipeline(EACH_SPV, [0])?
     for whole in [false, true] {
@@ -68,7 +86,7 @@ pub fn bench_card(card: u64) needs { std.sys.Host, Native } fails { GpuFailure }
 /// Runs one matrix step again and again until that takes long enough to time, and answers how long
 /// one took. `rows` and `vectors` are what one workgroup covers.
 priv fn timed(mut dev: Device, pipe: u64, base: u64, set: u64, t: Tensor, rows: u64, vectors: u64, n: u64, what: str) -> u64 needs { std.sys.Host, Native } fails { GpuFailure } {
-    let push: [u32; 6] = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), 0, (t.cols * 512).to_u32(), n.to_u32()]
+    let push: [u32; 7] = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), 0, (t.cols * 512).to_u32(), n.to_u32(), n.to_u32()]
     let times: u64 = 1
     let one: u64 = 0
     while one == 0 {

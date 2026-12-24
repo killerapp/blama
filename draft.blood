@@ -119,7 +119,7 @@ pub fn Drafter.size(r: Drafter) -> u64 {
 
 /// Where each step keeps its numbers in the drafter's own working buffer, counted in floats.
 @derive(Copy)
-priv struct DraftPlaces { taps: u64, x: u64, a: u64, b: u64, dyn: u64, q: u64, k: u64, v: u64, mixed: u64, up: u64, gate: u64, angles: u64, scores: u64, picks: u64, look: u64 }
+priv struct DraftPlaces { taps: u64, x: u64, a: u64, b: u64, dyn: u64, q: u64, k: u64, v: u64, mixed: u64, up: u64, gate: u64, angles: u64, scores: u64, picks: u64, look: u64, packed: u64 }
 
 priv const PLACES: u64 = 16
 
@@ -141,7 +141,8 @@ priv fn Drafter.room(r: Drafter) -> (DraftPlaces, u64) {
     let scores = next; next += PLACES * r.before.rows
     let picks = next; next += PLACES * (r.top * 2 + r.gate.rows)
     let look = next; next += PLACES * r.heads * (DRAFT_ROOM + 2 * PLACES)
-    (DraftPlaces { taps, x, a, b, dyn, q, k, v, mixed, up, gate, angles, scores, picks, look }, next)
+    let packed = next; next += packed_size(std.num.max(r.fuse.cols, r.hidden))
+    (DraftPlaces { taps, x, a, b, dyn, q, k, v, mixed, up, gate, angles, scores, picks, look, packed }, next)
 }
 
 /// Where one of the drafter's layers is on the GPU.
@@ -188,6 +189,8 @@ pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails {
             past: g.d.pair(keys, values)?, keys, values,
         })
         for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_blend, y.ffn_blend] { g.ready(t.kind)? }
+        let on = layers[i]
+        for (t, set) in [(y.q, on.q), (y.k, on.k), (y.v, on.v), (y.o, on.o), (y.up, on.up), (y.gate, on.gate), (y.down, on.down)] { g.note(d, t, set) }
     }
     g.ready(r.fuse.kind)?
     g.ready(r.gate.kind)?
@@ -200,6 +203,7 @@ pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails {
     g.d.finish()?
     let fuse = place(mut g.d, g.stage, d, r.fuse)?
     let gate = place(mut g.d, g.stage, d, r.gate)?
+    g.note(d, r.fuse, fuse)
     let sides = (r.head / 32).to_u32()
     g.draft = [Draft {
         layers, fuse, fuse_norm, out_norm, gate, at, work, from: 0, held: 0,
@@ -209,6 +213,9 @@ pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails {
         r: move r,
     }]
 }
+
+/// Remembers whether weights are among those bytes.comp can't do.
+priv fn Gpu.note(mut g: Gpu, d: [u8], t: Tensor, set: u64) { if g.bytes != 0 && !flat(d, t) { g.uneven.push(set) } }
 
 /// Builds the shaders for one more number format.
 priv fn Gpu.ready(mut g: Gpu, kind: Kind) needs { Native } fails { GpuFailure } {
@@ -280,8 +287,10 @@ pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native } fai
     g.d.hand_over()
     g.d.carry(g.stage, to, g.draft[0].work, p.angles * 4, angles.len() * 4)
     g.d.hand_over()
-    let mine = g.base
+    let (mine, packed) = (g.base, g.packed)
     g.base = g.draft[0].base
+    g.packed = p.packed
+    g.holds = (0, 0, 0)
     g.mul(g.draft[0].r.fuse, g.draft[0].fuse, p.taps, p.a, n)
     g.step("drafter: remembering")
     g.rms(m.shape.width, p.a, p.a, .Some(g.draft[0].fuse_norm), eps, n)
@@ -301,6 +310,8 @@ pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native } fai
         g.step("drafter: remembering")
     }
     g.base = mine
+    g.packed = packed
+    g.holds = (0, 0, 0)
 }
 
 /// Turns the drafter's queries or keys by their positions.
@@ -337,8 +348,10 @@ pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u6
     g.d.carry(g.stage, 0, g.draft[0].work, p.x * 4, x.len() * 4)
     g.d.carry(g.stage, x.len() * 4, g.draft[0].work, p.angles * 4, angles.len() * 4)
     g.d.hand_over()
-    let mine = g.base
+    let (mine, packed) = (g.base, g.packed)
     g.base = g.draft[0].base
+    g.packed = p.packed
+    g.holds = (0, 0, 0)
     let kv = r.kv_heads * r.head
     for l in 0..g.draft[0].layers.len() {
         let on = g.draft[0].layers[l]
@@ -404,6 +417,8 @@ pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u6
     g.step("drafter")
     g.d.run(g.draft[0].best, g.base, 0, [m.shape.words.to_u32(), p.scores.to_u32(), p.picks.to_u32()], many, 1)
     g.base = mine
+    g.packed = packed
+    g.holds = (0, 0, 0)
     g.d.hand_over()
     let size = PLACES * (r.top * 2 + rank)
     g.d.carry(g.draft[0].work, p.picks * 4, g.stage, 0, size * 4)
