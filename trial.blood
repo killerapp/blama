@@ -23,19 +23,19 @@ pub struct Wishes {
 
 /// A step that has a choice of shaders: by one vector, by a few, and by a few in 8 bits or cut in two of 8.
 @derive(Copy, Eq)
-priv enum Batch { One, Few, Eight, Twice }
+pub enum Batch { One, Few, Eight, Twice }
 /// The same for matrices with many rows or for the others.
 @derive(Copy, Eq)
-priv struct Role { step: Batch, tall: bool }
+pub struct Role { step: Batch, tall: bool }
 
-priv fn Role.name(r: Role) -> str {
+pub fn Role.name(r: Role) -> str {
     let step = match r.step { .One => "one", .Few => "few", .Eight => "eight", .Twice => "twice" }
     "$step-${if r.tall { "tall" } else { "short" }}"
 }
 
 /// A matrix on the card, vectors for it, and the right answers. The vectors are whole numbers of steps, so
 /// that rounding them to `grid` steps, as the shader in question does, changes nothing.
-priv struct Question { t: Tensor, set: u64, x: Vec<f32>, right: Vec<f32> }
+pub struct Question { t: Tensor, set: u64, x: Vec<f32>, right: Vec<f32> }
 
 /// Vectors in a question.
 priv const ASKED: u64 = 16
@@ -80,7 +80,7 @@ pub fn Gpu.tune(mut g: Gpu, m: Model, d: [u8], w: Wishes) needs { Native, std.sy
     let race = g.d.real || w.again
     let n = w.n
     if race {
-        g.warm(m, std.num.max(n, 1))?
+        g.rouse(m, std.num.max(n, 1))?
         if g.d.adds { for tall in [true, false] { tried += g.settle_role(m, Role { step: .One, tall }, one, all, 1, mut shop)? } }
     }
     if w.layout is .Some(i) {
@@ -131,7 +131,7 @@ priv fn marked(code: [u32]) -> u64 {
 
 /// Finds the weights with blocks that have more than one scale, on the card, since that has to read all of
 /// them. The drafter's count too.
-priv fn Gpu.find_uneven(mut g: Gpu, m: Model, d: [u8]) needs { Native } fails { GpuFailure } {
+pub fn Gpu.find_uneven(mut g: Gpu, m: Model, d: [u8]) needs { Native } fails { GpuFailure } {
     g.uneven = []
     let all: Vec<(Tensor, u64)> = [(m.out, g.out)]
     for i in 0..g.layers.len() { for p in g.matrices(m, i) { all.push((p.t, p.set)) } }
@@ -166,10 +166,10 @@ priv fn Gpu.find_uneven(mut g: Gpu, m: Model, d: [u8]) needs { Native } fails { 
 /// One matrix of a layer: where it is, where its vectors and results go when the model runs, and which come
 /// before a wait together.
 @derive(Copy)
-priv struct Haul { t: Tensor, set: u64, from: u64, to: u64, turn: u64 }
+pub struct Haul { t: Tensor, set: u64, from: u64, to: u64, turn: u64 }
 
 /// The matrices of the `i`th layer on the card, in the order `Gpu.read` takes them.
-priv fn Gpu.matrices(g: Gpu, m: Model, i: u64) -> Vec<Haul> {
+pub fn Gpu.matrices(g: Gpu, m: Model, i: u64) -> Vec<Haul> {
     let (p, on) = (g.at, g.layers[i])
     let y = m.layers.get_view(g.first + i)
     let .Some(y) = y else { return [] }
@@ -184,7 +184,7 @@ priv fn Gpu.matrices(g: Gpu, m: Model, i: u64) -> Vec<Haul> {
 
 /// One question for every size and kind of matrix the model has on this card, each with vectors of `grid`
 /// steps. The plainest shader answers them, and that is checked in turn against plain arithmetic.
-priv fn Gpu.questions(mut g: Gpu, m: Model, d: [u8], grid: u64) -> Vec<Question> needs { Native } fails { GpuFailure } {
+pub fn Gpu.questions(mut g: Gpu, m: Model, d: [u8], grid: u64) -> Vec<Question> needs { Native } fails { GpuFailure } {
     let all: Vec<(Tensor, u64)> = []
     // By turns from the first and the last layer.
     for i in [0u64, g.layers.len() - 1] { for p in g.matrices(m, i) { all.push((p.t, p.set)) } }
@@ -288,7 +288,7 @@ pub fn fits(got: [f32], right: [f32], count: u64) -> bool {
 
 /// Checks the shaders blama uses without trying others, for every kind of weights, and does without those
 /// that are wrong. Only batches of prompts read with --bulk are left to prompt.blood.
-priv fn Gpu.check_usual(mut g: Gpu, all: Vec<Question>) needs { Native } fails { GpuFailure } {
+pub fn Gpu.check_usual(mut g: Gpu, all: Vec<Question>) needs { Native } fails { GpuFailure } {
     let bulk = g.prompt.bulk
     g.prompt.bulk = 0
     for i in 0..all.len() {
@@ -310,7 +310,7 @@ priv fn Gpu.check_usual(mut g: Gpu, all: Vec<Question>) needs { Native } fails {
 }
 
 /// Uses `l` for the matrices of `role` from now on.
-priv fn Gpu.put(mut g: Gpu, role: Role, l: Option<Placing>) {
+pub fn Gpu.put(mut g: Gpu, role: Role, l: Option<Placing>) {
     let p = match role.step { .One => g.one, .Few => g.quick, .Eight => g.eight, .Twice => g.twice }
     if role.tall { p.tall = l } else { p.short = l }
     match role.step { .One => { g.one = p }, .Few => { g.quick = p }, .Eight => { g.eight = p }, .Twice => { g.twice = p } }
@@ -322,7 +322,7 @@ priv fn Gpu.suits(g: Gpu, role: Role, t: Tensor, set: u64) -> bool {
 }
 
 /// Asks what is in `role` every question that suits it, if there are any.
-priv fn Gpu.vet(mut g: Gpu, role: Role, all: Vec<Question>, n: u64) -> bool needs { Native } fails { GpuFailure } {
+pub fn Gpu.vet(mut g: Gpu, role: Role, all: Vec<Question>, n: u64) -> bool needs { Native } fails { GpuFailure } {
     for i in 0..all.len() {
         if !g.suits(role, all[i].t, all[i].set) { continue }
         // Fewer vectors than there is room for, down to the fewest it is used for.
@@ -333,7 +333,7 @@ priv fn Gpu.vet(mut g: Gpu, role: Role, all: Vec<Question>, n: u64) -> bool need
 
 /// Fills `role` with the fastest of `list` that is right: the one in the notes if that still is, or
 /// else after a race. Answers how many it had to try.
-priv fn Gpu.settle_role(mut g: Gpu, m: Model, role: Role, list: Vec<Layout>, all: Vec<Question>, n: u64, mut shop: Shop) -> u64 needs { Native, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { GpuFailure } {
+pub fn Gpu.settle_role(mut g: Gpu, m: Model, role: Role, list: Vec<Layout>, all: Vec<Question>, n: u64, mut shop: Shop) -> u64 needs { Native, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { GpuFailure } {
     let first: Option<u64> = .None
     for i in 0..all.len() { if first is .None && g.suits(role, all[i].t, all[i].set) { first = .Some(i) } }
     let .Some(first) = first else { return 0 }
@@ -342,41 +342,43 @@ priv fn Gpu.settle_role(mut g: Gpu, m: Model, role: Role, list: Vec<Layout>, all
         if p.0 == "-" { return 0 }
         for l in list {
             if l.tag() != p.0 { continue }
-            if g.try_layout(role, l, mut shop) && g.vet(role, all, n)? { return 0 }
+            shop.notes.trying(p.0)
+            if g.try_layout(role, l, mut shop) && g.vet(role, all, n)? { shop.notes.trying(""); return 0 }
             std.sys.Stdio.eprintln("blama: ${p.0} was right on this card before and is not now, so blama looks for another")
             shop.notes.wrong(p.0)
             break
         }
     }
-    let families: Vec<u64> = []
-    for l in list { families.push(l.family) }
+    let (families, tags): (Vec<u64>, Vec<str>) = ([], [])
+    for l in list { families.push(l.family); tags.push(l.tag()) }
     let race = Race.new(families)
-    for i in 0..list.len() { if shop.notes.bad.contains(list[i].tag()) { race.marks[i] = .Wrong } }
+    race.rule_out(tags, shop.notes.bad)
     let tried: u64 = 0
     while true {
         let now = race.next()
+        // Written down first, in case the driver or the computer goes down with it.
+        match now { .Try { i } | .Again { i } | .Vet { i } => { shop.notes.trying(tags[i]) }, .Done => () }
         let (right, time) = match now {
             .Try { i } => {
                 tried += 1
-                shop.notes.trying(list[i].tag())
                 let right = g.try_layout(role, list[i], mut shop) && g.ask(all[first], n)?
                 let time: u64 = if right { g.clocked(m, role, n)? } else { 0 }
-                if right { shop.notes.trying("") } else { shop.notes.wrong(list[i].tag()) }
-                if shop.loud { std.sys.Stdio.eprintln("blama: $name $i, ${list[i].tag()}, ${list[i].name}: ${if right { "${tenth(time.to_f64() / 1e3)} us" } else { "WRONG" }}") }
+                if !right { shop.notes.wrong(tags[i]) }
+                if shop.loud { std.sys.Stdio.eprintln("blama: $name $i, ${tags[i]}, ${list[i].name}: ${if right { "${tenth(time.to_f64() / 1e3)} us" } else { "WRONG" }}") }
                 (right, time)
             }
             .Again { i } => (true, if g.try_layout(role, list[i], mut shop) { g.clocked(m, role, n)? } else { std.u64.MAX }),
             .Vet { i } => {
                 let right = g.try_layout(role, list[i], mut shop) && g.vet(role, all, n)?
-                if !right { shop.notes.wrong(list[i].tag()) }
-                if shop.loud { std.sys.Stdio.eprintln("blama: $name $i, ${list[i].tag()}: ${if right { "right every time, and used" } else { "WRONG for some weights" }}") }
+                if !right { shop.notes.wrong(tags[i]) }
+                if shop.loud { std.sys.Stdio.eprintln("blama: $name $i, ${tags[i]}: ${if right { "right every time, and used" } else { "WRONG for some weights" }}") }
                 (right, 0u64)
             }
             .Done => break,
         }
         race.heard(now, right, time)
     }
-    if race.winner() is .Some(i) { shop.notes.pick(name, list[i].tag(), race.times[i]) } else {
+    if race.winner() is .Some(i) { shop.notes.pick(name, tags[i], race.times[i]) } else {
         // `check_usual` has settled what to do without one.
         g.put(role, .None)
         shop.notes.pick(name, "-", 0)
@@ -386,7 +388,7 @@ priv fn Gpu.settle_role(mut g: Gpu, m: Model, role: Role, list: Vec<Layout>, all
 
 /// What a round of trying needs at hand: the notes, and every shader built so far by its tag, or none where
 /// the driver refused.
-priv struct Shop { notes: Notes, built: Map<str, Option<Placing>>, loud: bool }
+pub struct Shop { notes: Notes, built: Map<str, Option<Placing>>, loud: bool }
 
 /// Puts `l` in `role`, or answers false if the driver can't build it.
 priv fn Gpu.try_layout(mut g: Gpu, role: Role, l: Layout, mut shop: Shop) -> bool needs { Native } {
@@ -431,7 +433,7 @@ priv fn Gpu.weigh(mut g: Gpu, m: Model, role: Role, n: u64) needs { Native } {
 }
 
 /// Nanoseconds that `Gpu.weigh` takes.
-priv fn Gpu.clocked(mut g: Gpu, m: Model, role: Role, n: u64) -> u64 needs { Native, std.sys.Clock } fails { GpuFailure } {
+pub fn Gpu.clocked(mut g: Gpu, m: Model, role: Role, n: u64) -> u64 needs { Native, std.sys.Clock } fails { GpuFailure } {
     let times: u64 = 1
     while true {
         let clock = std.sys.Clock.now()
@@ -445,7 +447,7 @@ priv fn Gpu.clocked(mut g: Gpu, m: Model, role: Role, n: u64) -> u64 needs { Nat
 }
 
 /// Gives the card vectors to work on, and enough work to leave its resting speed.
-priv fn Gpu.warm(mut g: Gpu, m: Model, n: u64) needs { Native, std.sys.Clock } fails { GpuFailure } {
+pub fn Gpu.rouse(mut g: Gpu, m: Model, n: u64) needs { Native, std.sys.Clock } fails { GpuFailure } {
     let s = m.shape
     let seed: u64 = 5
     for (at, cols) in [(g.at.a, s.width), (g.at.mixed, s.heads * s.head), (g.at.up, s.hidden)] {

@@ -1,0 +1,87 @@
+/// The start-up check with shaders that are wrong on purpose, on the first card Vulkan offers. These tests
+/// pass without checking anything when there is no card.
+namespace blama
+
+/// `l`, dispatched for twice as many rows as it does. It leaves out half of them, as bytes.comp once did on
+/// an RTX 4090, and takes half the time, so it would win any race that only looked at the clock.
+priv fn half_done(l: Layout) -> Layout {
+    let bad = l.clone()
+    bad.rows = l.rows * 2
+    bad.name = "half of it"
+    bad
+}
+
+test "a wrong shader is never used on the card, however fast it is" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
+        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        if cards.len() == 0 { return }
+        let (m, _r, d) = small_pair()
+        let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [])?
+        g.find_uneven(m, d)?
+        assert g.uneven.len() == 0
+        let asked: Vec<Vec<Question>> = [g.questions(m, d, FINE)?, g.questions(m, d, COARSE)?]
+        g.check_usual(asked[0])?
+        g.pack = g.d.pipeline(PACK_SPV, [0])?
+        g.rouse(m, 8)?
+
+        let one = Role { step: .One, tall: false }
+        let few = Role { step: .Few, tall: false }
+        let eight = Role { step: .Eight, tall: false }
+        let twice = Role { step: .Twice, tall: false }
+        let lists: Vec<(Role, Layout, Layout)> = [
+            (one, Layout { name: "", how: .One { group: 32, tall: 4 }, rows: 4, vectors: 1 }, Layout { name: "", how: .One { group: 32, tall: 2 }, rows: 2, vectors: 1 }),
+            (few, Layout { name: "", how: .Many { tall: 4, wide: 2, down: 32 }, rows: 128, vectors: 16 }, Layout { name: "", how: .Many { tall: 2, wide: 2, down: 32 }, rows: 64, vectors: 16 }),
+        ]
+        if g.d.tiles is .Some(t) { if t.deep > 0 {
+            let (a, b) = (RoundShape { group: 32, tall: 32, lanes: 1 }, RoundShape { group: 32, tall: 16, lanes: 1 })
+            if round_settings(t, g.d.group, a) is .Some(_) { if round_settings(t, g.d.group, b) is .Some(_) {
+                lists.push((eight, Layout { name: "", how: .Round { shape: a }, rows: 32, vectors: 16 }, Layout { name: "", how: .Round { shape: b }, rows: 16, vectors: 16 }))
+            } }
+            if split_settings(t, g.d.group, a, 8) is .Some(_) { if split_settings(t, g.d.group, b, 8) is .Some(_) {
+                lists.push((twice, Layout { name: "", how: .Split { shape: a, n: 8 }, rows: 32, vectors: 8 }, Layout { name: "", how: .Split { shape: b, n: 8 }, rows: 16, vectors: 8 }))
+            } }
+        } }
+        for (role, a, b) in lists {
+            let k: u64 = if role.step == .Eight { 1 } else { 0 }
+            let n: u64 = if role.step == .One { 1 } else { 8 }
+            // The wrong one comes first, then there is no other.
+            let races: Vec<(Vec<Layout>, str)> = [([half_done(a), b.clone()], b.tag()), ([half_done(a), half_done(b)], "-")]
+            for (list, want) in races {
+                let shop = Shop { notes: Notes.open("", "a card", true), built: Map.new(), loud: false }
+                let _ = g.settle_role(m, role, list, asked[k], n, mut shop)?
+                assert shop.notes.picks.len() == 1 && shop.notes.picks[0].1 == want
+                assert shop.notes.bad.contains(a.tag())
+                // Whatever is used now is right.
+                assert g.vet(role, asked[k], n)?
+                g.put(role, .None)
+            }
+            // It was right once, and is not any more: another driver, or a card that is failing.
+            let shop = Shop { notes: Notes.open("", "a card", true), built: Map.new(), loud: false }
+            shop.notes.picks = [(role.name(), a.tag(), 1)]
+            let _ = g.settle_role(m, role, [half_done(a), b.clone()], asked[k], n, mut shop)?
+            assert shop.notes.picks.len() == 1 && shop.notes.picks[0].1 == b.tag()
+            g.put(role, .None)
+        }
+    } }
+}
+
+test "the card finds the blocks with more than one scale" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
+        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        if cards.len() == 0 { return }
+        let (m, _r, d) = small_pair()
+        // The last block of one matrix, and of no other.
+        let t = m.layers[1].up
+        for at in [t.at + t.size() - 144 + 5, t.at + t.size() - 144 + 15] {
+            let odd = d.clone()
+            odd[at] = odd[at] ^ 64
+            let g = Gpu.open(m, odd, .None, .Some(0), 256, 0, [])?
+            g.find_uneven(m, odd)?
+            let want: Vec<u64> = []
+            if !flat(odd, m.out) { want.push(g.out) }
+            for i in 0..g.layers.len() { for p in g.matrices(m, i) { if !flat(odd, p.t) { want.push(p.set) } } }
+            assert want.len() > 0 && want.contains(g.layers[1].up)
+            assert g.uneven == want
+        }
+    } }
+}

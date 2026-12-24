@@ -3,6 +3,7 @@ namespace blama
 /// Which of several shaders to use, decided only from what the card answered. It asks for one thing at a
 /// time (`next`) and is told how that went (`heard`), and never touches the card itself, so that
 /// race_tests.blood can try every course a race can take.
+@derive(Eq, Hash)
 pub struct Race { pub marks: Vec<Mark>, families: Vec<u64>, times: Vec<u64>, runs: Vec<u64> }
 
 /// What is known of a shader. `Fast` ones gave right answers to one question and were timed. Only a `Right`
@@ -28,6 +29,11 @@ priv const RUNS: u64 = 3
 pub fn Race.new(families: Vec<u64>) -> Race {
     let n = families.len()
     Race { marks: Vec.filled(n, .New), families: families.clone(), times: Vec.filled(n, 0), runs: Vec.filled(n, 0) }
+}
+
+/// Leaves out the shaders whose tags are in `bad`.
+pub fn Race.rule_out(mut r: Race, tags: Vec<str>, bad: Vec<str>) {
+    for i in 0..tags.len() { if bad.contains(tags[i]) { r.marks[i] = .Wrong } }
 }
 
 /// The fastest of those timed so far, the first of equals.
