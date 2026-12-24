@@ -10,9 +10,9 @@ priv const MANY: u64 = 5
 pub const FEW: u64 = 16
 /// Most of the likeliest tokens the card can pick out by itself. Asking for more takes all scores.
 pub const TOPS: u64 = 40
-/// How many scores one workgroup looks through for the highest; best.comp's CHUNK.
 /// Most numbers a head of a drafter has.
 pub const MOST_HEAD: u64 = 256
+/// How many scores one workgroup looks through for the highest; best.comp's CHUNK.
 priv const CHUNK: u64 = 4096
 /// How much of a model crosses to the GPU at a time.
 priv const STAGE: u64 = 67108864
