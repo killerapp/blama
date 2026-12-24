@@ -1,0 +1,78 @@
+namespace blama
+
+// Attention for a few new tokens, in two steps. What a layer remembers is cut into pieces, which many
+// workgroups look at side by side (glance.comp), and their findings are then put together
+// (gather.comp). focus.comp leaves a whole conversation to one workgroup for each head, which keeps
+// most of a big card waiting when there is only one new token.
+
+/// The two shaders, and how many queries the first takes at once. No queries means that the card or the
+/// model can't do this. `crowd` is how many workgroups of the first to aim for.
+@derive(Copy)
+pub struct Recall { pub glance: u64, pub gather: u64, pub asks: u64, pub crowd: u64 }
+
+pub fn Recall.none() -> Recall { Recall { glance: 0, gather: 0, asks: 0, crowd: CROWD } }
+
+/// Most queries a workgroup of glance.comp takes.
+priv const MOST_ASKS: u64 = 16
+/// Fewest remembered tokens in a piece. Smaller ones would take as much room as what they sum up.
+pub const PIECE: u64 = 16
+/// Remembered tokens an invocation of glance.comp fetches together.
+pub const FETCHED: u32 = 2
+/// Workgroups to aim for unless told otherwise: enough to keep a big card busy.
+pub const CROWD: u64 = 256
+/// Pieces to cut into even if the queries alone make that many workgroups.
+priv const FEWEST: u64 = 32
+
+/// The settings of glance.comp and of gather.comp, or none if this can't be. `share` is how many heads
+/// use the same keys, and `group` the most invocations a workgroup may have.
+pub fn recall_settings(head: u64, share: u64, gated: bool, group: u32, fetched: u32 = FETCHED) -> Option<([u32; 3], [u32; 4])> {
+    let lots = (head / 4).to_u32()
+    if head % 4 != 0 || lots < 4 || lots > group || share == 0 { return .None }
+    let asks = std.num.min(share, MOST_ASKS).to_u32()
+    let lanes = std.num.max(std.num.min(group, 256) / lots, 1)
+    .Some(([lots, asks, fetched], [lots * lanes, lots, asks, if gated { 1 } else { 0 }]))
+}
+
+pub fn Device.recall(mut d: Device, head: u64, share: u64, gated: bool, fetched: u32 = FETCHED, crowd: u64 = CROWD) -> Recall needs { Native } fails { GpuFailure } {
+    if !d.adds { return Recall.none() }
+    let .Some((first, second)) = recall_settings(head, share, gated, d.group, fetched) else { return Recall.none() }
+    Recall { glance: d.pipeline(GLANCE_SPV, first)?, gather: d.pipeline(GATHER_SPV, second)?, asks: first[1].to_u64(), crowd }
+}
+
+/// How `seen` remembered tokens are cut up for `rows` lots of queries: tokens in a piece, and pieces.
+/// All pieces together cover every token once. `room` is how many pieces there is space for, and `crowd`
+/// how many workgroups to aim for.
+pub fn cut_up(seen: u64, rows: u64, room: u64, crowd: u64 = CROWD) -> (u64, u64) {
+    assert seen > 0 && rows > 0 && room > 0
+    let most = std.num.max(std.num.min(std.num.max(crowd / rows, FEWEST), room), 1)
+    let size = std.num.max((seen + most - 1) / most, PIECE)
+    (size, (seen + size - 1) / size)
+}
+
+/// One layer's attention, and where its numbers are in the working buffer. `room` is how many floats
+/// there are at `parts`.
+@derive(Copy)
+pub struct Glance { pub heads: u64, pub kv_heads: u64, pub head: u64, pub start: u64, pub window: u64, pub n: u64, pub block: bool, pub q: u64, pub open: u64, pub dst: u64, pub parts: u64, pub room: u64 }
+
+/// What both shaders are told, after how many workgroups glance.comp needs: pieces, and lots of queries.
+pub fn Recall.steps(how: Recall, a: Glance) -> ((u64, u64), [u32; 13]) {
+    let share = a.heads / a.kv_heads
+    let rows = (a.n * share + how.asks - 1) / how.asks * a.kv_heads
+    // From the first token that the first new one sees to the last new one.
+    let seen = (if a.window != 0 && a.start >= a.window { a.window - 1 } else { a.start }) + a.n
+    let row = rows * how.asks * (a.head + 4)
+    let (size, count) = cut_up(seen, rows, a.room / row, how.crowd)
+    assert row * count <= a.room
+    ((count, rows), [
+        a.heads.to_u32(), share.to_u32(), (a.kv_heads * a.head).to_u32(), a.start.to_u32(), a.window.to_u32(), a.q.to_u32(), a.parts.to_u32(), a.n.to_u32(),
+        size.to_u32(), count.to_u32(), if a.block { 1 } else { 0 }, a.open.to_u32(), a.dst.to_u32(),
+    ])
+}
+
+/// Records both steps, with the wait between them. `past` has the keys and values. `what` is for `--profile`.
+pub fn Gpu.recall(mut g: Gpu, how: Recall, base: u64, past: u64, a: Glance, what: str) needs { Native } {
+    let (groups, push) = how.steps(a)
+    g.d.run(how.glance, base, past, push, groups.0, groups.1)
+    g.step(what)
+    g.d.run(how.gather, base, 0, push, a.heads, a.n)
+}

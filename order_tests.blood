@@ -27,6 +27,9 @@ priv const CHOOSE: u64 = 2000
 priv const PACK: u64 = 14
 priv const BULK: u64 = 15
 priv const TOGETHER: u64 = 16
+/// recall.blood's steps, plus how many queries the first takes at once.
+priv const GLANCE: u64 = 3000
+priv const GATHER: u64 = 4000
 
 /// Numbers `from .. to` of a buffer, which are read, written or both.
 @derive(Copy)
@@ -101,6 +104,27 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
         reads(mut out, on[1], p[4], p[7] * p[1])
         for i in 0..p[0] / p[1] { reads(mut out, on[0], p[5] + i * p[6], shares) }
         writes(mut out, on[0], p[3], p[0])
+    } else if pipe >= GLANCE {
+        let asks = if pipe >= GATHER { pipe - GATHER } else { pipe - GLANCE }
+        let (heads, share, start, window, n, pieces) = (p[0], p[1], p[3], p[4], p[7], p[9])
+        let rows = (n * share + asks - 1) / asks * (heads / share)
+        let found = rows * pieces * asks * (head + 4)
+        if pipe >= GATHER {
+            assert x == heads && y == n
+            reads(mut out, on[0], p[6], found)
+            if gated { reads(mut out, on[0], p[11], n * heads * head) }
+            writes(mut out, on[0], p[12], n * heads * head)
+        } else {
+            assert x == pieces && y == rows
+            // Whole rows of what is remembered, though the last piece may end early.
+            let from = if window != 0 && start >= window { start + 1 - window } else { 0 }
+            let seen = start + n - from
+            assert (pieces - 1) * p[8] < seen && pieces * p[8] >= seen
+            reads(mut out, on[2], from * p[2], seen * p[2])
+            reads(mut out, on[3], from * p[2], seen * p[2])
+            reads(mut out, on[0], p[5], n * heads * head)
+            writes(mut out, on[0], p[6], found)
+        }
     } else if pipe >= CHOOSE {
         reads(mut out, on[0], p[1], y * lists_size(p[0], pipe - CHOOSE))
         writes(mut out, on[0], p[2], y * (pipe - CHOOSE) * 2)
@@ -311,12 +335,14 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false) -> Gpu needs { Native
         for y in layers { for set in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_gate] { even.push(set) } }
         prompt = Prompt { bulk: BULK, tall: 64, wide: 128, tail: BULK, flat: even, together: TOGETHER }
     }
+    let asks = std.num.min(s.heads / s.kv_heads, 16)
     Gpu {
         d, first: 0, layers, bends, out, out_norm: span(mut norms, s.width), room, at, base, work, fixed, stage,
-        muls: mul.clone(), many: mul.clone(), few: mul.clone(), tiled: Vec.filled(KINDS.len(), 0), fast: (WEIGHTS, WEIGHTS),
+        muls: mul.clone(), many: mul.clone(), few: mul.clone(), tiled: Vec.filled(KINDS.len(), 0), fast: WEIGHTS,
         quick: .None, brief: 0, top_one: (LISTS + 1, CHOOSE + 1), top_many: (LISTS + TOPS, CHOOSE + TOPS),
         pack: PACK, bytes: 0, byte_rows: 1, packed: at.packed, holds: (0, 0, 0), uneven: [], prompt, draft: [],
         norm: NORM, norm_wide: NORM, keep: KEEP, attend: ATTEND, add: ADD, silu: ADD, finals: FINALS, join: JOIN, asks: ASKS, answers: ANSWERS,
+        recall: Recall { glance: GLANCE + asks, gather: GATHER + asks, asks, crowd: CROWD },
     }
 }
 
@@ -399,8 +425,8 @@ priv fn smol() -> Shape {
 test "no order of steps changes what a step of all of Glimmer reads" {
     provide { std.Unsafe } { provide { Sys, Call } {
         let p = noted(glimmer(52), false, 789, 1, .None)?
-        // Nine for each layer, and before and after: numbers in, first norm, scores, their scaling, numbers out.
-        assert p.waits == 52 * 9 + 5
+        // Ten for each layer, and before and after: numbers in, first norm, scores, their scaling, numbers out.
+        assert p.waits == 52 * 10 + 5
         walk(move p).assert_proved()
     } }
 }
@@ -520,7 +546,7 @@ test "shaders touch only what the proofs say" {
         let eleven: [u32; 6] = [512, 44, 144, 64, 16384, 11]
         let head: u64 = 64
         tried(WEIGHTS, MUL_SPV, [q4], one, 6, 3, head)?
-        if cards[0].adds { for shape in FAST_SHAPES { tried(WEIGHTS, FAST_SPV, shape, one, 11, 3, head)? } }
+        if cards[0].adds { tried(WEIGHTS, FAST_SPV, FAST_SHAPE, one, 11, 3, head)? }
         tried(WEIGHTS, MANY_SPV, [q4, 8, 2, 8], eleven, 1, 1, head)?
         tried(WEIGHTS, MANY_SPV, [q4, 4, 2, 32], eleven, 1, 1, head)?
         if cards[0].tiles is .Some(shape) { tried(WEIGHTS, TENSOR_SPV, tile_settings(.Q4_K, shape), eleven, 1, 1, head)? }
@@ -550,7 +576,8 @@ test "shaders touch only what the proofs say" {
         for group in [64u32, wide] {
             for scaled: u32 in 0..2 {
                 tried(NORM, NORM_SPV, [group], [1200, 100, 9000, scaled, 77, eps], 3, 1, head)?
-                tried(JOIN, JOIN_SPV, [group], [1200, 100, 5000, 9000, scaled, 77, 2000, eps, eps], 3, 1, head)?
+                tried(JOIN, JOIN_SPV, [group, 0], [1200, 100, 5000, 9000, scaled, 77, 2000, eps, eps], 3, 1, head)?
+                tried(JOIN, JOIN_SPV, [group, 1], [1200, 100, 5000, 9000, scaled, 76, 2000, eps, eps], 3, 1, head)?
             }
         }
         for op: u32 in 0..2 { tried(ADD, EACH_SPV, [op], [1000, 300, 5000], 16, 1, head)? }
@@ -565,6 +592,15 @@ test "shaders touch only what the proofs say" {
             let push: [u32; 12] = [64, 4, 2, 128, 70, window, 512, 4096, 8192, 1, 0, 12288]
             tried(ATTEND, FOCUS_SPV, [2, 1], push, 4, 2, head)?
             tried(ATTEND, ATTEND_SPV, [1], push, 4, 2, head)?
+            // Three new tokens, for lots of 2 queries and of 4.
+            for asks: u64 in [2u64, 4] { for block: u32 in 0..2 {
+                let rows = (3 * 2 + asks - 1) / asks * 2
+                let (size, count) = cut_up(if window == 0 { 73 } else { 11 }, rows, 100)
+                let push: [u32; 13] = [4, 2, 128, 70, window, 512, 8192, 3, size.to_u32(), count.to_u32(), block, 4096, 6144]
+                let .Some((first, second)) = recall_settings(64, 2, true, 128) else { return }
+                tried(GLANCE + asks, GLANCE_SPV, [first[0], asks.to_u32(), first[2]], push, count, rows, head)?
+                tried(GATHER + asks, GATHER_SPV, [second[0], second[1], asks.to_u32(), 1], push, 4, 3, head)?
+            } }
         }
     } }
 }

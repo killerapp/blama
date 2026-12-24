@@ -1,14 +1,35 @@
 #version 450
 // Adds what a step made to the running vectors, scaled to unit root-mean-square and by
 // fixed_[after..] first when `scaled`, and writes the new vectors at `dst`, scaled the same way by
-// fixed_[before..], for the next step. A workgroup does one vector. The arithmetic is that of norm.comp and each.comp, in the same order.
+// fixed_[before..], for the next step. A workgroup does one vector. An invocation takes four numbers at a
+// time, so that it waits for few reads one after the other.
 layout(constant_id = 0) const uint GROUP = 64; // at least 32, and a power of 2
+layout(constant_id = 1) const bool EVEN = false; // `width` and every position are multiples of 4
 layout(local_size_x_id = 0) in;
 layout(set = 0, binding = 0) buffer Work { float w[]; };
 layout(set = 0, binding = 1) readonly buffer Fixed { float fixed_[]; };
+layout(set = 0, binding = 0) buffer Work4 { vec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer Fixed4 { vec4 fixed4[]; };
 layout(push_constant) uniform P { uint width, made, x, dst, scaled, after, before; float after_eps, before_eps; };
 shared float part[GROUP];
 shared float half_[32];
+// Numbers i*4 .. i*4+4 of the vector at `at`, with zeros past its end.
+vec4 four(uint at, uint i) {
+    if (EVEN) return w4[at / 4 + i];
+    vec4 v = vec4(0.0);
+    for (uint e = 0; e < 4 && i * 4 + e < width; e++) v[e] = w[at + i * 4 + e];
+    return v;
+}
+vec4 weights(uint at, uint i) {
+    if (EVEN) return fixed4[at / 4 + i];
+    vec4 v = vec4(0.0);
+    for (uint e = 0; e < 4 && i * 4 + e < width; e++) v[e] = fixed_[at + i * 4 + e];
+    return v;
+}
+void put(uint at, uint i, vec4 v) {
+    if (EVEN) w4[at / 4 + i] = v;
+    else for (uint e = 0; e < 4 && i * 4 + e < width; e++) w[at + i * 4 + e] = v[e];
+}
 // The sum of every invocation's `mine`.
 float total(float mine) {
     uint me = gl_LocalInvocationID.x;
@@ -27,20 +48,21 @@ float total(float mine) {
 void main() {
     uint me = gl_LocalInvocationID.x;
     uint at = gl_WorkGroupID.x * width;
+    uint n = (width + 3) / 4;
     float k = 1.0;
     if (scaled != 0) {
         float sum = 0.0;
-        for (uint i = me; i < width; i += GROUP) { float v = w[made + at + i]; sum += v * v; }
+        for (uint i = me; i < n; i += GROUP) { vec4 v = four(made + at, i); sum += dot(v, v); }
         k = 1.0 / sqrt(total(sum) / float(width) + after_eps);
     }
     float sum = 0.0;
-    for (uint i = me; i < width; i += GROUP) {
-        precise float add = w[made + at + i];
-        if (scaled != 0) add = add * k * fixed_[after + i];
-        precise float v = w[x + at + i] + add;
-        w[x + at + i] = v;
-        sum += v * v;
+    for (uint i = me; i < n; i += GROUP) {
+        vec4 add = four(made + at, i), v = four(x + at, i);
+        if (scaled != 0) add *= k * weights(after, i);
+        v += add;
+        put(x + at, i, v);
+        sum += dot(v, v);
     }
     k = 1.0 / sqrt(total(sum) / float(width) + before_eps);
-    for (uint i = me; i < width; i += GROUP) w[dst + at + i] = w[x + at + i] * k * fixed_[before + i];
+    for (uint i = me; i < n; i += GROUP) put(dst + at, i, four(x + at, i) * k * weights(before, i));
 }
