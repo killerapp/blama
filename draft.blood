@@ -119,11 +119,11 @@ pub fn Drafter.size(r: Drafter) -> u64 {
 
 /// Where each step keeps its numbers in the drafter's own working buffer, counted in floats.
 @derive(Copy)
-priv struct DraftPlaces { taps: u64, x: u64, a: u64, b: u64, dyn: u64, q: u64, k: u64, v: u64, mixed: u64, up: u64, gate: u64, angles: u64, scores: u64, picks: u64, look: u64, packed: u64 }
+pub struct DraftPlaces { taps: u64, x: u64, a: u64, b: u64, dyn: u64, q: u64, k: u64, v: u64, mixed: u64, up: u64, gate: u64, angles: u64, scores: u64, picks: u64, look: u64, packed: u64, lists: u64 }
 
 priv const PLACES: u64 = 16
 
-priv fn Drafter.room(r: Drafter) -> (DraftPlaces, u64) {
+pub fn Drafter.room(r: Drafter) -> (DraftPlaces, u64) {
     let kv = r.kv_heads * r.head
     let next: u64 = 0
     let taps = next; next += BATCH * r.fuse.cols
@@ -142,7 +142,8 @@ priv fn Drafter.room(r: Drafter) -> (DraftPlaces, u64) {
     let picks = next; next += PLACES * (r.top * 2 + r.gate.rows)
     let look = next; next += PLACES * r.heads * (DRAFT_ROOM + 2 * PLACES)
     let packed = next; next += packed_size(std.num.max(r.fuse.cols, r.hidden))
-    (DraftPlaces { taps, x, a, b, dyn, q, k, v, mixed, up, gate, angles, scores, picks, look, packed }, next)
+    let lists = next; next += PLACES * lists_size(r.before.rows, r.top)
+    (DraftPlaces { taps, x, a, b, dyn, q, k, v, mixed, up, gate, angles, scores, picks, look, packed, lists }, next)
 }
 
 /// Where one of the drafter's layers is on the GPU.
@@ -161,9 +162,36 @@ pub struct Draft {
     at: DraftPlaces, work: Buffer
     /// Its working buffer with its fixed numbers, and by itself.
     base: u64, alone: u64
-    /// It remembers `held` tokens, and the first of them is the conversation's token `from`.
-    from: u64, held: u64
-    lay: u64, turn: u64, look: u64, conv: u64, best: u64
+    kept: Kept
+    lay: u64, turn: u64, look: u64, conv: u64, best: (u64, u64)
+}
+
+/// Which part of the conversation a drafter remembers: `held` tokens from the conversation's token
+/// `from` on. Guesses that were read count too. If they turn out wrong, the next tokens take their place.
+@derive(Copy, Eq, Hash)
+pub struct Kept { pub from: u64, pub held: u64 }
+
+/// Where new tokens go, and which place the last `window` ones before them must first be moved to the
+/// front from, if there would be no room.
+@derive(Copy)
+pub struct Berth { pub at: u64, pub moved: Option<u64> }
+
+/// Where the conversation's token `start` goes, if every token it needs before it is there.
+pub fn Kept.place(k: Kept, start: u64) -> Option<u64> { if start < k.from || start - k.from > k.held { .None } else { .Some(start - k.from) } }
+
+/// Takes in the `n` tokens from `start` on, in a memory for `room` tokens.
+pub fn Kept.take(mut k: Kept, start: u64, n: u64, window: u64, room: u64) -> Berth {
+    // The conversation may have been taken back to a point it no longer remembers.
+    let at: u64 = match k.place(start) { .Some(at) => at, .None => { k.from = start; 0 } }
+    let moved: Option<u64> = .None
+    if at + n > room {
+        // Only the last `window` tokens matter.
+        moved = .Some(at - window)
+        k.from += at - window
+        at = window
+    }
+    k.held = at + n
+    Berth { at, moved }
 }
 
 /// Puts a drafter on the card. `d` is its file.
@@ -206,10 +234,10 @@ pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails {
     g.note(d, r.fuse, fuse)
     let sides = (r.head / 32).to_u32()
     g.draft = [Draft {
-        layers, fuse, fuse_norm, out_norm, gate, at, work, from: 0, held: 0,
+        layers, fuse, fuse_norm, out_norm, gate, at, work, kept: Kept { from: 0, held: 0 },
         base: g.d.pair(work, fixed)?, alone: g.d.pair(work, work)?,
         lay: g.d.pipeline(LAY_SPV, [0])?, turn: g.d.pipeline(ROTATE_SPV, [1])?, look: g.d.pipeline(FOCUS_SPV, [sides])?,
-        conv: g.d.pipeline(CONV_SPV, [GROUP.to_u32()])?, best: g.d.pipeline(BEST_SPV, [r.top.to_u32()])?,
+        conv: g.d.pipeline(CONV_SPV, [GROUP.to_u32()])?, best: g.d.best_of(r.top)?,
         r: move r,
     }]
 }
@@ -254,7 +282,8 @@ priv fn angles_of(turn: Vec<f32>, start: u64, n: u64) -> Vec<f32> {
     out
 }
 
-/// Lets the drafter remember the `n` tokens from `start` on that the model has just read.
+/// Lets the drafter remember the `n` tokens from `start` on that the model has just read. Doesn't wait
+/// after its last step.
 pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native } fails { GpuFailure } {
     if g.draft.len() == 0 { return }
     let p = g.draft[0].at
@@ -262,29 +291,24 @@ pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native } fai
     let head = g.draft[0].r.head
     let eps = g.draft[0].r.eps
     let kv = kv_heads * head
-    // The conversation may have been taken back to a point it no longer remembers.
-    if start < g.draft[0].from || start - g.draft[0].from > g.draft[0].held { g.draft[0].from = start }
-    let at = start - g.draft[0].from
-    if at + n > DRAFT_ROOM {
-        // Only the last `window` tokens matter. They are moved to the front, clear of where they were.
-        let kept = g.draft[0].r.window
-        g.d.hand_over()
+    let window = g.draft[0].r.window
+    let Berth { at, moved } = g.draft[0].kept.take(start, n, window, DRAFT_ROOM)
+    // Nothing here waits for what `Gpu.read` just did: `Gpu.read` itself waited for all before that.
+    // order_tests.blood checks it.
+    if moved is .Some(from) {
+        // Clear of where they were, because the room is more than twice the window and a batch.
         for l in 0..g.draft[0].layers.len() {
             let y = g.draft[0].layers[l]
-            g.d.carry(y.keys, (at - kept) * kv * 4, y.keys, 0, kept * kv * 4)
-            g.d.carry(y.values, (at - kept) * kv * 4, y.values, 0, kept * kv * 4)
+            g.d.carry(y.keys, from * kv * 4, y.keys, 0, window * kv * 4)
+            g.d.carry(y.values, from * kv * 4, y.values, 0, window * kv * 4)
         }
-        g.d.hand_over()
-        g.draft[0].from += at - kept
-        at = kept
     }
-    g.draft[0].held = at + n
 
     // `Gpu.read` has used the start of the stage already, and the card is done with it only later.
     let angles = angles_of(g.draft[0].r.turn, start, n)
     let to = g.stage.size - angles.len() * 4
+    assert to >= n * (m.shape.width + m.shape.head) * 4
     g.stage.write_f32(to, angles)
-    g.d.hand_over()
     g.d.carry(g.stage, to, g.draft[0].work, p.angles * 4, angles.len() * 4)
     g.d.hand_over()
     let (mine, packed) = (g.base, g.packed)
@@ -307,7 +331,8 @@ pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native } fai
         g.swing(kv_heads, p.k, n)
         g.step("drafter: remembering")
         g.spread(g.keep, y.past, [(n * kv).to_u32(), p.k.to_u32(), p.v.to_u32(), (at * kv).to_u32()], n * kv)
-        g.step("drafter: remembering")
+        // Whoever comes next waits for the last layer.
+        if l + 1 < g.draft[0].layers.len() { g.step("drafter: remembering") } else { g.d.mark("drafter: remembering") }
     }
     g.base = mine
     g.packed = packed
@@ -334,8 +359,7 @@ priv fn Gpu.blend(mut g: Gpu, src: u64, dst: u64, base: u64, side: u64, n: u64) 
 /// have read everything before it.
 pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Native } fails { GpuFailure } {
     let r = g.draft[0].r.view_shape()
-    if start < g.draft[0].from || start - g.draft[0].from > g.draft[0].held { return [] }
-    let at = start - g.draft[0].from
+    let .Some(at) = g.draft[0].kept.place(start) else { return [] }
     let n = std.num.min(count + 1, std.num.min(r.block, PLACES))
     if n < 2 { return [] }
     let p = g.draft[0].at
@@ -415,7 +439,7 @@ pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u6
     g.mul(m.out, g.out, p.a, p.scores, many)
     g.mul(gate, g.draft[0].gate, p.a, ways, many)
     g.step("drafter")
-    g.d.run(g.draft[0].best, g.base, 0, [m.shape.words.to_u32(), p.scores.to_u32(), p.picks.to_u32()], many, 1)
+    g.best(g.draft[0].best, r.top, m.shape.words, p.scores, p.lists, p.picks, many)
     g.base = mine
     g.packed = packed
     g.holds = (0, 0, 0)

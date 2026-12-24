@@ -7,7 +7,13 @@ pub const SCORED: u64 = 32
 /// From this many vectors on, a matrix is multiplied by several of them together.
 priv const MANY: u64 = 5
 /// Up to this many, a workgroup takes more rows and only these vectors.
-priv const FEW: u64 = 16
+pub const FEW: u64 = 16
+/// Most of the likeliest tokens the card can pick out by itself. Asking for more takes all scores.
+pub const TOPS: u64 = 40
+/// Most numbers a head of a drafter has.
+pub const MOST_HEAD: u64 = 256
+/// How many scores one workgroup looks through for the highest; best.comp's CHUNK.
+priv const CHUNK: u64 = 4096
 /// How much of a model crosses to the GPU at a time.
 priv const STAGE: u64 = 67108864
 /// Remembered tokens to make room for, unless told otherwise. The room doubles when a conversation
@@ -30,7 +36,7 @@ priv struct Placed {
 @derive(Copy)
 priv struct Places {
     x: u64, a: u64, q: u64, k: u64, v: u64, mixed: u64, open: u64, up: u64, gate: u64, o: u64
-    angles: u64, scores: u64, small: u64, more: u64, look: u64, looks: u64, packed: u64
+    angles: u64, scores: u64, small: u64, more: u64, look: u64, looks: u64, packed: u64, tops: u64, lists: u64
 }
 
 /// The last layers of a model, and what turns their result into scores, held on a GPU.
@@ -50,6 +56,12 @@ pub struct Gpu {
     priv muls: Vec<u64>, priv many: Vec<u64>, priv few: Vec<u64>, priv tiled: Vec<u64>
     /// Q4_K times one vector, for matrices with many rows and with fewer (0 if the card can't).
     priv fast: (u64, u64)
+    /// Q4_K times a few vectors together in the layout `tune` settled on, if it has.
+    priv quick: Option<Placing>
+    /// For the likeliest token and for the `TOPS` likeliest: best.comp's two steps.
+    priv top_one: (u64, u64), priv top_many: (u64, u64)
+    /// How many of the likeliest tokens `read` answers for each token, or 0 for every score.
+    pub brief: u64
     /// Vectors rounded to 8 bits, and Q4_K times a few of them, if that is wanted and the card can (0
     /// otherwise). `packed` is where such vectors go in the working buffer, and `holds`
     /// says which ones are there: their place, how many and how long. `uneven` are the weights with
@@ -124,11 +136,16 @@ priv fn places(m: Model, room: u64) -> (Places, u64) {
     let packed = next; next += packed_size(std.num.max(std.num.max(s.width, s.hidden), all))
     let looks = std.num.min(BATCH * s.heads * room, std.num.max(16777216, s.heads * room))
     let look = next; next += looks
-    (Places { x, a, q, k, v, mixed, open, up, gate, o, angles, scores, small, more, look, looks, packed }, next)
+    let tops = next; next += SCORED * TOPS * 2
+    let lists = next; next += SCORED * lists_size(s.words, TOPS)
+    (Places { x, a, q, k, v, mixed, open, up, gate, o, angles, scores, small, more, look, looks, packed, tops, lists }, next)
 }
 
 /// Floats' worth of room for a batch of vectors of `cols` numbers, rounded by pack.comp.
 pub fn packed_size(cols: u64) -> u64 { BATCH * (cols / 4 + (cols / 256 + 1) * 2) }
+
+/// Floats' worth of room for what best.comp's first step finds among one vector's `width` numbers.
+pub fn lists_size(width: u64, best: u64) -> u64 { (width + CHUNK - 1) / CHUNK * best * 2 }
 
 /// Every card Vulkan offers.
 pub fn gpu_list() -> Vec<Graphics> needs { Native } fails { GpuFailure } {
@@ -181,7 +198,8 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     let norms: Vec<f32> = []
     let out_norm = tuck(mut norms, m.out_norm)
     let work = dev.buffer(floats * 4, false)?
-    let stage = dev.buffer(std.num.max(STAGE, std.num.max(SCORED * s.words, BATCH * (s.width + s.head)) * 4), true)?
+    // The last part is for a drafter's angles, which go there while the card may still read the first.
+    let stage = dev.buffer(std.num.max(STAGE, std.num.max(SCORED * s.words, BATCH * (s.width + s.head + MOST_HEAD)) * 4), true)?
     let out = place(mut dev, stage, d, m.out)?
     let first = s.layers - count
     let placed: Vec<Placed> = []
@@ -257,7 +275,8 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     // One workgroup scales a whole long vector, and a big one waits for more numbers at once.
     let wide: u32 = if c.group >= 512 { 512 } else { 64 }
     Gpu {
-        first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls, many, few, tiled, fast,
+        first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls, many, few, tiled, fast, quick: .None, brief: 0,
+        top_one: dev.best_of(1)?, top_many: dev.best_of(TOPS)?,
         pack, bytes, byte_rows, packed: at.packed, holds: (0, 0, 0), uneven, prompt: Prompt.none(),
         base: dev.pair(work, fixed)?,
         norm: dev.pipeline(NORM_SPV, [64])?, norm_wide: dev.pipeline(NORM_SPV, [wide])?, keep: dev.pipeline(KEEP_SPV, [0])?,
@@ -275,6 +294,11 @@ priv fn mul_shaders(mut dev: Device, kind: Kind) -> (u64, u64, u64, u64) needs {
         dev.pipeline(MUL_SPV, [kind.ggml()])?, dev.pipeline(MANY_SPV, [kind.ggml(), 8, 2, 8])?, dev.pipeline(MANY_SPV, [kind.ggml(), 4, 2, 32])?,
         match dev.tiles { .Some(shape) => dev.pipeline(TENSOR_SPV, tile_settings(kind, shape))?, .None => 0 },
     )
+}
+
+/// best.comp's two steps, for the `n` highest.
+pub fn Device.best_of(mut dev: Device, n: u64) -> (u64, u64) needs { Native } fails { GpuFailure } {
+    (dev.pipeline(BEST_SPV, [n.to_u32(), 0])?, dev.pipeline(BEST_SPV, [n.to_u32(), 1])?)
 }
 
 /// fast.comp's settings, the invocations and rows of a workgroup, for a matrix with many rows or with
@@ -326,12 +350,15 @@ pub fn tile_settings(kind: Kind, t: TileShape) -> [u32; 8] {
 }
 
 /// The same for `tall` rows by `wide` vectors, made by `group` invocations.
-pub fn tile_shape(kind: Kind, t: TileShape, group: u32, tall: u32, wide: u32, pad: u32) -> [u32; 8] {
+pub fn tile_shape(kind: Kind, t: TileShape, group: u32, tall: u32, wide: u32, pad: u32) -> [u32; 8] { tile_runs(kind, t, group, tall, wide, pad, 1).0 }
+
+/// The same, with `32 * runs` columns unpacked at a time, and its last setting apart.
+pub fn tile_runs(kind: Kind, t: TileShape, group: u32, tall: u32, wide: u32, pad: u32, runs: u32) -> ([u32; 8], u32) {
     let share = (tall / t.edge) * (wide / t.edge) / (group / t.sub)
     // As square as it gets, but no wider or taller than the workgroup's part.
     let down = std.num.max(share / (wide / t.edge), 1)
     while down * down < share && down * 2 <= tall / t.edge { down *= 2 }
-    [kind.ggml(), group, tall, wide, t.edge, t.sub, down, pad]
+    ([kind.ggml(), group, tall, wide, t.edge, t.sub, down, pad], runs)
 }
 
 /// Appends `part` and answers where it starts.
@@ -404,6 +431,10 @@ pub fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { 
             g.holds = (x, n, t.cols)
         }
         g.d.run(g.bytes, g.base, set, [push[0], push[1], push[2], g.packed.to_u32(), push[4], push[5]], (t.rows + g.byte_rows - 1) / g.byte_rows, 1)
+        return
+    }
+    if g.quick is .Some(l) && t.kind == .Q4_K && even && n >= MANY && n <= FEW && (!l.whole || (t.rows % 4 == 0 && y % 4 == 0)) {
+        g.d.run(l.pipe, g.base, set, push, (t.rows + l.rows - 1) / l.rows, (n + l.vectors - 1) / l.vectors)
         return
     }
     // Whole tiles are written at once, which needs results that start on 16 bytes.
@@ -494,7 +525,8 @@ pub fn Gpu.spent(mut g: Gpu) -> Vec<(str, u64)> {
 }
 
 /// Runs this GPU's layers on `x`, which holds `n` tokens that follow `start` earlier ones, and
-/// answers scores for every token, or for the last one only.
+/// answers scores for every token, or for the last one only. With `brief` set, it answers that many of the
+/// likeliest tokens for each instead: their numbers, as bits, and then their scores, highest first.
 pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool) -> Vec<f32> needs { Native } fails { GpuFailure } {
     let s = m.shape
     let glimmer = s.family == .MuseGlimmer
@@ -587,11 +619,40 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         g.step("weights")
         g.spread(g.finals, 0, [(count * s.words).to_u32(), p.scores.to_u32(), 0, s.logit_scale.to_bits(), s.logit_cap.to_bits()], count * s.words)
     }
+    let few = std.num.min(g.brief, s.words)
+    if few > 0 {
+        assert few == 1 || few <= TOPS
+        g.step(if glimmer { "adding and gates" } else { "weights" })
+        let (pipes, asked) = if few == 1 { (g.top_one, 1u64) } else { (g.top_many, TOPS) }
+        g.best(pipes, asked, s.words, p.scores, p.lists, p.tops, count)
+        g.inform(m, start, n)?
+        return g.fetch(p.tops, count * asked * 2)?
+    }
     g.inform(m, start, n)?
+    g.fetch(p.scores, count * s.words)?
+}
+
+/// Finds the `n` highest of each of `count` vectors of `width` numbers. `lists` is room for the first
+/// step's results, and the answers go to `dst`. Waits between its steps, but not after them.
+pub fn Gpu.best(mut g: Gpu, pipes: (u64, u64), n: u64, width: u64, src: u64, lists: u64, dst: u64, count: u64) needs { Native } {
+    g.d.run(pipes.0, g.base, 0, [width.to_u32(), src.to_u32(), lists.to_u32()], (width + CHUNK - 1) / CHUNK, count)
+    g.step("choosing")
+    g.d.run(pipes.1, g.base, 0, [width.to_u32(), lists.to_u32(), dst.to_u32()], 1, count)
+    g.d.mark("choosing")
+}
+
+/// Runs what was recorded and answers `n` numbers of the working buffer.
+pub fn Gpu.fetch(mut g: Gpu, at: u64, n: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
     g.d.hand_over()
-    g.d.carry(g.work, p.scores * 4, g.stage, 0, count * s.words * 4)
+    g.d.carry(g.work, at * 4, g.stage, 0, n * 4)
     g.d.finish()?
-    let scores: Vec<f32> = Vec.filled(count * s.words, 0.0)
-    g.stage.read_f32(0, mut scores.items.slice_mut(0, count * s.words))
-    scores
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    g.stage.read_f32(0, mut out.items.slice_mut(0, n))
+    out
+}
+
+/// Every score after the `i`th token the last `read` answered for. They stay on the card until the next.
+pub fn Gpu.row(mut g: Gpu, m: Model, i: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
+    assert i < SCORED
+    g.fetch(g.at.scores + i * m.shape.words, m.shape.words)?
 }

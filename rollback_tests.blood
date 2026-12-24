@@ -1,0 +1,235 @@
+/// Wrong guesses leave no trace. A round writes keys and values for guesses into the conversation's
+/// memory, and into the drafter's, before anyone knows whether they are right. This walks through every
+/// order of rounds, right and wrong guesses, and edits to earlier text that fits in a small conversation,
+/// and checks what the next round will look at. The drafter's bookkeeping is the program's own
+/// (`Kept.take` and `Kept.place`); the rest follows `Ahead.read`, `Memory.rewind` and `Gpu.guess`.
+///
+/// It is a proof for these small sizes, not for all: the code compares positions and never looks at how
+/// large they are, but that step isn't proved here. "guesses leave no trace on the card" runs the shaders.
+namespace blama
+
+/// A memory for few enough tokens that a short conversation overflows it.
+priv const SMALL_WINDOW: u64 = 2
+priv const SMALL_ROOM: u64 = 7
+priv const MOST_GUESSES: u64 = 2
+priv const LONG_TALK: u64 = 10
+/// Stands for what must not be looked at. No token is remembered as this.
+priv const JUNK: u32 = 1
+
+/// What is remembered of a token depends on it and all before it, so that is what a place holds: those
+/// tokens, as the bits of a number after a leading 1.
+@derive(Eq, Hash)
+priv struct Talk {
+    /// The last token is chosen but not read yet.
+    text: Vec<u8>
+    /// How many tokens the model has read, wrong guesses included.
+    read: u64
+    past: Vec<u32>, kept: Kept, mine: Vec<u32>
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Play {
+    /// `count` guesses, of which the first `right` come true, and then the model chooses `next`.
+    Round { count: u64, right: u64, next: u8 }
+    /// Earlier text changes: only `left` tokens stay, and `next` follows them.
+    Edit { left: u64, next: u8 }
+}
+
+@derive(Copy, Eq)
+priv enum Slip { None, NoRewind, ShortMove, NoRestart, DrafterFirst }
+
+@derive(Copy)
+priv struct Rounds { slip: Slip }
+
+priv fn code_of(text: Vec<u8>, n: u64) -> u32 {
+    let c: u32 = 1
+    for i in 0..n { c = c * 2 + text[i].to_u32() }
+    c
+}
+
+priv fn play(m: Rounds, s: Talk, a: Play) -> Option<Talk> {
+    let t = s.clone()
+    match a {
+        .Edit { left, next } => {
+            if left == 0 || left >= t.text.len() { return .None }
+            t.text.truncate(left)
+            t.text.push(next)
+            t.read = std.num.min(t.read, left)
+        }
+        .Round { count, right, next } => {
+            if right > count || t.text.len() + right + 1 > LONG_TALK { return .None }
+            let start = t.text.len() - 1
+            if m.slip != .NoRewind { t.read = std.num.min(t.read, start) }
+            let batch = t.text.clone()
+            for i in 0..count { batch.push(if i == right { 1 - next } else { 0 }) }
+            // The drafter's own block goes after what it remembers.
+            if t.kept.place(start) is .Some(at) { for i in 0..count + 1 { t.mine[at + i] = JUNK } }
+            // The model reads, and the drafter after it.
+            let at = t.read
+            for i in 0..count + 1 { t.past[at + i] = code_of(batch, start + i + 1) }
+            t.read = at + count + 1
+            let old = t.kept
+            let to = t.kept.take(start, count + 1, SMALL_WINDOW, SMALL_ROOM)
+            if m.slip == .NoRestart && old.place(start) is .None { t.kept.from = old.from }
+            let fresh: Vec<u32> = []
+            for i in 0..count + 1 { fresh.push(code_of(batch, start + i + 1)) }
+            if m.slip == .DrafterFirst { for i in 0..count + 1 { t.mine[to.at + i] = fresh[i] } }
+            if to.moved is .Some(from) { for i in 0..if m.slip == .ShortMove { SMALL_WINDOW - 1 } else { SMALL_WINDOW } { t.mine[i] = t.mine[from + i] } }
+            if m.slip != .DrafterFirst { for i in 0..count + 1 { t.mine[to.at + i] = fresh[i] } }
+            for _i in 0..right { t.text.push(0) }
+            t.text.push(next)
+        }
+    }
+    // What doesn't belong to the text as it is now counts as junk, even if the text could change back to
+    // what it did belong to. That asks for more than is needed, and keeps the walk short.
+    for i in 0..t.past.len() { if i >= t.text.len() || t.past[i] != code_of(t.text, i + 1) { t.past[i] = JUNK } }
+    for i in 0..t.mine.len() { if t.kept.from + i >= t.text.len() || t.mine[i] != code_of(t.text, t.kept.from + i + 1) { t.mine[i] = JUNK } }
+    .Some(t)
+}
+
+impl verify.Model<Talk, Play> for Rounds {
+    fn init(_m: Self, mut out: Vec<Talk>) {
+        out.push(Talk { text: [0], read: 0, past: Vec.filled(LONG_TALK + MOST_GUESSES + 1, JUNK), kept: Kept { from: 0, held: 0 }, mine: Vec.filled(SMALL_ROOM + MOST_GUESSES + 1, JUNK) })
+    }
+    fn actions(m: Self, s: Talk, mut out: Vec<Play>) {
+        for next in [0u8, 1] {
+            for count in 0..MOST_GUESSES + 1 { for right in 0..count + 1 {
+                let a = Play.Round { count, right, next }
+                if play(m, s, a) is .Some(_) { out.push(a) }
+            } }
+            for left in 1..s.text.len() {
+                let a = Play.Edit { left, next }
+                if play(m, s, a) is .Some(_) { out.push(a) }
+            }
+        }
+    }
+    fn step(m: Self, s: Talk, a: Play) -> Option<Talk> { play(m, s, a) }
+    fn check(_m: Self, s: Talk, mut broken: Vec<verify.FailureId>) {
+        // Attention looks at every token before the one being read, and at none after it.
+        let start = s.text.len() - 1
+        for i in 0..start { if s.past[i] != code_of(s.text, i + 1) { broken.push(verify.FailureId.invariant("model", verify.FailureKind.Custom("sees a wrong guess"))); return } }
+        // The drafter looks back `window` tokens, or as far as it remembers.
+        if s.kept.place(start) is .Some(at) {
+            for i in at.saturating_sub(SMALL_WINDOW)..at {
+                if s.mine[i] != code_of(s.text, s.kept.from + i + 1) { broken.push(verify.FailureId.invariant("drafter", verify.FailureKind.Custom("sees a wrong guess"))); return }
+            }
+        }
+    }
+}
+
+priv fn converse(slip: Slip) -> verify.Proof<Play> {
+    verify.spec<Rounds, Talk, Play>(Rounds { slip }).try_explore(.{ name: "rounds", max_states: .Some(400000) }).verdict
+}
+
+test "wrong guesses leave no trace in a small conversation" {
+    converse(.None).assert_proved()
+}
+
+test "the walk notices when a step is left out" {
+    verify.assert_all_break([
+        verify.breaks("no rewind", converse(.NoRewind), op: .Some("model"), kind: .Some(.Custom("sees a wrong guess"))),
+        verify.breaks("half a window moved", converse(.ShortMove), op: .Some("drafter"), kind: .Some(.Custom("sees a wrong guess"))),
+        verify.breaks("still counting from the old start", converse(.NoRestart), op: .Some("drafter"), kind: .Some(.Custom("sees a wrong guess"))),
+        verify.breaks("moved after writing", converse(.DrafterFirst), op: .Some("drafter"), kind: .Some(.Custom("sees a wrong guess"))),
+    ])
+}
+
+/// The shaders themselves, on the first card Vulkan offers: rounds that go wrong in different ways, or
+/// none at all, must not change a bit of what comes next. The conversation is long enough for the
+/// model's window and the drafter's to hide its start. Passes without checking when there is no card.
+test "guesses leave no trace on the card" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
+        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        if cards.len() == 0 { return }
+        let none: Vec<Vec<u32>> = []
+        let clean = rest_of_talk(none)?
+        assert clean.len() > 0
+        assert rest_of_talk([[250, 17, 3, 99, 250, 41, 8, 299, 2]])? == clean
+        assert rest_of_talk([[12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12], [77], [5, 6, 7, 8]])? == clean
+    } }
+}
+
+/// Reads 40 tokens, then guesses that are all wrong, a round for each of `wrong`, and answers the bits of
+/// everything after: the drafter's guesses, the scores of a round that keeps them, and the next guesses.
+priv fn rest_of_talk(wrong: Vec<Vec<u32>>) -> Vec<u32> needs { Native, std.sys.Stdio } fails { GpuFailure } {
+    let (m, r, d) = small_pair()
+    let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [])?
+    g.attach(move r, d)?
+    let text: Vec<u32> = []
+    for i: u32 in 0..41 { text.push((i * 37 + 11) % 300) }
+    let _ = g.read(m, rows_of(m, d, text[0..40]), 0, 40, false)?
+    // The last token is sure, but not read yet. Every round reads it again.
+    let sure = text[40]
+    for bad in wrong {
+        let _ = g.guess(m, d, sure, 40, bad.len())?
+        let batch: Vec<u32> = [sure]
+        for t in bad { batch.push(t) }
+        let _ = g.read(m, rows_of(m, d, batch[0..batch.len()]), 40, batch.len(), true)?
+    }
+    let out: Vec<u32> = []
+    let batch: Vec<u32> = [sure]
+    for t in g.guess(m, d, sure, 40, 9)? { out.push(t); batch.push(t) }
+    for v in g.read(m, rows_of(m, d, batch[0..batch.len()]), 40, batch.len(), true)? { out.push(v.to_bits()) }
+    for t in g.guess(m, d, 5, 40 + batch.len(), 9)? { out.push(t) }
+    out
+}
+
+/// What the model is given for some tokens.
+priv fn rows_of(m: Model, d: [u8], tokens: [u32]) -> Vec<f32> {
+    let x: Vec<f32> = []
+    for t in tokens { read_row(d, m.embed, t.to_u64(), mut x) }
+    x
+}
+
+/// A small random Glimmer and a drafter for it. Every matrix is a piece of the same few numbers.
+priv fn small_pair() -> (Model, Drafter, Vec<u8>) {
+    let d: Vec<u8> = []
+    let seed: u64 = 3
+    let blocks: u64 = 3200
+    for _i in 0..blocks * 18 { seed = random_step(seed); for k: u64 in 0..8 { d.push(((seed >> (k * 8)) & 255).to_u8()) } }
+    for b in 0..blocks {
+        let at = b * 144
+        // One scale and one offset a block, so that the 8-bit step can take them too. 7.5 times the scale
+        // as an offset centres the weights on zero.
+        let scale = d[at + 4] & 7 | 1
+        let less = (scale * 15) / 2
+        d[at + 1] = 0x10; d[at + 3] = 0x10; d[at + 2] = d[at]
+        for i: u64 in 0..4 { d[at + 4 + i] = scale; d[at + 8 + i] = less | (less >> 4) << 6; d[at + 12 + i] = scale | (less & 15) << 4 }
+    }
+    // After those, numbers of the size of 0.05 as the upper halves of 32-bit floats.
+    let halves = d.len()
+    for _i: u64 in 0..300 * 512 { seed = random_step(seed); d.push(((seed >> 20) & 255).to_u8()); d.push((0x3d | ((seed >> 30) & 1) << 7).to_u8()) }
+    let shape = Shape { family: .MuseGlimmer, layers: 3, width: 512, hidden: 512, heads: 4, kv_heads: 2, head: 64, words: 300, train_ctx: 8192, eps: 1e-5, window: 5, logit_scale: 0.5, logit_cap: 30.0 }
+    let layers: Vec<Layer> = []
+    for i in 0..3u64 {
+        layers.push(Layer {
+            bends: [], q: four_bit(i, 256, 512), k: four_bit(i + 1, 128, 512), v: four_bit(i + 2, 128, 512), o: four_bit(i + 3, 512, 256),
+            up: four_bit(i + 4, 512, 512), gate: four_bit(i + 5, 512, 512), down: four_bit(i + 6, 512, 512), attn_gate: .Some(four_bit(i + 7, 256, 512)),
+            attn_norm: Vec.filled(512, 1.0), ffn_norm: Vec.filled(512, 1.0), attn_post: Vec.filled(512, 1.0), ffn_post: Vec.filled(512, 1.0),
+            q_norm: Vec.filled(64, 1.0), k_norm: Vec.filled(64, 1.0), sliding: i != 1,
+        })
+    }
+    let vocab = Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], stops: Set.new(), bos: .None, space_first: false, whole_words: false }
+    let m = Model { shape, vocab, embed: four_bit(9, 300, 512), out: four_bit(11, 300, 512), out_norm: Vec.filled(512, 1.0), layers, turn: turns(10000.0, 64), calls_tools: false, extra: [] }
+    let mine: Vec<DraftLayer> = []
+    for i in 0..2u64 {
+        let blend = Tensor { kind: .BF16, at: halves + i * 512, cols: 512, rows: 128 }
+        mine.push(DraftLayer {
+            q: four_bit(i + 20, 256, 512), k: four_bit(i + 21, 128, 512), v: four_bit(i + 22, 128, 512), o: four_bit(i + 23, 512, 256),
+            up: four_bit(i + 24, 512, 512), gate: four_bit(i + 25, 512, 512), down: four_bit(i + 26, 512, 512), attn_blend: blend, ffn_blend: blend,
+            attn_base: Vec.filled(2048, 0.5), ffn_base: Vec.filled(2048, 0.5), attn_norm: Vec.filled(512, 1.0), ffn_norm: Vec.filled(512, 1.0),
+            q_norm: Vec.filled(64, 1.0), k_norm: Vec.filled(64, 1.0),
+        })
+    }
+    let r = Drafter {
+        block: 16, top: 16, taps: [0, 1, 2], mask: 7, width: 512, hidden: 512, heads: 4, kv_heads: 2, head: 64, window: 24, eps: 1e-5, turn: turns(10000.0, 64),
+        // Wider than the numbers at hand, so it takes the same ones three times.
+        fuse: Tensor { kind: .Q4_K, at: 0, cols: 1536, rows: 512 }, fuse_norm: Vec.filled(512, 1.0), out_norm: Vec.filled(512, 1.0), layers: mine,
+        gate: Tensor { kind: .BF16, at: halves, cols: 512, rows: 32 }, before: Tensor { kind: .BF16, at: 0, cols: 32, rows: 300 }, after: Tensor { kind: .BF16, at: 19200, cols: 32, rows: 300 },
+        pairs: std.slice.to_vec(d[halves..halves + 38400]),
+    }
+    (move m, move r, move d)
+}
+
+/// Q4_K weights from the block `at` on.
+priv fn four_bit(at: u64, rows: u64, cols: u64) -> Tensor { Tensor { kind: .Q4_K, at: at * 144, cols, rows } }

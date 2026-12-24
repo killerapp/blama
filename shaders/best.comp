@@ -1,36 +1,54 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// Finds the BEST highest of each vector's `width` numbers, highest first: writes their places (as
-// integers), then the numbers.
+// Finds the BEST highest of each vector's `width` numbers, highest first and the earlier of equals:
+// writes their places (as integers), then the numbers. That takes two steps, so that a long vector isn't left
+// to one workgroup: first the best of every PART numbers, each into a list of its own, then with LISTS
+// the best of those lists.
 layout(constant_id = 0) const uint BEST = 16;
+layout(constant_id = 1) const bool LISTS = false;
+layout(constant_id = 2) const uint PART = 4096;
 layout(push_constant) uniform P { uint width, src, dst; };
 shared float top[64 * BEST];
 shared uint who[64 * BEST];
+
+bool beats(float s, uint p, float t, uint q) { return s > t || (s == t && p < q); }
+
 void main() {
     uint me = gl_LocalInvocationID.x;
-    uint at = src + gl_WorkGroupID.x * width;
+    uint parts = (width + PART - 1) / PART;
+    uint part = LISTS ? 0 : gl_WorkGroupID.x;
+    uint v = gl_WorkGroupID.y;
+    uint at = src + (LISTS ? v * parts * BEST * 2 : v * width);
+    uint end = LISTS ? parts * BEST : min((part + 1) * PART, width);
     float s[BEST];
     uint p[BEST];
-    for (uint i = 0; i < BEST; i++) { s[i] = -1e38; p[i] = 0; }
-    for (uint i = me; i < width; i += 64) {
-        float v = w[at + i];
-        if (v <= s[BEST - 1]) continue;
+    for (uint i = 0; i < BEST; i++) { s[i] = -1e38; p[i] = 0xffffffff; }
+    for (uint i = part * PART + me; i < end; i += 64) {
+        uint q = i;
+        float n;
+        if (LISTS) {
+            uint k = at + i / BEST * BEST * 2 + i % BEST;
+            q = floatBitsToUint(w[k]);
+            n = w[k + BEST];
+        } else n = w[at + i];
+        if (!beats(n, q, s[BEST - 1], p[BEST - 1])) continue;
         uint j = BEST - 1;
-        while (j > 0 && s[j - 1] < v) { s[j] = s[j - 1]; p[j] = p[j - 1]; j--; }
-        s[j] = v;
-        p[j] = i;
+        while (j > 0 && beats(n, q, s[j - 1], p[j - 1])) { s[j] = s[j - 1]; p[j] = p[j - 1]; j--; }
+        s[j] = n;
+        p[j] = q;
     }
     for (uint i = 0; i < BEST; i++) { top[me * BEST + i] = s[i]; who[me * BEST + i] = p[i]; }
     barrier();
-    // Each invocation finds the ranks of its own.
+    // Each invocation finds the ranks of its own. Spots nothing was found for rank last, in order.
+    uint to = dst + (v * (LISTS ? 1 : parts) + part) * BEST * 2;
     for (uint i = 0; i < BEST; i++) {
+        uint mine = me * BEST + i;
         uint rank = 0;
-        for (uint j = 0; j < 64 * BEST; j++) if (top[j] > s[i] || (top[j] == s[i] && who[j] < p[i])) rank++;
+        for (uint j = 0; j < 64 * BEST; j++) if (beats(top[j], who[j], s[i], p[i]) || (who[j] == p[i] && j < mine)) rank++;
         if (rank < BEST) {
-            uint to = dst + gl_WorkGroupID.x * BEST * 2 + rank;
-            w[to] = uintBitsToFloat(p[i]);
-            w[to + BEST] = s[i];
+            w[to + rank] = uintBitsToFloat(p[i]);
+            w[to + rank + BEST] = s[i];
         }
     }
 }

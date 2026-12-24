@@ -75,7 +75,7 @@ pub struct Reply {
     priv ids: Vec<u32>, priv at: u64, priv asked: u64, priv made: u64, priv limit: u64, priv reused: u64
     /// Tells replies apart, because they share one memory.
     priv key: u64
-    priv taste: Taste, priv ear: Listener, priv scores: Vec<f32>, priv ahead: Ahead
+    priv taste: Taste, priv ear: Listener, priv next: After, priv ahead: Ahead
     /// Bytes of a character that isn't complete yet.
     priv held: std.bytes.Bytes
     priv began: u64, priv ready: u64
@@ -190,7 +190,7 @@ pub fn Reply.new(m: Model, ask: Ask, usual: Effort, now: u64, today: str) -> Rep
     for t in q.tools { names.push(t.name.clone()) }
     Reply {
         asked: ids.len(), ids, at: 0, reused: 0, limit: ask.max_completion_tokens ?? ask.max_tokens ?? LONGEST, made: 0, key: std.sync.next_unique_id(),
-        taste, ear: Listener.new(m, true, names, q.must), scores: [], ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, why: "", usage,
+        taste, ear: Listener.new(m, true, names, q.must), next: After { tops: Tops { ids: [], scores: [] }, all: [] }, ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, why: "", usage,
         tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true, call: "", calls: [], told: 0,
     }
 }
@@ -242,15 +242,16 @@ pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part need
             if r.made == 0 { r.reused = same }
         }
         let to = std.num.min(r.at + s.mem.stride(), r.ids.len())
-        r.scores = if to == r.ids.len() && to - r.at == 1 { r.ahead.read(s.model, d, mut s.mem, r.ids)? } else { s.model.read(d, mut s.mem, r.ids[r.at..to], false)? }
+        r.next = if to == r.ids.len() && to - r.at == 1 { r.ahead.read(s.model, d, mut s.mem, r.ids, if r.ear.guides() { 0 } else { r.taste.needs_top() })? }
+            else { After { tops: Tops { ids: [], scores: [] }, all: s.model.read(d, mut s.mem, r.ids[r.at..to], false)? } }
         for i in r.at..to { s.seen.push(r.ids[i]) }
         r.at = to
         if r.made == 0 { r.ready = std.sys.Clock.now() }
         return .Nothing
     }
     if r.made >= r.limit { r.why = "length"; return .Nothing }
-    r.ear.guide(s.model, mut r.scores.items.slice_mut(0, r.scores.len()))
-    let next = r.taste.pick(r.scores)
+    if r.next.all.len() > 0 { r.ear.guide(s.model, mut r.next.all.items.slice_mut(0, r.next.all.len())) }
+    let next = if r.next.all.len() > 0 { r.taste.pick(r.next.all) } else { r.taste.choose(r.next.tops) }
     r.made += 1
     if s.model.vocab.stops.contains(next) {
         out.push(r.end_call())
