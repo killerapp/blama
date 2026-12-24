@@ -1,0 +1,177 @@
+namespace blama
+
+/// `--bench-prompts CARD`: times what reading a prompt is made of, by itself and on random numbers: the
+/// weight steps for up to 512 vectors in several shapes, and attention. Each new step is compared with
+/// the one blama uses without `--bulk` and `--together`, and says whether it is right.
+pub fn bench_prompts(card: u64) needs { std.sys.Host, Native } fails { GpuFailure } {
+    let v = Vulkan.open()?
+    let cards = v.cards()?
+    let c = cards.get_view(card)
+    let .Some(c) = c else { fail GpuFailure { what: "there is no GPU $card" } }
+    let .Some(tiles) = c.tiles else { fail GpuFailure { what: "${c.name} has no matrix hardware" } }
+    let dev = v.device(c, 8)?
+    std.sys.Stdio.eprintln("${c.name}")
+    let quick = c.kind == 4
+    // Glimmer's feed-forward weights, both ways round, or a small part of them in software.
+    let small: u64 = if quick { 13 } else { 1 }
+    let wide = Tensor { kind: .Q4_K, at: 0, cols: 6656 / small, rows: 19968 / small }
+    let tall = Tensor { kind: .Q4_K, at: 0, cols: 19968 / small, rows: 6656 / small }
+    let batch: u64 = if quick { 128 } else { 512 }
+    // Vectors, results, and rounded vectors.
+    let floats = std.num.max((wide.cols * 2 + wide.rows) * batch, (tall.cols * 2 + tall.rows) * batch)
+    let (work, stage) = (dev.buffer(floats * 4, false)?, dev.buffer(std.num.max(wide.size(), 64 * (wide.cols + wide.rows)), true)?)
+    // Twice, so that the card's own quick memory can't hold them all.
+    let weights = [dev.buffer(wide.size(), false)?, dev.buffer(wide.size(), false)?]
+    let seed: u64 = 7
+    stage.write(0, even_weights(wide.size(), mut seed))
+    for w in weights { dev.carry(stage, 0, w, 0, wide.size()) }
+    dev.finish()?
+    let base = dev.pair(work, work)?
+    let sets = [dev.pair(weights[0], weights[0])?, dev.pair(weights[1], weights[1])?]
+    let plain = dev.pipeline(TENSOR_SPV, tile_settings(.Q4_K, tiles))?
+    let pack = dev.pipeline(PACK_SPV, [0])?
+    for t in [wide, tall] {
+        std.sys.Stdio.eprintln("${t.cols} columns, ${t.rows} rows")
+        // Vectors repeat after 16.
+        let x: Vec<f32> = []
+        for _i in 0..t.cols * 16 { seed = random_step(seed); x.push((seed >> 40).to_f32() / 8388608.0 - 1.0) }
+        stage.write_f32(0, x)
+        for i in 0..batch / 16 { dev.carry(stage, 0, work, i * t.cols * 64, t.cols * 64) }
+        dev.hand_over()
+        let out = t.cols * batch
+        let packed = out + t.rows * batch
+        let push: Vec<u32> = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), 0, out.to_u32(), 0]
+        let right: Vec<f32> = []
+        let sizes: Vec<u64> = if quick { [128] } else { [32, 128, 512] }
+        for n in sizes {
+            push[5] = n.to_u32()
+            let took = dev.again([Shot { pipe: plain, base, sets, push: push.clone(), x: (t.rows + 63) / 64, y: (n + 63) / 64 }])?
+            std.sys.Stdio.eprintln("$n vectors, 16-bit, 64 by 64: ${pace(t, n, took)}")
+        }
+        right = dev.results(work, stage, out, t.rows * 16)?
+        for shape in [(256u32, 64u32, 128u32), (256, 128, 64), (256, 128, 128), (256, 64, 64), (128, 64, 64)] {
+            if shape.0 > c.group { continue }
+            let .Some(settings) = bulk_settings(tiles, shape.0, shape.1, shape.2) else { continue }
+            let pipe = dev.pipeline(BULK_SPV, settings)?
+            for n in sizes {
+                dev.run(pack, base, 0, [t.cols.to_u32(), 0, packed.to_u32(), n.to_u32(), n.to_u32()], t.cols / 256, n)
+                dev.hand_over()
+                let zeros: Vec<f32> = Vec.filled(t.rows * 16, 0.0)
+                stage.write_f32(0, zeros)
+                dev.carry(stage, 0, work, (out + (n - 16) * t.rows) * 4, t.rows * 64)
+                dev.hand_over()
+                let push: Vec<u32> = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), packed.to_u32(), out.to_u32(), n.to_u32(), n.to_u32()]
+                let took = dev.again([Shot { pipe, base, sets, push, x: (t.rows + shape.1.to_u64() - 1) / shape.1.to_u64(), y: (n + shape.2.to_u64() - 1) / shape.2.to_u64() }])?
+                let got = dev.results(work, stage, out + (n - 16) * t.rows, t.rows * 16)?
+                std.sys.Stdio.eprintln("$n vectors, 8-bit, --bulk ${shape.0},${shape.1},${shape.2}: ${pace(t, n, took)}, ${verdict(got, right, 0.1)}")
+            }
+        }
+        let took = dev.again([Shot { pipe: pack, base, sets: [0, 0], push: [t.cols.to_u32(), 0, packed.to_u32(), batch.to_u32(), batch.to_u32()], x: t.cols / 256, y: batch }])?
+        std.sys.Stdio.eprintln("rounding $batch vectors: ${tenth(took / 1e3)} us")
+    }
+
+    // Attention with Glimmer's heads.
+    let (heads, share, head): (u64, u64, u64) = (32, 16, 128)
+    let (kw, all) = (heads / share * head, heads * head)
+    let spans: Vec<(u64, u64)> = if quick { [(128, 64)] } else { [(278, 512), (3448, 512)] }
+    let .Some(settings) = together_settings(tiles, 256, head.to_u32(), true) else { return }
+    let (focus, together) = (dev.pipeline(FOCUS_SPV, [4, 1])?, dev.pipeline(TOGETHER_SPV, settings)?)
+    for (start, n) in spans {
+        let seen = start + n
+        // As many new tokens at a time as Gpu.read would take.
+        let some = std.num.min(n, 16777216 / (heads * seen))
+        let look = n * all * 4
+        let (work, keys, values) = (dev.buffer((look + some * heads * seen) * 4, false)?, dev.buffer(seen * kw * 4, false)?, dev.buffer(seen * kw * 4, false)?)
+        let stage = dev.buffer(std.num.max(n * all * 2, seen * kw) * 4, true)?
+        for (to, count, size) in [(work, n * all * 2, 3.0f32), (keys, seen * kw, 1.0), (values, seen * kw, 3.0)] {
+            let x: Vec<f32> = []
+            for _i in 0..count { seed = random_step(seed); x.push(((seed >> 40).to_f32() / 8388608.0 - 1.0) * size) }
+            stage.write_f32(0, x)
+            dev.carry(stage, 0, to, 0, count * 4)
+            dev.finish()?
+        }
+        let (base, past) = (dev.pair(work, work)?, dev.pair(keys, values)?)
+        let push: Vec<u32> = [head.to_u32(), heads.to_u32(), share.to_u32(), kw.to_u32(), start.to_u32(), 2048, 0, (n * all * 2).to_u32(), look.to_u32(), 0, 0, (n * all).to_u32()]
+        let shots: Vec<Shot> = []
+        let t: u64 = 0
+        while t < n {
+            let now = std.num.min(some, n - t)
+            push[9] = t.to_u32()
+            shots.push(Shot { pipe: focus, base, sets: [past, past], push: push.clone(), x: heads, y: now })
+            t += now
+        }
+        let one = dev.again(shots)?
+        let right = dev.results(work, stage, n * all * 2, n * all)?
+        push[7] = (n * all * 3).to_u32()
+        push[9] = 0
+        push.push(n.to_u32())
+        let two = dev.again([Shot { pipe: together, base, sets: [past, past], push, x: heads, y: (n + ASKING - 1) / ASKING }])?
+        let got = dev.results(work, stage, n * all * 3, n * all)?
+        std.sys.Stdio.eprintln("attention for $n tokens after $start: ${tenth(one / 1e3)} us, with --together ${tenth(two / 1e3)} us, ${verdict(got, right, 0.02)}")
+    }
+}
+
+/// Q4_K weights with one scale and one offset for each block, as in Meta's Glimmer files.
+priv fn even_weights(size: u64, mut seed: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _i in 0..size / 8 { seed = random_step(seed); for k: u64 in 0..8 { bytes.push(((seed >> (k * 8)) & 255).to_u8()) } }
+    for b in 0..size / 144 {
+        let at = b * 144
+        bytes[at] = 0
+        bytes[at + 1] = 0x10 | (bytes[at + 1] & 3)
+        bytes[at + 2] = 0
+        bytes[at + 3] = 0x10 | (bytes[at + 3] & 3)
+        let (scale, less) = (bytes[at + 4] & 7 | 1, bytes[at + 8] & 63)
+        for i: u64 in 0..4 {
+            bytes[at + 4 + i] = scale
+            bytes[at + 8 + i] = less | (less >> 4) << 6
+            bytes[at + 12 + i] = scale | (less & 15) << 4
+        }
+    }
+    bytes
+}
+
+priv fn pace(t: Tensor, n: u64, took: f64) -> str { "${tenth((t.cols * t.rows * n).to_f64() / took)} billion weights/s" }
+
+/// Whether `got` is `right`, but for `slack` times the size of a usual number.
+priv fn verdict(got: Vec<f32>, right: Vec<f32>, slack: f64) -> str {
+    let (far, size) = (0.0f64, 0.0f64)
+    for i in 0..right.len() {
+        let d = (got[i] - right[i]).to_f64().abs()
+        // Written this way round, it also catches what isn't a number.
+        if !(d <= far) { far = if d >= 0.0 { d } else { std.f64.INFINITY } }
+        size += right[i].to_f64() * right[i].to_f64()
+    }
+    let off = far / std.f64.sqrt(size / right.len().to_f64())
+    "${if off < slack { "right" } else { "WRONG" }} (off by ${(off * 1e5).round() / 1e3}% at most)"
+}
+
+/// One run of a shader. Its second pair of buffers alternates between two.
+priv struct Shot { pipe: u64, base: u64, sets: [u64; 2], push: Vec<u32>, x: u64, y: u64 }
+
+/// How many nanoseconds `shots` take one after the other, done again and again until that is long
+/// enough to time.
+priv fn Device.again(mut d: Device, shots: Vec<Shot>) -> f64 needs { std.sys.Host, Native } fails { GpuFailure } {
+    // Some drivers only compile a shader fully when it first runs.
+    for s in shots { d.run(s.pipe, s.base, s.sets[0], s.push, s.x, s.y); d.settle() }
+    d.finish()?
+    let times: u64 = 1
+    while true {
+        let clock = std.sys.Clock.now()
+        for i in 0..times { for s in shots { d.run(s.pipe, s.base, s.sets[i % 2], s.push, s.x, s.y); d.settle() } }
+        d.finish()?
+        let took = std.sys.Clock.now() - clock
+        if took > 100000000 || times >= 1024 { return took.to_f64() / times.to_f64() }
+        times *= 2
+    }
+    0.0
+}
+
+priv fn Device.results(mut d: Device, from: Buffer, stage: Buffer, at: u64, n: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
+    d.hand_over()
+    d.carry(from, at * 4, stage, 0, n * 4)
+    d.finish()?
+    let all: Vec<f32> = Vec.filled(n, 0.0)
+    stage.read_f32(0, mut all.items.slice_mut(0, n))
+    all
+}

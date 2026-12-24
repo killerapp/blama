@@ -15,6 +15,9 @@ priv const FINALS: u64 = 5
 priv const JOIN: u64 = 6
 priv const ASKS: u64 = 7
 priv const ANSWERS: u64 = 8
+priv const PACK: u64 = 9
+priv const BULK: u64 = 10
+priv const TOGETHER: u64 = 11
 
 /// Numbers `from .. to` of a buffer, which are read, written or both.
 @derive(Copy)
@@ -47,6 +50,20 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
         both(mut out, on[0], p[8], y * heads * last)
         writes(mut out, on[0], p[7] + at, n)
         if gated { reads(mut out, on[0], p[11] + at, n) }
+    } else if pipe == PACK {
+        reads(mut out, on[0], p[1], p[3] * p[0])
+        writes(mut out, on[0], p[2], p[4] * (p[0] / 4 + p[0] / 256 * 2))
+    } else if pipe == BULK {
+        reads(mut out, on[2], 0, p[1] * p[2] / 2)
+        reads(mut out, on[0], p[3], p[6] * (p[0] / 4 + p[0] / 256 * 2))
+        writes(mut out, on[0], p[4], p[5] * p[1])
+    } else if pipe == TOGETHER {
+        let (seen, n) = ((p[4] + p[12]) * p[3], p[12] * p[1] * head)
+        reads(mut out, on[2], 0, seen)
+        reads(mut out, on[3], 0, seen)
+        reads(mut out, on[0], p[6], n)
+        writes(mut out, on[0], p[7], n)
+        if gated { reads(mut out, on[0], p[11], n) }
     } else if pipe == ADD {
         both(mut out, on[0], p[1], p[0])
         reads(mut out, on[0], p[2], p[0])
@@ -230,8 +247,9 @@ priv fn weights(mut d: Device) -> u64 needs { Native } fails { GpuFailure } {
 /// Where the next `n` norms go.
 priv fn span(mut norms: u64, n: u64) -> u64 { norms += n; norms - n }
 
-/// `m` on a device that takes notes, with room for `room` remembered tokens.
-priv fn on_paper(m: Model, room: u64) -> Gpu needs { Native } fails { GpuFailure } {
+/// `m` on a device that takes notes, with room for `room` remembered tokens. With `quick`, prompts are read
+/// with bulk.comp and together.comp.
+priv fn on_paper(m: Model, room: u64, quick: bool) -> Gpu needs { Native } fails { GpuFailure } {
     let s = m.shape
     let d = Device.dry()
     let (at, floats) = places(m, room)
@@ -255,18 +273,24 @@ priv fn on_paper(m: Model, room: u64) -> Gpu needs { Native } fails { GpuFailure
     }
     let mul: Vec<u64> = Vec.filled(KINDS.len(), WEIGHTS)
     let (out, base) = (weights(mut d)?, d.pair(work, fixed)?)
+    let prompt = Prompt.none()
+    if quick {
+        let even: Vec<u64> = []
+        for y in layers { for set in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_gate] { even.push(set) } }
+        prompt = Prompt { bulk: BULK, tall: 64, wide: 128, flat: even, together: TOGETHER }
+    }
     Gpu {
         d, first: 0, layers, bends, out, out_norm: span(mut norms, s.width), room, at, base, work, fixed, stage,
         muls: mul.clone(), many: mul.clone(), few: mul.clone(), tiled: Vec.filled(KINDS.len(), 0), fast: (WEIGHTS, WEIGHTS),
-        pack: 0, bytes: 0, byte_rows: 1, packed: at.packed, holds: (0, 0, 0), uneven: [], draft: [],
+        pack: PACK, bytes: 0, byte_rows: 1, packed: at.packed, holds: (0, 0, 0), uneven: [], prompt, draft: [],
         norm: NORM, norm_wide: NORM, keep: 0, attend: ATTEND, add: ADD, silu: ADD, finals: FINALS, join: JOIN, asks: ASKS, answers: ANSWERS,
     }
 }
 
 /// What `Gpu.read` asks of the card for `n` tokens after `start` others. `without` leaves out one wait.
-priv fn noted(s: Shape, lora: bool, start: u64, n: u64, without: Option<u64>) -> Plan needs { Native } fails { GpuFailure } {
+priv fn noted(s: Shape, lora: bool, start: u64, n: u64, without: Option<u64>, quick: bool = false) -> Plan needs { Native } fails { GpuFailure } {
     let m = hollow(s, lora)
-    let g = on_paper(m, std.num.max(ROOM, start + n))?
+    let g = on_paper(m, std.num.max(ROOM, start + n), quick)?
     let _ = g.read(m, Vec.filled(n * s.width, 0.0), start, n, false)?
     plan(g.d, g.stage, s.head, s.family == .MuseGlimmer, without)
 }
@@ -303,6 +327,29 @@ test "the same for batches, a LoRA, and Llama-style models" {
     } }
 }
 
+test "the same for prompts read with bulk.comp and together.comp" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        for (start, n) in [(0u64, 512u64), (6000, 512), (512, 33)] {
+            let p = noted(glimmer(4), false, start, n, .None, true)?
+            // Four more waits a layer than one token takes: one each time vectors are rounded. The last layer
+            // has one, since after its attention only one token is left.
+            assert p.waits == 4 * 13 + 5 - 3
+            walk(move p).assert_proved()
+        }
+        walk(noted(glimmer(1), true, 0, 512, .None, true)?).assert_proved()
+        walk(noted(smol(), false, 0, 512, .None, true)?).assert_proved()
+    } }
+}
+
+test "prompts need every wait too" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let waits = noted(glimmer(2), false, 0, 512, .None, true)?.waits
+        let checks: Vec<verify.BreakVerdict> = []
+        for i in 0..waits { checks.push(verify.breaks("without wait $i", walk(noted(glimmer(2), false, 0, 512, .Some(i), true)?), op: .Some("memory"), kind: .Some(.Custom("race")))) }
+        verify.assert_all_break(checks)
+    } }
+}
+
 /// Also shows that the proofs above would notice a missing wait.
 test "every wait is needed" {
     provide { std.Unsafe } { provide { Sys, Call } {
@@ -335,6 +382,14 @@ test "shaders touch only what the proofs say" {
         tried(WEIGHTS, MANY_SPV, [q4, 8, 2, 8], eleven, 1, 1, head)?
         tried(WEIGHTS, MANY_SPV, [q4, 4, 2, 32], eleven, 1, 1, head)?
         if cards[0].tiles is .Some(shape) { tried(WEIGHTS, TENSOR_SPV, tile_settings(.Q4_K, shape), eleven, 1, 1, head)? }
+        // Rounded vectors go to 24576. They are made here from whatever is there.
+        tried(PACK, PACK_SPV, [0], [512, 64, 24576, 11, 16], 2, 16, head)?
+        if cards[0].tiles is .Some(shape) {
+            if bulk_settings(shape, 64, 32, 32) is .Some(s) { tried(BULK, BULK_SPV, s, [512, 44, 144, 24576, 16384, 21, 32], 2, 1, head)? }
+            for window: u32 in [0u32, 9] {
+                if together_settings(shape, 256, 64, true) is .Some(s) { tried(TOGETHER, TOGETHER_SPV, s, [64, 4, 2, 128, 10, window, 512, 12288, 0, 0, 0, 20992, 33], 4, 2, head)? }
+            }
+        }
         let eps: u32 = 0x3727c5ac
         for group in [64u32, wide] {
             for scaled: u32 in 0..2 {
@@ -379,8 +434,8 @@ priv fn tried(pipe: u64, code: [u32], settings: [u32], push: [u32], x: u64, y: u
         }
     }
     let seed: u64 = 11
-    let before = noise(mut seed, pipe == WEIGHTS)
-    let other = noise(mut seed, pipe == WEIGHTS)
+    let before = noise(mut seed, pipe == WEIGHTS || pipe == BULK)
+    let other = noise(mut seed, pipe == WEIGHTS || pipe == BULK)
     for i in 0..before.len() { if read[i] { other[i] = before[i] } }
     let after = d.once(stage, four, sets, shader, push, x, y, before)?
     let again = d.once(stage, four, sets, shader, push, x, y, other)?

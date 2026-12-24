@@ -1,0 +1,83 @@
+namespace blama
+
+// Shows the same for bulk.comp as bytes_tests.blood does for bytes.comp: on a card made of Blood code,
+// with the matrix sizes of an RTX 4090 and every weight and vector unknown, all of a workgroup's results
+// are the right sums, and nothing depends on what the specifications leave open.
+
+/// What `turn` in shaders/turns.glsl answers for workgroup `g`. The proofs below compare the two.
+pub fn turn_of(g: u64, downs: u64, across: u64) -> (u64, u64) {
+    let lap = g / (32 * across)
+    let left = g - lap * 32 * across
+    let some = std.num.min(downs - lap * 32, 32)
+    (lap * 32 + left % some, left / some)
+}
+
+test "taking turns leaves no workgroup's share out" {
+    for downs: u64 in 1..100 {
+        for across: u64 in 1..9 {
+            let seen: Vec<bool> = Vec.filled(downs * across, false)
+            for g in 0..downs * across {
+                let (r, v) = turn_of(g, downs, across)
+                assert r < downs && v < across && !seen[v * downs + r]
+                seen[v * downs + r] = true
+            }
+        }
+    }
+}
+
+/// `shape` has the invocations, rows and vectors of a workgroup, and `size` the columns, rows and vectors
+/// of the whole step.
+priv fn bulk_bench(t: TileShape, shape: (u32, u32, u32), deal: u64, size: (u64, u64, u64)) -> Bench_ {
+    // Without settings, the proof fails.
+    let settings: Vec<u32> = []
+    if bulk_settings(t, shape.0, shape.1, shape.2) is .Some(s) { settings = s.to_vec() }
+    Bench_ {
+        code: words_of(BULK_SPV), settings, card: PaperCard { sub: t.sub.to_u64(), deal, mixed: deal == 3 },
+        cols: size.0, rows: size.1, count: size.2, tall: shape.1.to_u64(), wide: shape.2.to_u64(), padded: (size.2 + 15) / 16 * 16, turns: true,
+    }
+}
+
+/// What is wrong with workgroup `g`, or nothing.
+priv fn why_not(b: Bench_, g: u64) -> str { try { let _ = b.prove(g)?; "" } catch { Fault { what } => what } }
+
+/// Every workgroup of `all` as a proof, the way bytes_tests.blood does it.
+priv fn bulk_way(shape: (u32, u32, u32)) needs { std.test.Asserts } {
+    let all: Vec<Bench_> = []
+    // The size leaves the last workgroup part-filled both ways, or there is one block and one workgroup.
+    let (tall, wide) = (shape.1.to_u64(), shape.2.to_u64())
+    for (deal, size) in [(0u64, (512u64, tall + 13, wide + 5)), (1, (256, tall, wide)), (2, (256, tall - 3, wide - 9)), (3, (768, 21, 33))] {
+        all.push(bulk_bench(RTX, shape, deal, size))
+    }
+    proof(move all).assert_proved()
+}
+
+test "bulk.comp with 256 invocations, 64 rows by 128 vectors" { bulk_way((256, 64, 128)) }
+test "bulk.comp with 256 invocations, 128 rows by 64 vectors" { bulk_way((256, 128, 64)) }
+test "bulk.comp with 256 invocations, 128 rows by 128 vectors" { bulk_way((256, 128, 128)) }
+test "bulk.comp with 256 invocations, 64 rows by 64 vectors" { bulk_way((256, 64, 64)) }
+test "bulk.comp with 128 invocations, 64 rows by 64 vectors" { bulk_way((128, 64, 64)) }
+
+test "bulk.comp is right on paper for the ends of Glimmer's largest weights" {
+    for (cols, rows) in [(6656u64, 19968u64), (19968, 6656)] {
+        let b = bulk_bench(RTX, (256, 64, 128), 1, (cols, rows, 512))
+        assert why_not(b, 0) == ""
+        assert why_not(b, b.groups() - 1) == ""
+    }
+}
+
+test "the proof of bulk.comp notices planted mistakes" {
+    let barrier: u32 = 4 << 16 | 224
+    let names = ["after the spots", "after the first half is in place", "between the halves", "after a block"]
+    let checks: Vec<verify.BreakVerdict> = []
+    for nth in 0..4 {
+        let b = bulk_bench(RTX, (256, 64, 64), 0, (512, 64, 64))
+        let left = nth
+        for i in 5..b.code.len() {
+            if b.code[i] != barrier { continue }
+            if left == 0 { for j in 0..4 { b.code[i + j] = 1 << 16 }; break }
+            left -= 1
+        }
+        checks.push(verify.breaks("no barrier ${names[nth]}", proof([b]), .{}))
+    }
+    verify.assert_all_break(checks)
+}

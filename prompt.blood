@@ -1,0 +1,92 @@
+namespace blama
+
+// Reading a prompt fast. Both steps here work on many tokens at once and are off unless asked for,
+// until `--bench` has shown on a card that they are right there: `--bulk` multiplies Q4_K weights with 8-bit
+// matrix hardware (bulk.comp), and `--together` lets 32 tokens of a head look back together (together.comp).
+
+/// The two steps, or 0 for one that isn't used.
+pub struct Prompt {
+    /// bulk.comp, and how many rows and vectors a workgroup of it makes.
+    pub bulk: u64, tall: u64, wide: u64
+    /// The weights it can do: those with one scale and one offset in every block.
+    flat: Vec<u64>
+    pub together: u64
+}
+
+pub fn Prompt.none() -> Prompt { Prompt { bulk: 0, tall: 1, wide: 1, flat: [], together: 0 } }
+
+/// How many new tokens a workgroup of together.comp takes.
+pub const ASKING: u64 = 32
+
+/// bulk.comp's settings for `group` invocations that make `tall` rows by `wide` vectors, or none if the
+/// card's tiles can't be shared out evenly that way, or don't fit in its shared memory.
+pub fn bulk_settings(t: TileShape, group: u32, tall: u32, wide: u32) -> Option<[u32; 7]> {
+    if t.deep == 0 || group == 0 || tall == 0 || wide == 0 || group % t.sub != 0 || tall % t.edge != 0 || wide % t.edge != 0 { return .None }
+    if (tall + wide) * (128 + 8) + t.edge * t.edge * 4 > t.shared { return .None }
+    let (high, long, subs) = (tall / t.edge, wide / t.edge, group / t.sub)
+    if high * long % subs != 0 { return .None }
+    let share = high * long / subs
+    // As square as it gets.
+    let best: u32 = 0
+    let down: u32 = 1
+    while down <= share {
+        if high % down == 0 && share % down == 0 && long % (share / down) == 0 && (best == 0 || down * down <= share) { best = down }
+        down *= 2
+    }
+    if best == 0 { return .None }
+    .Some([group, tall, wide, t.edge, t.deep, t.sub, best])
+}
+
+/// together.comp's settings for heads of `head` numbers, or none if the card can't.
+pub fn together_settings(t: TileShape, group: u32, head: u32, gated: bool) -> Option<[u32; 5]> {
+    if head == 0 || head % 64 != 0 || group < 128 || group > 256 || group % t.sub != 0 || head * 16 % group != 0 { return .None }
+    if 32 % t.edge != 0 || t.edge * t.edge < t.sub { return .None }
+    // Vectors, scores, their shares, the best of them, and what's left.
+    if head * 128 + 8192 + 4096 + group * 4 + 256 + t.edge * t.edge * 4 > t.shared { return .None }
+    .Some([group, head, t.edge, t.sub, if gated { 1 } else { 0 }])
+}
+
+/// Turns on what was asked for and the card can do. `bulk` has bulk.comp's invocations, rows and vectors.
+pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) needs { Native, std.sys.Stdio } fails { GpuFailure } {
+    let .Some(tiles) = g.d.tiles else {
+        std.sys.Stdio.eprintln("blama: this card has no matrix hardware for --bulk or --together")
+        return
+    }
+    if bulk.len() == 3 {
+        if bulk_settings(tiles, bulk[0], bulk[1], bulk[2]) is .Some(settings) {
+            g.prompt.bulk = g.d.pipeline(BULK_SPV, settings)?
+            // Vectors have to be rounded first.
+            if g.pack == 0 { g.pack = g.d.pipeline(PACK_SPV, [0])? }
+            g.prompt.tall = bulk[1].to_u64()
+            g.prompt.wide = bulk[2].to_u64()
+            for i in 0..g.layers.len() {
+                let y = m.layers.get_view(g.first + i)
+                let .Some(y) = y else { break }
+                let on = g.layers[i]
+                for (t, set) in [(y.q, on.q), (y.k, on.k), (y.v, on.v), (y.o, on.o), (y.up, on.up), (y.gate, on.gate), (y.down, on.down)] {
+                    if flat(d, t) { g.prompt.flat.push(set) }
+                }
+                if y.attn_gate is .Some(t) { if flat(d, t) { g.prompt.flat.push(on.attn_gate) } }
+            }
+        } else { std.sys.Stdio.eprintln("blama: this card can't do --bulk in that shape") }
+    }
+    if together {
+        if together_settings(tiles, 256, m.shape.head.to_u32(), m.shape.family == .MuseGlimmer) is .Some(settings) {
+            g.prompt.together = g.d.pipeline(TOGETHER_SPV, settings)?
+        } else { std.sys.Stdio.eprintln("blama: this card can't do --together for this model") }
+    }
+}
+
+/// Q4_K weights times many vectors with bulk.comp. Answers false, and does nothing, if that can't be.
+pub fn Gpu.mul_bulk(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) -> bool needs { Native } {
+    if g.prompt.bulk == 0 || t.cols % 256 != 0 || x % 4 != 0 || g.packed % 4 != 0 || !g.prompt.flat.contains(set) { return false }
+    let padded = (n + 15) / 16 * 16
+    if g.holds != (x, n, t.cols) {
+        g.d.run(g.pack, g.base, 0, [t.cols.to_u32(), x.to_u32(), g.packed.to_u32(), n.to_u32(), padded.to_u32()], t.cols / 256, padded)
+        g.d.settle()
+        g.holds = (x, n, t.cols)
+    }
+    g.d.run(g.prompt.bulk, g.base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), g.packed.to_u32(), y.to_u32(), n.to_u32(), padded.to_u32()],
+        (t.rows + g.prompt.tall - 1) / g.prompt.tall, (n + g.prompt.wide - 1) / g.prompt.wide)
+    true
+}

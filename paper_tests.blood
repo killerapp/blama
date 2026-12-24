@@ -7,7 +7,8 @@ namespace blama
 // aren't lined up, and invocations that part ways where they must act together.
 //
 // Buffers may hold unknowns instead of numbers. Then the results say which weight was multiplied by
-// which number of which vector, so one run speaks for every content those buffers can have.
+// which number of which vector, so one run speaks for every content those buffers can have. Matrices of
+// floats only work with known numbers. They aren't rounded to 16 bits here.
 
 @derive(Show)
 pub struct Fault { what: str }
@@ -79,8 +80,8 @@ pub struct Paper {
     priv kind: Vec<u64>, priv home: Vec<u64>, priv size: u64
     /// What every invocation starts with: the constants.
     priv start: Vec<u64>, priv label: Vec<u64>, priv first: u64
-    /// Built-in inputs by result id: 1 the place in the workgroup, 2 the workgroup, 3 the subgroup and 4 the
-    /// place in it.
+    /// Built-in inputs by result id: 1 the place in the workgroup, 2 the workgroup, 3 the subgroup, 4 the
+    /// place in it and 6 how many workgroups there are.
     priv given: Vec<u64>
     priv set: Vec<u64>
     priv strict: bool
@@ -91,10 +92,12 @@ pub struct Paper {
     priv at: Vec<u64>, priv from: Vec<u64>, priv state: Vec<u64>
     priv nodes: Vec<Node>, priv sums: Vec<Sum>, priv pairs: Vec<(u64, u64)>
     /// Set 0 by its contents. Set 1 is all unknown when `weights` is empty, and `length` words long.
-    pub work: Vec<u64>, pub weights: Vec<u64>, pub length: u64, pub push: Vec<u32>
+    pub work: Vec<u64>, pub weights: Vec<u64>, pub second: Vec<u64>, pub length: u64, pub push: Vec<u32>
     /// Every place in set 0 written so far.
     pub written: Vec<u64>
     pub steps: u64
+    /// How many workgroups there are, across and down.
+    pub all: (u64, u64)
 }
 
 priv fn broken<T>(what: str) -> T fails { Fault } { fail Fault { what: what.clone() } }
@@ -107,7 +110,7 @@ pub fn Paper.new(code: [u32], settings: [u32], card: PaperCard) -> Paper fails {
         code, card, types: Vec.filled(bound, none), members: [], kind: Vec.filled(bound, 0), home: Vec.filled(bound, 0), size: 0,
         start: [], label: Vec.filled(bound, 0), first: 0, given: Vec.filled(bound, 0), set: Vec.filled(bound, 0), strict: false,
         group: 0, own: 0, common: 0, regs: [], mine: [], shared: [], wrote: [], writer: [], read: [], reader: [], epoch: 0,
-        at: [], from: [], state: [], nodes: [], sums: [], pairs: [], work: [], weights: [], length: 0, push: [], written: [], steps: 0,
+        at: [], from: [], state: [], nodes: [], sums: [], pairs: [], work: [], weights: [], second: [], length: 0, push: [], written: [], steps: 0, all: (1, 1),
     }
     let spec: Vec<u64> = Vec.filled(bound, 0)
     let i: u64 = 5
@@ -122,9 +125,10 @@ pub fn Paper.new(code: [u32], settings: [u32], card: PaperCard) -> Paper fails {
             14 => { p.strict = b == 3 }
             71 => {
                 if b == 1 { spec[a] = c + 1 }
-                if b == 34 { p.set[a] = c }
+                // The second buffer of set 1 counts as set 2.
+                if b == 34 || b == 33 { p.set[a] = p.set[a] + c }
                 if b == 6 && c % 4 != 0 { broken<()>("an array of odd steps")? }
-                if b == 11 { p.given[a] = match c { 27 => 1, 26 => 2, 40 => 3, 41 => 4, 25 => 5, _ => broken<u64>("built-in $c")? } }
+                if b == 11 { p.given[a] = match c { 27 => 1, 26 => 2, 40 => 3, 41 => 4, 25 => 5, 24 => 6, _ => broken<u64>("built-in $c")? } }
             }
             20 => { p.types[a] = Shape_ { form: .Bool, size: 1, ..none } }
             21 => { p.types[a] = Shape_ { form: .Int, size: 1, n: b, signed: c == 1, ..none } }
@@ -148,6 +152,10 @@ pub fn Paper.new(code: [u32], settings: [u32], card: PaperCard) -> Paper fails {
                 p.types[a] = Shape_ { form: .Matrix, size: rows * cols / card.sub, inner: b, rows, cols, usage, n: rows * cols / card.sub, ..none }
             }
             // Constants, plain and settled now.
+            41 | 42 | 48 | 49 => {
+                p.keep(b, a)
+                p.start[p.home[b]] = if spec[b] > 0 && spec[b] <= settings.len() { yes(settings[spec[b] - 1] != 0) } else { yes(op == 41 || op == 48) }
+            }
             43 | 50 => {
                 p.keep(b, a)
                 p.start[p.home[b]] = if spec[b] > 0 && spec[b] <= settings.len() { settings[spec[b] - 1].to_u64() } else { c }
@@ -164,7 +172,7 @@ pub fn Paper.new(code: [u32], settings: [u32], card: PaperCard) -> Paper fails {
                 let x = p.start[p.home[code[i + 4].to_u64()]]
                 let y = p.start[p.home[code[i + 5].to_u64()]]
                 p.start[p.home[b]] = match c {
-                    132 => x * y & FULL, 134 => x / y, 137 => x % y, 199 => x & y, 171 => if x != y { 1 } else { 0 }, 166 => x | y,
+                    128 => (x + y) & FULL, 130 => (x + 0x100000000 - y) & FULL, 132 => x * y & FULL, 134 => x / y, 137 => x % y, 199 => x & y, 171 => if x != y { 1 } else { 0 }, 166 => x | y,
                     169 => if x != 0 { y } else { p.start[p.home[code[i + 6].to_u64()]] },
                     _ => broken<u64>("constant step $c")?,
                 }
@@ -282,6 +290,10 @@ priv fn Paper.fetch(p: Paper, at: u64) -> u64 fails { Fault } {
         if i >= p.length { broken<()>("a weight outside the buffer")? }
         return if p.weights.len() == 0 { part_of(1, i, 0, FULL) } else { p.weights[i] }
     }
+    if set == 2 {
+        if i >= p.second.len() { broken<()>("a value outside the buffer")? }
+        return p.second[i]
+    }
     if i >= p.work.len() || p.work[i] == BLANK { broken<()>("the working buffer is read where nothing was put")? }
     p.work[i]
 }
@@ -300,7 +312,8 @@ priv fn Paper.together(mut p: Paper, s: u64) fails { Fault } {
         // One bit each says that a, b, c and the result have signs, and the fifth asks for capped sums.
         let signs = if n > 6 { p.code[i + 6].to_u64() } else { 0 }
         let want = (if p.types[ta.inner].signed { 1u64 } else { 0 }) | (if p.types[tb.inner].signed { 2 } else { 0 }) | (if p.types[tc.inner].signed { 4 } else { 0 }) | (if p.types[tr.inner].signed { 8 } else { 0 })
-        if signs != want || signs != 15 { broken<()>("signs are lost in a product")? }
+        let real = p.types[ta.inner].form == .Float
+        if signs != want || (!real && signs != 15) { broken<()>("signs are lost in a product")? }
         let left: Vec<u64> = Vec.filled(ta.rows * ta.cols, BLANK)
         let right: Vec<u64> = Vec.filled(tb.rows * tb.cols, BLANK)
         for k in 0..p.card.sub {
@@ -317,6 +330,12 @@ priv fn Paper.together(mut p: Paper, s: u64) fails { Fault } {
                 let (row, col) = (spot / tc.cols, spot % tc.cols)
                 let prev = p.regs[r + p.home[c] + e]
                 if prev == BLANK { broken<()>("products are added to nothing")? }
+                if real {
+                    let sum = real_(prev)
+                    for m in 0..ta.cols { sum += real_(left[row * ta.cols + m]) * real_(right[m * tb.cols + col]) }
+                    p.regs[r + p.home[id] + e] = bits_(sum)
+                    continue
+                }
                 let from = p.pairs.len()
                 let known: i64 = 0
                 for m in 0..ta.cols {
@@ -351,7 +370,9 @@ priv fn Paper.together(mut p: Paper, s: u64) fails { Fault } {
     // VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986. Shared arrays are counted from their own start.
     let align = std.num.min(line, 16)
     let whole = if room == 4 { at - p.start_of(at) } else { at & FULL }
-    if whole * 4 % align != 0 || step * 4 % align != 0 { broken<()>("a matrix isn't lined up to $align bytes")? }
+    // 16-bit floats have a place each here, and the stride counts what the array is made of.
+    let (unit, step): (u64, u64) = if bytes == 2 { (2, step * p.types[p.types[p.kind[pointer]].inner].size) } else { (4, step) }
+    if whole * unit % align != 0 || step * unit % align != 0 { broken<()>("a matrix isn't lined up to $align bytes")? }
     if room == 4 { p.seen(access, if load { 16 } else { 8 }, i + n)? }
     if room == 12 && !load { broken<()>("a matrix is stored in a buffer")? }
     for k in 0..p.card.sub {
@@ -360,13 +381,13 @@ priv fn Paper.together(mut p: Paper, s: u64) fails { Fault } {
             let spot = p.dealt(t, k, e)
             let (row, col) = (spot / t.cols, spot % t.cols)
             let place = (if columns { col * step * 4 + row * bytes } else { row * step * 4 + col * bytes })
-            let word = at + place / 4
+            let word = if bytes == 2 { at + (if columns { col * step + row } else { row * step + col }) } else { at + place / 4 }
             if room == 4 && word >= end { broken<()>("a matrix reaches past its shared array")? }
             if load {
                 let v = if room == 4 { p.look(word, ANYONE)? } else { p.fetch(word)? }
-                p.regs[r + p.home[matrix] + e] = if bytes == 4 { v } else if is_known(v) { (v >> (place % 4 * 8)) & 255 } else if is_part(v) { byte_part(v, place % 4) } else { broken<u64>("bytes of a number that isn't whole")? }
+                p.regs[r + p.home[matrix] + e] = if bytes != 1 { v } else if is_known(v) { (v >> (place % 4 * 8)) & 255 } else if is_part(v) { byte_part(v, place % 4) } else { broken<u64>("bytes of a number that isn't whole")? }
             } else {
-                if bytes != 4 { broken<()>("bytes are stored")? }
+                if bytes == 1 { broken<()>("bytes are stored")? }
                 p.leave(word, ANYONE, p.regs[r + p.home[matrix] + e])?
             }
         }
@@ -492,7 +513,7 @@ priv fn Paper.go(mut p: Paper, who: u64, sub: u64, mine: u64, gx: u64, gy: u64) 
             for e in 0..t.size {
                 p.regs[to + e] = match room {
                     7 => p.mine[who * p.own + at + e], 4 => p.look(at + e, who)?, 12 => p.fetch(at + e)?, 9 => p.push[at + e].to_u64(),
-                    1 => match (at + e) / 4 { 1 => if (at + e) % 4 == 0 { who } else { 0 }, 2 => match (at + e) % 4 { 0 => gx, 1 => gy, _ => 0 }, 3 => sub, 4 => mine, _ => broken<u64>("an input")? },
+                    1 => match (at + e) / 4 { 1 => if (at + e) % 4 == 0 { who } else { 0 }, 2 => match (at + e) % 4 { 0 => gx, 1 => gy, _ => 0 }, 3 => sub, 4 => mine, 6 => match (at + e) % 4 { 0 => p.all.0, 1 => p.all.1, _ => 1 }, _ => broken<u64>("an input")? },
                     _ => broken<u64>("memory of kind $room")?,
                 }
             }
@@ -524,7 +545,7 @@ priv fn Paper.plain(mut p: Paper, op: u64, a: u64, b: u64, wide: u64) -> u64 fai
     if a == BLANK || b == BLANK { broken<()>("a number nobody set is used")? }
     if is_known(a) && is_known(b) {
         let v = match op {
-            124 => a, 128 => a + b, 130 => a + 0x100000000 - b, 132 | 143 => a * b, 194 => a >> b, 196 => a << b, 197 => a | b, 199 => a & b,
+            124 | 115 => a, 127 => a ^ 0x80000000, 171 => yes(a != b), 174 => yes(a >= b), 178 => yes(a <= b), 168 => yes(a == 0), 128 => a + b, 130 => a + 0x100000000 - b, 132 | 143 => a * b, 194 => a >> b, 196 => a << b, 197 => a | b, 199 => a & b,
             134 => if b == 0 { broken<u64>("division by zero")? } else { a / b }, 137 => if b == 0 { broken<u64>("division by zero")? } else { a % b },
             170 => yes(a == b), 176 => yes(a < b), 180 => yes(real_(a) == real_(b)),
             110 => real_(a).to_i64().to_u64(), 111 => bits_(whole_(a).to_f32()), 112 => bits_(a.to_f32()),
@@ -560,6 +581,10 @@ priv fn Paper.extra(mut p: Paper, what: u64, a: u64, b: u64, c: u64, e: u64) -> 
     if !is_known(a) || !is_known(b) || !is_known(c) { broken<()>("function $what on unknown numbers")? }
     match what {
         38 => std.num.min(a, b),
+        27 => bits_(std.f32.exp(real_(a))),
+        31 => bits_(std.f32.sqrt(real_(a))),
+        37 => if real_(b) < real_(a) { b } else { a },
+        43 => bits_(std.num.clamp(real_(a), real_(b), real_(c))),
         1 => bits_(real_(a).round()),
         4 => a & 0x7fffffff,
         40 => if real_(a) < real_(b) { b } else { a },

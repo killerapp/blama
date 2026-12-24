@@ -56,6 +56,8 @@ pub struct Gpu {
     /// blocks that have more than one scale, which these shaders can't do.
     priv pack: u64, priv bytes: u64, priv byte_rows: u64
     pub packed: u64, pub holds: (u64, u64, u64), priv uneven: Vec<u64>
+    /// Steps for reading prompts, if they were asked for (see prompt.blood).
+    priv prompt: Prompt
     /// Glimmer's drafter, if one is loaded.
     pub draft: Vec<Draft>
     priv norm: u64, priv norm_wide: u64, priv keep: u64, priv attend: u64, priv add: u64, priv silu: u64, priv finals: u64
@@ -256,7 +258,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     let wide: u32 = if c.group >= 512 { 512 } else { 64 }
     Gpu {
         first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls, many, few, tiled, fast,
-        pack, bytes, byte_rows, packed: at.packed, holds: (0, 0, 0), uneven,
+        pack, bytes, byte_rows, packed: at.packed, holds: (0, 0, 0), uneven, prompt: Prompt.none(),
         base: dev.pair(work, fixed)?,
         norm: dev.pipeline(NORM_SPV, [64])?, norm_wide: dev.pipeline(NORM_SPV, [wide])?, keep: dev.pipeline(KEEP_SPV, [0])?,
         attend: if s.head == 32 || s.head == 64 || s.head == 128 || s.head == 256 { dev.pipeline(FOCUS_SPV, [head / 32, gated])? } else { dev.pipeline(ATTEND_SPV, [gated])? },
@@ -389,6 +391,7 @@ priv fn Gpu.grow(mut g: Gpu, m: Model, need: u64) needs { Native } fails { GpuFa
 }
 
 pub fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { Native } {
+    if n > FEW && g.mul_bulk(t, set, x, y, n) { return }
     let k: u64 = 0
     for i in 0..KINDS.len() { if KINDS[i] == t.kind { k = i } }
     let push: [u32; 6] = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), x.to_u32(), y.to_u32(), n.to_u32()]
@@ -455,12 +458,13 @@ pub fn Gpu.each(mut g: Gpu, pipe: u64, count: u64, a: u64, b: u64) needs { Nativ
 }
 
 /// Adds the `n` vectors at `made` to the running ones and writes those to `p.a`, scaled for the next
-/// step by the weights at `before`. `after`, if there is any, scales what is added first.
-priv fn Gpu.gather(mut g: Gpu, s: Shape, made: u64, after: Option<u64>, before: u64, n: u64) needs { Native } {
+/// step by the weights at `before`. `after`, if there is any, scales what is added first. The first
+/// `skip` running vectors are left out.
+priv fn Gpu.gather(mut g: Gpu, s: Shape, made: u64, after: Option<u64>, before: u64, skip: u64, n: u64) needs { Native } {
     let scaled: u32 = if after is .Some(_) { 1 } else { 0 }
     let post: f32 = 1e-8
     g.d.run(g.join, g.base, 0, [
-        s.width.to_u32(), made.to_u32(), g.at.x.to_u32(), g.at.a.to_u32(), scaled, (after ?? 0).to_u32(), before.to_u32(), post.to_bits(), s.eps.to_bits(),
+        s.width.to_u32(), made.to_u32(), (g.at.x + skip * s.width).to_u32(), (g.at.a + skip * s.width).to_u32(), scaled, (after ?? 0).to_u32(), before.to_u32(), post.to_bits(), s.eps.to_bits(),
     ], n, 1)
 }
 
@@ -535,6 +539,14 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         let window: u64 = if y.sliding { s.window } else { 0 }
         let some = std.num.min(n, std.num.max(p.looks / (s.heads * (start + n)), 1))
         let t: u64 = 0
+        if g.prompt.together != 0 && n > FEW {
+            g.d.run(g.prompt.together, g.base, on.past, [
+                s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), start.to_u32(), window.to_u32(),
+                p.q.to_u32(), p.mixed.to_u32(), 0, 0, 0, p.open.to_u32(), n.to_u32(),
+            ], s.heads, (n + ASKING - 1) / ASKING)
+            g.step("attention")
+            t = n
+        }
         while t < n {
             let now = std.num.min(some, n - t)
             g.d.run(g.attend, g.base, on.past, [
@@ -544,21 +556,25 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
             g.step("attention")
             t += now
         }
-        g.mul(y.o, on.o, p.mixed, p.o, n)
-        g.bend(y, on, [(.O, p.mixed, p.o)], n)
+        // Nothing after the last layer's attention looks at other tokens. So where only the last token's
+        // scores are wanted, the rest of that layer is for it alone, as in llama.cpp.
+        let skip: u64 = if l + 1 == s.layers && !all { n - 1 } else { 0 }
+        let (many, mixed, a) = (n - skip, p.mixed + skip * s.heads * s.head, p.a + skip * s.width)
+        g.mul(y.o, on.o, mixed, p.o, many)
+        g.bend(y, on, [(.O, mixed, p.o)], many)
         g.step("weights")
-        g.gather(s, p.o, if glimmer { .Some(on.attn_post) } else { .None }, on.ffn_norm, n)
+        g.gather(s, p.o, if glimmer { .Some(on.attn_post) } else { .None }, on.ffn_norm, skip, many)
         g.step("adding and norms")
-        g.mul(y.up, on.up, p.a, p.up, n)
-        g.mul(y.gate, on.gate, p.a, p.gate, n)
-        g.bend(y, on, [(.Up, p.a, p.up), (.Gate, p.a, p.gate)], n)
+        g.mul(y.up, on.up, a, p.up, many)
+        g.mul(y.gate, on.gate, a, p.gate, many)
+        g.bend(y, on, [(.Up, a, p.up), (.Gate, a, p.gate)], many)
         g.step("weights")
-        g.each(g.silu, n * s.hidden, p.up, p.gate)
+        g.each(g.silu, many * s.hidden, p.up, p.gate)
         g.step("feed-forward gate")
-        g.mul(y.down, on.down, p.up, p.o, n)
-        g.bend(y, on, [(.Down, p.up, p.o)], n)
+        g.mul(y.down, on.down, p.up, p.o, many)
+        g.bend(y, on, [(.Down, p.up, p.o)], many)
         g.step("weights")
-        g.gather(s, p.o, if glimmer { .Some(on.ffn_post) } else { .None }, if l + 1 < s.layers { g.layers[l + 1 - g.first].attn_norm } else { g.out_norm }, n)
+        g.gather(s, p.o, if glimmer { .Some(on.ffn_post) } else { .None }, if l + 1 < s.layers { g.layers[l + 1 - g.first].attn_norm } else { g.out_norm }, skip, many)
         g.step("adding and norms")
         let stretch: u64 = if n > 32 { 1 } else { STRETCH }
         if (l - g.first) % stretch == stretch - 1 { g.d.send()? }

@@ -13,19 +13,21 @@ namespace blama
 // other sizes. It takes for granted that a card deals out all matrices of one shape and use alike.
 
 /// One workgroup size on one card, with one size of weights.
-priv struct Bench_ {
+pub struct Bench_ {
     code: Vec<u32>, settings: Vec<u32>, card: PaperCard, cols: u64, rows: u64, count: u64
     /// Rows and vectors of a workgroup, and how many vectors pack.comp made.
     tall: u64, wide: u64, padded: u64
+    /// Whether workgroups take turns, as in shaders/turns.glsl.
+    turns: bool
 }
 
-priv fn Bench_.groups(b: Bench_) -> u64 { (b.rows + b.tall - 1) / b.tall * ((b.count + b.wide - 1) / b.wide) }
+pub fn Bench_.groups(b: Bench_) -> u64 { (b.rows + b.tall - 1) / b.tall * ((b.count + b.wide - 1) / b.wide) }
 
 /// Room left empty before and after the rounded vectors, to notice reads that stray.
 priv const GAP: u64 = 16
 
 /// Runs workgroup `g` and checks all it wrote. Answers how many numbers that was.
-priv fn Bench_.prove(b: Bench_, g: u64) -> u64 fails { Fault } {
+pub fn Bench_.prove(b: Bench_, g: u64) -> u64 fails { Fault } {
     let (words, blocks, stride) = (b.cols / 4, b.cols / 256, b.cols / 256 * 72)
     let about = GAP + b.padded * words
     let out = about + b.padded * blocks * 2 + GAP
@@ -35,7 +37,9 @@ priv fn Bench_.prove(b: Bench_, g: u64) -> u64 fails { Fault } {
     for i in 0..out + b.rows * b.count { p.work.push(if i >= GAP && i < out - GAP { part_of(0, i, 0, FULL) } else { BLANK }) }
     let down = (b.rows + b.tall - 1) / b.tall
     let (gx, gy) = (g % down, g / down)
+    p.all = (down, (b.count + b.wide - 1) / b.wide)
     p.run(gx, gy)?
+    let (gx, gy) = if b.turns { turn_of(g, p.all.0, p.all.1) } else { (gx, gy) }
     let (r0, r1) = (gx * b.tall, std.num.min(gx * b.tall + b.tall, b.rows))
     let (v0, v1) = (gy * b.wide, std.num.min(gy * b.wide + b.wide, b.count))
     // A place is never written twice, so the right number of places means all of them.
@@ -163,7 +167,7 @@ priv fn words_of(code: [u32]) -> Vec<u32> { let all: Vec<u32> = []; for w in cod
 priv fn bench_of(t: TileShape, how: u32, subs: u32, down: u32, deal: u64, size: (u64, u64, u64)) -> Bench_ {
     let settings: Vec<u32> = []
     for s in byte_settings(t, subs, down, how) { settings.push(s) }
-    Bench_ { code: words_of(BYTES_SPV), settings, card: PaperCard { sub: t.sub.to_u64(), deal, mixed: deal == 3 }, cols: size.0, rows: size.1, count: size.2, tall: (t.edge * down).to_u64(), wide: 16, padded: 16 }
+    Bench_ { code: words_of(BYTES_SPV), settings, card: PaperCard { sub: t.sub.to_u64(), deal, mixed: deal == 3 }, cols: size.0, rows: size.1, count: size.2, tall: (t.edge * down).to_u64(), wide: 16, padded: 16, turns: false }
 }
 
 priv fn proof(move all: Vec<Bench_>) -> verify.Proof<Next> {
@@ -192,7 +196,7 @@ test "8-bit way 7 is right on paper" { way(7) }
 /// The first version, for `tall` rows by `wide` vectors a workgroup and with its own way of sharing them
 /// out, `down` tiles from top to bottom for each subgroup.
 priv fn old_bench(t: TileShape, group: u32, tall: u32, wide: u32, down: u32, size: (u64, u64, u64)) -> Bench_ {
-    Bench_ { code: words_of(OLD_BYTES_SPV), settings: [group, tall, wide, t.edge, t.deep, t.sub, down], card: PaperCard { sub: t.sub.to_u64(), deal: 0, mixed: false }, cols: size.0, rows: size.1, count: size.2, tall: tall.to_u64(), wide: wide.to_u64(), padded: (size.2 + 15) / 16 * 16 }
+    Bench_ { code: words_of(OLD_BYTES_SPV), settings: [group, tall, wide, t.edge, t.deep, t.sub, down], card: PaperCard { sub: t.sub.to_u64(), deal: 0, mixed: false }, cols: size.0, rows: size.1, count: size.2, tall: tall.to_u64(), wide: wide.to_u64(), padded: (size.2 + 15) / 16 * 16, turns: false }
 }
 
 /// How tile_shape chose `down` in the first version.

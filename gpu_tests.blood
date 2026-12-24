@@ -48,6 +48,22 @@ test "8-bit matrix hardware agrees with plain arithmetic" {
     }
 }
 
+test "the 8-bit step for whole prompts agrees with plain arithmetic" {
+    let seed: u64 = 10
+    provide { std.Unsafe } {
+        provide { Sys, Call } {
+            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+            if cards.len() == 0 { return }
+            let .Some(tiles) = cards[0].tiles else { return }
+            for shape in [(256u32, 64u32, 64u32), (128, 64, 32), (64, 32, 32)] {
+                let .Some(settings) = bulk_settings(tiles, shape.0, shape.1, shape.2) else { continue }
+                // The last group is part-filled both ways, and rows are no multiple of anything.
+                compare(.Q4_K, BULK_SPV, settings, 107, 85, 0.00001, (shape.1.to_u64(), shape.2.to_u64()), mut seed)?
+            }
+        }
+    }
+}
+
 test "blocks with one scale are told from others" {
     let w: Vec<u8> = Vec.filled(288, 0)
     let t = Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 1 }
@@ -96,7 +112,8 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
         if kind == .F32 { w[at + 3] = 0x3d }
         if kind == .BF16 { w[at + 1] = 0x3d }
     }
-    let bytes = code == BYTES_SPV
+    let bulk = code == BULK_SPV
+    let bytes = bulk || code == BYTES_SPV
     if bytes { even_out(mut w) }
     let x: Vec<f32> = []
     for _i in 0..t.cols * n { x.push((pick(mut seed, 2001).to_i64() - 1000).to_f32() / 250.0) }
@@ -111,9 +128,9 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
     dev.carry(stage, 0, work, 0, x.len() * 4)
     dev.hand_over()
     let out = x.len()
-    let padded: u64 = 16
+    let padded: u64 = if bulk { (n + 15) / 16 * 16 } else { 16 }
     // Rounded vectors go after the result.
-    let packed = out + t.rows * n
+    let packed = (out + t.rows * n + 3) / 4 * 4
     let packed_words = padded * (t.cols / 4 + t.cols / 256 * 2)
     let base = dev.pair(work, work)?
     let set = dev.pair(weights, weights)?
@@ -129,7 +146,7 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
         let held: Vec<f32> = Vec.filled(packed_words, 0.0)
         stage.read_f32(0, mut held.items.slice_mut(0, packed_words))
         for b in 0..x.len() / 256 {
-            let step = held[16 * t.cols / 4 + b * 2]
+            let step = held[padded * t.cols / 4 + b * 2]
             let total: i64 = 0
             for i in 0..256 {
                 let q = ((held[b * 64 + i / 4].to_bits() >> (i % 4 * 8).to_u32()) & 255).to_i64()
@@ -138,10 +155,12 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
                 assert (q.to_f64() * step.to_f64() - x[b * 256 + i].to_f64()).abs() <= step.to_f64() * 0.5001
                 x[b * 256 + i] = q.to_f32() * step
             }
-            assert (held[16 * t.cols / 4 + b * 2 + 1] - total.to_f32() * step).abs() <= step * 0.01
+            assert (held[padded * t.cols / 4 + b * 2 + 1] - total.to_f32() * step).abs() <= step * 0.01
         }
     }
-    dev.run(mul, base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), if bytes { packed.to_u32() } else { 0 }, out.to_u32(), n.to_u32()], (t.rows + group.0 - 1) / group.0, (n + group.1 - 1) / group.1)
+    let push: Vec<u32> = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), if bytes { packed.to_u32() } else { 0 }, out.to_u32(), n.to_u32()]
+    if bulk { push.push(padded.to_u32()) }
+    dev.run(mul, base, set, push, (t.rows + group.0 - 1) / group.0, (n + group.1 - 1) / group.1)
     dev.hand_over()
     dev.carry(work, out * 4, stage, 0, t.rows * n * 4)
     dev.finish()?
