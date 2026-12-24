@@ -15,8 +15,6 @@ priv const FINALS: u64 = 5
 priv const JOIN: u64 = 6
 priv const ASKS: u64 = 7
 priv const ANSWERS: u64 = 8
-priv const KEEP: u64 = 9
-priv const TURN: u64 = 10
 priv const LAY: u64 = 11
 priv const BLEND: u64 = 12
 /// Attention without a gate.
@@ -84,14 +82,6 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
         writes(mut out, on[0], p[3], x * p[0])
         if p[4] != 0 { reads(mut out, on[1], p[5], p[0]) }
         reads(mut out, on[1], p[6], p[0])
-    } else if pipe == KEEP {
-        reads(mut out, on[0], p[1], p[0])
-        reads(mut out, on[0], p[2], p[0])
-        writes(mut out, on[2], p[3], p[0])
-        writes(mut out, on[3], p[3], p[0])
-    } else if pipe == TURN {
-        both(mut out, on[0], p[3], p[2] * p[1] * p[0])
-        reads(mut out, on[0], p[4], p[2] * p[0])
     } else if pipe == LAY {
         reads(mut out, on[0], p[2], p[0])
         for i in 0..p[0] / p[1] { writes(mut out, on[2], p[3] + i * p[4], p[1]) }
@@ -316,7 +306,7 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false) -> Gpu needs { Native
         muls: mul.clone(), many: mul.clone(), few: mul.clone(), tiled: Vec.filled(KINDS.len(), 0), fast: (WEIGHTS, WEIGHTS),
         quick: .None, brief: 0, top_one: (LISTS + 1, CHOOSE + 1), top_many: (LISTS + TOPS, CHOOSE + TOPS),
         pack: PACK, bytes: 0, byte_rows: 1, packed: at.packed, holds: (0, 0, 0), uneven: [], prompt, draft: [],
-        norm: NORM, norm_wide: NORM, keep: KEEP, attend: ATTEND, add: ADD, silu: ADD, finals: FINALS, join: JOIN, asks: ASKS, answers: ANSWERS,
+        norm: NORM, norm_wide: NORM, attend: ATTEND, add: ADD, silu: ADD, finals: FINALS, join: JOIN, asks: ASKS, answers: ANSWERS,
     }
 }
 
@@ -362,7 +352,7 @@ priv fn Gpu.helped(mut g: Gpu, m: Model) needs { Native } fails { GpuFailure } {
     g.draft = [Draft {
         layers: placed, fuse: weights(mut g.d)?, fuse_norm: span(mut norms, width), out_norm: span(mut norms, width), gate: weights(mut g.d)?, at, work,
         kept: Kept { from: 0, held: 0 }, base: g.d.pair(work, fixed)?, alone: g.d.pair(work, work)?,
-        lay: LAY, turn: TURN, look: LOOK, conv: BLEND, best: (LISTS + r.top, CHOOSE + r.top), r: move r,
+        lay: LAY, asks: ASKS, answers: ANSWERS, look: LOOK, conv: BLEND, best: (LISTS + r.top, CHOOSE + r.top), r: move r,
     }]
 }
 
@@ -540,8 +530,6 @@ test "shaders touch only what the proofs say" {
             tried(LISTS + n, BEST_SPV, [n.to_u32(), 0], [5000, 100, 20000], 2, 3, head)?
             tried(CHOOSE + n, BEST_SPV, [n.to_u32(), 1], [5000, 100, 20000], 1, 3, head)?
         }
-        tried(KEEP, KEEP_SPV, [0], [1000, 100, 2000, 640], 16, 1, head)?
-        tried(TURN, ROTATE_SPV, [1], [64, 4, 3, 4096, 200], 6, 1, head)?
         tried(LAY, LAY_SPV, [0], [600, 200, 100, 5200, 1000], 10, 1, head)?
         tried(BLEND, CONV_SPV, [GROUP.to_u32()], [768, 256, 100, 5000, 512, 9000, 64, 2], 12, 1, head)?
         let block: [u32; 11] = [64, 4, 2, 128, 70, 9, 512, 4096, 8192, 0, 3]
@@ -560,6 +548,9 @@ test "shaders touch only what the proofs say" {
             if how > 0 { tried(ASKS, HEADS_SPV, [64, 0], [500, 77, how & 1, how >> 1, 100, 0, 0, eps], 4, 3, head)? }
             tried(ANSWERS, HEADS_SPV, [64, 1], [500, 77, how & 1, how >> 1, 100, 640, 3000, eps], 2, 3, head)?
         }
+        // As the drafter turns them.
+        tried(ASKS, HEADS_SPV, [64, 0, 1], [500, 77, 1, 1, 100, 0, 0, eps], 4, 3, head)?
+        tried(ANSWERS, HEADS_SPV, [64, 1, 1], [500, 77, 1, 1, 100, 640, 3000, eps], 2, 3, head)?
         // Tokens 71 and 72 of a conversation, out of three new ones, with 4 heads and 2 for keys.
         for window: u32 in [0u32, 9] {
             let push: [u32; 12] = [64, 4, 2, 128, 70, window, 512, 4096, 8192, 1, 0, 12288]

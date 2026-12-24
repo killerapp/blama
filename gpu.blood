@@ -72,7 +72,7 @@ pub struct Gpu {
     priv prompt: Prompt
     /// Glimmer's drafter, if one is loaded.
     pub draft: Vec<Draft>
-    priv norm: u64, priv norm_wide: u64, priv keep: u64, priv attend: u64, priv add: u64, priv silu: u64, priv finals: u64
+    priv norm: u64, priv norm_wide: u64, priv attend: u64, priv add: u64, priv silu: u64, priv finals: u64
     /// Steps that do several small things at once: adding a result to the running vectors and scaling
     /// them for the next step, and getting queries, or keys and values, ready for attention.
     priv join: u64, priv asks: u64, priv answers: u64
@@ -279,7 +279,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         top_one: dev.best_of(1)?, top_many: dev.best_of(TOPS)?,
         pack, bytes, byte_rows, packed: at.packed, holds: (0, 0, 0), uneven, prompt: Prompt.none(),
         base: dev.pair(work, fixed)?,
-        norm: dev.pipeline(NORM_SPV, [64])?, norm_wide: dev.pipeline(NORM_SPV, [wide])?, keep: dev.pipeline(KEEP_SPV, [0])?,
+        norm: dev.pipeline(NORM_SPV, [64])?, norm_wide: dev.pipeline(NORM_SPV, [wide])?,
         attend: if s.head == 32 || s.head == 64 || s.head == 128 || s.head == 256 { dev.pipeline(FOCUS_SPV, [head / 32, gated])? } else { dev.pipeline(ATTEND_SPV, [gated])? },
         join: dev.pipeline(JOIN_SPV, [if s.width >= 1024 { wide } else { 64 }])?, asks: dev.pipeline(HEADS_SPV, [head, 0])?, answers: dev.pipeline(HEADS_SPV, [head, 1])?,
         add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, finals: dev.pipeline(EACH_SPV, [2])?,

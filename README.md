@@ -52,6 +52,8 @@ Which shader checks a handful of Q4_K guesses fastest depends on the card, so bl
 
 `--round WAY,SUBGROUPS,TILES` rounds vectors to 8 bits while checking guesses, as llama.cpp and blama do on the CPU, and multiplies them on 8-bit matrix hardware. It is off unless asked for: the first version skipped half the rows on an RTX 4090. There are eight ways to do it, and `--bench N` says which ones card N gets right, and how fast they are. `bytes_tests.blood` runs the compiled shader on a card made of Blood code, with the 4090's matrix sizes and unknown weights, and finds all eight right for the sizes it tries. That says nothing about the driver, so the benchmark still decides. On an RTX 4090 only ways 4, 6 and 7 came out right; there `--round 6,8,2` made the drafter write code at 92.7 tokens a second instead of 33.5, in slightly different words. It only works for Q4_K weights where each block of 256 has a single scale and offset, as in all the blocks sampled from Meta's Glimmer file; blama checks every block while loading and does the others the usual way.
 
+`round.comp` is a second version of that step, which fetches the next weights while it multiplies the last ones. On an RTX 4090 the first one spent most of its time waiting for memory. `round.blood` lists the shapes worth trying, and `round_tests.blood` proves each right with the 4090's matrix sizes, in the same way. blama doesn't use it yet, and no card has timed it.
+
 Two more steps, for reading prompts, are off unless asked for. With both, an RTX 4090 read a prompt of 790 tokens at 1,606 a second instead of 729, and one of 3,959 at 2,270 instead of 590. `--bulk GROUP,ROWS,VECTORS` multiplies Q4_K weights by batches of 17 tokens or more on 8-bit matrix hardware, with that many invocations, rows and vectors in a workgroup, such as `256,128,128`, the fastest there. Batches of up to 128 tokens use `128,64,64`. It needs the same kind of weights as `--round`, and rounds vectors the same way. `--together` lets 32 tokens of a prompt look back at earlier ones in one go, on 16-bit matrix hardware. `--bench-prompts N` times both on card N next to the steps they replace, and says whether their answers are right. `bulk_tests.blood` and `together_tests.blood` run the compiled shaders with the 4090's matrix sizes on the card made of Blood code.
 
 With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens it guesses at once: 7 unless you say otherwise, 15 at most. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models).
@@ -116,6 +118,8 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `draft.blood`: Glimmer's drafter, on the GPU
 - `layout.blood`: the ways to check a few guesses at once, and choosing the fastest
 - `vulkan.blood`: calling the Vulkan driver
+- `round.blood`: the shapes of the 8-bit step for rounds of guesses
+- `tools.blood`: read-only file tools a model may call, not connected to anything yet
 - `shaders/`: the GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
 - `chat.blood`: conversation formats
 - `serve.blood`, `main.blood`: the API and the command line
