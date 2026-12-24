@@ -6,6 +6,7 @@ priv fn readings(n: u64, words: u64, size: f32) -> (Verdict, Verdict) {
     let seed: u64 = 5
     let (a, b): (Vec<f32>, Vec<f32>) = ([], [])
     let (before, after, apart, same) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let swung: u64 = 0
     for t in 0..n {
         let (x, y): (Vec<f32>, Vec<f32>) = ([], [])
         for i in 0..words {
@@ -30,7 +31,7 @@ priv fn readings(n: u64, words: u64, size: f32) -> (Verdict, Verdict) {
             if x[i] > x[high] { high = i }
             if y[i] > y[higher] { higher = i }
         }
-        if high == higher { same += 1.0 }
+        if high == higher { same += 1.0 } else if std.f64.exp(x[high].to_f64()) / u >= 0.5 { swung += 1 }
         if t + 1 < n {
             before += std.f64.ln(u) - x[next].to_f64()
             after += std.f64.ln(v) - y[next].to_f64()
@@ -38,19 +39,20 @@ priv fn readings(n: u64, words: u64, size: f32) -> (Verdict, Verdict) {
         for i in 0..words { apart += std.f64.exp(x[i].to_f64()) / u * ((x[i].to_f64() - std.f64.ln(u)) - (y[i].to_f64() - std.f64.ln(v))) }
     }
     let known = (n - 1).to_f64()
-    (weigh(a, b), Verdict { before: before / known, after: after / known, give: 0.0, apart: apart / n.to_f64(), same: same / n.to_f64() })
+    (weigh(a, b), Verdict { before: before / known, after: after / known, give: 0.0, apart: apart / n.to_f64(), same: same / n.to_f64(), swung })
 }
 
 test "two readings are compared as the formulas say" {
     // The second vocabulary is smaller than the number of tokens kept.
-    for (words, size) in [(300u64, 0.5f32), (40, 2.0), (300, 0.0)] {
+    for (words, size) in [(300u64, 0.5f32), (40, 2.0), (40, 9.0), (300, 0.0)] {
         let (got, want) = readings(50, words, size)
         assert (got.before - want.before).abs() < 1e-5
         assert (got.after - want.after).abs() < 1e-5
-        assert got.same == want.same
+        assert got.same == want.same && got.swung == want.swung
         // Counting the least likely tokens as one can only bring the readings closer.
         assert got.apart <= want.apart + 1e-6
         assert got.apart >= want.apart * 0.9 - 1e-6
+        if size == 9.0 { assert got.swung > 0 }
         if size == 0.0 { assert got.apart.abs() < 1e-6 && got.give == 0.0 && got.same == 1.0 }
     }
 }
