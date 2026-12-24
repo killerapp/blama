@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, and --ctx N to set aside room for a conversation of N tokens.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, and --ctx N to set aside room for a conversation of N tokens.\n"
 
 struct BadUse { why: str }
 
@@ -37,6 +37,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let path = ""
     let prompt = ""
     let dump = ""
+    let lora = ""
+    let lora_scale: f32 = 1.0
     let limit: u64 = 200
     let port: u64 = 0
     let raw = false
@@ -73,6 +75,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         else if a == "--ctx" { room = std.num.max(std.num.parse_u64(v)?, BATCH) }
         else if a == "--card" { gpu = true; card = .Some(std.num.parse_u64(v)?) }
         else if a == "--dump" { dump = v }
+        else if a == "--lora" { lora = v }
+        else if a == "--lora-scale" { lora_scale = std.num.parse_f64(v)?.to_f32() }
         else if a == "--serve" { port = std.num.parse_u64(v)? }
         else { fail BadUse { why: "unknown option $a" } }
     }
@@ -82,6 +86,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     defer unmap(move map)
     let d = map.view_of()
     let m = Model.load(d)?
+    if lora != "" { m.adapt(std.sys.Fs.read(lora)?, lora_scale)? }
     let gpus: Vec<Gpu> = []
     if gpu { gpus.push(Gpu.open(m, d, gpu_layers, card, room)?) }
     let mem = Memory.new(m, move gpus)

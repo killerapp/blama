@@ -12,6 +12,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 | Number formats | F32, F16, Q8_0, Q4_0, Q5_0, Q4_K, Q5_K, Q6_K |
 | Tokenizers | SentencePiece, GPT-2, SmolLM, and the o200k-style splitter Glimmer uses |
 | Graphics cards | any with Vulkan 1.1 and 16-bit storage, for every number format above. Layers that don't fit stay on the CPU |
+| LoRA | one GGUF LoRA on top of the model, on the CPU or a card |
 | Running | several threads, conversation memory, temperature / top-k / top-p |
 | Serving | `GET /v1/models`, `POST /v1/chat/completions` with or without streaming, and `GET /health`, on this machine only |
 
@@ -42,6 +43,14 @@ On a CPU with AVX-512 VNNI (Intel Ice Lake, AMD Zen 4, or newer), build with `BL
 
 The GPU multiplies by full-precision vectors, where the CPU first rounds them to 8 bits. Scores from the two therefore differ slightly for packed formats, and the GPU's are the closer ones.
 
+### With a LoRA
+
+```sh
+./blama model.gguf --lora adapter.gguf -p "Hello" --gpu
+```
+
+`--lora-scale X` applies more or less of it. The LoRA is added while running, so the model file stays as it is. It must be a GGUF LoRA for the model's own family, and may adjust the attention and feed-forward matrices only; anything else is refused.
+
 ### Behind llama-swap
 
 ```yaml
@@ -64,7 +73,7 @@ blood test
 
 `dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying. `gpu_tests.blood` does the same on the first card Vulkan offers, and passes without checking anything when there is none.
 
-`tools/compare.py` writes small random models in every format, then compares whole-model scores with the same weights unpacked: `pip install gguf numpy`, then `python tools/compare.py ./blama --card 0`.
+`tools/compare.py` writes small random models in every format, then compares whole-model scores with the same weights unpacked, and a LoRA with the same LoRA already added to the weights: `pip install gguf numpy`, then `python tools/compare.py ./blama --card 0`.
 
 ## Files
 

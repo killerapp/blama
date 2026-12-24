@@ -16,13 +16,15 @@ priv struct Placed {
     q: u64, k: u64, v: u64, o: u64, up: u64, gate: u64, down: u64, attn_gate: u64
     attn_norm: u64, ffn_norm: u64, attn_post: u64, ffn_post: u64, q_norm: u64, k_norm: u64
     past: u64, keys: Buffer, values: Buffer
+    /// This layer's LoRA buffers in `Gpu.bends`: two for each `Layer.bends`.
+    bends: u64
 }
 
 /// Where each step keeps its numbers in the working buffer, counted in floats.
 @derive(Copy)
 priv struct Places {
     x: u64, a: u64, q: u64, k: u64, v: u64, mixed: u64, open: u64, up: u64, gate: u64, o: u64
-    angles: u64, scores: u64, look: u64, looks: u64
+    angles: u64, scores: u64, small: u64, more: u64, look: u64, looks: u64
 }
 
 /// The last layers of a model, and what turns their result into scores, held on a GPU.
@@ -31,6 +33,7 @@ pub struct Gpu {
     /// The first layer that runs here. The CPU runs the ones before it.
     pub first: u64
     priv layers: Vec<Placed>
+    priv bends: Vec<u64>
     priv out: u64, priv out_norm: u64
     priv room: u64
     priv at: Places
@@ -52,10 +55,17 @@ pub fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
 
 priv fn Layer.size(y: Layer) -> u64 {
     let gate: u64 = match y.attn_gate { .Some(g) => g.size(), .None => 0 }
-    y.q.size() + y.k.size() + y.v.size() + y.o.size() + y.up.size() + y.gate.size() + y.down.size() + gate
+    y.q.size() + y.k.size() + y.v.size() + y.o.size() + y.up.size() + y.gate.size() + y.down.size() + gate + y.bend_size()
 }
 
-priv fn places(s: Shape, room: u64) -> (Places, u64) {
+priv fn Layer.bend_size(y: Layer) -> u64 {
+    let sum: u64 = 0
+    for b in y.bends { sum += b.a.size() + b.b.size() }
+    sum
+}
+
+priv fn places(m: Model, room: u64) -> (Places, u64) {
+    let s = m.shape
     let all = s.heads * s.head
     let kv = s.kv_heads * s.head
     let next: u64 = 0
@@ -71,11 +81,17 @@ priv fn places(s: Shape, room: u64) -> (Places, u64) {
     let o = next; next += BATCH * s.width
     let angles = next; next += BATCH * s.head
     let scores = next; next += BATCH * s.words
+    // What a LoRA adds. Matrices that are used side by side may each have one.
+    let rank: u64 = 0
+    let tall: u64 = 0
+    for y in m.layers { for b in y.bends { rank = std.num.max(rank, b.a.rows); tall = std.num.max(tall, b.b.rows) } }
+    let small = next; next += BATCH * rank
+    let more = next; next += BATCH * tall
     // Attention needs a number per head, new token and remembered token. Long conversations share
     // a limited space by taking fewer new tokens at a time.
     let looks = std.num.min(BATCH * s.heads * room, std.num.max(16777216, s.heads * room))
     let look = next; next += looks
-    (Places { x, a, q, k, v, mixed, open, up, gate, o, angles, scores, look, looks }, next)
+    (Places { x, a, q, k, v, mixed, open, up, gate, o, angles, scores, small, more, look, looks }, next)
 }
 
 /// Every card Vulkan offers.
@@ -103,7 +119,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     let .Some(c) = c else { fail GpuFailure { what: "there is no GPU $best (see --gpus)" } }
 
     let kv = s.kv_heads * s.head
-    let (_, floats) = places(s, room)
+    let (_, floats) = places(m, room)
     let count: u64 = match layers {
         .Some(n) => std.num.min(n, s.layers),
         .None => {
@@ -120,7 +136,9 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
             n
         }
     }
-    let dev = v.device(c, (s.layers * 9 + 2).to_u32())?
+    let adjusted: u64 = 0
+    for y in m.layers { adjusted += y.bends.len() }
+    let dev = v.device(c, (s.layers * 9 + adjusted * 2 + 2).to_u32())?
 
     let norms: Vec<f32> = []
     let out_norm = tuck(mut norms, m.out_norm)
@@ -129,12 +147,19 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     let out = place(mut dev, stage, d, m.out)?
     let first = s.layers - count
     let placed: Vec<Placed> = []
+    let bends: Vec<u64> = []
     for i in first..s.layers {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }
         let keys = dev.buffer(room * kv * 4, false)?
         let values = dev.buffer(room * kv * 4, false)?
+        let mine = bends.len()
+        for b in y.bends {
+            bends.push(place(mut dev, stage, m.extra, b.a)?)
+            bends.push(place(mut dev, stage, m.extra, b.b)?)
+        }
         placed.push(Placed {
+            bends: mine,
             q: place(mut dev, stage, d, y.q)?, k: place(mut dev, stage, d, y.k)?, v: place(mut dev, stage, d, y.v)?, o: place(mut dev, stage, d, y.o)?,
             up: place(mut dev, stage, d, y.up)?, gate: place(mut dev, stage, d, y.gate)?, down: place(mut dev, stage, d, y.down)?,
             attn_gate: match y.attn_gate { .Some(g) => place(mut dev, stage, d, g)?, .None => 0 },
@@ -158,14 +183,15 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         for l in first..s.layers {
             let y = m.layers.get_view(l)
             let .Some(y) = y else { break }
+            if kind == .F32 && y.bends.len() > 0 { used = true }
             for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_gate ?? y.q] { if t.kind == kind { used = true } }
         }
         if used { muls[i] = dev.pipeline(MUL_SPV, kind.ggml())? }
     }
-    let (at, _) = places(s, room)
+    let (at, _) = places(m, room)
     std.sys.Stdio.eprintln("blama: ${count} of ${s.layers} layers on ${c.name} (${c.what()})")
     Gpu {
-        first, layers: placed, out, out_norm, room, at, work, fixed, stage, muls,
+        first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls,
         base: dev.pair(work, fixed)?,
         norm: dev.pipeline(NORM_SPV, 0)?, rotate: dev.pipeline(ROTATE_SPV, 0)?, keep: dev.pipeline(KEEP_SPV, 0)?, attend: dev.pipeline(ATTEND_SPV, 0)?,
         add: dev.pipeline(EACH_SPV, 0)?, silu: dev.pipeline(EACH_SPV, 1)?, sigmoid: dev.pipeline(EACH_SPV, 2)?,
@@ -196,7 +222,8 @@ priv fn place(mut dev: Device, stage: Buffer, d: [u8], t: Tensor) -> u64 needs {
 }
 
 /// Makes room for `need` remembered tokens.
-priv fn Gpu.grow(mut g: Gpu, s: Shape, need: u64) needs { Native } fails { GpuFailure } {
+priv fn Gpu.grow(mut g: Gpu, m: Model, need: u64) needs { Native } fails { GpuFailure } {
+    let s = m.shape
     if need <= g.room { return }
     let room = g.room
     while room < need { room *= 2 }
@@ -216,7 +243,7 @@ priv fn Gpu.grow(mut g: Gpu, s: Shape, need: u64) needs { Native } fails { GpuFa
         g.layers[i] = y
     }
     // Nothing in the working buffer outlives one read.
-    let (at, floats) = places(s, room)
+    let (at, floats) = places(m, room)
     if floats * 4 > g.work.size {
         let work = g.d.buffer(floats * 4, false)?
         g.d.repair(g.base, work, g.fixed)
@@ -231,6 +258,21 @@ priv fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs {
     let pipe: u64 = 0
     for i in 0..KINDS.len() { if KINDS[i] == t.kind { pipe = g.muls[i] } }
     g.d.run(pipe, g.base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), x.to_u32(), y.to_u32()], (t.rows + 7) / 8, n)
+}
+
+/// Adds a LoRA's adjustment to what `Gpu.mul` put at `out`. Waits for that result first.
+priv fn Gpu.bend(mut g: Gpu, y: Layer, on: Placed, part: Spot, x: u64, out: u64, n: u64) needs { Native } {
+    for i in 0..y.bends.len() {
+        let b = y.bends[i]
+        if b.part != part { continue }
+        let p = g.at
+        g.d.settle()
+        g.mul(b.a, g.bends[on.bends + i * 2], x, p.small, n)
+        g.d.settle()
+        g.mul(b.b, g.bends[on.bends + i * 2 + 1], p.small, p.more, n)
+        g.d.settle()
+        g.each(g.add, n * b.b.rows, out, p.more)
+    }
 }
 
 /// Normalizes `n` vectors; `by` is where the weights are, if there are any.
@@ -253,7 +295,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
     let s = m.shape
     let glimmer = s.family == .MuseGlimmer
     assert n > 0 && n <= BATCH
-    g.grow(s, start + n)?
+    g.grow(m, start + n)?
     let p = g.at
     let kv = s.kv_heads * s.head
     let wide = s.heads * s.head
@@ -282,6 +324,10 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         g.mul(y.k, on.k, p.a, p.k, n)
         g.mul(y.v, on.v, p.a, p.v, n)
         if y.attn_gate is .Some(gate) { g.mul(gate, on.attn_gate, p.a, p.open, n) }
+        g.bend(y, on, .Q, p.a, p.q, n)
+        g.bend(y, on, .K, p.a, p.k, n)
+        g.bend(y, on, .V, p.a, p.v, n)
+        g.bend(y, on, .AttnGate, p.a, p.open, n)
         g.d.settle()
         if glimmer {
             g.rms(s.head, p.q, p.q, .Some(on.q_norm), s.eps, n * s.heads)
@@ -309,6 +355,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         }
         if glimmer { g.each(g.sigmoid, n * wide, p.mixed, p.open); g.d.settle() }
         g.mul(y.o, on.o, p.mixed, p.o, n)
+        g.bend(y, on, .O, p.mixed, p.o, n)
         g.d.settle()
         if glimmer { g.rms(s.width, p.o, p.o, .Some(on.attn_post), 1e-8, n); g.d.settle() }
         g.each(g.add, n * s.width, p.x, p.o)
@@ -317,10 +364,13 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         g.d.settle()
         g.mul(y.up, on.up, p.a, p.up, n)
         g.mul(y.gate, on.gate, p.a, p.gate, n)
+        g.bend(y, on, .Up, p.a, p.up, n)
+        g.bend(y, on, .Gate, p.a, p.gate, n)
         g.d.settle()
         g.each(g.silu, n * s.hidden, p.up, p.gate)
         g.d.settle()
         g.mul(y.down, on.down, p.up, p.o, n)
+        g.bend(y, on, .Down, p.up, p.o, n)
         g.d.settle()
         if glimmer { g.rms(s.width, p.o, p.o, .Some(on.ffn_post), 1e-8, n); g.d.settle() }
         g.each(g.add, n * s.width, p.x, p.o)

@@ -1,4 +1,5 @@
-"""Compares blama with itself on small random models: packed weights against the same weights unpacked.
+"""Compares blama with itself on small random models: packed weights against the same weights unpacked,
+then a LoRA against the same LoRA already added to the weights.
 
 usage: python tools/compare.py BLAMA [blama options, such as --card 0]
 
@@ -22,7 +23,19 @@ def tensor(rng,rows,cols,t):
     if t in(T.Q4_K,T.Q5_K): # floor ~ half the range, so values centre on zero
         b[:,:,3]=b[:,:,1]+(0x0c if t==T.Q4_K else 0x10); b[:,:,2]=b[:,:,0]; b[:,:,8:12]=0; b[:,:,4:16]=np.concatenate([b[:,:,4:8],b[:,:,4:8],b[:,:,12:16]&0xf*0x11],2)
     return b.reshape(rows,n*sz)
-def write(path,fam,t,plain,W,H,heads,kv,head,layers,seed=1,words=300,window=5):
+def lora(path,fam,W,H,heads,kv,head,layers,rank=3,alpha=6.0):
+    # Writes a LoRA for every matrix of every layer, and answers what it adds to each.
+    rng=np.random.default_rng(9); w=GGUFWriter(path,fam); w.add_type('adapter'); w.add_string('adapter.type','lora'); w.add_float32('adapter.lora.alpha',alpha)
+    sizes={'attn_q':(heads*head,W),'attn_k':(kv*head,W),'attn_v':(kv*head,W),'attn_output':(W,heads*head),'ffn_up':(H,W),'ffn_gate':(H,W),'ffn_down':(W,H)}
+    if fam=='muse-glimmer': sizes['attn_gate']=(heads*head,W)
+    adds={}
+    for i in range(layers):
+        for name,(rows,cols) in sizes.items():
+            a=(rng.standard_normal((rank,cols))/np.sqrt(cols)).astype(np.float32); b=(rng.standard_normal((rows,rank))*0.3).astype(np.float32)
+            key=f'blk.{i}.{name}.weight'; w.add_tensor(key+'.lora_a',a); w.add_tensor(key+'.lora_b',b); adds[key]=b@a*(alpha/rank)
+    w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+    return adds
+def write(path,fam,t,plain,W,H,heads,kv,head,layers,seed=1,words=300,window=5,adds={}):
     rng=np.random.default_rng(seed); w=GGUFWriter(path,fam)
     w.add_block_count(layers); w.add_embedding_length(W); w.add_feed_forward_length(H); w.add_head_count(heads); w.add_head_count_kv(kv)
     w.add_key_length(head); w.add_layer_norm_rms_eps(1e-5); w.add_context_length(8192); w.add_rope_freq_base(10000.0)
@@ -35,7 +48,8 @@ def write(path,fam,t,plain,W,H,heads,kv,head,layers,seed=1,words=300,window=5):
     w.add_tokenizer_model('gpt2'); w.add_tokenizer_pre('gpt-2'); w.add_token_list(toks); w.add_token_types([1]*words); w.add_token_merges(['a b'])
     def mat(name,rows,cols):
         a=tensor(rng,rows,cols,t)
-        if t in(T.F32,T.F16):
+        if name in adds: w.add_tensor(name,((a if t in(T.F32,T.F16) else dequantize(a,t))+adds[name]).astype(np.float32))
+        elif t in(T.F32,T.F16):
             w.add_tensor(name,a.astype(np.float32) if plain else a)
         elif plain: w.add_tensor(name,dequantize(a,t).astype(np.float32))
         else: w.add_tensor(name,a,raw_dtype=t)
@@ -65,12 +79,18 @@ if __name__ == '__main__':
         for fam in ('llama', 'muse-glimmer'):
             for t in SPAN:
                 shape = (264, 530, 4, 2, 66, 5) if t in (T.F32, T.F16) else (256, 512, 4, 2, 64, 5)
+                extra = os.path.join(folder, 'lora.gguf')
+                adds = lora(extra, fam, *shape)
                 write(os.path.join(folder, 'packed.gguf'), fam, t, False, *shape)
-                write(os.path.join(folder, 'plain.gguf'), fam, t, True, *shape)
-                want, got = scores(blama, folder, 'plain.gguf', []), scores(blama, folder, 'packed.gguf', options)
-                off = float(abs(got - want).max() / want.std())
-                same = int((got.argmax(1) == want.argmax(1)).sum())
-                close = off < 1e-3 or not options
-                bad += not close
-                print(f'{fam:13}{t.name:5} largest difference {off:.1e} of the spread, same top choice {same}/{len(want)}{"" if close else "  TOO FAR"}', flush=True)
+                plain = {}
+                for label, more, flags in (('', {}, []), (' + LoRA', adds, ['--lora', extra])):
+                    write(os.path.join(folder, 'plain.gguf'), fam, t, True, *shape, adds=more)
+                    want, got = scores(blama, folder, 'plain.gguf', []), scores(blama, folder, 'packed.gguf', options + flags)
+                    plain[label] = want
+                    off = float(abs(got - want).max() / want.std())
+                    same = int((got.argmax(1) == want.argmax(1)).sum())
+                    close = off < 1e-3 or not options
+                    bad += not close
+                    print(f'{fam:13}{t.name + label:12} largest difference {off:.1e} of the spread, same top choice {same}/{len(want)}{"" if close else "  TOO FAR"}', flush=True)
+                if abs(plain[''] - plain[' + LoRA']).max() < 0.1 * plain[''].std(): sys.exit('the test LoRA changes too little to prove anything')
     sys.exit(bad > 0)
