@@ -21,11 +21,17 @@ pub struct Wishes {
     pub notes: str = ""
 }
 
-/// The steps that have a choice of shaders.
+/// A step that has a choice of shaders: by one vector, by a few, and by a few in 8 bits or cut in two of 8.
 @derive(Copy, Eq)
-priv enum Role { Tall, Short, Few, Twice, Eight }
+priv enum Batch { One, Few, Eight, Twice }
+/// The same for matrices with many rows or for the others.
+@derive(Copy, Eq)
+priv struct Role { step: Batch, tall: bool }
 
-priv fn Role.name(s: Role) -> str { match s { .Tall => "tall", .Short => "short", .Few => "few", .Twice => "twice", .Eight => "eight" } }
+priv fn Role.name(r: Role) -> str {
+    let step = match r.step { .One => "one", .Few => "few", .Eight => "eight", .Twice => "twice" }
+    "$step-${if r.tall { "tall" } else { "short" }}"
+}
 
 /// A matrix on the card, vectors for it, and the right answers. The vectors are whole numbers of steps, so
 /// that rounding them to `grid` steps, as the shader in question does, changes nothing.
@@ -55,51 +61,63 @@ pub fn Gpu.tune(mut g: Gpu, m: Model, d: [u8], w: Wishes) needs { Native, std.sy
     g.check_usual(all)?
 
     let (one, few) = (one_layouts(g.d.group), layouts(g.d.tiles, g.d.group))
-    let twice = if w.n < MANY { [] } else { byte_layouts(g.d.tiles, g.d.group, .Some(if w.n <= 8 { 8 } else { 16 })) }
-    let bytes = byte_layouts(g.d.tiles, g.d.group, .None)
+    let twice = split_layouts(g.d.tiles, g.d.group, if w.n <= 8 { 8 } else { 16 })
+    let bytes = byte_layouts(g.d.tiles, g.d.group)
     let tags = ""
     for list in [one.view_of(), few.view_of(), twice.view_of(), bytes.view_of()] { for l in list { tags.push(l.tag()) } }
     let key = "${g.d.mark}, shaders ${shaders_mark(tags)}, ${w.n} vectors"
     for q in all { if q.t.kind == .Q4_K { key.push(", ${q.t.cols} by ${q.t.rows}") } }
-    let notes = Notes.open(w.notes, key, w.again)
+    let shop = Shop { notes: Notes.open(w.notes, key, w.again), built: Map.new(), loud: w.loud }
+    if !g.d.real {
+        // Software drivers take minutes to build the larger ones, and gain nothing from them.
+        let tiles = g.d.tiles
+        one.retain { l => l.group(tiles) <= 32 }
+        few.retain { l => l.group(tiles) <= 64 }
+        twice.retain { l => l.group(tiles) <= 32 }
+        bytes.retain { l => l.group(tiles) <= if l.family == 0 { 32 } else { 16 } }
+    }
     let tried: u64 = 0
     let race = g.d.real || w.again
-    if race {
-        g.warm(m, std.num.max(w.n, 1))?
-        if g.d.adds {
-            tried += g.settle_slot(m, .Tall, one, all, 1, mut notes, w.loud)?
-            tried += g.settle_slot(m, .Short, one, all, 1, mut notes, w.loud)?
-        }
-    }
     let n = w.n
+    if race {
+        g.warm(m, std.num.max(n, 1))?
+        if g.d.adds { for tall in [true, false] { tried += g.settle_role(m, Role { step: .One, tall }, one, all, 1, mut shop)? } }
+    }
     if w.layout is .Some(i) {
-        if i >= few.len() { fail GpuFailure { what: "there are only ${few.len()} layouts for this card, from 0 on" } }
-        let l = few[i].build(mut g.d)?
-        g.put(.Few, .Some(l))
-        if !g.vet(.Few, all, std.num.max(n, MANY))? { fail GpuFailure { what: "this card gets layout $i wrong" } }
+        // Numbered as `--bench` does.
+        let every = layouts(g.d.tiles, g.d.group)
+        if i >= every.len() { fail GpuFailure { what: "there are only ${every.len()} layouts for this card, from 0 on" } }
+        let l = every[i].build(mut g.d)?
+        g.quick = Pick { tall: .Some(l), short: .Some(l) }
+        for tall in [true, false] { if !g.vet(Role { step: .Few, tall }, all, std.num.max(n, MANY))? { fail GpuFailure { what: "this card gets layout $i wrong" } } }
     } else if race && n >= MANY && n <= FEW {
-        tried += g.settle_slot(m, .Few, few, all, n, mut notes, w.loud)?
-        tried += g.settle_slot(m, .Twice, twice, all, n, mut notes, w.loud)?
-        // Both were timed on the same matrices.
-        if notes.picked("few") is .Some(a) { if notes.picked("twice") is .Some(b) { if b.1 >= a.1 { g.put(.Twice, .None) } } }
+        for tall in [true, false] {
+            let (plain, cut) = (Role { step: .Few, tall }, Role { step: .Twice, tall })
+            tried += g.settle_role(m, plain, few, all, n, mut shop)?
+            tried += g.settle_role(m, cut, twice, all, n, mut shop)?
+            // Both were timed on the same matrices.
+            if shop.notes.picked(plain.name()) is .Some(a) { if shop.notes.picked(cut.name()) is .Some(b) { if a.0 != "-" && b.1 >= a.1 { g.put(cut, .None) } } }
+        }
     }
     if g.rounded.len() == 3 || (w.eight && race) {
         let coarse = g.questions(m, d, COARSE)?
         if g.pack == 0 { g.pack = g.d.pipeline(PACK_SPV, [0])? }
-        if g.rounded.len() == 3 { g.take_rounded(coarse)? } else { tried += g.settle_slot(m, .Eight, bytes, coarse, std.num.max(n, MANY), mut notes, w.loud)? }
+        if g.rounded.len() == 3 { g.take_rounded(coarse, mut shop)? } else {
+            for tall in [true, false] { tried += g.settle_role(m, Role { step: .Eight, tall }, bytes, coarse, std.num.max(n, MANY), mut shop)? }
+        }
     }
     // Trying them was not part of answering anything.
     let _ = g.spent()
     if tried > 0 || w.loud {
         std.sys.Stdio.eprintln("blama: checked the card's answers in ${tenth((std.sys.Clock.now() - clock).to_f64() / 1e9)} s${if tried > 0 { ", trying $tried shaders" } else { "" }}${if tried > 0 && w.notes != "" { "; later starts use what was right and fastest" } else { "" }}")
-        for (slot, tag, _) in notes.picks { std.sys.Stdio.eprintln("blama:   $slot: $tag") }
+        for (slot, tag, _) in shop.notes.picks { std.sys.Stdio.eprintln("blama:   $slot: $tag") }
     }
 }
 
 /// Changes when any of the shaders to choose from does, or what they are compared with.
 priv fn shaders_mark(tags: str) -> u64 {
     let sum = std.hash.fnv1a(std.bytes.of_str(tags))
-    for part in [marked(MUL_SPV), marked(FAST_SPV), marked(MANY_SPV), marked(CROWD_SPV), marked(TENSOR_SPV), marked(PACK_SPV), marked(BYTES_SPV), marked(SPLIT_SPV), marked(FINE_SPV)] {
+    for part in [marked(MUL_SPV), marked(FAST_SPV), marked(MANY_SPV), marked(CROWD_SPV), marked(TENSOR_SPV), marked(PACK_SPV), marked(BYTES_SPV), marked(SPLIT_SPV), marked(ROUND_SPV)] {
         sum = std.hash.fnv1a_from(sum, std.bytes.of_str("$part"))
     }
     sum
@@ -291,118 +309,120 @@ priv fn Gpu.check_usual(mut g: Gpu, all: Vec<Question>) needs { Native } fails {
     g.prompt.bulk = bulk
 }
 
-/// Uses `l` for the matrices of `slot` from now on.
-priv fn Gpu.put(mut g: Gpu, slot: Role, l: Option<Placing>) {
-    match slot {
-        .Tall => { g.one.0 = l }
-        .Short => { g.one.1 = l }
-        .Few => { g.quick = l }
-        .Twice => { g.fine = l }
-        .Eight => { if l is .Some(l) { g.bytes = l.pipe; g.byte_rows = l.rows } else { g.bytes = 0; g.byte_rows = 1 } }
-    }
+/// Uses `l` for the matrices of `role` from now on.
+priv fn Gpu.put(mut g: Gpu, role: Role, l: Option<Placing>) {
+    let p = match role.step { .One => g.one, .Few => g.quick, .Eight => g.eight, .Twice => g.twice }
+    if role.tall { p.tall = l } else { p.short = l }
+    match role.step { .One => { g.one = p }, .Few => { g.quick = p }, .Eight => { g.eight = p }, .Twice => { g.twice = p } }
 }
 
-/// Whether the shaders of `slot` do matrices like `t`.
-priv fn Gpu.suits(g: Gpu, slot: Role, t: Tensor, set: u64) -> bool {
-    if t.kind != .Q4_K { return false }
-    match slot {
-        .Tall => t.rows >= TALL, .Short => t.rows < TALL, .Few => true,
-        .Twice | .Eight => t.rows % 16 == 0 && !g.uneven.contains(set),
-    }
+/// Whether the shaders of `role` do matrices like `t`.
+priv fn Gpu.suits(g: Gpu, role: Role, t: Tensor, set: u64) -> bool {
+    t.kind == .Q4_K && (t.rows >= TALL) == role.tall && (role.step == .One || role.step == .Few || (t.rows % 16 == 0 && !g.uneven.contains(set)))
 }
 
-/// Asks what is in `slot` every question that suits it.
-priv fn Gpu.vet(mut g: Gpu, slot: Role, all: Vec<Question>, n: u64) -> bool needs { Native } fails { GpuFailure } {
-    let some = false
+/// Asks what is in `role` every question that suits it, if there are any.
+priv fn Gpu.vet(mut g: Gpu, role: Role, all: Vec<Question>, n: u64) -> bool needs { Native } fails { GpuFailure } {
     for i in 0..all.len() {
-        if !g.suits(slot, all[i].t, all[i].set) { continue }
-        some = true
+        if !g.suits(role, all[i].t, all[i].set) { continue }
         // Fewer vectors than there is room for, down to the fewest it is used for.
         for v in if n == 1 { [1u64, 2, 3] } else { [n, std.num.max(n - 1, MANY), MANY] } { if !g.ask(all[i], v)? { return false } }
     }
-    some
+    true
 }
 
-/// Fills `slot` with the fastest of `list` that is right: the one in the notes if that still is, or
+/// Fills `role` with the fastest of `list` that is right: the one in the notes if that still is, or
 /// else after a race. Answers how many it had to try.
-priv fn Gpu.settle_slot(mut g: Gpu, m: Model, slot: Role, list: Vec<Layout>, all: Vec<Question>, n: u64, mut notes: Notes, loud: bool) -> u64 needs { Native, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { GpuFailure } {
+priv fn Gpu.settle_role(mut g: Gpu, m: Model, role: Role, list: Vec<Layout>, all: Vec<Question>, n: u64, mut shop: Shop) -> u64 needs { Native, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { GpuFailure } {
     let first: Option<u64> = .None
-    for i in 0..all.len() { if first is .None && g.suits(slot, all[i].t, all[i].set) { first = .Some(i) } }
+    for i in 0..all.len() { if first is .None && g.suits(role, all[i].t, all[i].set) { first = .Some(i) } }
     let .Some(first) = first else { return 0 }
-    let name = slot.name()
-    if notes.picked(name) is .Some(p) {
+    let name = role.name()
+    if shop.notes.picked(name) is .Some(p) {
         if p.0 == "-" { return 0 }
         for l in list {
             if l.tag() != p.0 { continue }
-            if g.try_layout(slot, l) && g.vet(slot, all, n)? { return 0 }
+            if g.try_layout(role, l, mut shop) && g.vet(role, all, n)? { return 0 }
             std.sys.Stdio.eprintln("blama: ${p.0} was right on this card before and is not now, so blama looks for another")
-            notes.wrong(p.0)
+            shop.notes.wrong(p.0)
             break
         }
     }
     let families: Vec<u64> = []
     for l in list { families.push(l.family) }
     let race = Race.new(families)
-    for i in 0..list.len() { if notes.bad.contains(list[i].tag()) { race.marks[i] = .Wrong } }
+    for i in 0..list.len() { if shop.notes.bad.contains(list[i].tag()) { race.marks[i] = .Wrong } }
     let tried: u64 = 0
     while true {
         let now = race.next()
         let (right, time) = match now {
             .Try { i } => {
                 tried += 1
-                notes.trying(list[i].tag())
-                let right = g.try_layout(slot, list[i]) && g.ask(all[first], n)?
-                let time: u64 = if right { g.clocked(m, slot, n)? } else { 0 }
-                if right { notes.trying("") } else { notes.wrong(list[i].tag()) }
-                if loud { std.sys.Stdio.eprintln("blama: $name $i, ${list[i].tag()}, ${list[i].name}: ${if right { "${tenth(time.to_f64() / 1e3)} us" } else { "WRONG" }}") }
+                shop.notes.trying(list[i].tag())
+                let right = g.try_layout(role, list[i], mut shop) && g.ask(all[first], n)?
+                let time: u64 = if right { g.clocked(m, role, n)? } else { 0 }
+                if right { shop.notes.trying("") } else { shop.notes.wrong(list[i].tag()) }
+                if shop.loud { std.sys.Stdio.eprintln("blama: $name $i, ${list[i].tag()}, ${list[i].name}: ${if right { "${tenth(time.to_f64() / 1e3)} us" } else { "WRONG" }}") }
                 (right, time)
             }
-            .Again { i } => (true, if g.try_layout(slot, list[i]) { g.clocked(m, slot, n)? } else { std.u64.MAX }),
+            .Again { i } => (true, if g.try_layout(role, list[i], mut shop) { g.clocked(m, role, n)? } else { std.u64.MAX }),
             .Vet { i } => {
-                let right = g.try_layout(slot, list[i]) && g.vet(slot, all, n)?
-                if !right { notes.wrong(list[i].tag()) }
-                if loud { std.sys.Stdio.eprintln("blama: $name $i, ${list[i].tag()}: ${if right { "right every time, and used" } else { "WRONG for some weights" }}") }
+                let right = g.try_layout(role, list[i], mut shop) && g.vet(role, all, n)?
+                if !right { shop.notes.wrong(list[i].tag()) }
+                if shop.loud { std.sys.Stdio.eprintln("blama: $name $i, ${list[i].tag()}: ${if right { "right every time, and used" } else { "WRONG for some weights" }}") }
                 (right, 0u64)
             }
             .Done => break,
         }
         race.heard(now, right, time)
     }
-    if race.winner() is .Some(i) { notes.pick(name, list[i].tag(), race.times[i]) } else {
+    if race.winner() is .Some(i) { shop.notes.pick(name, list[i].tag(), race.times[i]) } else {
         // `check_usual` has settled what to do without one.
-        g.put(slot, .None)
-        notes.pick(name, "-", 0)
+        g.put(role, .None)
+        shop.notes.pick(name, "-", 0)
     }
     tried
 }
 
-/// Puts `l` in `slot`, or answers false if the driver can't build it. Shaders that were built before are
-/// built again, which drivers remember.
-priv fn Gpu.try_layout(mut g: Gpu, slot: Role, l: Layout) -> bool needs { Native } {
-    let made: Option<Placing> = try { .Some(l.build(mut g.d)?) } catch { GpuFailure { .. } => .None }
-    if slot == .Twice && g.split == 0 { g.split = g.d.pipeline(SPLIT_SPV, [0]) catch { GpuFailure { .. } => 0 } }
-    g.put(slot, made)
-    made is .Some(_) && (slot != .Twice || g.split != 0)
+/// What a round of trying needs at hand: the notes, and every shader built so far by its tag, or none where
+/// the driver refused.
+priv struct Shop { notes: Notes, built: Map<str, Option<Placing>>, loud: bool }
+
+/// Puts `l` in `role`, or answers false if the driver can't build it.
+priv fn Gpu.try_layout(mut g: Gpu, role: Role, l: Layout, mut shop: Shop) -> bool needs { Native } {
+    let tag = l.tag()
+    let made: Option<Placing> = match shop.built.lookup(tag) {
+        .Some(before) => before,
+        .None => {
+            let new: Option<Placing> = try { .Some(l.build(mut g.d)?) } catch { GpuFailure { .. } => .None }
+            shop.built.insert(tag, new)
+            new
+        }
+    }
+    if role.step == .Twice && g.split == 0 { g.split = g.d.pipeline(SPLIT_SPV, [0]) catch { GpuFailure { .. } => 0 } }
+    g.put(role, made)
+    made is .Some(_) && (role.step != .Twice || g.split != 0)
 }
 
 /// `--round WAY,SUBGROUPS,TILES`, if the card gets it right.
-priv fn Gpu.take_rounded(mut g: Gpu, coarse: Vec<Question>) needs { Native, std.sys.Stdio } fails { GpuFailure } {
+priv fn Gpu.take_rounded(mut g: Gpu, coarse: Vec<Question>, mut shop: Shop) needs { Native, std.sys.Stdio } fails { GpuFailure } {
     let (how, subs, down) = (g.rounded[0], g.rounded[1], g.rounded[2])
     let .Some(t) = g.d.tiles else { std.sys.Stdio.eprintln("blama: this card has no matrix hardware for --round"); return }
     if t.deep == 0 { std.sys.Stdio.eprintln("blama: this card has no 8-bit matrix hardware for --round"); return }
     let l = Layout { name: "", how: .Bytes { how, subs, down }, rows: (down * t.edge).to_u64(), vectors: 16 }
-    if g.try_layout(.Eight, l) && g.vet(.Eight, coarse, FEW)? { return }
-    g.put(.Eight, .None)
+    let (tall, short) = (Role { step: .Eight, tall: true }, Role { step: .Eight, tall: false })
+    if g.try_layout(tall, l, mut shop) && g.try_layout(short, l, mut shop) && g.vet(tall, coarse, FEW)? && g.vet(short, coarse, FEW)? { return }
+    g.eight = Pick.none()
     std.sys.Stdio.eprintln("blama: this card gets --round $how,$subs,$down wrong, so blama goes without. --round auto looks for one that is right")
 }
 
-/// Runs the matrices of three layers that suit `slot`, waiting where `Gpu.read` waits.
-priv fn Gpu.weigh(mut g: Gpu, m: Model, slot: Role, n: u64) needs { Native } {
+/// Runs the matrices of three layers that suit `role`, waiting where `Gpu.read` waits.
+priv fn Gpu.weigh(mut g: Gpu, m: Model, role: Role, n: u64) needs { Native } {
     let last = g.layers.len() - 1
     for i in [0u64, last / 2, last] {
         let turn: u64 = 0
         for p in g.matrices(m, i) {
-            if !(match slot { .Tall | .Short => g.suits(slot, p.t, p.set), _ => true }) { continue }
+            if !g.suits(role, p.t, p.set) { continue }
             if p.turn != turn { g.step("trying shaders"); turn = p.turn }
             g.mul(p.t, p.set, p.from, p.to, n)
         }
@@ -411,11 +431,11 @@ priv fn Gpu.weigh(mut g: Gpu, m: Model, slot: Role, n: u64) needs { Native } {
 }
 
 /// Nanoseconds that `Gpu.weigh` takes.
-priv fn Gpu.clocked(mut g: Gpu, m: Model, slot: Role, n: u64) -> u64 needs { Native, std.sys.Clock } fails { GpuFailure } {
+priv fn Gpu.clocked(mut g: Gpu, m: Model, role: Role, n: u64) -> u64 needs { Native, std.sys.Clock } fails { GpuFailure } {
     let times: u64 = 1
     while true {
         let clock = std.sys.Clock.now()
-        for _i in 0..times { g.weigh(m, slot, n) }
+        for _i in 0..times { g.weigh(m, role, n) }
         g.d.finish()?
         let took = std.num.max(std.sys.Clock.now() - clock, 1)
         if took >= LONG_ENOUGH || times >= 64 { return took / times }
@@ -435,5 +455,5 @@ priv fn Gpu.warm(mut g: Gpu, m: Model, n: u64) needs { Native, std.sys.Clock } f
         g.d.finish()?
     }
     let clock = std.sys.Clock.now()
-    while std.sys.Clock.now() - clock < 50000000 { let _ = g.clocked(m, .Few, n)? }
+    while std.sys.Clock.now() - clock < 50000000 { for tall in [true, false] { let _ = g.clocked(m, Role { step: .One, tall }, n)? } }
 }

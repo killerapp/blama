@@ -65,6 +65,21 @@ test "8-bit matrix hardware agrees with plain arithmetic" {
     }
 }
 
+test "every shape of the 8-bit step for rounds of guesses agrees with plain arithmetic" {
+    let seed: u64 = 12
+    provide { std.Unsafe } {
+        provide { Sys, Call } {
+            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+            if cards.len() == 0 { return }
+            let .Some(tiles) = cards[0].tiles else { return }
+            for shape in ROUND_SHAPES {
+                let .Some(settings) = round_settings(tiles, cards[0].group, shape) else { continue }
+                compare(.Q4_K, ROUND_SPV, settings, 77, 11, 0.00001, (shape.tall.to_u64(), 16), mut seed)?
+            }
+        }
+    }
+}
+
 test "the 8-bit step for whole prompts agrees with plain arithmetic" {
     let seed: u64 = 10
     provide { std.Unsafe } {
@@ -130,7 +145,7 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
         if kind == .BF16 { w[at + 1] = 0x3d }
     }
     let bulk = code == BULK_SPV
-    let bytes = bulk || code == BYTES_SPV
+    let bytes = bulk || code == BYTES_SPV || code == ROUND_SPV
     if bytes { even_out(mut w) }
     let x: Vec<f32> = []
     for _i in 0..t.cols * n { x.push((pick(mut seed, 2001).to_i64() - 1000).to_f32() / 250.0) }

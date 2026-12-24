@@ -19,10 +19,11 @@ pub struct Layout {
 priv enum Make {
     /// fast.comp, for one vector.
     One { group: u32, tall: u32 }
-    /// bytes.comp, and fine.comp for `wide` vectors: how to do without parts of the driver, subgroups, and
-    /// tiles from top to bottom.
+    /// bytes.comp: how to do without parts of the driver, subgroups, and tiles from top to bottom.
     Bytes { how: u32, subs: u32, down: u32 }
-    Fine { how: u32, subs: u32, down: u32, wide: u32 }
+    /// round.comp in 8 bits, and for up to `n` vectors that split.comp has cut in two.
+    Round { shape: RoundShape }
+    Split { shape: RoundShape, n: u32 }
     /// many.comp and crowd.comp with these settings.
     Many { tall: u32, wide: u32, down: u32 }
     Crowd { group: u32, tall: u32, wide: u32, down: u32 }
@@ -44,36 +45,43 @@ pub fn one_layouts(group: u32) -> Vec<Layout> {
     all
 }
 
-/// The ways of bytes.comp, or of fine.comp for up to `wide` vectors, that fit a card, those that were right on
-/// an RTX 4090 first.
-pub fn byte_layouts(tiles: Option<TileShape>, group: u32, wide: Option<u32>) -> Vec<Layout> {
+/// The ways to multiply by up to 16 vectors in 8 bits that fit a card. Those of bytes.comp that were right on an
+/// RTX 4090 come before the others.
+pub fn byte_layouts(tiles: Option<TileShape>, group: u32) -> Vec<Layout> {
     let all: Vec<Layout> = []
     let .Some(t) = tiles else { return all }
     if t.deep == 0 { return all }
+    for shape in ROUND_SHAPES {
+        if round_settings(t, group, shape) is .None { continue }
+        all.push(Layout { name: "${shape.tall} rows on 8-bit hardware for ${shape.group} invocations, ${shape.lanes} at a time", how: .Round { shape }, rows: shape.tall.to_u64(), vectors: 16 })
+    }
     for how in [6u32, 4, 7, 0, 1, 2, 3, 5] {
-        for (subs, down) in [(8u32, 2u32), (4, 1), (8, 1), (4, 2), (16, 1), (16, 2), (2, 1)] {
-            if subs * t.sub > group || byte_room(t, how, subs, down, wide) > t.shared { continue }
-            let kind = if how == 0 { "8-bit hardware" } else { "8-bit hardware, way $how" }
-            all.push(match wide {
-                .None => Layout { name: "$kind, $subs subgroups by $down", how: .Bytes { how, subs, down }, rows: (down * t.edge).to_u64(), vectors: 16, family: how.to_u64() + 1 },
-                .Some(wide) => Layout { name: "$kind twice, $subs subgroups by $down for $wide vectors", how: .Fine { how, subs, down, wide }, rows: (down * t.edge).to_u64(), vectors: wide.to_u64(), family: how.to_u64() + 1 },
-            })
+        for (subs, down) in [(8u32, 2u32), (4, 1), (8, 1), (4, 2), (2, 1)] {
+            if subs * t.sub > group || byte_room(t, how, subs, down) > t.shared { continue }
+            all.push(Layout { name: "8-bit hardware, way $how, $subs subgroups by $down", how: .Bytes { how, subs, down }, rows: (down * t.edge).to_u64(), vectors: 16, family: how.to_u64() + 1 })
         }
     }
     all
 }
 
-/// Bytes of shared memory that bytes.comp or fine.comp takes.
-priv fn byte_room(t: TileShape, how: u32, subs: u32, down: u32, wide: Option<u32>) -> u32 {
-    let tile = t.edge * t.edge * 4
-    let vecs = wide ?? 16
-    let cols = if wide is .Some(_) { vecs * 2 } else { 16 }
-    let apart = wide is .Some(_) && vecs >= t.edge
-    let tall = down * t.edge
-    let sum = tile + subs * tall * (if apart { vecs } else { cols }) * 4
+/// The ways to use 8-bit hardware twice for up to `n` vectors, so that about 15 bits of each number count.
+pub fn split_layouts(tiles: Option<TileShape>, group: u32, n: u32) -> Vec<Layout> {
+    let all: Vec<Layout> = []
+    let .Some(t) = tiles else { return all }
+    for shape in SPLIT_SHAPES {
+        if split_settings(t, group, shape, n) is .None { continue }
+        all.push(Layout { name: "${shape.tall} rows on 8-bit hardware twice for ${shape.group} invocations, ${shape.lanes} at a time", how: .Split { shape, n }, rows: shape.tall.to_u64(), vectors: n.to_u64() })
+    }
+    all
+}
+
+/// Bytes of shared memory that bytes.comp takes.
+priv fn byte_room(t: TileShape, how: u32, subs: u32, down: u32) -> u32 {
+    let (tile, tall) = (t.edge * t.edge * 4, down * t.edge)
+    let sum = tile + subs * tall * 64
     if how & 1 != 0 { sum += subs * tall * 64 }
-    if how & 2 != 0 { sum += subs * cols * 64 }
-    if how & 4 != 0 { sum += subs * tile * (if apart { 2 } else { 1 }) }
+    if how & 2 != 0 { sum += subs * 1024 }
+    if how & 4 != 0 { sum += subs * tile }
     sum
 }
 
@@ -107,10 +115,22 @@ pub fn Layout.tag(l: Layout) -> str {
     match l.how {
         .One { group, tall } => "one,$group,$tall",
         .Bytes { how, subs, down } => "bytes,$how,$subs,$down",
-        .Fine { how, subs, down, wide } => "fine,$how,$subs,$down,$wide",
+        .Round { shape } => "round,${shape.group},${shape.tall},${shape.lanes}",
+        .Split { shape, n } => "split,${shape.group},${shape.tall},${shape.lanes},$n",
         .Many { tall, wide, down } => "many,$tall,$wide,$down",
         .Crowd { group, tall, wide, down } => "crowd,$group,$tall,$wide,$down",
         .Tiles { group, tall, wide, runs } => "tiles,$group,$tall,$wide,$runs",
+    }
+}
+
+/// Invocations in a workgroup.
+pub fn Layout.group(l: Layout, tiles: Option<TileShape>) -> u32 {
+    let sub: u32 = match tiles { .Some(t) => t.sub, .None => 1 }
+    match l.how {
+        .One { group, .. } | .Crowd { group, .. } | .Tiles { group, .. } => group,
+        .Round { shape } | .Split { shape, .. } => shape.group,
+        .Bytes { subs, .. } => subs * sub,
+        .Many { .. } => 64,
     }
 }
 
@@ -128,11 +148,16 @@ priv fn Layout.usual(l: Layout, tiles: Option<TileShape>) -> (Vec<u32>, Vec<u32>
             let .Some(t) = tiles else { return ([], []) }
             (std.slice.to_vec(BYTES_SPV), std.slice.to_vec(byte_settings(t, subs, down, how)))
         }
-        .Fine { how, subs, down, wide } => {
+        // The lists above only offer these where there are settings for them.
+        .Round { shape } => {
             let .Some(t) = tiles else { return ([], []) }
-            let settings = std.slice.to_vec(byte_settings(t, subs, down, how))
-            settings.push(wide)
-            (std.slice.to_vec(FINE_SPV), settings)
+            let .Some(settings) = round_settings(t, std.u32.MAX, shape) else { return ([], []) }
+            (std.slice.to_vec(ROUND_SPV), std.slice.to_vec(settings))
+        }
+        .Split { shape, n } => {
+            let .Some(t) = tiles else { return ([], []) }
+            let .Some(settings) = split_settings(t, std.u32.MAX, shape, n) else { return ([], []) }
+            (std.slice.to_vec(ROUND_SPV), std.slice.to_vec(settings))
         }
         .Many { tall, wide, down } => (std.slice.to_vec(MANY_SPV), [q, tall, wide, down]),
         .Crowd { group, tall, wide, down } => (std.slice.to_vec(CROWD_SPV), [group, tall, wide, down]),

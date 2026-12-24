@@ -1,0 +1,61 @@
+namespace blama
+
+// Shows the same for round.comp as bytes_tests.blood does for bytes.comp: on a card made of Blood code, with
+// the matrix sizes of an RTX 4090 and every weight and vector unknown, all results are the right sums, and
+// nothing depends on what the specifications leave open.
+
+/// `size` has the columns, rows and vectors of the whole step.
+priv fn round_bench(t: TileShape, shape: RoundShape, deal: u64, size: (u64, u64, u64)) -> Bench_ {
+    // Without settings, the proof fails.
+    let settings: Vec<u32> = []
+    if round_settings(t, 1024, shape) is .Some(s) { settings = s.to_vec() }
+    Bench_ {
+        code: words_of(ROUND_SPV), settings, card: PaperCard { sub: t.sub.to_u64(), deal, mixed: deal == 3 },
+        cols: size.0, rows: size.1, count: size.2, tall: shape.tall.to_u64(), wide: 16, padded: 16, turns: false,
+    }
+}
+
+priv fn round_way(i: u64) needs { std.test.Asserts } {
+    let shape = ROUND_SHAPES[i]
+    let tall = shape.tall.to_u64()
+    let all: Vec<Bench_> = []
+    // One block, blocks that don't share out evenly between lanes, and rows and vectors left over.
+    for (deal, size) in [(0u64, (256u64, tall, 16u64)), (1, (768, tall + 13, 11)), (2, (1024, tall - 3, 5)), (3, (1280, tall, 16))] { all.push(round_bench(RTX, shape, deal, size)) }
+    // Mesa's software driver has too little shared memory for some.
+    if round_settings(MESA, 1024, shape) is .Some(_) { all.push(round_bench(MESA, shape, 3, (768, tall - 3, 11))) }
+    proof(move all).assert_proved()
+}
+
+test "round.comp's shape 0 is right on paper" { round_way(0) }
+test "round.comp's shape 1 is right on paper" { round_way(1) }
+test "round.comp's shape 2 is right on paper" { round_way(2) }
+test "round.comp's shape 3 is right on paper" { round_way(3) }
+test "round.comp's shape 4 is right on paper" { round_way(4) }
+test "round.comp's shape 5 is right on paper" { round_way(5) }
+test "round.comp's shape 6 is right on paper" { round_way(6) }
+test "round.comp's shape 7 is right on paper" { round_way(7) }
+
+test "round.comp is right on paper for the ends of Glimmer's largest weights" {
+    for (i, cols, rows) in [(0u64, 6656u64, 19968u64), (2, 19968, 6656)] {
+        let b = round_bench(RTX, ROUND_SHAPES[i], 1, (cols, rows, 16))
+        assert why_not(b, 0) == ""
+        assert why_not(b, b.groups() - 1) == ""
+    }
+}
+
+test "the proof of round.comp notices a missing wait" {
+    let barrier: u32 = 4 << 16 | 224
+    let checks: Vec<verify.BreakVerdict> = []
+    // Before the first round, after each, and before the lanes are added up.
+    for nth in 0..3 {
+        let b = round_bench(RTX, ROUND_SHAPES[2], 0, (1024, 32, 16))
+        let left = nth
+        for i in 5..b.code.len() {
+            if b.code[i] != barrier { continue }
+            if left == 0 { for j in 0..4 { b.code[i + j] = 1 << 16 }; break }
+            left -= 1
+        }
+        checks.push(verify.breaks("without barrier $nth", proof([b]), .{}))
+    }
+    verify.assert_all_break(checks)
+}

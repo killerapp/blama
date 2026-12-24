@@ -41,6 +41,13 @@ priv struct Places {
     angles: u64, scores: u64, small: u64, more: u64, look: u64, looks: u64, packed: u64, tops: u64, lists: u64
 }
 
+/// Layouts for one step: for matrices with at least `TALL` rows, and for those with fewer. What suits one may
+/// leave part of the card idle with the other.
+@derive(Copy)
+pub struct Pick { pub tall: Option<Placing>, pub short: Option<Placing> }
+pub fn Pick.none() -> Pick { Pick { tall: .None, short: .None } }
+priv fn Pick.of(p: Pick, t: Tensor) -> Option<Placing> { if t.rows >= TALL { p.tall } else { p.short } }
+
 /// The last layers of a model, and what turns their result into scores, held on a GPU.
 pub struct Gpu {
     priv d: Device
@@ -58,28 +65,28 @@ pub struct Gpu {
     priv muls: Vec<u64>, priv many: Vec<u64>, priv few: Vec<u64>, priv tiled: Vec<u64>
     /// Q4_K times one vector, for matrices with many rows and with fewer (0 if the card can't).
     priv fast: (u64, u64)
-    /// Q4_K times one vector, for matrices with many rows and with fewer, and times a few together, in the
-    /// layouts `tune` settled on, if it has.
-    priv one: (Option<Placing>, Option<Placing>)
-    priv quick: Option<Placing>
-    /// The same with 8-bit hardware used twice, if that is faster: split.comp and fine.comp.
-    priv split: u64, priv fine: Option<Placing>
+    /// Q4_K times one vector, and times a few together, in the layouts `tune` settled on, if it has.
+    priv one: Pick, priv quick: Pick
+    /// Q4_K times a few vectors rounded to 8 bits, if that is wanted, and with 8-bit hardware used twice for
+    /// about 15 bits, if that is faster than `quick`.
+    priv eight: Pick, priv twice: Pick
     /// For the likeliest token and for the `TOPS` likeliest: best.comp's two steps.
     priv top_one: (u64, u64), priv top_many: (u64, u64)
     /// How many of the likeliest tokens `read` answers for each token, or 0 for every score.
     pub brief: u64
-    /// Vectors rounded to 8 bits, and Q4_K times a few of them, if that is wanted and the card can (0
-    /// otherwise). `packed` is where such vectors go in the working buffer, and `holds`
-    /// says which ones are there: their place, how many and how long. `uneven` are the weights with
-    /// blocks that have more than one scale, which these shaders and fine.comp can't do.
-    /// `rounded` is bytes.comp's way, subgroups and tiles if they were asked for; `tune` turns it on.
-    pub rounded: Vec<u32>, priv pack: u64, priv bytes: u64, priv byte_rows: u64
+    /// `--round`'s way of bytes.comp, subgroups and tiles, if they were given. `tune` turns it on.
+    pub rounded: Vec<u32>
+    /// pack.comp and split.comp, which round vectors to 8 bits and cut them in two of 8 bits. `packed` is
+    /// where such vectors go in the working buffer, and `holds` says which ones are there: their place, how
+    /// many and how long. `uneven` are the weights with blocks that have more than one scale, which the
+    /// shaders for such vectors can't do.
+    priv pack: u64, priv split: u64
     pub packed: u64, pub holds: (u64, u64, u64), priv uneven: Vec<u64>
     /// Steps for reading prompts, if they were asked for (see prompt.blood).
     priv prompt: Prompt
     /// Glimmer's drafter, if one is loaded.
     pub draft: Vec<Draft>
-    priv norm: u64, priv norm_wide: u64, priv keep: u64, priv attend: u64, priv add: u64, priv silu: u64, priv finals: u64
+    priv norm: u64, priv norm_wide: u64, priv attend: u64, priv add: u64, priv silu: u64, priv finals: u64
     /// Steps that do several small things at once: adding a result to the running vectors and scaling
     /// them for the next step, and getting queries, or keys and values, ready for attention.
     priv join: u64, priv asks: u64, priv answers: u64
@@ -269,11 +276,11 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     // One workgroup scales a whole long vector, and a big one waits for more numbers at once.
     let wide: u32 = if c.group >= 512 { 512 } else { 64 }
     Gpu {
-        first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls, many, few, tiled, fast, one: (.None, .None), quick: .None, split: 0, fine: .None, brief: 0,
+        first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls, many, few, tiled, fast, one: Pick.none(), quick: Pick.none(), eight: Pick.none(), twice: Pick.none(), brief: 0,
         top_one: dev.best_of(1)?, top_many: dev.best_of(TOPS)?,
-        rounded: rounded.clone(), pack: 0, bytes: 0, byte_rows: 1, packed: at.packed, holds: (0, 0, 0), uneven: [], prompt: Prompt.none(),
+        rounded: rounded.clone(), pack: 0, split: 0, packed: at.packed, holds: (0, 0, 0), uneven: [], prompt: Prompt.none(),
         base: dev.pair(work, fixed)?,
-        norm: dev.pipeline(NORM_SPV, [64])?, norm_wide: dev.pipeline(NORM_SPV, [wide])?, keep: dev.pipeline(KEEP_SPV, [0])?,
+        norm: dev.pipeline(NORM_SPV, [64])?, norm_wide: dev.pipeline(NORM_SPV, [wide])?,
         attend: if s.head == 32 || s.head == 64 || s.head == 128 || s.head == 256 { dev.pipeline(FOCUS_SPV, [head / 32, gated])? } else { dev.pipeline(ATTEND_SPV, [gated])? },
         join: dev.pipeline(JOIN_SPV, [if s.width >= 1024 { wide } else { 64 }])?, asks: dev.pipeline(HEADS_SPV, [head, 0])?, answers: dev.pipeline(HEADS_SPV, [head, 1])?,
         add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, finals: dev.pipeline(EACH_SPV, [2])?,
@@ -410,28 +417,20 @@ pub fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { 
     for i in 0..KINDS.len() { if KINDS[i] == t.kind { k = i } }
     let push: [u32; 6] = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), x.to_u32(), y.to_u32(), n.to_u32()]
     let even = t.cols % 32 == 0 && x % 4 == 0
-    if g.bytes != 0 && t.kind == .Q4_K && even && n >= MANY && n <= FEW && t.rows % 16 == 0 && !g.uneven.contains(set) {
-        let padded: u64 = 16
-        if g.holds != (x, n, t.cols) {
-            g.d.run(g.pack, g.base, 0, [t.cols.to_u32(), x.to_u32(), g.packed.to_u32(), n.to_u32(), padded.to_u32()], t.cols / 256, padded)
-            g.d.settle()
-            g.holds = (x, n, t.cols)
+    if t.kind == .Q4_K && even && n >= MANY && n <= FEW && t.rows % 16 == 0 && !g.uneven.contains(set) {
+        // The number of vectors is marked when they are cut in two, since both kinds go to the same place.
+        let (l, pipe, held) = if g.eight.of(t) is .Some(l) { (Option.Some(l), g.pack, (x, n, t.cols)) } else { (g.twice.of(t), g.split, (x, n | SPLIT, t.cols)) }
+        if l is .Some(l) && n <= l.vectors {
+            if g.holds != held {
+                g.d.run(pipe, g.base, 0, [t.cols.to_u32(), x.to_u32(), g.packed.to_u32(), n.to_u32(), l.vectors.to_u32()], t.cols / 256, l.vectors)
+                g.d.settle()
+                g.holds = held
+            }
+            g.d.run(l.pipe, g.base, set, [push[0], push[1], push[2], g.packed.to_u32(), push[4], push[5]], (t.rows + l.rows - 1) / l.rows, 1)
+            return
         }
-        g.d.run(g.bytes, g.base, set, [push[0], push[1], push[2], g.packed.to_u32(), push[4], push[5]], (t.rows + g.byte_rows - 1) / g.byte_rows, 1)
-        return
     }
-    if g.fine is .Some(l) && t.kind == .Q4_K && even && n >= MANY && n <= l.vectors && t.rows % 16 == 0 && !g.uneven.contains(set) {
-        // The number of vectors is marked, since others leave vectors there cut another way.
-        let held = (x, n | SPLIT, t.cols)
-        if g.holds != held {
-            g.d.run(g.split, g.base, 0, [t.cols.to_u32(), x.to_u32(), g.packed.to_u32(), n.to_u32(), l.vectors.to_u32()], t.cols / 256, l.vectors)
-            g.d.settle()
-            g.holds = held
-        }
-        g.d.run(l.pipe, g.base, set, [push[0], push[1], push[2], g.packed.to_u32(), push[4], push[5]], (t.rows + l.rows - 1) / l.rows, 1)
-        return
-    }
-    if g.quick is .Some(l) && t.kind == .Q4_K && even && n >= MANY && n <= FEW && (!l.whole || (t.rows % 4 == 0 && y % 4 == 0)) {
+    if g.quick.of(t) is .Some(l) && t.kind == .Q4_K && even && n >= MANY && n <= FEW && (!l.whole || (t.rows % 4 == 0 && y % 4 == 0)) {
         g.d.run(l.pipe, g.base, set, push, (t.rows + l.rows - 1) / l.rows, (n + l.vectors - 1) / l.vectors)
         return
     }
@@ -439,7 +438,7 @@ pub fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { 
     if even && n >= MANY && g.tiled[k] != 0 && t.rows % 4 == 0 && y % 4 == 0 { g.d.run(g.tiled[k], g.base, set, push, (t.rows + 63) / 64, (n + 63) / 64) }
     else if even && n >= MANY && n <= FEW && g.few[k] != 0 { g.d.run(g.few[k], g.base, set, push, (t.rows + 127) / 128, 1) }
     else if even && n >= MANY && g.many[k] != 0 { g.d.run(g.many[k], g.base, set, push, (t.rows + 63) / 64, (n + 63) / 64) }
-    else if even && t.kind == .Q4_K && (if t.rows >= TALL { g.one.0 } else { g.one.1 }) is .Some(l) && t.rows <= 65535 * l.rows { g.d.run(l.pipe, g.base, set, push, (t.rows + l.rows - 1) / l.rows, n) }
+    else if even && t.kind == .Q4_K && g.one.of(t) is .Some(l) && t.rows <= 65535 * l.rows { g.d.run(l.pipe, g.base, set, push, (t.rows + l.rows - 1) / l.rows, n) }
     else if even && t.kind == .Q4_K && g.fast.0 != 0 && t.rows <= 262140 { g.d.run(if t.rows >= TALL { g.fast.0 } else { g.fast.1 }, g.base, set, push, (t.rows + 3) / 4, n) }
     else { g.d.run(g.muls[k], g.base, set, push, (t.rows + 7) / 8, n) }
 }

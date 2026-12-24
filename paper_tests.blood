@@ -107,8 +107,9 @@ pub fn Paper.new(code: [u32], settings: [u32], card: PaperCard) -> Paper fails {
     let bound = code[3].to_u64()
     let none = Shape_ { form: .None, size: 0, inner: 0, n: 0, signed: false, rows: 0, cols: 0, usage: 0, room: 0, at: 0 }
     let p = Paper {
-        code, card, types: Vec.filled(bound, none), members: [], kind: Vec.filled(bound, 0), home: Vec.filled(bound, 0), size: 0,
-        start: [], label: Vec.filled(bound, 0), first: 0, given: Vec.filled(bound, 0), set: Vec.filled(bound, 0), strict: false,
+        code, card, types: Vec.filled(bound, none), members: [], kind: Vec.filled(bound, 0), home: Vec.filled(bound, 0),
+        // Place 0 stays empty, because `go` takes it to mean that a step has no second number.
+        size: 1, start: [BLANK], label: Vec.filled(bound, 0), first: 0, given: Vec.filled(bound, 0), set: Vec.filled(bound, 0), strict: false,
         group: 0, own: 0, common: 0, regs: [], mine: [], shared: [], wrote: [], writer: [], read: [], reader: [], epoch: 0,
         at: [], from: [], state: [], nodes: [], sums: [], pairs: [], work: [], weights: [], second: [], length: 0, push: [], written: [], steps: 0, all: (1, 1),
     }
@@ -547,7 +548,7 @@ priv fn Paper.plain(mut p: Paper, op: u64, a: u64, b: u64, wide: u64) -> u64 fai
         let v = match op {
             124 | 115 => a, 127 => a ^ 0x80000000, 171 => yes(a != b), 174 => yes(a >= b), 178 => yes(a <= b), 168 => yes(a == 0), 128 => a + b, 130 => a + 0x100000000 - b, 132 | 143 => a * b, 194 => a >> b, 196 => a << b, 197 => a | b, 199 => a & b,
             134 => if b == 0 { broken<u64>("division by zero")? } else { a / b }, 137 => if b == 0 { broken<u64>("division by zero")? } else { a % b },
-            170 => yes(a == b), 176 => yes(a < b), 180 => yes(real_(a) == real_(b)),
+            170 => yes(a == b), 172 => yes(a > b), 176 => yes(a < b), 180 => yes(real_(a) == real_(b)),
             110 => real_(a).to_i64().to_u64(), 111 => bits_(whole_(a).to_f32()), 112 => bits_(a.to_f32()),
             129 => bits_(real_(a) + real_(b)), 131 => bits_(real_(a) - real_(b)), 133 => bits_(real_(a) * real_(b)), 136 => bits_(real_(a) / real_(b)),
             _ => broken<u64>("step $op")?,

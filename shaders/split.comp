@@ -1,9 +1,10 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : require
-// Rounds vectors to whole numbers from -32512 to 32512 for fine.comp, and splits each into two of 8 bits:
-// `high` times 256, plus `low`. Every 256 numbers share a scale, as in pack.comp. A workgroup does 256
-// numbers of one vector. First come the high halves of all `padded` vectors, then their low halves, and
-// then, for every 256 numbers, their scale and the sum of them all, rounded.
+// Rounds vectors to whole numbers from -32512 to 32512, and splits each into two of 8 bits: `high` times
+// 256, plus `low`. Every 256 numbers share a scale, as in pack.comp. A workgroup does 256 numbers of one
+// vector. What it writes looks as if pack.comp had rounded twice as many vectors: first the high halves
+// of all `padded` vectors, then their low halves, and then, for every 256 numbers, a scale and a sum. A vector
+// times any weights is its high half times them plus its low half times them.
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) buffer Work { float w[]; };
 layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
@@ -38,8 +39,12 @@ void main() {
     if (me == 0) {
         int sum = 0;
         [[unroll]] for (uint i = 0; i < 64; i++) sum += sums[i];
+        // For the high halves, then for the low ones. The high ones bring the whole sum along.
         uint about = y + 2 * padded * (cols / 4) + (v * (cols / 256) + block) * 2;
-        w[about] = scale;
+        w[about] = scale * 256.0;
         w[about + 1] = scale * float(sum);
+        about += padded * (cols / 256) * 2;
+        w[about] = scale;
+        w[about + 1] = 0.0;
     }
 }

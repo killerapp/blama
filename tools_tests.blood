@@ -1,0 +1,56 @@
+namespace blama
+
+priv fn arg(key: str, value: str) -> std.json.Value { std.json.decode<std.json.Value>("{${std.json.encode(key)}:${std.json.encode(value)}}") ?? std.json.Value.Null }
+
+priv fn fill() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home/notes/work")?
+    std.sys.Fs.make_dir_all("/home/notes2")?
+    std.sys.write_text("/home/secret", "key")?
+    std.sys.write_text("/home/notes2/other", "key")?
+    std.sys.write_text("/home/notes/a.md", "one\ntwo milk\nthree")?
+    std.sys.write_text("/home/notes/work/b.md", "milk\n")?
+    std.sys.Fs.symlink("/home/secret", "/home/notes/out")?
+    std.sys.Fs.symlink("a.md", "/home/notes/in")?
+}
+
+test "tools read the shared folder" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        fill()?
+        provide { Shelf.Folder("/home/notes") } {
+            assert run_tool("read_file", arg("path", "work/b.md")) == "milk\n"
+            assert run_tool("read_file", arg("path", "in")) == "one\ntwo milk\nthree"
+            assert run_tool("list_files", arg("path", "")).contains("work/\n")
+            assert run_tool("search_files", arg("text", "milk")) == "a.md:2: two milk\nwork/b.md:1: milk\n"
+            assert search_files_wide("milk") == search_files("milk")
+            assert run_tool("search_files", arg("text", "key")) == "nothing found"
+        }
+    }
+}
+
+test "tools can't leave the shared folder" {
+    provide { std.sys.MemFs } {
+        fill()?
+        provide { Shelf.Folder("/home/notes") } {
+            for path in ["/home/secret", "../secret", "work/../../secret", "../notes2/other", "out", "..\\secret", "C:/x", "../notes"] {
+                let said = run_tool("read_file", arg("path", path))
+                assert said.starts_with("error:")
+            }
+        }
+    }
+}
+
+test "calls side by side answer as they do in turn" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        fill()?
+        provide { Shelf.Folder("/home/notes") } {
+            let calls: Vec<ToolCall> = []
+            for i in 0..40 {
+                let (name, key, value) = if i % 3 == 0 { ("read_file", "path", "a.md") } else if i % 3 == 1 { ("search_files", "text", "milk") } else { ("list_files", "path", "work") }
+                calls.push(ToolCall { id: "$i", name: name.clone(), args: arg(key, value) })
+            }
+            let turn: Vec<str> = []
+            for c in calls { turn.push(run_tool(c.name, c.args)) }
+            assert run_tools(calls) == turn
+        }
+    }
+}
