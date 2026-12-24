@@ -132,8 +132,9 @@ pub fn Drafter.room(r: Drafter) -> (DraftPlaces, u64) {
     let b = next; next += PLACES * r.width
     let dyn = next; next += PLACES * r.layers[0].attn_blend.rows
     let q = next; next += PLACES * r.heads * r.head
-    let k = next; next += BATCH * kv
-    let v = next; next += BATCH * kv
+    // Every layer has its own, so that what they remember can be worked out side by side.
+    let k = next; next += r.layers.len() * BATCH * kv
+    let v = next; next += r.layers.len() * BATCH * kv
     let mixed = next; next += PLACES * r.heads * r.head
     let up = next; next += PLACES * r.hidden
     let gate = next; next += PLACES * r.hidden
@@ -163,7 +164,7 @@ pub struct Draft {
     /// Its working buffer with its fixed numbers, and by itself.
     base: u64, alone: u64
     kept: Kept
-    lay: u64, turn: u64, look: u64, conv: u64, best: (u64, u64)
+    lay: u64, asks: u64, answers: u64, look: u64, conv: u64, best: (u64, u64)
 }
 
 /// Which part of the conversation a drafter remembers: `held` tokens from the conversation's token
@@ -218,7 +219,7 @@ pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails {
         })
         for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_blend, y.ffn_blend] { g.ready(t.kind)? }
         let on = layers[i]
-        for (t, set) in [(y.q, on.q), (y.k, on.k), (y.v, on.v), (y.o, on.o), (y.up, on.up), (y.gate, on.gate), (y.down, on.down)] { g.note(d, t, set) }
+        for (t, set) in [(y.q, on.q), (y.k, on.k), (y.v, on.v), (y.o, on.o), (y.up, on.up), (y.gate, on.gate), (y.down, on.down), (y.attn_blend, on.attn_blend), (y.ffn_blend, on.ffn_blend)] { g.note(d, t, set) }
     }
     g.ready(r.fuse.kind)?
     g.ready(r.gate.kind)?
@@ -232,11 +233,12 @@ pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails {
     let fuse = place(mut g.d, g.stage, d, r.fuse)?
     let gate = place(mut g.d, g.stage, d, r.gate)?
     g.note(d, r.fuse, fuse)
+    g.note(d, r.gate, gate)
     let sides = (r.head / 32).to_u32()
     g.draft = [Draft {
         layers, fuse, fuse_norm, out_norm, gate, at, work, kept: Kept { from: 0, held: 0 },
         base: g.d.pair(work, fixed)?, alone: g.d.pair(work, work)?,
-        lay: g.d.pipeline(LAY_SPV, [0])?, turn: g.d.pipeline(ROTATE_SPV, [1])?, look: g.d.pipeline(FOCUS_SPV, [sides])?,
+        lay: g.d.pipeline(LAY_SPV, [0])?, asks: g.d.pipeline(HEADS_SPV, [r.head.to_u32(), 0, 1])?, answers: g.d.pipeline(HEADS_SPV, [r.head.to_u32(), 1, 1])?, look: g.d.pipeline(FOCUS_SPV, [sides])?,
         conv: g.d.pipeline(CONV_SPV, [GROUP.to_u32()])?, best: g.d.best_of(r.top)?,
         r: move r,
     }]
@@ -319,30 +321,40 @@ pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native } fai
     g.step("drafter: remembering")
     g.rms(m.shape.width, p.a, p.a, .Some(g.draft[0].fuse_norm), eps, n)
     g.step("drafter: remembering")
+    let room = BATCH * kv
     for l in 0..g.draft[0].layers.len() {
         let y = g.draft[0].layers[l]
-        let k = g.draft[0].r.layers[l].k
-        let v = g.draft[0].r.layers[l].v
-        g.mul(k, y.k, p.a, p.k, n)
-        g.mul(v, y.v, p.a, p.v, n)
-        g.step("drafter: remembering")
-        g.rms(head, p.k, p.k, .Some(y.k_norm), eps, n * kv_heads)
-        g.step("drafter: remembering")
-        g.swing(kv_heads, p.k, n)
-        g.step("drafter: remembering")
-        g.spread(g.keep, y.past, [(n * kv).to_u32(), p.k.to_u32(), p.v.to_u32(), (at * kv).to_u32()], n * kv)
-        // Whoever comes next waits for the last layer.
-        if l + 1 < g.draft[0].layers.len() { g.step("drafter: remembering") } else { g.d.mark("drafter: remembering") }
+        let (k, v) = (g.draft[0].r.layers[l].k, g.draft[0].r.layers[l].v)
+        g.mul(k, y.k, p.a, p.k + l * room, n)
+        g.mul(v, y.v, p.a, p.v + l * room, n)
     }
+    g.step("drafter: remembering")
+    for l in 0..g.draft[0].layers.len() {
+        let y = g.draft[0].layers[l]
+        g.sharpen(y.past, kv_heads, p.k + l * room, y.k_norm, .Some((p.v + l * room, at * kv)), n)
+    }
+    // Whoever comes next waits for these.
+    g.d.mark("drafter: remembering")
     g.base = mine
     g.packed = packed
     g.holds = (0, 0, 0)
 }
 
-/// Turns the drafter's queries or keys by their positions.
-priv fn Gpu.swing(mut g: Gpu, heads: u64, at: u64, n: u64) needs { Native } {
-    let head = g.draft[0].r.head
-    g.spread(g.draft[0].turn, 0, [head.to_u32(), heads.to_u32(), n.to_u32(), at.to_u32(), g.draft[0].at.angles.to_u32()], n * heads * (head / 2))
+/// Gets the drafter's queries, or keys and values, ready for attention: scaled by the weights at `by` and
+/// turned by their positions. `kept` says where the values are, and where both go in the memory `past`.
+priv fn Gpu.sharpen(mut g: Gpu, past: u64, heads: u64, src: u64, by: u64, kept: Option<(u64, u64)>, n: u64) needs { Native } {
+    let (values, to) = kept ?? (0, 0)
+    let eps = g.draft[0].r.eps.to_bits()
+    g.d.run(if kept is .Some(_) { g.draft[0].answers } else { g.draft[0].asks }, g.base, past, [
+        src.to_u32(), by.to_u32(), 1, 1, g.draft[0].at.angles.to_u32(), to.to_u32(), values.to_u32(), eps,
+    ], heads, n)
+}
+
+/// Adds what is at `p.b` to the running vectors, and writes those to `p.a`, scaled by the weights at `before`
+/// for the next step.
+priv fn Gpu.absorb(mut g: Gpu, before: u64, n: u64) needs { Native } {
+    let (p, width, eps) = (g.draft[0].at, g.draft[0].r.width, g.draft[0].r.eps.to_bits())
+    g.d.run(g.join, g.base, 0, [width.to_u32(), p.b.to_u32(), p.x.to_u32(), p.a.to_u32(), 0, 0, before.to_u32(), eps, eps], n, 1)
 }
 
 /// Blends each of `n` tokens with the one before. `side` 0 is the blend before a step, 1 the one after.
@@ -377,68 +389,60 @@ pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u6
     g.packed = p.packed
     g.holds = (0, 0, 0)
     let kv = r.kv_heads * r.head
-    for l in 0..g.draft[0].layers.len() {
+    let last_one = g.draft[0].layers.len() - 1
+    g.rms(r.width, p.x, p.a, .Some(g.draft[0].layers[0].attn_norm), r.eps, n)
+    g.step("drafter: adding and norms")
+    for l in 0..=last_one {
         let on = g.draft[0].layers[l]
         let (q, k, v, o) = (g.draft[0].r.layers[l].q, g.draft[0].r.layers[l].k, g.draft[0].r.layers[l].v, g.draft[0].r.layers[l].o)
         let (up, gate, down) = (g.draft[0].r.layers[l].up, g.draft[0].r.layers[l].gate, g.draft[0].r.layers[l].down)
         let (attn_blend, ffn_blend) = (g.draft[0].r.layers[l].attn_blend, g.draft[0].r.layers[l].ffn_blend)
-        g.rms(r.width, p.x, p.a, .Some(on.attn_norm), r.eps, n)
-        g.step("drafter")
         g.mul(attn_blend, on.attn_blend, p.a, p.dyn, n)
-        g.step("drafter")
+        g.step("drafter: blends")
         g.blend(p.a, p.b, on.attn_base, 0, n)
-        g.step("drafter")
+        g.step("drafter: blends")
         g.mul(q, on.q, p.b, p.q, n)
         g.mul(k, on.k, p.b, p.k, n)
         g.mul(v, on.v, p.b, p.v, n)
-        g.step("drafter")
-        g.rms(r.head, p.q, p.q, .Some(on.q_norm), r.eps, n * r.heads)
-        g.rms(r.head, p.k, p.k, .Some(on.k_norm), r.eps, n * r.kv_heads)
-        g.step("drafter")
-        g.swing(r.heads, p.q, n)
-        g.swing(r.kv_heads, p.k, n)
-        g.step("drafter")
+        g.step("drafter: weights")
+        g.sharpen(0, r.heads, p.q, on.q_norm, .None, n)
         // Written after what is remembered, where the next tokens to remember will replace them.
-        g.spread(g.keep, on.past, [(n * kv).to_u32(), p.k.to_u32(), p.v.to_u32(), (at * kv).to_u32()], n * kv)
-        g.step("drafter")
+        g.sharpen(on.past, r.kv_heads, p.k, on.k_norm, .Some((p.v, at * kv)), n)
+        g.step("drafter: attention")
         g.d.run(g.draft[0].look, g.base, on.past, [
             r.head.to_u32(), r.heads.to_u32(), (r.heads / r.kv_heads).to_u32(), kv.to_u32(), at.to_u32(), r.window.to_u32(),
             p.q.to_u32(), p.mixed.to_u32(), p.look.to_u32(), 0, n.to_u32(),
         ], r.heads, n)
-        g.step("drafter")
+        g.step("drafter: attention")
         g.mul(o, on.o, p.mixed, p.a, n)
-        g.step("drafter")
+        g.step("drafter: weights")
         g.blend(p.a, p.b, on.attn_base, 1, n)
-        g.step("drafter")
-        g.each(g.add, n * r.width, p.x, p.b)
-        g.step("drafter")
-        g.rms(r.width, p.x, p.a, .Some(on.ffn_norm), r.eps, n)
-        g.step("drafter")
+        g.step("drafter: blends")
+        g.absorb(on.ffn_norm, n)
+        g.step("drafter: adding and norms")
         g.mul(ffn_blend, on.ffn_blend, p.a, p.dyn, n)
-        g.step("drafter")
+        g.step("drafter: blends")
         g.blend(p.a, p.b, on.ffn_base, 0, n)
-        g.step("drafter")
+        g.step("drafter: blends")
         g.mul(up, on.up, p.b, p.up, n)
         g.mul(gate, on.gate, p.b, p.gate, n)
-        g.step("drafter")
+        g.step("drafter: weights")
         g.each(g.silu, n * r.hidden, p.up, p.gate)
-        g.step("drafter")
+        g.step("drafter: adding and norms")
         g.mul(down, on.down, p.up, p.a, n)
-        g.step("drafter")
+        g.step("drafter: weights")
         g.blend(p.a, p.b, on.ffn_base, 1, n)
-        g.step("drafter")
-        g.each(g.add, n * r.width, p.x, p.b)
-        g.step("drafter")
+        g.step("drafter: blends")
+        g.absorb(if l == last_one { g.draft[0].out_norm } else { g.draft[0].layers[l + 1].attn_norm }, n)
+        g.step("drafter: adding and norms")
     }
     // The first place holds the sure token, so nothing is guessed there.
     let many = n - 1
-    g.rms(r.width, p.x + r.width, p.a, .Some(g.draft[0].out_norm), r.eps, many)
-    g.step("drafter")
     let ways = p.picks + PLACES * r.top * 2
     let (gate, rank) = (g.draft[0].r.gate, g.draft[0].r.gate.rows)
-    g.mul(m.out, g.out, p.a, p.scores, many)
-    g.mul(gate, g.draft[0].gate, p.a, ways, many)
-    g.step("drafter")
+    g.mul(m.out, g.out, p.a + r.width, p.scores, many)
+    g.mul(gate, g.draft[0].gate, p.a + r.width, ways, many)
+    g.step("drafter: weights")
     g.best(g.draft[0].best, r.top, m.shape.words, p.scores, p.lists, p.picks, many)
     g.base = mine
     g.packed = packed

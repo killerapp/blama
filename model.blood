@@ -305,18 +305,33 @@ priv fn attend(a: Look, q: [f32], keys: [f32], values: [f32], c: u64, mut out: [
     }
 }
 
+/// Adds the vectors that `tokens` begin as to `x`.
+pub fn Model.embed_all(m: Model, d: [u8], tokens: [u32], mut x: Vec<f32>) {
+    let from = x.len()
+    x.reserve(tokens.len() * m.shape.width)
+    for t in tokens { read_row(d, m.embed, t.to_u64(), mut x) }
+    if m.shape.family != .MuseGlimmer { return }
+    for i in 0..tokens.len() { rms_norm(mut x.items.slice_mut(from + i * m.shape.width, from + (i + 1) * m.shape.width), [], m.shape.eps) }
+}
+
 /// Reads `tokens` after what `mem` holds. Answers next-token scores for every token read, or for
 /// the last one only. Takes at most `BATCH` tokens, or
 /// `SCORED` for all their scores.
-pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
+/// `coming` are tokens that will be read right after these. If there are any, these get no scores on a GPU, and
+/// it goes on to the next ones without a break.
+pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, coming: Vec<u32> = []) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
     let s = m.shape
     let n = tokens.len()
     let glimmer = s.family == .MuseGlimmer
     let kw = s.kv_heads * s.head
     let start = mem.len
-    let x: Vec<f32> = Vec.with_capacity(n * s.width)
-    for t in tokens { read_row(d, m.embed, t.to_u64(), mut x) }
-    if glimmer { norm_all(mut x, s.width, [], s.eps) }
+    let x: Vec<f32> = []
+    if mem.gpu.len() > 0 {
+        if n > 0 && std.slice.to_vec(tokens) == mem.gpu[0].prompt.coming && mem.gpu[0].prompt.ready.len() == n * s.width { std.mem.swap(mut x, mut mem.gpu[0].prompt.ready) }
+        mem.gpu[0].prompt.ready = []
+        mem.gpu[0].prompt.coming = coming.clone()
+    }
+    if x.len() == 0 { m.embed_all(d, tokens, mut x) }
     let here: u64 = if mem.gpu.len() > 0 { mem.gpu[0].first } else { s.layers }
     for l in 0..here {
         let y = m.layers.get_view(l)
@@ -369,7 +384,7 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) 
     }
     mem.len = start + n
     let scores: Vec<f32> = if mem.gpu.len() > 0 {
-        mem.gpu[0].read(m, x, start, n, all)?
+        mem.gpu[0].read(m, x, start, n, all, d)?
     } else {
         let from: u64 = if all { 0 } else { n - 1 }
         let tail = std.slice.to_vec(x[from * s.width..n * s.width])
@@ -391,7 +406,7 @@ pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32
     let at: u64 = 0
     while at < ids.len() {
         let to = std.num.min(at + mem.stride(), ids.len())
-        scores = m.read(d, mut mem, ids[at..to], false)?
+        scores = m.read(d, mut mem, ids[at..to], false, std.slice.to_vec(ids[to..std.num.min(to + mem.stride(), ids.len())]))?
         at = to
     }
     scores

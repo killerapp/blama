@@ -157,19 +157,19 @@ priv fn rest_of_talk(wrong: Vec<Vec<u32>>) -> Vec<u32> needs { Native, std.sys.S
     g.attach(move r, d)?
     let text: Vec<u32> = []
     for i: u32 in 0..41 { text.push((i * 37 + 11) % 300) }
-    let _ = g.read(m, rows_of(m, d, text[0..40]), 0, 40, false)?
+    let _ = g.read(m, rows_of(m, d, text[0..40]), 0, 40, false, [])?
     // The last token is sure, but not read yet. Every round reads it again.
     let sure = text[40]
     for bad in wrong {
         let _ = g.guess(m, d, sure, 40, bad.len())?
         let batch: Vec<u32> = [sure]
         for t in bad { batch.push(t) }
-        let _ = g.read(m, rows_of(m, d, batch[0..batch.len()]), 40, batch.len(), true)?
+        let _ = g.read(m, rows_of(m, d, batch[0..batch.len()]), 40, batch.len(), true, [])?
     }
     let out: Vec<u32> = []
     let batch: Vec<u32> = [sure]
     for t in g.guess(m, d, sure, 40, 9)? { out.push(t); batch.push(t) }
-    for v in g.read(m, rows_of(m, d, batch[0..batch.len()]), 40, batch.len(), true)? { out.push(v.to_bits()) }
+    for v in g.read(m, rows_of(m, d, batch[0..batch.len()]), 40, batch.len(), true, [])? { out.push(v.to_bits()) }
     for t in g.guess(m, d, 5, 40 + batch.len(), 9)? { out.push(t) }
     out
 }

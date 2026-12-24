@@ -119,12 +119,13 @@ pub fn bench_card(card: u64) needs { std.sys.Host, Native } fails { GpuFailure }
             bed.dev.finish()?
             std.sys.Stdio.eprintln("1,000 norms of $n vectors by $group invocations: ${tenth((std.sys.Clock.now() - clock).to_f64() / 1e6)} ms")
         }
-        let join = bed.dev.pipeline(JOIN_SPV, [group])?
+        let join = bed.dev.pipeline(JOIN_SPV, [group, 1])?
         let clock = std.sys.Clock.now()
         for _i in 0..1000 { bed.dev.run(join, bed.base, 0, [6656, 0, 8192, 16384, 1, 0, 0, 0x322bcc77, 0x3727c5ac], 1, 1); bed.dev.settle() }
         bed.dev.finish()?
         std.sys.Stdio.eprintln("1,000 times scaling, adding and scaling again by $group invocations: ${tenth((std.sys.Clock.now() - clock).to_f64() / 1e6)} ms")
     }
+    bench_recall(card, c.kind == 4)?
     let clock = std.sys.Clock.now()
     for _i in 0..100 { bed.dev.run(each, bed.base, 0, [6656, 0, 8192], 104, 1); bed.dev.finish()? }
     std.sys.Stdio.eprintln("100 round trips: ${tenth((std.sys.Clock.now() - clock).to_f64() / 1e6)} ms")

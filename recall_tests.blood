@@ -1,0 +1,118 @@
+namespace blama
+
+// Attention in pieces: that every query sees what it should exactly once, and that the numbers are those
+// of the plain sums. The latter runs on the first card Vulkan offers, if there is one.
+
+test "pieces cover what is remembered once" {
+    for rows: u64 in [1u64, 2, 3, 8, 32, 128, 512] {
+        for room: u64 in [1u64, 5, 100000] {
+            for seen: u64 in 1..5000 {
+                let (size, count) = cut_up(seen, rows, room)
+                // glance.comp starts piece i at i * size, and ends the last one with the last token.
+                assert count > 0 && (count - 1) * size < seen && count * size >= seen
+                assert count <= room
+            }
+        }
+    }
+}
+
+priv struct Case { heads: u64, kv_heads: u64, head: u64, start: u64, window: u64, n: u64, block: bool, gated: bool, room: u64 }
+
+/// How far the card's answers are from plain sums at most, or none without a card.
+priv fn off_by(c: Case) -> Option<f64> needs { Native } fails { GpuFailure } {
+    let v = Vulkan.open()?
+    let cards = v.cards()?
+    let card = cards.get_view(0)
+    let .Some(card) = card else { return .None }
+    let d = v.device(card, 2)?
+    let how = d.recall(c.head, c.heads / c.kv_heads, c.gated)?
+    if how.asks == 0 { return .None }
+    let (share, all, kw, seen, seed) = (c.heads / c.kv_heads, c.n * c.heads * c.head, c.kv_heads * c.head, c.start + c.n, 3u64)
+    let (q, open) = (spread(mut seed, all, 9.0), spread(mut seed, all, 4.0))
+    let (keys, values) = (spread(mut seed, seen * kw, 2.0), spread(mut seed, seen * kw, 3.0))
+    let floats = all * 3 + c.room
+    let stage = d.buffer(std.num.max(floats, seen * kw) * 4, true)?
+    let (work, k, v2) = (d.buffer(floats * 4, false)?, d.buffer(seen * kw * 4, false)?, d.buffer(seen * kw * 4, false)?)
+    let both: Vec<f32> = q.clone()
+    both.append_copy(open)
+    // What the steps leave alone or fail to write shows up as this.
+    for _i in all * 2..floats { both.push(1e6) }
+    for (x, to) in [(both, work), (keys.clone(), k), (values.clone(), v2)] {
+        stage.write_f32(0, x)
+        d.carry(stage, 0, to, 0, x.len() * 4)
+        d.finish()?
+    }
+    let (base, past) = (d.pair(work, work)?, d.pair(k, v2)?)
+    let a = Glance { heads: c.heads, kv_heads: c.kv_heads, head: c.head, start: c.start, window: c.window, n: c.n, block: c.block, q: 0, open: all, dst: all * 2, parts: all * 3, room: c.room }
+    let (steps, push) = how.steps(a)
+    d.run(how.glance, base, past, push, steps.0, steps.1)
+    d.settle()
+    d.run(how.gather, base, 0, push, c.heads, c.n)
+    d.hand_over()
+    d.carry(work, 0, stage, 0, floats * 4)
+    d.finish()?
+    let got: Vec<f32> = Vec.filled(all * 3, 0.0)
+    stage.read_f32(0, mut got.items.slice_mut(0, all * 3))
+    let far: f64 = 0.0
+    for t in 0..c.n { for h in 0..c.heads { for i in 0..c.head {
+        // With `block`, every new token sees them all, as the last one does, though each from its own start.
+        let want = plain_glance(c, q, open, keys, values, t, h, i, share)
+        let v = got[all * 2 + (t * c.heads + h) * c.head + i].to_f64()
+        let d = (v - want).abs()
+        if !(d <= far) { far = if d >= 0.0 { d } else { std.f64.INFINITY } }
+    } } }
+    .Some(far)
+}
+
+/// Number `i` of head `h` for new token `t`, straight from the definition.
+priv fn plain_glance(c: Case, q: Vec<f32>, open: Vec<f32>, keys: Vec<f32>, values: Vec<f32>, t: u64, h: u64, i: u64, share: u64) -> f64 {
+    let (kw, at, g) = (c.kv_heads * c.head, (t * c.heads + h) * c.head, h / share * c.head)
+    let here = c.start + t
+    let from = if c.window != 0 && here >= c.window { here + 1 - c.window } else { 0 }
+    let end = if c.block { c.start + c.n } else { here + 1 }
+    let scores: Vec<f64> = []
+    let top = -std.f64.INFINITY
+    for p in from..end {
+        let s: f64 = 0.0
+        for j in 0..c.head { s += q[at + j].to_f64() * keys[p * kw + g + j].to_f64() }
+        s = s / std.f64.sqrt(c.head.to_f64())
+        scores.push(s)
+        top = std.num.max(top, s)
+    }
+    let (sum, mix): (f64, f64) = (0.0, 0.0)
+    for p in from..end {
+        let e = std.f64.exp(scores[p - from] - top)
+        sum += e
+        mix += e * values[p * kw + g + i].to_f64()
+    }
+    let gate = if c.gated { 1.0 / (1.0 + std.f64.exp(-open[at + i].to_f64())) } else { 1.0 }
+    mix / sum * gate
+}
+
+test "attention in pieces gives the plain sums" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let base = Case { heads: 32, kv_heads: 2, head: 32, start: 0, window: 0, n: 1, block: false, gated: true, room: 1 << 20 }
+        let cases: Vec<Case> = []
+        // One token: the first of all, short of a piece, and around the edges of pieces.
+        for start: u64 in [0u64, 1, 14, 15, 16, 17, 300] { cases.push(Case { start, ..base }) }
+        // Around the edge of a window, and far past it.
+        for start: u64 in [38u64, 39, 40, 41, 300] { cases.push(Case { start, window: 40, ..base }) }
+        // Rounds of guesses, with and without a window, and with later tokens in sight, as in the drafter.
+        for n: u64 in [2u64, 5, 16] {
+            cases.push(Case { n, start: 100, ..base })
+            cases.push(Case { n, start: 35, window: 40, ..base })
+            cases.push(Case { n, start: 100, window: 40, block: true, gated: false, ..base })
+        }
+        // Heads as long as Glimmer's, and other ways to share keys: by three, by none, and by more than 16.
+        cases.push(Case { head: 128, start: 200, window: 150, ..base })
+        cases.push(Case { heads: 9, kv_heads: 3, head: 64, start: 90, n: 5, gated: false, ..base })
+        cases.push(Case { heads: 4, kv_heads: 4, head: 64, start: 90, n: 3, gated: false, ..base })
+        cases.push(Case { heads: 40, kv_heads: 2, start: 90, n: 3, ..base })
+        // Hardly any room, so that a piece has to be long.
+        cases.push(Case { start: 300, room: 32 * 36 * 3, ..base })
+        for c in cases {
+            let far = off_by(c)?
+            if far is .Some(far) { assert far < 0.0001 }
+        }
+    } }
+}

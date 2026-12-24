@@ -1,0 +1,41 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// The feed-forward gate (each.comp's SiLU) and pack.comp in one step, for prompts. What comes out of the
+// gate is only ever read by the next weights, so its full numbers needn't be written and read again.
+// A workgroup does 256 numbers of one vector. After the rounded vectors come, for every 256 numbers,
+// their scale and the sum of them all, rounded.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Work { float w[]; };
+layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
+layout(set = 0, binding = 0) writeonly buffer Bits { uint u[]; };
+// `padded` is `count` made a multiple of 16; the vectors added for that are zeros.
+layout(push_constant) uniform P { uint cols, x, y, count, padded, gate; };
+shared float peaks[64];
+shared int sums[64];
+
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint block = gl_WorkGroupID.x;
+    uint v = gl_WorkGroupID.y;
+    vec4 a = v < count ? w4[(x + v * cols) / 4 + block * 64 + me] : vec4(0.0);
+    vec4 z = v < count ? w4[(gate + v * cols) / 4 + block * 64 + me] : vec4(0.0);
+    a *= z * (1.0 / (1.0 + exp(min(-z, vec4(80.0)))));
+    vec4 size = abs(a);
+    peaks[me] = max(max(size.x, size.y), max(size.z, size.w));
+    barrier();
+    float peak = 0.0;
+    [[unroll]] for (uint i = 0; i < 64; i++) peak = max(peak, peaks[i]);
+    float scale = peak / 127.0;
+    ivec4 q = peak == 0.0 ? ivec4(0) : ivec4(round(a / scale));
+    q = clamp(q, -127, 127);
+    u[y + v * (cols / 4) + block * 64 + me] = uint(q.x & 255) | uint(q.y & 255) << 8 | uint(q.z & 255) << 16 | uint(q.w & 255) << 24;
+    sums[me] = q.x + q.y + q.z + q.w;
+    barrier();
+    if (me == 0) {
+        int sum = 0;
+        [[unroll]] for (uint i = 0; i < 64; i++) sum += sums[i];
+        uint at = y + padded * (cols / 4) + (v * (cols / 256) + block) * 2;
+        w[at] = scale;
+        w[at + 1] = scale * float(sum);
+    }
+}
