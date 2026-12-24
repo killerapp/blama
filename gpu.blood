@@ -54,11 +54,11 @@ pub struct Gpu {
     /// otherwise). `packed` is where such vectors go in the working buffer, and `holds`
     /// says which ones are there: their place, how many and how long. `uneven` are the weights with
     /// blocks that have more than one scale, which these shaders can't do.
-    priv pack: u64, priv bytes: u64
+    priv pack: u64, priv bytes: u64, priv byte_rows: u64
     pub packed: u64, pub holds: (u64, u64, u64), priv uneven: Vec<u64>
     /// Glimmer's drafter, if one is loaded.
     pub draft: Vec<Draft>
-    priv norm: u64, priv rotate: u64, priv keep: u64, priv attend: u64, priv add: u64, priv silu: u64, priv sigmoid: u64, priv finals: u64
+    priv norm: u64, priv norm_wide: u64, priv rotate: u64, priv keep: u64, priv attend: u64, priv add: u64, priv silu: u64, priv sigmoid: u64, priv finals: u64
 }
 
 pub fn Kind.ggml(k: Kind) -> u32 {
@@ -125,8 +125,9 @@ pub fn gpu_list() -> Vec<Graphics> needs { Native } fails { GpuFailure } {
 /// Puts the last layers of `m` on a GPU: `layers` of them, or as many as should fit.
 /// `card` is a position in `gpu_list`; without one, the best real graphics card is used. `room` is
 /// how many remembered tokens to make space for at first, and `spare` how many bytes to leave free for
-/// a drafter. `rounded` lets it round vectors to 8 bits where that is much faster.
-pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room: u64, spare: u64, rounded: bool) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
+/// a drafter. `rounded` lets it round vectors to 8 bits to check guesses, and has
+/// bytes.comp's way, subgroups and tiles; empty, it never rounds.
+pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room: u64, spare: u64, rounded: Vec<u32>) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
     let s = m.shape
     let v = Vulkan.open()?
     let cards = v.cards()?
@@ -223,7 +224,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         }
     }
     let (at, _) = places(m, room)
-    let (pack, bytes): (u64, u64) = if rounded { byte_shaders(mut dev)? } else { (0, 0) }
+    let (pack, bytes, byte_rows): (u64, u64, u64) = if rounded.len() == 3 { byte_shaders(mut dev, rounded)? } else { (0, 0, 1) }
     let uneven: Vec<u64> = []
     if bytes != 0 {
         if !flat(d, m.out) { uneven.push(out) }
@@ -239,9 +240,9 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     std.sys.Stdio.eprintln("blama: ${count} of ${s.layers} layers on ${c.name} (${c.what()}${if c.tiles is .Some(_) { ", matrix hardware" } else { "" }})")
     Gpu {
         first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls, many, few, tiled, fast,
-        pack, bytes, packed: at.packed, holds: (0, 0, 0), uneven,
+        pack, bytes, byte_rows, packed: at.packed, holds: (0, 0, 0), uneven,
         base: dev.pair(work, fixed)?,
-        norm: dev.pipeline(NORM_SPV, [0])?, rotate: dev.pipeline(ROTATE_SPV, [0])?, keep: dev.pipeline(KEEP_SPV, [0])?, attend: if s.head == 32 || s.head == 64 || s.head == 128 || s.head == 256 { dev.pipeline(FOCUS_SPV, [(s.head / 32).to_u32()])? } else { dev.pipeline(ATTEND_SPV, [0])? },
+        norm: dev.pipeline(NORM_SPV, [64])?, norm_wide: dev.pipeline(NORM_SPV, [if c.group >= 512 { 512 } else { 64 }])?, rotate: dev.pipeline(ROTATE_SPV, [0])?, keep: dev.pipeline(KEEP_SPV, [0])?, attend: if s.head == 32 || s.head == 64 || s.head == 128 || s.head == 256 { dev.pipeline(FOCUS_SPV, [(s.head / 32).to_u32()])? } else { dev.pipeline(ATTEND_SPV, [0])? },
         add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, sigmoid: dev.pipeline(EACH_SPV, [2])?, finals: dev.pipeline(EACH_SPV, [3])?,
         d: dev, draft: [],
     }
@@ -256,17 +257,17 @@ priv fn mul_shaders(mut dev: Device, kind: Kind) -> (u64, u64, u64, u64) needs {
     )
 }
 
-/// pack.comp and bytes.comp, in the shape that was fastest for 16 vectors on an RTX 4090.
-priv fn byte_shaders(mut dev: Device) -> (u64, u64) needs { Native } fails { GpuFailure } {
-    let .Some(shape) = dev.tiles else { return (0, 0) }
-    if shape.deep == 0 { return (0, 0) }
-    (dev.pipeline(PACK_SPV, [0])?, dev.pipeline(BYTES_SPV, byte_settings(shape, 32, 64, 16))?)
+/// pack.comp, bytes.comp, and how many rows a workgroup of that makes.
+priv fn byte_shaders(mut dev: Device, how: Vec<u32>) -> (u64, u64, u64) needs { Native } fails { GpuFailure } {
+    let .Some(shape) = dev.tiles else { return (0, 0, 1) }
+    if shape.deep == 0 { return (0, 0, 1) }
+    (dev.pipeline(PACK_SPV, [0])?, dev.pipeline(BYTES_SPV, byte_settings(shape, how[1], how[2], how[0]))?, (shape.edge * how[2]).to_u64())
 }
 
-/// bytes.comp's settings for `tall` rows by `wide` vectors, made by `group` invocations.
-pub fn byte_settings(t: TileShape, group: u32, tall: u32, wide: u32) -> [u32; 7] {
-    let all = tile_shape(.Q4_K, t, group, tall, wide, 0)
-    [group, tall, wide, t.edge, t.deep, t.sub, all[6]]
+/// bytes.comp's settings: how many subgroups share the blocks of a row, tiles from top to bottom, and
+/// what to do without (see the shader).
+pub fn byte_settings(t: TileShape, subs: u32, down: u32, how: u32) -> [u32; 6] {
+    [subs * t.sub, down, t.edge, t.deep, t.sub, how]
 }
 
 /// Whether every block of `t` has one scale and one offset, as in Meta's own Glimmer files. Only for
@@ -296,8 +297,8 @@ pub fn tile_settings(kind: Kind, t: TileShape) -> [u32; 8] {
 /// The same for `tall` rows by `wide` vectors, made by `group` invocations.
 pub fn tile_shape(kind: Kind, t: TileShape, group: u32, tall: u32, wide: u32, pad: u32) -> [u32; 8] {
     let share = (tall / t.edge) * (wide / t.edge) / (group / t.sub)
-    // As square as it gets, and no taller than the workgroup's part.
-    let down: u32 = 1
+    // As square as it gets, but no wider or taller than the workgroup's part.
+    let down = std.num.max(share / (wide / t.edge), 1)
     while down * down < share && down * 2 <= tall / t.edge { down *= 2 }
     [kind.ggml(), group, tall, wide, t.edge, t.sub, down, pad]
 }
@@ -370,7 +371,7 @@ pub fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { 
             g.d.settle()
             g.holds = (x, n, t.cols)
         }
-        g.d.run(g.bytes, g.base, set, [push[0], push[1], push[2], g.packed.to_u32(), push[4], push[5], padded.to_u32()], (t.rows + 63) / 64, 1)
+        g.d.run(g.bytes, g.base, set, [push[0], push[1], push[2], g.packed.to_u32(), push[4], push[5]], (t.rows + g.byte_rows - 1) / g.byte_rows, 1)
         return
     }
     // Whole tiles are written at once, which needs results that start on 16 bytes.
@@ -400,7 +401,7 @@ priv fn Gpu.bend(mut g: Gpu, y: Layer, on: Placed, part: Spot, x: u64, out: u64,
 /// Normalizes `n` vectors; `by` is where the weights are, if there are any.
 pub fn Gpu.rms(mut g: Gpu, width: u64, src: u64, dst: u64, by: Option<u64>, eps: f32, n: u64) needs { Native } {
     let scaled: u32 = if by is .Some(_) { 1 } else { 0 }
-    g.d.run(g.norm, g.base, 0, [width.to_u32(), src.to_u32(), dst.to_u32(), scaled, (by ?? 0).to_u32(), eps.to_bits()], n, 1)
+    g.d.run(if width >= 1024 { g.norm_wide } else { g.norm }, g.base, 0, [width.to_u32(), src.to_u32(), dst.to_u32(), scaled, (by ?? 0).to_u32(), eps.to_bits()], n, 1)
 }
 
 /// Runs a shader that does one of `count` things per invocation.

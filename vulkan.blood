@@ -128,6 +128,8 @@ pub struct Graphics {
     priv phys: u64, pub name: str, pub kind: u32, pub memory: u64, priv largest: u64
     /// Nanoseconds in one tick of its clock.
     priv tick: f32
+    /// Most invocations in a workgroup.
+    pub group: u32
     /// What its matrix hardware works on, if blama can use that.
     pub tiles: Option<TileShape>
     /// Every shape and mix of number types its matrix hardware offers, in words.
@@ -307,6 +309,7 @@ pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { Gpu
         cards.push(Graphics {
             tiles, offers, phys, name: std.text.from_utf8_lossy(name), kind: peek<u32>(at + 16), memory,
             largest: peek<u32>(at + 324).to_u64(), tick: peek<f32>(at + 720),
+            group: std.num.min(peek<u32>(at + 528), peek<u32>(at + 532)),
         })
     }
     cards

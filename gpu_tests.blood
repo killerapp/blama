@@ -42,9 +42,8 @@ test "8-bit matrix hardware agrees with plain arithmetic" {
             if cards.len() == 0 { return }
             let .Some(shape) = cards[0].tiles else { return }
             if shape.deep == 0 { return }
-            // One subgroup a workgroup, since bigger ones take software drivers long to build. The last
-            // workgroup is part-filled.
-            compare(.Q4_K, BYTES_SPV, byte_settings(shape, shape.sub, 16, 16), 48, 22, 0.00001, (16, 16), mut seed)?
+            // Two subgroups share the two blocks of a row. There are fewer vectors than there is room for.
+            compare(.Q4_K, BYTES_SPV, byte_settings(shape, 2, 1, 0), 48, 11, 0.00001, (shape.edge.to_u64(), 16), mut seed)?
         }
     }
 }
@@ -112,7 +111,7 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
     dev.carry(stage, 0, work, 0, x.len() * 4)
     dev.hand_over()
     let out = x.len()
-    let padded = (n + 15) / 16 * 16
+    let padded: u64 = 16
     // Rounded vectors go after the result.
     let packed = out + t.rows * n
     let base = dev.pair(work, work)?
@@ -128,7 +127,7 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
             for i in b * 256..b * 256 + 256 { x[i] = (x[i] / (peak / 127.0)).round() * (peak / 127.0) }
         }
     }
-    dev.run(mul, base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), if bytes { packed.to_u32() } else { 0 }, out.to_u32(), n.to_u32(), padded.to_u32()], (t.rows + group.0 - 1) / group.0, (n + group.1 - 1) / group.1)
+    dev.run(mul, base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), if bytes { packed.to_u32() } else { 0 }, out.to_u32(), n.to_u32()], (t.rows + group.0 - 1) / group.0, (n + group.1 - 1) / group.1)
     dev.hand_over()
     dev.carry(work, out * 4, stage, 0, t.rows * n * 4)
     dev.finish()?
