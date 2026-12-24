@@ -90,7 +90,11 @@ Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` se
 blood test
 ```
 
-`dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying. `gpu_tests.blood` does the same on the first card Vulkan offers, and passes without checking anything when there is none. Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26.3), so that shader can be checked without a card.
+`dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying. `gpu_tests.blood` does the same on the first card Vulkan offers, and passes without checking anything when there is none.
+
+`order_tests.blood` proves that the GPU may start and finish the steps of a token in any order its waits allow without changing what a step reads, and that no wait can go. It runs the real code for all of Muse Glimmer on a device that only takes notes, so it needs no card, and lets Blood's `verify` package try every order. The proof rests on a table of what each shader reads and writes, which a last test checks on a card.
+
+Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26.3), so that shader can be checked without a card.
 
 `tools/compare.py` writes small random models in every format, then compares whole-model scores with the same weights unpacked, and a LoRA with the same LoRA already added to the weights: `pip install gguf numpy`, then `python tools/compare.py ./blama --card 0`.
 

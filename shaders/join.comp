@@ -1,0 +1,46 @@
+#version 450
+// Adds what a step made to the running vectors, scaled to unit root-mean-square and by
+// fixed_[after..] first when `scaled`, and writes the new vectors at `dst`, scaled the same way by
+// fixed_[before..], for the next step. A workgroup does one vector. The arithmetic is that of norm.comp and each.comp, in the same order.
+layout(constant_id = 0) const uint GROUP = 64; // at least 32, and a power of 2
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer Work { float w[]; };
+layout(set = 0, binding = 1) readonly buffer Fixed { float fixed_[]; };
+layout(push_constant) uniform P { uint width, made, x, dst, scaled, after, before; float after_eps, before_eps; };
+shared float part[GROUP];
+shared float half_[32];
+// The sum of every invocation's `mine`.
+float total(float mine) {
+    uint me = gl_LocalInvocationID.x;
+    part[me] = mine;
+    barrier();
+    if (me < 32) {
+        float s = 0.0;
+        for (uint i = me; i < GROUP; i += 32) s += part[i];
+        half_[me] = s;
+    }
+    barrier();
+    float s = 0.0;
+    for (uint i = 0; i < 32; i++) s += half_[i];
+    return s;
+}
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint at = gl_WorkGroupID.x * width;
+    float k = 1.0;
+    if (scaled != 0) {
+        float sum = 0.0;
+        for (uint i = me; i < width; i += GROUP) { float v = w[made + at + i]; sum += v * v; }
+        k = 1.0 / sqrt(total(sum) / float(width) + after_eps);
+    }
+    float sum = 0.0;
+    for (uint i = me; i < width; i += GROUP) {
+        precise float add = w[made + at + i];
+        if (scaled != 0) add = add * k * fixed_[after + i];
+        precise float v = w[x + at + i] + add;
+        w[x + at + i] = v;
+        sum += v * v;
+    }
+    k = 1.0 / sqrt(total(sum) / float(width) + before_eps);
+    for (uint i = me; i < width; i += GROUP) w[dst + at + i] = w[x + at + i] * k * fixed_[before + i];
+}

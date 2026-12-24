@@ -43,9 +43,15 @@ pub fn bench_card(card: u64) needs { std.sys.Host, Native } fails { GpuFailure }
     let bed = Bed { base: dev.pair(work, work)?, sets: [dev.pair(weights[0], weights[0])?, dev.pair(weights[1], weights[1])?], work, stage, dev: move dev, right: [], t: wide }
     bed.lie(wide, x)?
 
-    for rows in [4u32, 8, 16, 32] {
-        let pipe = bed.dev.pipeline(FAST_SPV, [rows])?
-        let _ = bed.timed(pipe, rows.to_u64(), 1, 1, "one vector, $rows rows a group", false)?
+    if c.adds {
+        for t in [tall, wide] {
+            bed.lie(t, x)?
+            std.sys.Stdio.eprintln("${t.cols} columns, ${t.rows} rows")
+            for shape in [(32u32, 1u32), (32, 2), (32, 4), (32, 8), (64, 4), (128, 2), (128, 4), (128, 8)] {
+                let pipe = bed.dev.pipeline(FAST_SPV, [shape.0, shape.1])?
+                let _ = bed.timed(pipe, shape.1.to_u64(), 1, 1, "one vector, ${shape.0} invocations and ${shape.1} rows a group", false)?
+            }
+        }
     }
     for shape in [(4u32, 2u32), (8, 2)] {
         let pipe = bed.dev.pipeline(MANY_SPV, [12, shape.0, shape.1, 8])?
@@ -112,6 +118,11 @@ pub fn bench_card(card: u64) needs { std.sys.Host, Native } fails { GpuFailure }
             bed.dev.finish()?
             std.sys.Stdio.eprintln("1,000 norms of $n vectors by $group invocations: ${tenth((std.sys.Clock.now() - clock).to_f64() / 1e6)} ms")
         }
+        let join = bed.dev.pipeline(JOIN_SPV, [group])?
+        let clock = std.sys.Clock.now()
+        for _i in 0..1000 { bed.dev.run(join, bed.base, 0, [6656, 0, 8192, 16384, 1, 0, 0, 0x322bcc77, 0x3727c5ac], 1, 1); bed.dev.settle() }
+        bed.dev.finish()?
+        std.sys.Stdio.eprintln("1,000 times scaling, adding and scaling again by $group invocations: ${tenth((std.sys.Clock.now() - clock).to_f64() / 1e6)} ms")
     }
     let clock = std.sys.Clock.now()
     for _i in 0..100 { bed.dev.run(each, bed.base, 0, [6656, 0, 8192], 104, 1); bed.dev.finish()? }

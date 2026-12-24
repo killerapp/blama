@@ -226,7 +226,7 @@ priv fn Gpu.ready(mut g: Gpu, kind: Kind) needs { Native } fails { GpuFailure } 
         g.many[i] = b
         g.few[i] = c
         g.tiled[i] = d
-        if kind == .Q4_K { g.fast = g.d.pipeline(FAST_SPV, [8])? }
+        if kind == .Q4_K { g.fast = fast_shaders(mut g.d)? }
     }
 }
 

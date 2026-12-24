@@ -48,8 +48,8 @@ pub struct Gpu {
     /// For each of `KINDS`: one vector at a time, many together, a few together, and many on
     /// matrix hardware (0 without it).
     priv muls: Vec<u64>, priv many: Vec<u64>, priv few: Vec<u64>, priv tiled: Vec<u64>
-    /// Q4_K times one vector.
-    priv fast: u64
+    /// Q4_K times one vector, for matrices with many rows and with fewer (0 if the card can't).
+    priv fast: (u64, u64)
     /// Vectors rounded to 8 bits, and Q4_K times a few of them, if that is wanted and the card can (0
     /// otherwise). `packed` is where such vectors go in the working buffer, and `holds`
     /// says which ones are there: their place, how many and how long. `uneven` are the weights with
@@ -58,7 +58,10 @@ pub struct Gpu {
     pub packed: u64, pub holds: (u64, u64, u64), priv uneven: Vec<u64>
     /// Glimmer's drafter, if one is loaded.
     pub draft: Vec<Draft>
-    priv norm: u64, priv norm_wide: u64, priv rotate: u64, priv keep: u64, priv attend: u64, priv add: u64, priv silu: u64, priv sigmoid: u64, priv finals: u64
+    priv norm: u64, priv norm_wide: u64, priv keep: u64, priv attend: u64, priv add: u64, priv silu: u64, priv finals: u64
+    /// Steps that do several small things at once: adding a result to the running vectors and scaling
+    /// them for the next step, and getting queries, or keys and values, ready for attention.
+    priv join: u64, priv asks: u64, priv answers: u64
 }
 
 pub fn Kind.ggml(k: Kind) -> u32 {
@@ -82,6 +85,9 @@ priv fn Layer.bend_size(y: Layer) -> u64 {
     sum
 }
 
+/// Matrices with the same number here are used side by side.
+priv fn Spot.group(p: Spot) -> u64 { match p { .Q | .K | .V | .AttnGate => 0, .O => 1, .Up | .Gate => 2, .Down => 3 } }
+
 priv fn places(m: Model, room: u64) -> (Places, u64) {
     let s = m.shape
     let all = s.heads * s.head
@@ -100,10 +106,16 @@ priv fn places(m: Model, room: u64) -> (Places, u64) {
     let angles = next; next += BATCH * s.head
     let scores = next; next += SCORED * s.words
     // What a LoRA adds. Matrices that are used side by side may each have one.
-    let rank: u64 = 0
-    let tall: u64 = 0
-    for y in m.layers { for b in y.bends { rank = std.num.max(rank, b.a.rows); tall = std.num.max(tall, b.b.rows) } }
-    let small = next; next += BATCH * rank
+    let (ranks, tall): (u64, u64) = (0, 0)
+    for y in m.layers {
+        for group: u64 in 0..4 {
+            let (a, b): (u64, u64) = (0, 0)
+            for bend in y.bends { if bend.part.group() == group { a += bend.a.rows; b += bend.b.rows } }
+            ranks = std.num.max(ranks, a)
+            tall = std.num.max(tall, b)
+        }
+    }
+    let small = next; next += BATCH * ranks
     let more = next; next += BATCH * tall
     // Attention needs a number per head, new token and remembered token. Long conversations share
     // a limited space by taking fewer new tokens at a time.
@@ -204,7 +216,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     let many: Vec<u64> = Vec.filled(KINDS.len(), 0)
     let few: Vec<u64> = Vec.filled(KINDS.len(), 0)
     let tiled: Vec<u64> = Vec.filled(KINDS.len(), 0)
-    let fast: u64 = 0
+    let fast: (u64, u64) = (0, 0)
     for i in 0..KINDS.len() {
         let kind = KINDS[i]
         let used = m.out.kind == kind
@@ -220,7 +232,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
             many[i] = b
             few[i] = c
             tiled[i] = d
-            if kind == .Q4_K { fast = dev.pipeline(FAST_SPV, [8])? }
+            if kind == .Q4_K { fast = fast_shaders(mut dev)? }
         }
     }
     let (at, _) = places(m, room)
@@ -238,12 +250,18 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         }
     }
     std.sys.Stdio.eprintln("blama: ${count} of ${s.layers} layers on ${c.name} (${c.what()}${if c.tiles is .Some(_) { ", matrix hardware" } else { "" }})")
+    let gated: u32 = if s.family == .MuseGlimmer { 1 } else { 0 }
+    let head = s.head.to_u32()
+    // One workgroup scales a whole long vector, and a big one waits for more numbers at once.
+    let wide: u32 = if c.group >= 512 { 512 } else { 64 }
     Gpu {
         first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls, many, few, tiled, fast,
         pack, bytes, byte_rows, packed: at.packed, holds: (0, 0, 0), uneven,
         base: dev.pair(work, fixed)?,
-        norm: dev.pipeline(NORM_SPV, [64])?, norm_wide: dev.pipeline(NORM_SPV, [if c.group >= 512 { 512 } else { 64 }])?, rotate: dev.pipeline(ROTATE_SPV, [0])?, keep: dev.pipeline(KEEP_SPV, [0])?, attend: if s.head == 32 || s.head == 64 || s.head == 128 || s.head == 256 { dev.pipeline(FOCUS_SPV, [(s.head / 32).to_u32()])? } else { dev.pipeline(ATTEND_SPV, [0])? },
-        add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, sigmoid: dev.pipeline(EACH_SPV, [2])?, finals: dev.pipeline(EACH_SPV, [3])?,
+        norm: dev.pipeline(NORM_SPV, [64])?, norm_wide: dev.pipeline(NORM_SPV, [wide])?, keep: dev.pipeline(KEEP_SPV, [0])?,
+        attend: if s.head == 32 || s.head == 64 || s.head == 128 || s.head == 256 { dev.pipeline(FOCUS_SPV, [head / 32, gated])? } else { dev.pipeline(ATTEND_SPV, [gated])? },
+        join: dev.pipeline(JOIN_SPV, [if s.width >= 1024 { wide } else { 64 }])?, asks: dev.pipeline(HEADS_SPV, [head, 0])?, answers: dev.pipeline(HEADS_SPV, [head, 1])?,
+        add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, finals: dev.pipeline(EACH_SPV, [2])?,
         d: dev, draft: [],
     }
 }
@@ -255,6 +273,17 @@ priv fn mul_shaders(mut dev: Device, kind: Kind) -> (u64, u64, u64, u64) needs {
         dev.pipeline(MUL_SPV, [kind.ggml()])?, dev.pipeline(MANY_SPV, [kind.ggml(), 8, 2, 8])?, dev.pipeline(MANY_SPV, [kind.ggml(), 4, 2, 32])?,
         match dev.tiles { .Some(shape) => dev.pipeline(TENSOR_SPV, tile_settings(kind, shape))?, .None => 0 },
     )
+}
+
+/// fast.comp's settings, the invocations and rows of a workgroup, for a matrix with many rows or with
+/// fewer. A small matrix needs bigger workgroups to keep the whole card reading.
+pub const FAST_SHAPES: [[u32; 2]; 2] = [[32, 4], [128, 4]]
+/// From this many rows on, a matrix has many. llama.cpp draws the line there too.
+priv const TALL: u64 = 8193
+
+priv fn fast_shaders(mut dev: Device) -> (u64, u64) needs { Native } fails { GpuFailure } {
+    if !dev.adds { return (0, 0) }
+    (dev.pipeline(FAST_SPV, FAST_SHAPES[0])?, dev.pipeline(FAST_SPV, FAST_SHAPES[1])?)
 }
 
 /// pack.comp, bytes.comp, and how many rows a workgroup of that makes.
@@ -378,24 +407,34 @@ pub fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { 
     if even && n >= MANY && g.tiled[k] != 0 && t.rows % 4 == 0 && y % 4 == 0 { g.d.run(g.tiled[k], g.base, set, push, (t.rows + 63) / 64, (n + 63) / 64) }
     else if even && n >= MANY && n <= FEW { g.d.run(g.few[k], g.base, set, push, (t.rows + 127) / 128, 1) }
     else if even && n >= MANY { g.d.run(g.many[k], g.base, set, push, (t.rows + 63) / 64, (n + 63) / 64) }
-    else { g.d.run(if even && t.kind == .Q4_K { g.fast } else { g.muls[k] }, g.base, set, push, (t.rows + 7) / 8, n) }
+    else if even && t.kind == .Q4_K && g.fast.0 != 0 && t.rows <= 262140 { g.d.run(if t.rows >= TALL { g.fast.0 } else { g.fast.1 }, g.base, set, push, (t.rows + 3) / 4, n) }
+    else { g.d.run(g.muls[k], g.base, set, push, (t.rows + 7) / 8, n) }
 }
 
-/// Adds a LoRA's adjustment to what `Gpu.mul` put at `out`. Waits for that result first.
-priv fn Gpu.bend(mut g: Gpu, y: Layer, on: Placed, part: Spot, x: u64, out: u64, n: u64) needs { Native } {
-    for i in 0..y.bends.len() {
-        let b = y.bends[i]
-        if b.part != part { continue }
-        let p = g.at
-        g.d.settle()
-        g.holds = (0, 0, 0)
-        g.mul(b.a, g.bends[on.bends + i * 2], x, p.small, n)
-        g.d.settle()
-        g.holds = (0, 0, 0)
-        g.mul(b.b, g.bends[on.bends + i * 2 + 1], p.small, p.more, n)
-        g.d.settle()
-        g.each(g.add, n * b.b.rows, out, p.more)
+/// Adds a LoRA's adjustments to matrices that `Gpu.mul` was just given. Each of `parts` says which
+/// matrix, where its vectors are and where its result goes. All of them go through their first half side
+/// by side, together with the matrices themselves, then through their second half, and are then added.
+priv fn Gpu.bend(mut g: Gpu, y: Layer, on: Placed, parts: [(Spot, u64, u64)], n: u64) needs { Native } {
+    let p = g.at
+    // Which adjustment, where it belongs, and where its halves go.
+    let all: Vec<(u64, u64, u64, u64)> = []
+    let (small, more) = (p.small, p.more)
+    for (part, x, out) in parts {
+        for i in 0..y.bends.len() {
+            let b = y.bends[i]
+            if b.part != part { continue }
+            g.mul(b.a, g.bends[on.bends + i * 2], x, small, n)
+            all.push((i, out, small, more))
+            small += BATCH * b.a.rows
+            more += BATCH * b.b.rows
+        }
     }
+    if all.len() == 0 { return }
+    g.d.settle()
+    g.holds = (0, 0, 0)
+    for (i, _, small, more) in all { g.mul(y.bends[i].b, g.bends[on.bends + i * 2 + 1], small, more, n) }
+    g.d.settle()
+    for (i, out, _, more) in all { g.each(g.add, n * y.bends[i].b.rows, out, more) }
 }
 
 /// Normalizes `n` vectors; `by` is where the weights are, if there are any.
@@ -415,8 +454,23 @@ pub fn Gpu.each(mut g: Gpu, pipe: u64, count: u64, a: u64, b: u64) needs { Nativ
     g.spread(pipe, 0, [count.to_u32(), a.to_u32(), b.to_u32()], count)
 }
 
-priv fn Gpu.turn(mut g: Gpu, s: Shape, heads: u64, at: u64, n: u64) needs { Native } {
-    g.spread(g.rotate, 0, [s.head.to_u32(), heads.to_u32(), n.to_u32(), at.to_u32(), g.at.angles.to_u32()], n * heads * (s.head / 2))
+/// Adds the `n` vectors at `made` to the running ones and writes those to `p.a`, scaled for the next
+/// step by the weights at `before`. `after`, if there is any, scales what is added first.
+priv fn Gpu.gather(mut g: Gpu, s: Shape, made: u64, after: Option<u64>, before: u64, n: u64) needs { Native } {
+    let scaled: u32 = if after is .Some(_) { 1 } else { 0 }
+    let post: f32 = 1e-8
+    g.d.run(g.join, g.base, 0, [
+        s.width.to_u32(), made.to_u32(), g.at.x.to_u32(), g.at.a.to_u32(), scaled, (after ?? 0).to_u32(), before.to_u32(), post.to_bits(), s.eps.to_bits(),
+    ], n, 1)
+}
+
+/// Gets queries, or keys and values, ready for attention: scaled by the weights at `by`, if there are
+/// any, and turned by their positions if `turned`. Keys and values go to the layer's memory.
+priv fn Gpu.prepare(mut g: Gpu, s: Shape, pipe: u64, past: u64, heads: u64, src: u64, by: Option<u64>, turned: bool, to: u64, n: u64) needs { Native } {
+    let scaled: u32 = if by is .Some(_) { 1 } else { 0 }
+    g.d.run(pipe, g.base, past, [
+        src.to_u32(), (by ?? 0).to_u32(), scaled, if turned { 1 } else { 0 }, g.at.angles.to_u32(), to.to_u32(), g.at.v.to_u32(), s.eps.to_bits(),
+    ], heads, n)
 }
 
 /// Makes what was recorded finish before what comes next. `what` names it for `--profile`.
@@ -444,7 +498,6 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
     g.grow(m, start + n)?
     let p = g.at
     let kv = s.kv_heads * s.head
-    let wide = s.heads * s.head
 
     let angles: Vec<f32> = Vec.with_capacity(n * s.head)
     for t in 0..n {
@@ -460,34 +513,25 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
     g.d.carry(g.stage, x.len() * 4, g.work, p.angles * 4, angles.len() * 4)
     g.d.hand_over()
 
+    // Each step but the first of a layer leaves `p.a` ready for the next one, so that few steps have to
+    // wait for another. order_tests.blood checks that every one that has to does.
+    g.rms(s.width, p.x, p.a, .Some(g.layers[0].attn_norm), s.eps, n)
+    g.step("norms")
     for l in g.first..s.layers {
         let y = m.layers.get_view(l)
         let .Some(y) = y else { break }
         let on = g.layers[l - g.first]
         g.tap(m, l, n)
-        g.rms(s.width, p.x, p.a, .Some(on.attn_norm), s.eps, n)
-        g.step("norms")
         g.mul(y.q, on.q, p.a, p.q, n)
         g.mul(y.k, on.k, p.a, p.k, n)
         g.mul(y.v, on.v, p.a, p.v, n)
         if y.attn_gate is .Some(gate) { g.mul(gate, on.attn_gate, p.a, p.open, n) }
-        g.bend(y, on, .Q, p.a, p.q, n)
-        g.bend(y, on, .K, p.a, p.k, n)
-        g.bend(y, on, .V, p.a, p.v, n)
-        g.bend(y, on, .AttnGate, p.a, p.open, n)
+        g.bend(y, on, [(.Q, p.a, p.q), (.K, p.a, p.k), (.V, p.a, p.v), (.AttnGate, p.a, p.open)], n)
         g.step("weights")
-        if glimmer {
-            g.rms(s.head, p.q, p.q, .Some(on.q_norm), s.eps, n * s.heads)
-            g.rms(s.head, p.k, p.k, .Some(on.k_norm), s.eps, n * s.kv_heads)
-            g.step("norms")
-        }
-        if !glimmer || y.sliding {
-            g.turn(s, s.heads, p.q, n)
-            g.turn(s, s.kv_heads, p.k, n)
-            g.step("positions")
-        }
-        g.spread(g.keep, on.past, [(n * kv).to_u32(), p.k.to_u32(), p.v.to_u32(), (start * kv).to_u32()], n * kv)
-        g.step("remembering")
+        let turned = !glimmer || y.sliding
+        g.prepare(s, g.asks, 0, s.heads, p.q, if glimmer { .Some(on.q_norm) } else { .None }, turned, 0, n)
+        g.prepare(s, g.answers, on.past, s.kv_heads, p.k, if glimmer { .Some(on.k_norm) } else { .None }, turned, start * kv, n)
+        g.step("queries and keys")
         let window: u64 = if y.sliding { s.window } else { 0 }
         let some = std.num.min(n, std.num.max(p.looks / (s.heads * (start + n)), 1))
         let t: u64 = 0
@@ -495,44 +539,38 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
             let now = std.num.min(some, n - t)
             g.d.run(g.attend, g.base, on.past, [
                 s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), start.to_u32(), window.to_u32(),
-                p.q.to_u32(), p.mixed.to_u32(), p.look.to_u32(), t.to_u32(), 0,
+                p.q.to_u32(), p.mixed.to_u32(), p.look.to_u32(), t.to_u32(), 0, p.open.to_u32(),
             ], s.heads, now)
             g.step("attention")
             t += now
         }
-        if glimmer { g.each(g.sigmoid, n * wide, p.mixed, p.open); g.step("adding and gates") }
         g.mul(y.o, on.o, p.mixed, p.o, n)
-        g.bend(y, on, .O, p.mixed, p.o, n)
+        g.bend(y, on, [(.O, p.mixed, p.o)], n)
         g.step("weights")
-        if glimmer { g.rms(s.width, p.o, p.o, .Some(on.attn_post), 1e-8, n); g.step("norms") }
-        g.each(g.add, n * s.width, p.x, p.o)
-        g.step("adding and gates")
-        g.rms(s.width, p.x, p.a, .Some(on.ffn_norm), s.eps, n)
-        g.step("norms")
+        g.gather(s, p.o, if glimmer { .Some(on.attn_post) } else { .None }, on.ffn_norm, n)
+        g.step("adding and norms")
         g.mul(y.up, on.up, p.a, p.up, n)
         g.mul(y.gate, on.gate, p.a, p.gate, n)
-        g.bend(y, on, .Up, p.a, p.up, n)
-        g.bend(y, on, .Gate, p.a, p.gate, n)
+        g.bend(y, on, [(.Up, p.a, p.up), (.Gate, p.a, p.gate)], n)
         g.step("weights")
         g.each(g.silu, n * s.hidden, p.up, p.gate)
-        g.step("adding and gates")
+        g.step("feed-forward gate")
         g.mul(y.down, on.down, p.up, p.o, n)
-        g.bend(y, on, .Down, p.up, p.o, n)
+        g.bend(y, on, [(.Down, p.up, p.o)], n)
         g.step("weights")
-        if glimmer { g.rms(s.width, p.o, p.o, .Some(on.ffn_post), 1e-8, n); g.step("norms") }
-        g.each(g.add, n * s.width, p.x, p.o)
-        g.step("adding and gates")
+        g.gather(s, p.o, if glimmer { .Some(on.ffn_post) } else { .None }, if l + 1 < s.layers { g.layers[l + 1 - g.first].attn_norm } else { g.out_norm }, n)
+        g.step("adding and norms")
         let stretch: u64 = if n > 32 { 1 } else { STRETCH }
         if (l - g.first) % stretch == stretch - 1 { g.d.send()? }
     }
     let from: u64 = if all { 0 } else { n - 1 }
     let count = n - from
     assert count <= SCORED
-    g.rms(s.width, p.x + from * s.width, p.a, .Some(g.out_norm), s.eps, count)
-    g.step("norms")
-    g.mul(m.out, g.out, p.a, p.scores, count)
-    g.step("weights")
-    if glimmer { g.spread(g.finals, 0, [(count * s.words).to_u32(), p.scores.to_u32(), 0, s.logit_scale.to_bits(), s.logit_cap.to_bits()], count * s.words) }
+    g.mul(m.out, g.out, p.a + from * s.width, p.scores, count)
+    if glimmer {
+        g.step("weights")
+        g.spread(g.finals, 0, [(count * s.words).to_u32(), p.scores.to_u32(), 0, s.logit_scale.to_bits(), s.logit_cap.to_bits()], count * s.words)
+    }
     g.inform(m, start, n)?
     g.d.hand_over()
     g.d.carry(g.work, p.scores * 4, g.stage, 0, count * s.words * 4)

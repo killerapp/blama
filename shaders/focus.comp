@@ -6,10 +6,11 @@
 // Does what attend.comp does, four numbers at a time and with every invocation busy on its own
 // remembered tokens. Needs heads of 32, 64, 128 or 256 numbers.
 layout(constant_id = 0) const uint SIDES = 4; // a head's numbers / 32
+layout(constant_id = 1) const bool GATED = false; // multiplies the answer by the sigmoid of `open`
 layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
 layout(set = 1, binding = 0) readonly buffer Keys { vec4 keys[]; };
 layout(set = 1, binding = 1) readonly buffer Values { vec4 values[]; };
-layout(push_constant) uniform P { uint head, heads, share, kw, start, window, q, dst, tmp, first, block; };
+layout(push_constant) uniform P { uint head, heads, share, kw, start, window, q, dst, tmp, first, block, open; };
 const uint LANES = 64 / SIDES;
 shared float part[64];
 shared vec4 blend[512];
@@ -69,6 +70,10 @@ void main() {
         vec4 v = vec4(0.0);
         for (uint l = 0; l < LANES; l++) v += blend[(l * SIDES + me / 8) * 8 + me % 8];
         v /= sum;
-        for (uint i = 0; i < 4; i++) w[dst + at + me * 4 + i] = v[i];
+        for (uint i = 0; i < 4; i++) {
+            float a = v[i];
+            if (GATED) a *= 1.0 / (1.0 + exp(min(-w[open + at + me * 4 + i], 80.0)));
+            w[dst + at + me * 4 + i] = a;
+        }
     }
 }

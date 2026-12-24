@@ -1,21 +1,29 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "common.glsl"
-// Q4_K matrix times one vector, read in the largest pieces the format allows. A workgroup takes
-// ROWS rows, cut into pieces of 64 weights that are dealt out evenly.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Q4_K matrix times one vector. A workgroup takes ROWS rows. An invocation takes 32 weights at a time:
+// 16 bytes, the same ones in every row, so that it reads and adds up the vector once for all of them.
+// Neighbours read neighbouring bytes, and nobody looks up a row or a sum by a number worked out while
+// running, which would put the sums in slow memory.
+layout(constant_id = 0) const uint GROUP = 32; // invocations, a multiple of 8 and at least ROWS
+layout(constant_id = 1) const uint ROWS = 4;
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer Work { float w[]; };
 layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
 layout(set = 1, binding = 0) readonly buffer Weights { uvec4 d[]; };
 layout(push_constant) uniform P { uint cols, rows, stride, x, y; };
-layout(constant_id = 0) const uint ROWS = 8;
-shared float part[ROWS * 64];
+// One sum for each subgroup and row. Subgroups have at least 4 invocations.
+shared float part[GROUP / 4 * ROWS];
 
-uint byte_at(uvec4 head, uint i) { return (head[1 + (i >> 2)] >> ((i & 3) * 8)) & 255; }
-// Scale and floor of the block's weights g*32 .. g*32+32.
+uint byte_at(uint word, uint i) { return (word >> (i * 8)) & 255; }
+// Scale and floor of a block's weights g*32 .. g*32+32.
 vec2 scales(uvec4 head, uint g) {
-    vec2 all = unpackHalf2x16(head.x);
-    if (g < 4) return all * vec2(byte_at(head, g) & 63, byte_at(head, 4 + g) & 63);
-    uint both = byte_at(head, 4 + g);
-    return all * vec2((both & 15) | ((byte_at(head, g - 4) >> 6) << 4), (both >> 4) | ((byte_at(head, g) >> 6) << 4));
+    uint i = g & 3;
+    uint a = byte_at(head.y, i), b = byte_at(head.z, i), both = byte_at(head.w, i);
+    uvec2 s = g < 4 ? uvec2(a & 63, b & 63) : uvec2((both & 15) | ((a >> 6) << 4), (both >> 4) | ((b >> 6) << 4));
+    return unpackHalf2x16(head.x) * vec2(s);
 }
 vec4 nibbles(uint t) { return vec4(t & 15, (t >> 8) & 15, (t >> 16) & 15, (t >> 24) & 15); }
 
@@ -23,35 +31,37 @@ void main() {
     uint me = gl_LocalInvocationID.x;
     uint first = gl_WorkGroupID.x * ROWS;
     uint v = gl_WorkGroupID.y;
-    uint pieces = cols / 64;
     uint from = (x + v * cols) / 4;
+    // Which 16 of a block's 128 bytes are this invocation's. They hold half of run g in their lower
+    // 4 bits and half of the next run in their upper ones.
+    uint q = me & 7;
+    uint g = q & 6;
+    uint skip = g * 8 + (q & 1) * 4;
     float sum[ROWS];
-    for (uint r = 0; r < ROWS; r++) sum[r] = 0.0;
-    uint end = min(ROWS, rows - first) * pieces;
-    for (uint n = me; n < end; n += 64) {
-        uint r = n / pieces;
-        uint p = n % pieces;
-        uint b = ((first + r) * (cols / 256) + p / 4) * 9;
-        uint g = (p & 3) * 2;
-        uvec4 head = d[b];
-        vec2 low = scales(head, g), high = scales(head, g + 1);
-        uint at = from + p * 16;
-        vec2 dots = vec2(0.0), all = vec2(0.0);
-        for (uint i = 0; i < 2; i++) {
-            uvec4 q = d[b + 1 + g + i];
-            for (uint j = 0; j < 4; j++) {
-                vec4 a = w4[at + i * 4 + j], c = w4[at + 8 + i * 4 + j];
-                dots += vec2(dot(nibbles(q[j]), a), dot(nibbles(q[j] >> 4), c));
-                all += vec2(dot(a, vec4(1.0)), dot(c, vec4(1.0)));
-            }
+    [[unroll]] for (uint r = 0; r < ROWS; r++) sum[r] = 0.0;
+    for (uint b = me / 8; b < cols / 256; b += GROUP / 8) {
+        uint at = from + b * 64 + skip;
+        vec4 low[4], high[4];
+        [[unroll]] for (uint j = 0; j < 4; j++) { low[j] = w4[at + j]; high[j] = w4[at + 8 + j]; }
+        vec2 all = vec2(dot(low[0] + low[1] + low[2] + low[3], vec4(1.0)), dot(high[0] + high[1] + high[2] + high[3], vec4(1.0)));
+        [[unroll]] for (uint r = 0; r < ROWS; r++) {
+            // Past the last row, the last one is done again and not written.
+            uint block = (min(first + r, rows - 1) * (cols / 256) + b) * 9;
+            uvec4 head = d[block];
+            uvec4 t = d[block + 1 + q];
+            vec2 s0 = scales(head, g), s1 = scales(head, g + 1);
+            vec2 dots = vec2(0.0);
+            [[unroll]] for (uint j = 0; j < 4; j++) dots += vec2(dot(nibbles(t[j]), low[j]), dot(nibbles(t[j] >> 4), high[j]));
+            sum[r] += dot(dots, vec2(s0.x, s1.x)) - dot(all, vec2(s0.y, s1.y));
         }
-        sum[r] += dot(dots, vec2(low.x, high.x)) - dot(all, vec2(low.y, high.y));
     }
-    for (uint r = 0; r < ROWS; r++) part[r * 64 + me] = sum[r];
-    barrier();
-    if (me < ROWS && first + me < rows) {
+    [[unroll]] for (uint r = 0; r < ROWS; r++) sum[r] = subgroupAdd(sum[r]);
+    if (gl_NumSubgroups > 1) {
+        if (gl_SubgroupInvocationID == 0) [[unroll]] for (uint r = 0; r < ROWS; r++) part[gl_SubgroupID * ROWS + r] = sum[r];
+        barrier();
         float s = 0.0;
-        for (uint i = 0; i < 64; i++) s += part[me * 64 + i];
-        w[y + v * rows + first + me] = s;
+        if (me < ROWS) for (uint i = 0; i < gl_NumSubgroups; i++) s += part[i * ROWS + me];
+        [[unroll]] for (uint r = 0; r < ROWS; r++) sum[r] = s;
     }
+    [[unroll]] for (uint r = 0; r < ROWS; r++) if (me == r && first + r < rows) w[y + v * rows + first + r] = sum[r];
 }

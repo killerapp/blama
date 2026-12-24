@@ -1,0 +1,423 @@
+namespace blama
+
+/// Proves that the card may start and finish the steps of `Gpu.read` in any order its waits allow, and
+/// still every step reads the same numbers. `Gpu.read` itself runs here, for the real sizes of Muse
+/// Glimmer, on a device that only takes notes. `verify` then walks through every order in which the
+/// steps can begin and end. What the proof takes from elsewhere:
+/// - `touches` says which numbers each shader reads and writes. The last test here checks that by
+///   running them, on the first card Vulkan offers.
+/// - A wait does what the Vulkan specification says, and the driver follows it.
+priv const WEIGHTS: u64 = 1
+priv const NORM: u64 = 2
+priv const ATTEND: u64 = 3
+priv const ADD: u64 = 4
+priv const FINALS: u64 = 5
+priv const JOIN: u64 = 6
+priv const ASKS: u64 = 7
+priv const ANSWERS: u64 = 8
+
+/// Numbers `from .. to` of a buffer, which are read, written or both.
+@derive(Copy)
+priv struct Touch { buf: u64, from: u64, to: u64, reads: bool, writes: bool }
+
+priv fn reads(mut out: Vec<Touch>, buf: u64, at: u64, n: u64) { out.push(Touch { buf, from: at, to: at + n, reads: true, writes: false }) }
+priv fn writes(mut out: Vec<Touch>, buf: u64, at: u64, n: u64) { out.push(Touch { buf, from: at, to: at + n, reads: false, writes: true }) }
+priv fn both(mut out: Vec<Touch>, buf: u64, at: u64, n: u64) { out.push(Touch { buf, from: at, to: at + n, reads: true, writes: true }) }
+
+/// What one run of a shader touches. `on` has its four buffers: numbers being worked on, norms, and the
+/// second pair. `head` is how many numbers a head has, and `gated` whether attention has a gate.
+priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u64, gated: bool) -> Vec<Touch> {
+    let p: Vec<u64> = []
+    for v in push { p.push(v.to_u64()) }
+    let out: Vec<Touch> = []
+    if pipe == WEIGHTS {
+        reads(mut out, on[2], 0, p[1] * p[2] / 2)
+        reads(mut out, on[0], p[3], p[5] * p[0])
+        writes(mut out, on[0], p[4], p[5] * p[1])
+    } else if pipe == NORM {
+        reads(mut out, on[0], p[1], x * p[0])
+        writes(mut out, on[0], p[2], x * p[0])
+        if p[3] != 0 { reads(mut out, on[1], p[4], p[0]) }
+    } else if pipe == ATTEND {
+        let (heads, first, last) = (p[1], p[9], p[4] + p[9] + y)
+        let (at, n) = (first * heads * head, y * heads * head)
+        reads(mut out, on[2], 0, last * p[3])
+        reads(mut out, on[3], 0, last * p[3])
+        reads(mut out, on[0], p[6] + at, n)
+        both(mut out, on[0], p[8], y * heads * last)
+        writes(mut out, on[0], p[7] + at, n)
+        if gated { reads(mut out, on[0], p[11] + at, n) }
+    } else if pipe == ADD {
+        both(mut out, on[0], p[1], p[0])
+        reads(mut out, on[0], p[2], p[0])
+    } else if pipe == FINALS {
+        both(mut out, on[0], p[1], p[0])
+    } else if pipe == JOIN {
+        reads(mut out, on[0], p[1], x * p[0])
+        both(mut out, on[0], p[2], x * p[0])
+        writes(mut out, on[0], p[3], x * p[0])
+        if p[4] != 0 { reads(mut out, on[1], p[5], p[0]) }
+        reads(mut out, on[1], p[6], p[0])
+    } else {
+        assert pipe == ASKS || pipe == ANSWERS
+        let n = x * y * head
+        if p[2] != 0 { reads(mut out, on[1], p[1], head) }
+        if p[3] != 0 { reads(mut out, on[0], p[4], y * head) }
+        if pipe == ASKS { both(mut out, on[0], p[0], n) } else {
+            reads(mut out, on[0], p[0], n)
+            reads(mut out, on[0], p[6], n)
+            writes(mut out, on[2], p[5], n)
+            writes(mut out, on[3], p[5], n)
+        }
+    }
+    out
+}
+
+/// A piece of work for the card. It can begin once every shader before number `runs` and every copy
+/// before number `copies` has ended. Memory is cut into cells that no step touches only a part of.
+/// `due` says who must have written each cell it reads last: the one who would if all went in turn.
+priv struct Piece { copies_: bool, reads: Vec<u64>, writes: Vec<u64>, due: Vec<u64>, runs: u64, copies: u64 }
+
+/// Everything a device noted, as jobs. `without` leaves out one wait, counted from 0.
+priv struct Plan { jobs: Vec<Piece>, cells: u64, waits: u64 }
+
+priv fn plan(d: Device, stage: Buffer, head: u64, gated: bool, without: Option<u64>) -> Plan {
+    let all: Vec<(bool, Vec<Touch>, u64, u64)> = []
+    let (runs, copies, waits): (u64, u64, u64) = (0, 0, 0)
+    for act in d.acts {
+        match act {
+            .Settle | .HandOver => {
+                if without != .Some(waits) {
+                    runs = all.len()
+                    // Only the longer kind of wait is for copies and the CPU too.
+                    if act is .HandOver { copies = all.len() }
+                }
+                waits += 1
+            },
+            .Run { pipe, first, second, push, x, y } => {
+                let a = d.pairs.get(first) ?? (0, 0)
+                let b = d.pairs.get(second) ?? (0, 0)
+                // A shader waits for copies only through the longer kind, too.
+                all.push((false, touches(pipe, push, x, y, [a.0, a.1, b.0, b.1], head, gated), runs, copies))
+            },
+            .Carry { from, at, into, to, size } => all.push((true, [
+                Touch { buf: from, from: at / 4, to: (at + size) / 4, reads: true, writes: false },
+                Touch { buf: into, from: to / 4, to: (to + size) / 4, reads: false, writes: true },
+            ], copies, copies)),
+            .Look => all.push((true, [Touch { buf: stage.buf, from: 0, to: stage.size / 4, reads: true, writes: false }], copies, copies)),
+        }
+    }
+    // Cells lie between neighbouring ends, buffer by buffer.
+    let ends: Vec<(u64, u64)> = []
+    for (_, ts, _, _) in all { for t in ts { ends.push((t.buf, t.from)); ends.push((t.buf, t.to)) } }
+    ends.sort()
+    let cuts: Vec<(u64, u64)> = []
+    for e in ends { if cuts.len() == 0 || cuts[cuts.len() - 1] != e { cuts.push(e) } }
+    let place: Map<(u64, u64), u64> = Map.new()
+    for i in 0..cuts.len() { place.insert(cuts[i], i) }
+    let last: Vec<u64> = Vec.filled(cuts.len(), 0)
+    let jobs: Vec<Piece> = []
+    for (copies_, ts, runs, copies) in all {
+        let job = Piece { copies_, reads: [], writes: [], due: [], runs, copies }
+        for t in ts {
+            for c in (place.get((t.buf, t.from)) ?? 0)..(place.get((t.buf, t.to)) ?? 0) {
+                if t.reads { job.reads.push(c); job.due.push(last[c]) }
+                if t.writes { job.writes.push(c) }
+            }
+        }
+        for c in job.writes { last[c] = jobs.len() + 1 }
+        jobs.push(job)
+    }
+    Plan { jobs, cells: cuts.len(), waits }
+}
+
+/// How far the card is. Jobs before `past` have ended; `busy` and `ended` list others. `last` says which
+/// job wrote each cell last, counted from 1.
+@derive(Eq, Hash)
+priv struct Moment { past: u64, busy: Vec<u64>, ended: Vec<u64>, last: Vec<u64> }
+
+@derive(Copy)
+priv enum Move { Begin(u64), End(u64), Rest }
+
+/// Whether every shader before `runs` and every copy before `copies` has ended.
+priv fn Plan.over(p: Plan, s: Moment, runs: u64, copies: u64) -> bool {
+    for i in s.past..std.num.max(runs, copies) {
+        if i < (if p.jobs[i].copies_ { copies } else { runs }) && !s.ended.contains(i) { return false }
+    }
+    true
+}
+
+impl verify.Model<Moment, Move> for Plan {
+    fn init(p: Self, mut out: Vec<Moment>) { out.push(Moment { past: 0, busy: [], ended: [], last: Vec.filled(p.cells, 0) }) }
+    fn actions(p: Self, s: Moment, mut out: Vec<Move>) {
+        for i in s.busy { out.push(.End(i)) }
+        for i in s.past..p.jobs.len() {
+            if !p.over(s, p.jobs[i].runs, p.jobs[i].copies) { break }
+            if !s.busy.contains(i) && !s.ended.contains(i) { out.push(.Begin(i)) }
+        }
+        if s.past == p.jobs.len() { out.push(.Rest) }
+    }
+    fn step(p: Self, s: Moment, a: Move) -> Option<Moment> {
+        let n = s.clone()
+        match a {
+            .Begin(i) => { n.busy.push(i); n.busy.sort() },
+            .End(i) => {
+                n.busy.retain({ j: u64 => j != i })
+                n.ended.push(i)
+                n.ended.sort()
+                for c in p.jobs[i].writes { n.last[c] = i + 1 }
+                while n.ended.contains(n.past) { let gone = n.past; n.ended.retain({ j: u64 => j != gone }); n.past += 1 }
+            },
+            .Rest => (),
+        }
+        .Some(n)
+    }
+    /// A job may read and write its cells at any time between its beginning and its end. So as long as it
+    /// runs, what it reads must be there and stay there, and nobody else may write where it writes.
+    /// Then every job works on the same numbers as if all went in turn, and leaves the same ones.
+    fn check(p: Self, s: Moment, mut broken: Vec<verify.FailureId>) {
+        let bad = false
+        for i in s.busy {
+            let job = p.jobs.get_view(i)
+            let .Some(job) = job else { continue }
+            for k in 0..job.reads.len() { if s.last[job.reads[k]] != job.due[k] { bad = true } }
+            for j in s.busy {
+                if i == j { continue }
+                for c in p.jobs[j].writes { if job.reads.contains(c) || job.writes.contains(c) { bad = true } }
+            }
+        }
+        if bad { broken.push(verify.FailureId.invariant("memory", .Custom("race"))) }
+    }
+}
+
+priv fn walk(move p: Plan) -> verify.Proof<Move> {
+    verify.spec<Plan, Moment, Move>(move p).try_explore(.{ name: "order of steps", deadlock: true }).verdict
+}
+
+priv fn mat(rows: u64, cols: u64) -> Tensor { Tensor { kind: .Q4_K, at: 0, cols, rows } }
+
+/// A model with the sizes of `s` and no numbers. With `lora`, every matrix has an adjustment of rank 16.
+priv fn hollow(s: Shape, lora: bool) -> Model {
+    let (all, kv) = (s.heads * s.head, s.kv_heads * s.head)
+    let glimmer = s.family == .MuseGlimmer
+    let layers: Vec<Layer> = []
+    for i in 0..s.layers {
+        let y = Layer {
+            bends: [], q: mat(all, s.width), k: mat(kv, s.width), v: mat(kv, s.width), o: mat(s.width, all),
+            up: mat(s.hidden, s.width), gate: mat(s.hidden, s.width), down: mat(s.width, s.hidden),
+            attn_gate: if glimmer { .Some(mat(all, s.width)) } else { .None },
+            attn_norm: [], ffn_norm: [], attn_post: [], ffn_post: [], q_norm: [], k_norm: [],
+            sliding: glimmer && i % 4 != 3,
+        }
+        if lora {
+            for (_, part) in PARTS {
+                let .Some(t) = y.part(part) else { continue }
+                y.bends.push(Bend { part, a: Tensor { kind: .F32, at: 0, cols: t.cols, rows: 16 }, b: Tensor { kind: .F32, at: 0, cols: 16, rows: t.rows } })
+            }
+        }
+        layers.push(y)
+    }
+    Model {
+        shape: s, embed: mat(s.words, s.width), out: mat(s.words, s.width), out_norm: [], layers, turn: Vec.filled(s.head / 2, 0.5), calls_tools: false, extra: [],
+        vocab: Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], stops: Set.new(), bos: .None, space_first: false, whole_words: false },
+    }
+}
+
+priv fn weights(mut d: Device) -> u64 needs { Native } fails { GpuFailure } {
+    let b = d.buffer(1 << 30, false)?
+    d.pair(b, b)?
+}
+/// Where the next `n` norms go.
+priv fn span(mut norms: u64, n: u64) -> u64 { norms += n; norms - n }
+
+/// `m` on a device that takes notes, with room for `room` remembered tokens.
+priv fn on_paper(m: Model, room: u64) -> Gpu needs { Native } fails { GpuFailure } {
+    let s = m.shape
+    let d = Device.dry()
+    let (at, floats) = places(m, room)
+    let (work, fixed) = (d.buffer(floats * 4, false)?, d.buffer(1 << 30, false)?)
+    let stage = d.buffer(std.num.max(SCORED * s.words, BATCH * (s.width + s.head)) * 4, true)?
+    let kv = room * s.kv_heads * s.head * 4
+    let layers: Vec<Placed> = []
+    let bends: Vec<u64> = []
+    // Each layer has norms of its own.
+    let norms: u64 = 0
+    for i in 0..s.layers {
+        let (keys, values) = (d.buffer(kv, false)?, d.buffer(kv, false)?)
+        let mine = bends.len()
+        for _b in 0..m.layers[i].bends.len() * 2 { bends.push(weights(mut d)?) }
+        layers.push(Placed {
+            q: weights(mut d)?, k: weights(mut d)?, v: weights(mut d)?, o: weights(mut d)?, up: weights(mut d)?, gate: weights(mut d)?, down: weights(mut d)?, attn_gate: weights(mut d)?,
+            attn_norm: span(mut norms, s.width), ffn_norm: span(mut norms, s.width), attn_post: span(mut norms, s.width), ffn_post: span(mut norms, s.width),
+            q_norm: span(mut norms, s.head), k_norm: span(mut norms, s.head),
+            past: d.pair(keys, values)?, keys, values, bends: mine,
+        })
+    }
+    let mul: Vec<u64> = Vec.filled(KINDS.len(), WEIGHTS)
+    let (out, base) = (weights(mut d)?, d.pair(work, fixed)?)
+    Gpu {
+        d, first: 0, layers, bends, out, out_norm: span(mut norms, s.width), room, at, base, work, fixed, stage,
+        muls: mul.clone(), many: mul.clone(), few: mul.clone(), tiled: Vec.filled(KINDS.len(), 0), fast: (WEIGHTS, WEIGHTS),
+        pack: 0, bytes: 0, byte_rows: 1, packed: at.packed, holds: (0, 0, 0), uneven: [], draft: [],
+        norm: NORM, norm_wide: NORM, keep: 0, attend: ATTEND, add: ADD, silu: ADD, finals: FINALS, join: JOIN, asks: ASKS, answers: ANSWERS,
+    }
+}
+
+/// What `Gpu.read` asks of the card for `n` tokens after `start` others. `without` leaves out one wait.
+priv fn noted(s: Shape, lora: bool, start: u64, n: u64, without: Option<u64>) -> Plan needs { Native } fails { GpuFailure } {
+    let m = hollow(s, lora)
+    let g = on_paper(m, std.num.max(ROOM, start + n))?
+    let _ = g.read(m, Vec.filled(n * s.width, 0.0), start, n, false)?
+    plan(g.d, g.stage, s.head, s.family == .MuseGlimmer, without)
+}
+
+/// Muse Glimmer 1.5 30B, with as many of its layers as asked for.
+priv fn glimmer(layers: u64) -> Shape {
+    Shape {
+        family: .MuseGlimmer, layers, width: 6656, hidden: 19968, heads: 32, kv_heads: 2, head: 128, words: 202048,
+        train_ctx: 1048576, eps: 1e-5, window: 2048, logit_scale: 0.196, logit_cap: 20.0,
+    }
+}
+priv fn smol() -> Shape {
+    Shape {
+        family: .Llama, layers: 2, width: 576, hidden: 1536, heads: 9, kv_heads: 3, head: 64, words: 49152,
+        train_ctx: 8192, eps: 1e-5, window: 0, logit_scale: 1.0, logit_cap: 0.0,
+    }
+}
+
+test "no order of steps changes what a step of all of Glimmer reads" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let p = noted(glimmer(52), false, 789, 1, .None)?
+        // Nine for each layer, and before and after: numbers in, first norm, scores, their scaling, numbers out.
+        assert p.waits == 52 * 9 + 5
+        walk(move p).assert_proved()
+    } }
+}
+
+test "the same for batches, a LoRA, and Llama-style models" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        for (start, n) in [(789u64, 16u64), (0, 512), (6000, 512)] { walk(noted(glimmer(4), false, start, n, .None)?).assert_proved() }
+        walk(noted(glimmer(1), true, 789, 1, .None)?).assert_proved()
+        walk(noted(smol(), false, 100, 1, .None)?).assert_proved()
+        walk(noted(smol(), true, 100, 7, .None)?).assert_proved()
+    } }
+}
+
+/// Also shows that the proofs above would notice a missing wait.
+test "every wait is needed" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        for (s, lora) in [(glimmer(4), false), (glimmer(1), true), (smol(), false)] {
+            let waits = noted(s, lora, 789, 1, .None)?.waits
+            let checks: Vec<verify.BreakVerdict> = []
+            for i in 0..waits {
+                checks.push(verify.breaks("without wait $i", walk(noted(s, lora, 789, 1, .Some(i))?), op: .Some("memory"), kind: .Some(.Custom("race"))))
+            }
+            verify.assert_all_break(checks)
+        }
+    } }
+}
+
+/// Runs shaders on the first card Vulkan offers, and passes without checking anything when there is
+/// none. Nothing outside what `touches` says is written may change. What is written must come out the
+/// same after everything it doesn't say is read was replaced.
+test "shaders touch only what the proofs say" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        if cards.len() == 0 { return }
+        let q4 = Kind.Q4_K.ggml()
+        let wide: u32 = if cards[0].group >= 512 { 512 } else { 64 }
+        // Matrices: 512 columns, 44 rows, vectors at 64 and results at 16384.
+        let one: [u32; 6] = [512, 44, 144, 64, 16384, 3]
+        let eleven: [u32; 6] = [512, 44, 144, 64, 16384, 11]
+        let head: u64 = 64
+        tried(WEIGHTS, MUL_SPV, [q4], one, 6, 3, head)?
+        if cards[0].adds { for shape in FAST_SHAPES { tried(WEIGHTS, FAST_SPV, shape, one, 11, 3, head)? } }
+        tried(WEIGHTS, MANY_SPV, [q4, 8, 2, 8], eleven, 1, 1, head)?
+        tried(WEIGHTS, MANY_SPV, [q4, 4, 2, 32], eleven, 1, 1, head)?
+        if cards[0].tiles is .Some(shape) { tried(WEIGHTS, TENSOR_SPV, tile_settings(.Q4_K, shape), eleven, 1, 1, head)? }
+        let eps: u32 = 0x3727c5ac
+        for group in [64u32, wide] {
+            for scaled: u32 in 0..2 {
+                tried(NORM, NORM_SPV, [group], [1200, 100, 9000, scaled, 77, eps], 3, 1, head)?
+                tried(JOIN, JOIN_SPV, [group], [1200, 100, 5000, 9000, scaled, 77, 2000, eps, eps], 3, 1, head)?
+            }
+        }
+        for op: u32 in 0..2 { tried(ADD, EACH_SPV, [op], [1000, 300, 5000], 16, 1, head)? }
+        tried(FINALS, EACH_SPV, [2], [1000, 300, 0, 0x3e000000, 0x41a00000], 16, 1, head)?
+        for how: u32 in 0..4 {
+            // Queries stay as they are with neither.
+            if how > 0 { tried(ASKS, HEADS_SPV, [64, 0], [500, 77, how & 1, how >> 1, 100, 0, 0, eps], 4, 3, head)? }
+            tried(ANSWERS, HEADS_SPV, [64, 1], [500, 77, how & 1, how >> 1, 100, 640, 3000, eps], 2, 3, head)?
+        }
+        // Tokens 71 and 72 of a conversation, out of three new ones, with 4 heads and 2 for keys.
+        for window: u32 in [0u32, 9] {
+            let push: [u32; 12] = [64, 4, 2, 128, 70, window, 512, 4096, 8192, 1, 0, 12288]
+            tried(ATTEND, FOCUS_SPV, [2, 1], push, 4, 2, head)?
+            tried(ATTEND, ATTEND_SPV, [1], push, 4, 2, head)?
+        }
+    } }
+}
+
+priv const BED: u64 = 32768
+
+priv fn tried(pipe: u64, code: [u32], settings: [u32], push: [u32], x: u64, y: u64, head: u64) needs { Native } fails { GpuFailure } {
+    let v = Vulkan.open()?
+    let cards = v.cards()?
+    let card = cards.get_view(0)
+    let .Some(card) = card else { return }
+    let d = v.device(card, 2)?
+    let stage = d.buffer(BED * 16, true)?
+    let four = [d.buffer(BED * 4, false)?, d.buffer(BED * 4, false)?, d.buffer(BED * 4, false)?, d.buffer(BED * 4, false)?]
+    let sets = (d.pair(four[0], four[1])?, d.pair(four[2], four[3])?)
+    let shader = d.pipeline(code, settings)?
+    let (read, written): (Vec<bool>, Vec<bool>) = (Vec.filled(BED * 4, false), Vec.filled(BED * 4, false))
+    for t in touches(pipe, push.to_vec(), x, y, [0, 1, 2, 3], head, true) {
+        assert t.to <= BED
+        for i in t.buf * BED + t.from..t.buf * BED + t.to {
+            if t.reads { read[i] = true }
+            if t.writes { written[i] = true }
+        }
+    }
+    let seed: u64 = 11
+    let before = noise(mut seed, pipe == WEIGHTS)
+    let other = noise(mut seed, pipe == WEIGHTS)
+    for i in 0..before.len() { if read[i] { other[i] = before[i] } }
+    let after = d.once(stage, four, sets, shader, push, x, y, before)?
+    let again = d.once(stage, four, sets, shader, push, x, y, other)?
+    let changed: u64 = 0
+    for i in 0..before.len() {
+        if written[i] {
+            assert again[i].to_bits() == after[i].to_bits()
+            if after[i].to_bits() != before[i].to_bits() { changed += 1 }
+        } else {
+            assert after[i].to_bits() == before[i].to_bits()
+            assert again[i].to_bits() == other[i].to_bits()
+        }
+    }
+    assert changed > 0
+}
+
+/// Numbers from -1 to 1 for all four buffers. `packed` makes the third one fit for Q4_K, where a random
+/// scale could be infinite.
+priv fn noise(mut seed: u64, packed: bool) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..BED * 4 {
+        seed = random_step(seed)
+        out.push(if packed && i / BED == 2 && i % 36 == 0 { std.f32.from_bits(0x2c002c00) } else { (seed >> 40).to_f32() / 8388608.0 - 1.0 })
+    }
+    out
+}
+
+/// Fills the four buffers, runs a shader, and answers what is in them then.
+priv fn Device.once(mut d: Device, stage: Buffer, four: [Buffer; 4], sets: (u64, u64), shader: u64, push: [u32], x: u64, y: u64, numbers: Vec<f32>) -> Vec<f32> needs { Native } fails { GpuFailure } {
+    stage.write_f32(0, numbers)
+    for i in 0..4 { d.carry(stage, i * BED * 4, four[i], 0, BED * 4) }
+    d.hand_over()
+    d.run(shader, sets.0, sets.1, push, x, y)
+    d.hand_over()
+    for i in 0..4 { d.carry(four[i], 0, stage, i * BED * 4, BED * 4) }
+    d.finish()?
+    let out: Vec<f32> = Vec.filled(BED * 4, 0.0)
+    stage.read_f32(0, mut out.items.slice_mut(0, BED * 4))
+    out
+}

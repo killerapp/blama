@@ -4,9 +4,10 @@
 #define WORK coherent
 #include "common.glsl"
 // One head's answer for one token per workgroup: a blend of the values it finds most relevant.
+layout(constant_id = 0) const bool GATED = false; // multiplies the answer by the sigmoid of `open`
 layout(set = 1, binding = 0) readonly buffer Keys { float keys[]; };
 layout(set = 1, binding = 1) readonly buffer Values { float values[]; };
-layout(push_constant) uniform P { uint head, heads, share, kw, start, window, q, dst, tmp, first; };
+layout(push_constant) uniform P { uint head, heads, share, kw, start, window, q, dst, tmp, first, block, open; };
 shared float part[64];
 void main() {
     uint me = gl_LocalInvocationID.x;
@@ -46,6 +47,8 @@ void main() {
     for (uint i = me; i < head; i += 64) {
         float v = 0.0;
         for (uint p = from; p <= last; p++) v += w[mine + p] * values[p * kw + g + i];
-        w[dst + (t * heads + h) * head + i] = v / sum;
+        v /= sum;
+        if (GATED) v *= 1.0 / (1.0 + exp(min(-w[open + (t * heads + h) * head + i], 80.0)));
+        w[dst + (t * heads + h) * head + i] = v;
     }
 }

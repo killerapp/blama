@@ -132,6 +132,8 @@ pub struct Graphics {
     pub group: u32
     /// What its matrix hardware works on, if blama can use that.
     pub tiles: Option<TileShape>
+    /// Whether a subgroup can add up its numbers in one go.
+    pub adds: bool
     /// Every shape and mix of number types its matrix hardware offers, in words.
     pub offers: Vec<str>
 }
@@ -306,7 +308,15 @@ pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { Gpu
         }
         let offers: Vec<str> = []
         let tiles = v.tiles(phys, peek<u32>(at + 16), peek<u32>(at + 8), mut offers)?
+        let subgroup = v.nest.put(Subgroup { kind: 1000094000, next: 0, size: 0, stages: 0, can: 0, quads: 0 })
+        let about = v.nest.room(1024)
+        std.ffi.MutPtr.from_raw<u32>(about).write(1000059001)
+        std.ffi.MutPtr.from_raw<u64>(about + 8).write(subgroup)
+        Call.v2(v.fun(c"vkGetPhysicalDeviceProperties2")?, phys, about)
+        let sub = peek<Subgroup>(subgroup)
         cards.push(Graphics {
+            // fast.comp makes room for subgroups of 4 or more. 4 is also the bit for adding.
+            adds: sub.size >= 4 && sub.stages & COMPUTE != 0 && sub.can & 4 != 0,
             tiles, offers, phys, name: std.text.from_utf8_lossy(name), kind: peek<u32>(at + 16), memory,
             largest: peek<u32>(at + 324).to_u64(), tick: peek<f32>(at + 720),
             group: std.num.min(peek<u32>(at + 528), peek<u32>(at + 532)),
@@ -324,12 +334,42 @@ pub struct Device {
     priv types: Vec<u32>
     pub largest: u64
     pub tiles: Option<TileShape>
+    pub adds: bool
     /// For timing steps on the card's own clock: how long a tick is, how many bits it counts in, and,
     /// once that is on, where times are noted down. Each list of commands has its own half, and
     /// `names` says what each time in it is the end of.
     priv tick: f32, priv bits: u32, priv stamps: u64, priv names: Vec<Vec<str>>
     /// Nanoseconds spent on each kind of step.
     pub spent: Vec<(str, u64)>
+    /// Without a card, everything goes into `acts` instead, so that a test can check the order of
+    /// steps. `made` counts the buffers and pairs, and `pairs` has each pair's buffers.
+    priv dry: bool, pub acts: Vec<Act>, priv made: u64, pub pairs: Map<u64, (u64, u64)>
+}
+
+/// A device without a card, which takes notes.
+pub fn Device.dry() -> Device needs { Native } {
+    let none = Calls {
+        alloc: 0, free: 0, new_buf: 0, end_buf: 0, buf_needs: 0, bind_mem: 0, map: 0,
+        module: 0, set_shape: 0, pipe_shape: 0, pipes: 0, set_pool: 0, sets: 0, update: 0,
+        begin: 0, end: 0, bind: 0, bind_sets: 0, push: 0, dispatch: 0, barrier: 0, copy: 0,
+        submit: 0, wait: 0, reset: 0, stamp_pool: 0, stamps: 0, stamp: 0, stamped: 0,
+    }
+    Device {
+        nest: Nest { base: 0, used: 0 }, call: none, dev: 0, queue: 0, cmds: [0, 0], fences: [0, 0], sent: [false, false], now: 0, cmd: 0,
+        shape: 0, layout: 0, pool: 0, types: [], largest: std.u64.MAX, tiles: .None, adds: true, tick: 0.0, bits: 0, stamps: 0, names: [[], []], spent: [],
+        dry: true, acts: [], made: 0, pairs: Map.new(),
+    }
+}
+
+/// What a device that only takes notes was asked to do. Buffers and shaders have made-up numbers.
+pub enum Act {
+    Run { pipe: u64, first: u64, second: u64, push: Vec<u32>, x: u64, y: u64 }
+    Carry { from: u64, at: u64, into: u64, to: u64, size: u64 }
+    /// `Device.settle` and `Device.hand_over`.
+    Settle
+    HandOver
+    /// The CPU has waited for everything, and looks at the shared buffers.
+    Look
 }
 
 /// Most steps timed in one list of commands.
@@ -430,7 +470,7 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
     let size = v.nest.put(PoolSize { kind: 7, n: sets * 2 })
     let sets_info = v.nest.put(SetPool { kind: 33, next: 0, flags: 0, sets, sizes: 1, size })
     check(Call.r4(call.set_pool, dev, sets_info, 0, out), what)?
-    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest, tiles: card.tiles, tick: card.tick, bits: peek<u32>(list + family.to_u64() * 24 + 8), stamps: 0, names: [[], []], spent: [] }
+    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest, tiles: card.tiles, adds: card.adds, tick: card.tick, bits: peek<u32>(list + family.to_u64() * 24 + 8), stamps: 0, names: [[], []], spent: [], dry: false, acts: [], made: 0, pairs: Map.new() }
     d.start()?
     d
 }
@@ -445,6 +485,10 @@ priv fn Device.memory_type(d: Device, allowed: u32, want: u32) -> Option<u32> {
 
 /// `shared` memory can be reached by the CPU; the rest is the card's own.
 pub fn Device.buffer(mut d: Device, size: u64, shared: bool) -> Buffer needs { Native } fails { GpuFailure } {
+    if d.dry {
+        d.made += 1
+        return Buffer { buf: d.made, mem: 0, size, at: if shared { Sys.calloc(std.ffi.CSize.from_u64(size), std.ffi.CSize.from_u64(1)) } else { 0 } }
+    }
     if size > d.largest { fail GpuFailure { what: "this GPU can't hold ${size / 1048576} MB in one piece" } }
     let what = "reserving ${size / 1048576} MB on the GPU"
     let out = d.nest.put<u64>(0)
@@ -516,6 +560,11 @@ pub fn Device.pipeline(mut d: Device, code: [u32], settings: [u32]) -> u64 needs
 
 /// A pair of buffers for shaders to use. Pass the same one twice when only one is needed.
 pub fn Device.pair(mut d: Device, a: Buffer, b: Buffer) -> u64 needs { Native } fails { GpuFailure } {
+    if d.dry {
+        d.made += 1
+        d.repair(d.made, a, b)
+        return d.made
+    }
     let shapes = d.nest.put(d.shape)
     let info = d.nest.put(SetInfo { kind: 34, next: 0, pool: d.pool, n: 1, shapes })
     let out = d.nest.put<u64>(0)
@@ -527,6 +576,7 @@ pub fn Device.pair(mut d: Device, a: Buffer, b: Buffer) -> u64 needs { Native } 
 
 /// Points an existing pair at other buffers. No recorded work may still be using it.
 pub fn Device.repair(mut d: Device, set: u64, a: Buffer, b: Buffer) needs { Native } {
+    if d.dry { d.pairs.insert(set, (a.buf, b.buf)); return }
     for i: u32 in 0..2 {
         let buffer = d.nest.put(BufferPart { buf: if i == 0 { a.buf } else { b.buf }, at: 0, size: std.u64.MAX })
         let write = d.nest.put(SetWrite { kind: 35, next: 0, set, binding: i, item: 0, n: 1, what: 7, image: 0, buffer, texel: 0 })
@@ -589,6 +639,7 @@ priv fn Device.add_up(mut d: Device, i: u64) needs { Native } fails { GpuFailure
 pub fn Device.run(mut d: Device, pipe: u64, first: u64, second: u64, push: [u32], x: u64, y: u64) needs { Native } {
     // 65,535 is the most groups every Vulkan driver takes.
     assert x <= 65535 && y <= 65535 && push.len() * 4 <= PUSH_BYTES.to_u64()
+    if d.dry { d.acts.push(.Run { pipe, first, second, push: push.to_vec(), x, y }); return }
     Call.bind(d.call.bind, d.cmd, 1, pipe)
     let both: [u64; 2] = [first, second]
     let sets = d.nest.put(both)
@@ -601,12 +652,14 @@ pub fn Device.run(mut d: Device, pipe: u64, first: u64, second: u64, push: [u32]
 
 /// Makes the shaders recorded so far finish before those recorded next.
 pub fn Device.settle(mut d: Device) needs { Native } {
+    if d.dry { d.acts.push(.Settle); return }
     let all = d.nest.put(Barrier { kind: 46, next: 0, before: 0x40, after: 0x60 })
     Call.barrier(d.call.barrier, d.cmd, 0x800, 0x800, 0, 1, all, 0, 0, 0, 0)
 }
 
 /// The same between shaders, copies and the CPU. A card may take longer over this one.
 pub fn Device.hand_over(mut d: Device) needs { Native } {
+    if d.dry { d.acts.push(.HandOver); return }
     // Stages: compute, copy and the CPU. Access: shader and copy writes, then any read or write.
     let all = d.nest.put(Barrier { kind: 46, next: 0, before: 0x1040, after: 0x3860 })
     Call.barrier(d.call.barrier, d.cmd, 0x1800, 0x5800, 0, 1, all, 0, 0, 0, 0)
@@ -615,6 +668,7 @@ pub fn Device.hand_over(mut d: Device) needs { Native } {
 /// Records a copy. Positions and sizes are in bytes.
 pub fn Device.carry(mut d: Device, a: Buffer, at: u64, b: Buffer, to: u64, size: u64) needs { Native } {
     assert at + size <= a.size && to + size <= b.size
+    if d.dry { d.acts.push(.Carry { from: a.buf, at, into: b.buf, to, size }); return }
     let part = d.nest.put(Span { src: at, dst: to, size })
     Call.copy(d.call.copy, d.cmd, a.buf, b.buf, 1, part)
 }
@@ -622,6 +676,7 @@ pub fn Device.carry(mut d: Device, a: Buffer, at: u64, b: Buffer, to: u64, size:
 /// Starts on what was recorded, and records on in the other list. What comes next still needs a
 /// `settle` before it.
 pub fn Device.send(mut d: Device) needs { Native } fails { GpuFailure } {
+    if d.dry { return }
     let what = "running GPU work"
     check(Call.r1(d.call.end, d.cmd), what)?
     let cmd = d.nest.put(d.cmd)
@@ -647,6 +702,7 @@ priv fn Device.wait(mut d: Device, i: u64) needs { Native } fails { GpuFailure }
 pub fn Device.finish(mut d: Device) needs { Native } fails { GpuFailure } {
     d.mark("copies and scores")
     d.hand_over()
+    if d.dry { d.acts.push(.Look); return }
     d.send()?
     d.wait(1 - d.now)?
 }
