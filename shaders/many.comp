@@ -2,8 +2,11 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 // Matrix times many vectors at once, so that weights are read and unpacked for several vectors
-// together. A workgroup makes 32 by 32 results; each invocation makes 4 by 4 of them.
+// together. Each invocation makes TALL rows by WIDE * 4 vectors of the result, and a workgroup makes
+// 8 by 8 times that.
 layout(constant_id = 0) const uint KIND = 0; // ggml's own type numbers
+layout(constant_id = 1) const uint TALL = 8;
+layout(constant_id = 2) const uint WIDE = 2;
 layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
 layout(set = 1, binding = 0) readonly buffer Halves { uint16_t h[]; };
 layout(set = 1, binding = 0) readonly buffer Words { uint d[]; };
@@ -70,25 +73,30 @@ vec4 four(uint row, uint c, uint j) {
 
 void main() {
     uint me = gl_LocalInvocationID.x;
-    uint r0 = gl_WorkGroupID.x * 32 + (me & 7) * 4;
-    uint v0 = gl_WorkGroupID.y * 32 + (me >> 3) * 4;
+    uint r0 = (gl_WorkGroupID.x * 8 + (me & 7)) * TALL;
+    uint v0 = (gl_WorkGroupID.y * 8 + (me >> 3)) * WIDE * 4;
     if (r0 >= rows || v0 >= count) return;
     // Past the last row or vector, the last one is done again and not written.
-    uvec4 row = min(uvec4(r0, r0 + 1, r0 + 2, r0 + 3), rows - 1) * stride;
-    uvec4 vec = (x + min(uvec4(v0, v0 + 1, v0 + 2, v0 + 3), count - 1) * cols) / 4;
-    vec4 sum[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+    uint row[TALL];
+    uvec4 vec[WIDE];
+    vec4 sum[TALL * WIDE];
+    for (uint r = 0; r < TALL; r++) row[r] = min(r0 + r, rows - 1) * stride;
+    for (uint v = 0; v < WIDE; v++) vec[v] = (x + min(v0 + v * 4 + uvec4(0, 1, 2, 3), count - 1) * cols) / 4;
+    for (uint i = 0; i < TALL * WIDE; i++) sum[i] = vec4(0.0);
     for (uint c = 0; c < cols / 32; c++) {
-        vec2 s0 = scales(row.x, c), s1 = scales(row.y, c), s2 = scales(row.z, c), s3 = scales(row.w, c);
+        vec2 s[TALL];
+        for (uint r = 0; r < TALL; r++) s[r] = scales(row[r], c);
         for (uint j = 0; j < 8; j++) {
             uint at = c * 8 + j;
-            // One vector per column, so that a product with it gives all four sums.
-            mat4 xs = mat4(w4[vec.x + at], w4[vec.y + at], w4[vec.z + at], w4[vec.w + at]);
-            sum[0] += (four(row.x, c, j) * s0.x - s0.y) * xs;
-            sum[1] += (four(row.y, c, j) * s1.x - s1.y) * xs;
-            sum[2] += (four(row.z, c, j) * s2.x - s2.y) * xs;
-            sum[3] += (four(row.w, c, j) * s3.x - s3.y) * xs;
+            // One vector per column, so that a product with it gives four sums.
+            mat4 xs[WIDE];
+            for (uint v = 0; v < WIDE; v++) xs[v] = mat4(w4[vec[v].x + at], w4[vec[v].y + at], w4[vec[v].z + at], w4[vec[v].w + at]);
+            for (uint r = 0; r < TALL; r++) {
+                vec4 a = four(row[r], c, j) * s[r].x - s[r].y;
+                for (uint v = 0; v < WIDE; v++) sum[r * WIDE + v] += a * xs[v];
+            }
         }
     }
-    for (uint v = 0; v < 4 && v0 + v < count; v++)
-        for (uint r = 0; r < 4 && r0 + r < rows; r++) w[y + (v0 + v) * rows + r0 + r] = sum[r][v];
+    for (uint v = 0; v < WIDE * 4 && v0 + v < count; v++)
+        for (uint r = 0; r < TALL && r0 + r < rows; r++) w[y + (v0 + v) * rows + r0 + r] = sum[r * WIDE + v / 4][v & 3];
 }

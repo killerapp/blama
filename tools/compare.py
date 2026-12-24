@@ -93,4 +93,16 @@ if __name__ == '__main__':
                     bad += not close
                     print(f'{fam:13}{t.name + label:12} largest difference {off:.1e} of the spread, same top choice {same}/{len(want)}{"" if close else "  TOO FAR"}', flush=True)
                 if abs(plain[''] - plain[' + LoRA']).max() < 0.1 * plain[''].std(): sys.exit('the test LoRA changes too little to prove anything')
+        # Prompts are read in batches of up to 512, too many for the check above, which wants every
+        # token's scores. The width matches Glimmer's, where a batch takes the most steps.
+        path, same, picks = os.path.join(folder, 'wide.gguf'), 0, set()
+        write(path, 'muse-glimmer', T.Q4_K, False, 256, 19968, 4, 2, 64, 1)
+        rng = np.random.default_rng(5)
+        for size in (5, 210, 211, 512, 513, 1200):
+            prompt = ''.join(rng.choice(list('abcdefghij klmnop,.XYZ'), size))
+            pick = [subprocess.run([blama, path, '-p', prompt, '--tokens', '-n', '1', *o], capture_output=True, text=True).stdout.split()[-1:] for o in ([], options)]
+            same += pick[0] == pick[1] != []
+            picks.add(str(pick[0]))
+        bad += same < 6 or len(picks) < 2
+        print(f'long prompts: same next token for {same} of 6')
     sys.exit(bad > 0)

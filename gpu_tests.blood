@@ -9,11 +9,11 @@ test "GPU kernels agree with plain arithmetic" {
             let cards = gpu_list() catch { GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
             for kind in KINDS {
-                compare(kind, MUL_SPV, 3, mut seed)?
+                compare(kind, MUL_SPV, [kind.ggml()], 3, mut seed)?
                 // One full group of vectors and part of another.
-                compare(kind, MANY_SPV, 37, mut seed)?
+                compare(kind, MANY_SPV, [kind.ggml(), 8, 2], 70, mut seed)?
             }
-            compare(.Q4_K, FAST_SPV, 3, mut seed)?
+            compare(.Q4_K, FAST_SPV, [8], 3, mut seed)?
         }
     }
 }
@@ -24,13 +24,13 @@ priv fn pick(mut seed: u64, n: u64) -> u64 {
     (seed >> 11) % n
 }
 
-priv fn compare(kind: Kind, code: [u32], n: u64, mut seed: u64) needs { Native } fails { GpuFailure } {
+priv fn compare(kind: Kind, code: [u32], settings: [u32], n: u64, mut seed: u64) needs { Native } fails { GpuFailure } {
     let v = Vulkan.open()?
     let cards = v.cards()?
     let card = cards.get_view(0)
     let .Some(card) = card else { return }
     let dev = v.device(card, 4)?
-    // 43 rows leave the last group of 8 or 32 part-filled.
+    // 43 rows leave the last group of 8 or 64 part-filled.
     let t = Tensor { kind, at: 0, cols: 512, rows: 43 }
     let w: Vec<u8> = []
     for _i in 0..t.size() { w.push(pick(mut seed, 256).to_u8()) }
@@ -52,13 +52,13 @@ priv fn compare(kind: Kind, code: [u32], n: u64, mut seed: u64) needs { Native }
     dev.finish()?
     stage.write_f32(0, x)
     dev.carry(stage, 0, work, 0, x.len() * 4)
-    dev.settle()
+    dev.hand_over()
     let out = x.len()
     let base = dev.pair(work, work)?
     let set = dev.pair(weights, weights)?
-    let mul = dev.pipeline(code, kind.ggml())?
+    let mul = dev.pipeline(code, settings)?
     dev.run(mul, base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), 0, out.to_u32(), n.to_u32()], (t.rows + 7) / 8, n)
-    dev.settle()
+    dev.hand_over()
     dev.carry(work, out * 4, stage, 0, t.rows * n * 4)
     dev.finish()?
     let got: Vec<f32> = Vec.filled(t.rows * n, 0.0)

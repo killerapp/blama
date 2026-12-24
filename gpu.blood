@@ -1,7 +1,7 @@
 namespace blama
 
 /// Most tokens the GPU reads at once.
-pub const BATCH: u64 = 256
+pub const BATCH: u64 = 512
 /// Most tokens it answers scores for at once, because each has one for every word.
 pub const SCORED: u64 = 32
 /// From this many vectors on, a matrix is multiplied by several of them together.
@@ -196,9 +196,9 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
             for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_gate ?? y.q] { if t.kind == kind { used = true } }
         }
         if used {
-            muls[i] = dev.pipeline(MUL_SPV, kind.ggml())?
-            many[i] = dev.pipeline(MANY_SPV, kind.ggml())?
-            if kind == .Q4_K { fast = dev.pipeline(FAST_SPV, 0)? }
+            muls[i] = dev.pipeline(MUL_SPV, [kind.ggml()])?
+            many[i] = dev.pipeline(MANY_SPV, [kind.ggml(), 8, 2])?
+            if kind == .Q4_K { fast = dev.pipeline(FAST_SPV, [8])? }
         }
     }
     let (at, _) = places(m, room)
@@ -206,8 +206,8 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     Gpu {
         first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls, many, fast,
         base: dev.pair(work, fixed)?,
-        norm: dev.pipeline(NORM_SPV, 0)?, rotate: dev.pipeline(ROTATE_SPV, 0)?, keep: dev.pipeline(KEEP_SPV, 0)?, attend: dev.pipeline(ATTEND_SPV, 0)?,
-        add: dev.pipeline(EACH_SPV, 0)?, silu: dev.pipeline(EACH_SPV, 1)?, sigmoid: dev.pipeline(EACH_SPV, 2)?,
+        norm: dev.pipeline(NORM_SPV, [0])?, rotate: dev.pipeline(ROTATE_SPV, [0])?, keep: dev.pipeline(KEEP_SPV, [0])?, attend: dev.pipeline(ATTEND_SPV, [0])?,
+        add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, sigmoid: dev.pipeline(EACH_SPV, [2])?,
         d: dev,
     }
 }
@@ -272,7 +272,7 @@ priv fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs {
     for i in 0..KINDS.len() { if KINDS[i] == t.kind { k = i } }
     let push: [u32; 6] = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), x.to_u32(), y.to_u32(), n.to_u32()]
     let even = t.cols % 32 == 0 && x % 4 == 0
-    if even && n >= MANY { g.d.run(g.many[k], g.base, set, push, (t.rows + 31) / 32, (n + 31) / 32) }
+    if even && n >= MANY { g.d.run(g.many[k], g.base, set, push, (t.rows + 63) / 64, (n + 63) / 64) }
     else { g.d.run(if even && t.kind == .Q4_K { g.fast } else { g.muls[k] }, g.base, set, push, (t.rows + 7) / 8, n) }
 }
 
@@ -297,12 +297,19 @@ priv fn Gpu.rms(mut g: Gpu, width: u64, src: u64, dst: u64, by: Option<u64>, eps
     g.d.run(g.norm, g.base, 0, [width.to_u32(), src.to_u32(), dst.to_u32(), scaled, (by ?? 0).to_u32(), eps.to_bits()], n, 1)
 }
 
+/// Runs a shader that does one of `count` things per invocation.
+priv fn Gpu.spread(mut g: Gpu, pipe: u64, set: u64, push: [u32], count: u64) needs { Native } {
+    let groups = (count + 63) / 64
+    let x = std.num.min(groups, 32768)
+    g.d.run(pipe, g.base, set, push, x, (groups + x - 1) / x)
+}
+
 priv fn Gpu.each(mut g: Gpu, pipe: u64, count: u64, a: u64, b: u64) needs { Native } {
-    g.d.run(pipe, g.base, 0, [count.to_u32(), a.to_u32(), b.to_u32()], (count + 63) / 64, 1)
+    g.spread(pipe, 0, [count.to_u32(), a.to_u32(), b.to_u32()], count)
 }
 
 priv fn Gpu.turn(mut g: Gpu, s: Shape, heads: u64, at: u64, n: u64) needs { Native } {
-    g.d.run(g.rotate, g.base, 0, [s.head.to_u32(), heads.to_u32(), n.to_u32(), at.to_u32(), g.at.angles.to_u32()], (n * heads * (s.head / 2) + 63) / 64, 1)
+    g.spread(g.rotate, 0, [s.head.to_u32(), heads.to_u32(), n.to_u32(), at.to_u32(), g.at.angles.to_u32()], n * heads * (s.head / 2))
 }
 
 /// Runs this GPU's layers on `x`, which holds `n` tokens that follow `start` earlier ones, and
@@ -328,7 +335,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
     g.stage.write_f32(x.len() * 4, angles)
     g.d.carry(g.stage, 0, g.work, p.x * 4, x.len() * 4)
     g.d.carry(g.stage, x.len() * 4, g.work, p.angles * 4, angles.len() * 4)
-    g.d.settle()
+    g.d.hand_over()
 
     for l in g.first..s.layers {
         let y = m.layers.get_view(l)
@@ -355,7 +362,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
             g.turn(s, s.kv_heads, p.k, n)
             g.d.settle()
         }
-        g.d.run(g.keep, g.base, on.past, [(n * kv).to_u32(), p.k.to_u32(), p.v.to_u32(), (start * kv).to_u32()], (n * kv + 63) / 64, 1)
+        g.spread(g.keep, on.past, [(n * kv).to_u32(), p.k.to_u32(), p.v.to_u32(), (start * kv).to_u32()], n * kv)
         g.d.settle()
         let window: u64 = if y.sliding { s.window } else { 0 }
         let some = std.num.min(n, std.num.max(p.looks / (s.heads * (start + n)), 1))
@@ -392,7 +399,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         g.each(g.add, n * s.width, p.x, p.o)
         g.d.settle()
         let stretch: u64 = if n > 32 { 1 } else { STRETCH }
-        if (l - g.first) % stretch == stretch - 1 { g.d.finish()? }
+        if (l - g.first) % stretch == stretch - 1 { g.d.send()? }
     }
     let from: u64 = if all { 0 } else { n - 1 }
     let count = n - from
@@ -400,7 +407,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
     g.rms(s.width, p.x + from * s.width, p.a, .Some(g.out_norm), s.eps, count)
     g.d.settle()
     g.mul(m.out, g.out, p.a, p.scores, count)
-    g.d.settle()
+    g.d.hand_over()
     g.d.carry(g.work, p.scores * 4, g.stage, 0, count * s.words * 4)
     g.d.finish()?
     let scores: Vec<f32> = Vec.filled(count * s.words, 0.0)

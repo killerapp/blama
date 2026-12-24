@@ -1,0 +1,71 @@
+namespace blama
+
+/// `--bench CARD`: times the GPU's matrix steps by themselves on random weights, in several shapes,
+/// to see which one suits a card.
+pub fn bench_card(card: u64) needs { std.sys.Host, Native } fails { GpuFailure } {
+    let v = Vulkan.open()?
+    let cards = v.cards()?
+    let c = cards.get_view(card)
+    let .Some(c) = c else { fail GpuFailure { what: "there is no GPU $card" } }
+    let dev = v.device(c, 4)?
+    std.sys.Stdio.eprintln("${c.name}")
+    // About the size of Glimmer's feed-forward weights.
+    let t = Tensor { kind: .Q4_K, at: 0, cols: 6656, rows: 19968 }
+    let weights = dev.buffer(t.size(), false)?
+    let stage = dev.buffer(t.size(), true)?
+    let work = dev.buffer((t.cols + t.rows) * 512 * 4, false)?
+    let bytes: Vec<u8> = []
+    let seed: u64 = 7
+    for _i in 0..t.size() / 8 { seed = random_step(seed); for k: u64 in 0..8 { bytes.push(((seed >> (k * 8)) & 255).to_u8()) } }
+    stage.write(0, bytes)
+    dev.carry(stage, 0, weights, 0, t.size())
+    dev.finish()?
+    let base = dev.pair(work, work)?
+    let set = dev.pair(weights, weights)?
+    for rows in [4u32, 8, 16, 32] {
+        let pipe = dev.pipeline(FAST_SPV, [rows])?
+        let _ = timed(mut dev, pipe, base, set, t, rows.to_u64(), 1, 1, "one vector, $rows rows a group")?
+    }
+    for shape in [(4u32, 1u32), (4, 2), (8, 1), (8, 2), (16, 1)] {
+        let pipe = dev.pipeline(MANY_SPV, [12, shape.0, shape.1])?
+        for n: u64 in [128u64, 512] {
+            // Slow cards would take minutes over the larger ones.
+            if timed(mut dev, pipe, base, set, t, shape.0.to_u64() * 8, shape.1.to_u64() * 32, n, "$n vectors, ${shape.0} by ${shape.1 * 4} an invocation")? > 1000000000 { break }
+        }
+    }
+    // What a layer costs besides its weights.
+    let each = dev.pipeline(EACH_SPV, [0])?
+    for whole in [false, true] {
+        let clock = std.sys.Clock.now()
+        for _i in 0..1000 { dev.run(each, base, 0, [6656, 0, 8192], 104, 1); if whole { dev.hand_over() } else { dev.settle() } }
+        let recorded = std.sys.Clock.now() - clock
+        dev.finish()?
+        std.sys.Stdio.eprintln("1,000 small steps${if whole { ", copies allowed between" } else { "" }}: ${tenth(recorded.to_f64() / 1e6)} ms to record, ${tenth((std.sys.Clock.now() - clock).to_f64() / 1e6)} ms in all")
+    }
+    let clock = std.sys.Clock.now()
+    for _i in 0..100 { dev.run(each, base, 0, [6656, 0, 8192], 104, 1); dev.finish()? }
+    std.sys.Stdio.eprintln("100 round trips: ${tenth((std.sys.Clock.now() - clock).to_f64() / 1e6)} ms")
+}
+
+/// Runs one matrix step again and again until that takes long enough to time, and answers how long
+/// one took. `rows` and `vectors` are what one workgroup covers.
+priv fn timed(mut dev: Device, pipe: u64, base: u64, set: u64, t: Tensor, rows: u64, vectors: u64, n: u64, what: str) -> u64 needs { std.sys.Host, Native } fails { GpuFailure } {
+    let push: [u32; 6] = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), 0, (t.cols * 512).to_u32(), n.to_u32()]
+    let times: u64 = 1
+    let one: u64 = 0
+    while one == 0 {
+        let clock = std.sys.Clock.now()
+        for _i in 0..times {
+            dev.run(pipe, base, set, push, (t.rows + rows - 1) / rows, (n + vectors - 1) / vectors)
+            dev.settle()
+        }
+        dev.finish()?
+        let took = std.sys.Clock.now() - clock
+        if took > 100000000 || times >= 1024 {
+            std.sys.Stdio.eprintln("$what: ${tenth((t.cols * t.rows * n * times).to_f64() / took.to_f64())} billion weights/s")
+            one = std.num.max(took / times, 1)
+        }
+        times *= 2
+    }
+    one
+}

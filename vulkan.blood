@@ -197,7 +197,9 @@ pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { Gpu
 
 /// A graphics card opened for work, recording one list of commands at a time.
 pub struct Device {
-    priv nest: Nest, priv call: Calls, priv dev: u64, priv queue: u64, priv cmd: u64, priv fence: u64
+    priv nest: Nest, priv call: Calls, priv dev: u64, priv queue: u64
+    /// Two lists of commands, so that one can be recorded while the card works on the other.
+    priv cmds: [u64; 2], priv fences: [u64; 2], priv sent: [bool; 2], priv now: u64, priv cmd: u64
     priv shape: u64, priv layout: u64, priv pool: u64
     priv types: Vec<u32>
     pub largest: u64
@@ -258,12 +260,15 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
     let what = "setting up ${card.name}"
     let pool_info = v.nest.put(CmdPool { kind: 39, next: 0, flags: 2, family })
     check(Call.r4(v.fun(c"vkCreateCommandPool")?, dev, pool_info, 0, out), what)?
-    let cmd_info = v.nest.put(CmdInfo { kind: 40, next: 0, pool: peek<u64>(out), level: 0, n: 1 })
-    check(Call.r3(v.fun(c"vkAllocateCommandBuffers")?, dev, cmd_info, out), what)?
-    let cmd = peek<u64>(out)
+    let cmd_info = v.nest.put(CmdInfo { kind: 40, next: 0, pool: peek<u64>(out), level: 0, n: 2 })
+    let two = v.nest.room(16)
+    check(Call.r3(v.fun(c"vkAllocateCommandBuffers")?, dev, cmd_info, two), what)?
+    let cmds: [u64; 2] = [peek<u64>(two), peek<u64>(two + 8)]
     let fence_info = v.nest.put(Plain { kind: 8, next: 0, flags: 0 })
     check(Call.r4(v.fun(c"vkCreateFence")?, dev, fence_info, 0, out), what)?
-    let fence = peek<u64>(out)
+    let one = peek<u64>(out)
+    check(Call.r4(v.fun(c"vkCreateFence")?, dev, fence_info, 0, out), what)?
+    let fences: [u64; 2] = [one, peek<u64>(out)]
 
     // Every set is a pair of storage buffers, and every shader takes the same two sets.
     let pair: [Slot; 2] = [
@@ -283,7 +288,7 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
     let size = v.nest.put(PoolSize { kind: 7, n: sets * 2 })
     let sets_info = v.nest.put(SetPool { kind: 33, next: 0, flags: 0, sets, sizes: 1, size })
     check(Call.r4(call.set_pool, dev, sets_info, 0, out), what)?
-    let d = Device { nest: v.nest, call, dev, queue, cmd, fence, shape, layout, pool: peek<u64>(out), types, largest: card.largest }
+    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest }
     d.start()?
     d
 }
@@ -346,17 +351,21 @@ pub fn Buffer.read_f32(b: Buffer, at: u64, mut numbers: [f32]) needs { Native } 
     let _ = Sys.take_f32(mut numbers, b.at + at, std.ffi.CSize.from_u64(size))
 }
 
-/// Builds a shader, with `constant` as its one build-time constant.
-pub fn Device.pipeline(mut d: Device, code: [u32], constant: u32) -> u64 needs { Native } fails { GpuFailure } {
+/// Builds a shader, with `settings` as its build-time constants, in order.
+pub fn Device.pipeline(mut d: Device, code: [u32], settings: [u32]) -> u64 needs { Native } fails { GpuFailure } {
     let at = d.nest.room(code.len() * 4)
     for i in 0..code.len() { std.ffi.MutPtr.from_raw<u32>(at + i * 4).write(code[i]) }
     let out = d.nest.put<u64>(0)
     let info = d.nest.put(ShaderInfo { kind: 16, next: 0, flags: 0, size: code.len() * 4, code: at })
     check(Call.r4(d.call.module, d.dev, info, 0, out), "loading a shader")?
     let module = peek<u64>(out)
-    let data = d.nest.put(constant)
-    let map = d.nest.put(Constant { id: 0, at: 0, size: 4 })
-    let constants = d.nest.put(Constants { n: 1, map, size: 4, data })
+    let data = d.nest.room(settings.len() * 4)
+    let map = d.nest.room(settings.len() * 16)
+    for i in 0..settings.len() {
+        std.ffi.MutPtr.from_raw<u32>(data + i * 4).write(settings[i])
+        std.ffi.MutPtr.from_raw<Constant>(map + i * 16).write(Constant { id: i.to_u32(), at: i.to_u32() * 4, size: 4 })
+    }
+    let constants = d.nest.put(Constants { n: settings.len().to_u32(), map, size: settings.len() * 4, data })
     let stage = Stage { kind: 18, next: 0, flags: 0, stage: COMPUTE, module, name: c"main".as_ptr(), constants }
     let pipe = d.nest.put(PipeInfo { kind: 29, next: 0, flags: 0, stage, layout: d.layout, base: 0, base_index: -1 })
     check(Call.pipelines(d.call.pipes, d.dev, 0, 1, pipe, 0, out), "building a shader")?
@@ -402,8 +411,14 @@ pub fn Device.run(mut d: Device, pipe: u64, first: u64, second: u64, push: [u32]
     Call.dispatch(d.call.dispatch, d.cmd, x.to_u32(), y.to_u32(), 1)
 }
 
-/// Makes everything recorded so far finish before what is recorded next.
+/// Makes the shaders recorded so far finish before those recorded next.
 pub fn Device.settle(mut d: Device) needs { Native } {
+    let all = d.nest.put(Barrier { kind: 46, next: 0, before: 0x40, after: 0x60 })
+    Call.barrier(d.call.barrier, d.cmd, 0x800, 0x800, 0, 1, all, 0, 0, 0, 0)
+}
+
+/// The same between shaders, copies and the CPU. A card may take longer over this one.
+pub fn Device.hand_over(mut d: Device) needs { Native } {
     // Stages: compute, copy and the CPU. Access: shader and copy writes, then any read or write.
     let all = d.nest.put(Barrier { kind: 46, next: 0, before: 0x1040, after: 0x3860 })
     Call.barrier(d.call.barrier, d.cmd, 0x1800, 0x5800, 0, 1, all, 0, 0, 0, 0)
@@ -416,16 +431,32 @@ pub fn Device.carry(mut d: Device, a: Buffer, at: u64, b: Buffer, to: u64, size:
     Call.copy(d.call.copy, d.cmd, a.buf, b.buf, 1, part)
 }
 
-/// Runs what was recorded, waits for it, and starts recording again.
-pub fn Device.finish(mut d: Device) needs { Native } fails { GpuFailure } {
-    d.settle()
+/// Starts on what was recorded, and records on in the other list. What comes next still needs a
+/// `settle` before it.
+pub fn Device.send(mut d: Device) needs { Native } fails { GpuFailure } {
     let what = "running GPU work"
     check(Call.r1(d.call.end, d.cmd), what)?
     let cmd = d.nest.put(d.cmd)
     let info = d.nest.put(Submit { kind: 4, next: 0, waits: 0, wait: 0, wait_at: 0, cmds: 1, cmd, signals: 0, signal: 0 })
-    check(Call.submit(d.call.submit, d.queue, 1, info, d.fence), what)?
-    let fence = d.nest.put(d.fence)
-    check(Call.wait(d.call.wait, d.dev, 1, fence, 1, std.u64.MAX), what)?
-    check(Call.reset(d.call.reset, d.dev, 1, fence), what)?
+    check(Call.submit(d.call.submit, d.queue, 1, info, d.fences[d.now]), what)?
+    d.sent[d.now] = true
+    d.now = 1 - d.now
+    d.wait(d.now)?
+    d.cmd = d.cmds[d.now]
     d.start()?
+}
+
+priv fn Device.wait(mut d: Device, i: u64) needs { Native } fails { GpuFailure } {
+    if !d.sent[i] { return }
+    let fence = d.nest.put(d.fences[i])
+    check(Call.wait(d.call.wait, d.dev, 1, fence, 1, std.u64.MAX), "running GPU work")?
+    check(Call.reset(d.call.reset, d.dev, 1, fence), "running GPU work")?
+    d.sent[i] = false
+}
+
+/// Runs everything recorded, and waits for it.
+pub fn Device.finish(mut d: Device) needs { Native } fails { GpuFailure } {
+    d.hand_over()
+    d.send()?
+    d.wait(1 - d.now)?
 }

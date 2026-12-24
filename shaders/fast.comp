@@ -6,7 +6,7 @@
 layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
 layout(set = 1, binding = 0) readonly buffer Weights { uvec4 d[]; };
 layout(push_constant) uniform P { uint cols, rows, stride, x, y; };
-const uint ROWS = 8;
+layout(constant_id = 0) const uint ROWS = 8;
 shared float part[ROWS * 64];
 
 uint byte_at(uvec4 head, uint i) { return (head[1 + (i >> 2)] >> ((i & 3) * 8)) & 255; }
