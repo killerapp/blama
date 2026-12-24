@@ -3,10 +3,11 @@
 #include "common.glsl"
 // Matrix times many vectors at once, so that weights are read and unpacked for several vectors
 // together. Each invocation makes TALL rows by WIDE * 4 vectors of the result, and a workgroup makes
-// 8 by 8 times that.
+// DOWN by 64 / DOWN times that.
 layout(constant_id = 0) const uint KIND = 0; // ggml's own type numbers
 layout(constant_id = 1) const uint TALL = 8;
 layout(constant_id = 2) const uint WIDE = 2;
+layout(constant_id = 3) const uint DOWN = 8;
 layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
 layout(set = 1, binding = 0) readonly buffer Halves { uint16_t h[]; };
 layout(set = 1, binding = 0) readonly buffer Words { uint d[]; };
@@ -17,8 +18,8 @@ layout(push_constant) uniform P { uint cols, rows, stride, x, y, count; };
 
 void main() {
     uint me = gl_LocalInvocationID.x;
-    uint r0 = (gl_WorkGroupID.x * 8 + (me & 7)) * TALL;
-    uint v0 = (gl_WorkGroupID.y * 8 + (me >> 3)) * WIDE * 4;
+    uint r0 = (gl_WorkGroupID.x * DOWN + me % DOWN) * TALL;
+    uint v0 = (gl_WorkGroupID.y * (64 / DOWN) + me / DOWN) * WIDE * 4;
     if (r0 >= rows || v0 >= count) return;
     // Past the last row or vector, the last one is done again and not written.
     uint row[TALL];

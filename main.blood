@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --profile to see where its time goes, and --ctx N to set aside room for a conversation of N tokens.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --profile to see where its time goes, --no-guess to read one token at a time, and --ctx N to set aside room for a conversation of N tokens.\n"
 
 struct BadUse { why: str }
 
@@ -47,6 +47,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let ids_only = false
     let gpu = false
     let profile = false
+    let guess = true
     let gpu_layers: Option<u64> = .None
     let card: Option<u64> = .None
     let room = ROOM
@@ -58,6 +59,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         if a == "--raw" { raw = true; continue }
         if a == "--tokens" { raw = true; ids_only = true; continue }
         if a == "--profile" { gpu = true; profile = true; continue }
+        if a == "--no-guess" { guess = false; continue }
         if a == "--gpu" { gpu = true; continue }
         if a == "--gpus" {
             let n: u64 = 0
@@ -101,7 +103,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let mem = Memory.new(m, move gpus)
     if port > 0 {
         if port > 65535 { fail BadUse { why: "--serve needs a port below 65536" } }
-        return .Some(Job { seat: Seat { model: move m, mem: move mem, seen: [], effort }, path: move path, port: port.to_u16() })
+        return .Some(Job { seat: Seat { model: move m, mem: move mem, seen: [], effort, guess }, path: move path, port: port.to_u16() })
     }
     let text = if raw { prompt } else { chat_prompt(m, [Turn { role: "user", content: prompt }], [], effort, today())? }
     let ids = m.vocab.encode(text, true)
@@ -136,6 +138,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let out = std.bytes.Bytes.new()
     let ear = Listener.new(m, !raw, [], false)
     let thinking = false
+    let ahead = Ahead.new(guess)
     while made < limit {
         ear.guide(m, mut scores.items.slice_mut(scores.len() - words, scores.len()))
         let next = taste.pick(scores[scores.len() - words..scores.len()])
@@ -149,14 +152,15 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
             std.sys.Stdio.write_out(out)?
         }
         made += 1
-        scores = m.read(d, mut mem, [next], false)?
+        ids.push(next)
+        scores = ahead.read(m, d, mut mem, ids)?
     }
     let t2 = std.sys.Clock.now()
     if profile { tell_times(mut mem.gpu[0], "writing") }
     std.sys.Stdio.write_out(if ids_only { "$line\n" } else { "\n" })?
-    let fast = ids.len().to_f64() * 1e9 / (t1 - t0).to_f64()
+    let fast = (ids.len() - made).to_f64() * 1e9 / (t1 - t0).to_f64()
     let slow = made.to_f64() * 1e9 / (t2 - t1).to_f64()
-    std.sys.Stdio.eprintln("blama: prompt ${tenth(fast)} tok/s, generate ${tenth(slow)} tok/s")
+    std.sys.Stdio.eprintln("blama: prompt ${tenth(fast)} tok/s, generate ${tenth(slow)} tok/s${if ahead.tried > 0 { ", ${ahead.right} of ${ahead.tried} guesses right" } else { "" }}")
     .None
 }
 

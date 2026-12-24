@@ -46,6 +46,8 @@ The GPU multiplies by full-precision vectors, where the CPU first rounds them to
 
 NVIDIA cards with tensor cores (RTX 20 and later) read prompts of 32 tokens or more on those, through `VK_KHR_cooperative_matrix`. They round weights and vectors to 16-bit floats, as llama.cpp does. Other cards, and older drivers, use ordinary shaders; `--gpus` says "matrix hardware" where it is used.
 
+On a GPU, blama guesses the next tokens when the text repeats something from earlier in the conversation, and checks up to 15 guesses in one go. Only guesses the model would have written itself are kept. `--no-guess` turns this off.
+
 `--bench N` times card N's matrix steps by themselves on random weights, for tuning the shaders. `--profile` runs a prompt while waiting for every step by itself, and prints where the time went; the run as a whole is slower for it.
 
 ### With a LoRA
@@ -96,6 +98,7 @@ blood test
 - `tokenizer.blood`, `unicode_table.blood`: text to tokens and back
 - `model.blood`: loading, the transformer itself, choosing tokens
 - `gpu.blood`: the transformer on a graphics card
+- `guess.blood`: guessing tokens ahead
 - `vulkan.blood`: calling the Vulkan driver
 - `shaders/`: the GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
 - `chat.blood`: conversation formats

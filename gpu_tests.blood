@@ -11,7 +11,8 @@ test "GPU kernels agree with plain arithmetic" {
             for kind in KINDS {
                 compare(kind, MUL_SPV, [kind.ggml()], 43, 3, 0.00001, (8, 1), mut seed)?
                 // One full group of vectors and part of another.
-                compare(kind, MANY_SPV, [kind.ggml(), 8, 2], 43, 70, 0.00001, (64, 64), mut seed)?
+                compare(kind, MANY_SPV, [kind.ggml(), 8, 2, 8], 43, 70, 0.00001, (64, 64), mut seed)?
+                compare(kind, MANY_SPV, [kind.ggml(), 4, 2, 32], 172, 11, 0.00001, (128, 16), mut seed)?
             }
             compare(.Q4_K, FAST_SPV, [8], 43, 3, 0.00001, (8, 1), mut seed)?
         }

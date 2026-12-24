@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
 #define WORK coherent
 #include "common.glsl"
 // One head's answer for one token per workgroup: a blend of the values it finds most relevant.
@@ -38,7 +39,7 @@ void main() {
         sum += e;
     }
     part[me] = sum;
-    memoryBarrierBuffer();
+    memoryBarrier(gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
     barrier();
     sum = 0.0;
     for (uint i = 0; i < 64; i++) sum += part[i];

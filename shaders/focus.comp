@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
 #define WORK coherent
 #include "common.glsl"
 // Does what attend.comp does, four numbers at a time and with every invocation busy on its own
@@ -46,7 +47,7 @@ void main() {
         sum += e;
     }
     part[me] = sum;
-    memoryBarrierBuffer();
+    memoryBarrier(gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
     barrier();
     sum = 0.0;
     for (uint i = 0; i < 64; i++) sum += part[i];

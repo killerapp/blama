@@ -33,6 +33,13 @@ pub fn bench_card(card: u64) needs { std.sys.Host, Native } fails { GpuFailure }
             if timed(mut dev, pipe, base, set, t, shape.0.to_u64() * 8, shape.1.to_u64() * 32, n, "$n vectors, ${shape.0} by ${shape.1 * 4} an invocation")? > 1000000000 { break }
         }
     }
+    // Small batches, as when checking guesses.
+    for shape in [(4u32, 2u32, 32u32), (2, 2, 32), (8, 2, 32), (4, 4, 64), (8, 1, 16)] {
+        let pipe = dev.pipeline(MANY_SPV, [12, shape.0, shape.1, shape.2])?
+        for n: u64 in [8u64, 16] {
+            let _ = timed(mut dev, pipe, base, set, t, (shape.0 * shape.2).to_u64(), (64 / shape.2 * shape.1 * 4).to_u64(), n, "$n vectors, ${shape.0} by ${shape.1 * 4} an invocation, ${shape.2} down")?
+        }
+    }
     // The same on matrix hardware: invocations, rows and vectors of a workgroup, and spare room.
     if c.tiles is .Some(tiles) {
         std.sys.Stdio.eprintln("matrix hardware: ${tiles.edge} by ${tiles.edge} tiles, ${tiles.sub} invocations each, ${tiles.shared} bytes shared")
