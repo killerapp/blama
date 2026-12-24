@@ -54,6 +54,8 @@ Which shader checks a handful of Q4_K guesses fastest depends on the card, so bl
 
 Two more steps, for reading prompts, are off unless asked for. With both, an RTX 4090 read a prompt of 790 tokens at 1,606 a second instead of 729, and one of 3,959 at 2,270 instead of 590. `--bulk GROUP,ROWS,VECTORS` multiplies Q4_K weights by batches of 17 tokens or more on 8-bit matrix hardware, with that many invocations, rows and vectors in a workgroup, such as `256,128,128`, the fastest there. Batches of up to 128 tokens use `128,64,64`. It needs the same kind of weights as `--round`, and rounds vectors the same way. `--together` lets 32 tokens of a prompt look back at earlier ones in one go, on 16-bit matrix hardware. `--bench-prompts N` times both on card N next to the steps they replace, and says whether their answers are right. `bulk_tests.blood` and `together_tests.blood` run the compiled shaders with the 4090's matrix sizes on the card made of Blood code.
 
+`--judge FILE` measures what that rounding does to the text. It reads the file in 16 bits, then again with each 8-bit step that `--round`, `--bulk` and `--together` turn on, and compares how surprising the model finds every next token, how far apart the chances it gives are, and how often its first choice stays the same. That says more than two replies side by side, where one near tie can word the rest differently. Give it several times for several texts; `--ctx N` sets how many tokens of each to read, 2,048 unless you say otherwise.
+
 With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens it guesses at once: 7 unless you say otherwise, 15 at most. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models).
 
 `--bench N` times card N's matrix steps by themselves on random weights, for tuning the shaders. `--profile` times every step on the card's own clock while it answers a prompt, and prints where the time went.
@@ -114,6 +116,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `gpu.blood`: the transformer on a graphics card
 - `guess.blood`: guessing tokens ahead
 - `draft.blood`: Glimmer's drafter, on the GPU
+- `judge.blood`: comparing 8-bit readings of a text with 16-bit ones
 - `layout.blood`: the ways to check a few guesses at once, and choosing the fastest
 - `vulkan.blood`: calling the Vulkan driver
 - `shaders/`: the GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
