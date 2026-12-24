@@ -8,8 +8,10 @@ pub struct GpuFailure { pub what: str }
 pub bundle Native = { Sys, Call, std.Unsafe }
 
 pub shareable extern service Sys {
-    priv fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
-    priv fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "linux") priv fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    @target(os: "linux") priv fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "windows") priv fn load_library(path: std.ffi.CStr, reserved: u64, flags: u32) -> u64 = "LoadLibraryExA";
+    @target(os: "windows") priv fn get_address(lib: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
     priv fn calloc(n: std.ffi.CSize, each: std.ffi.CSize) -> u64 = "calloc";
     priv fn give(to: u64, @ptr bytes: [u8], n: std.ffi.CSize) -> u64 = "memcpy";
     priv fn give_f32(to: u64, @ptr numbers: [f32], n: std.ffi.CSize) -> u64 = "memmove";
@@ -126,11 +128,23 @@ priv fn Vulkan.fun(v: Vulkan, name: std.ffi.CStr) -> u64 needs { Native } fails 
     fp
 }
 
+/// The driver's front door, or 0 without Vulkan.
+priv fn entry() -> u64 needs { Native } {
+    if std.os.target() is .Windows {
+        // 0x800 looks in Windows' own folder only, where graphics drivers put it.
+        let lib = Sys.load_library(c"vulkan-1.dll", 0, 0x800)
+        return if lib == 0 { 0 } else { Sys.get_address(lib, c"vkGetInstanceProcAddr") }
+    }
+    if std.os.target() is .Linux {
+        let lib = Sys.dlopen(c"libvulkan.so.1", 2)
+        return if lib == 0 { 0 } else { Sys.dlsym(lib, c"vkGetInstanceProcAddr") }
+    }
+    0
+}
+
 pub fn Vulkan.open() -> Vulkan needs { Native } fails { GpuFailure } {
-    let lib = Sys.dlopen(c"libvulkan.so.1", 2)
-    if lib == 0 { fail GpuFailure { what: "Vulkan isn't installed (libvulkan.so.1 is missing)" } }
-    let find = Sys.dlsym(lib, c"vkGetInstanceProcAddr")
-    if find == 0 { fail GpuFailure { what: "libvulkan.so.1 is damaged" } }
+    let find = entry()
+    if find == 0 { fail GpuFailure { what: "Vulkan isn't installed. It comes with the graphics driver." } }
     let v = Vulkan { instance: 0, find, nest: Nest { base: Sys.calloc(std.ffi.CSize.from_u64(NEST), std.ffi.CSize.from_u64(1)), used: 0 } }
     if v.nest.base == 0 { fail GpuFailure { what: "out of memory" } }
     let make = v.fun(c"vkCreateInstance")?

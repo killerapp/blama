@@ -1,6 +1,6 @@
 # blama
 
-A small language-model engine written in [Blood](https://github.com/anomalyco/blood). It reads the same GGUF files as llama.cpp and runs them on the CPU.
+A small language-model engine written in [Blood](https://github.com/anomalyco/blood). It reads the same GGUF files as llama.cpp and runs them on the CPU, on a graphics card through Vulkan, or on both.
 
 It is a new, much smaller program that follows llama.cpp's file format, tokenizer rules and arithmetic. It is not a full port.
 
@@ -11,12 +11,13 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 | Model families | `llama` (Llama-style models such as SmolLM2), `muse-glimmer` (Muse Glimmer 1.0 and 1.5, text only) |
 | Number formats | F32, F16, Q8_0, Q4_0, Q5_0, Q4_K, Q5_K, Q6_K |
 | Tokenizers | SentencePiece, GPT-2, SmolLM, and the o200k-style splitter Glimmer uses |
+| Graphics cards | any with Vulkan 1.1 and 16-bit storage, for every number format above. Layers that don't fit stay on the CPU |
 | Running | several threads, conversation memory, temperature / top-k / top-p |
-| Serving | `GET /v1/models` and `POST /v1/chat/completions`, on this machine only |
+| Serving | `GET /v1/models`, `POST /v1/chat/completions` with or without streaming, and `GET /health`, on this machine only |
 
 ## What doesn't
 
-GPUs, images and video, streaming replies, speculative decoding (Glimmer's DFlash drafter), tool calls, mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not read.
+Images and video, speculative decoding (Glimmer's DFlash drafter), tool calls, mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not read.
 
 ## Use
 
@@ -29,19 +30,50 @@ blood build blama.main -o blama
 
 On a CPU with AVX-512 VNNI (Intel Ice Lake, AMD Zen 4, or newer), build with `BLOOD_CPU=icelake-server` for more speed. That build won't run on older CPUs.
 
+### On a graphics card
+
+```sh
+./blama --gpus                              # what Vulkan offers
+./blama model.gguf -p "Hello" --gpu         # as many layers as should fit
+./blama model.gguf -p "Hello" --gpu-layers 20
+```
+
+`--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory.
+
+The GPU multiplies by full-precision vectors, where the CPU first rounds them to 8 bits. Scores from the two therefore differ slightly for packed formats, and the GPU's are the closer ones.
+
+### Behind llama-swap
+
+```yaml
+models:
+  glimmer:
+    cmd: C:\path\to\blama.exe C:\path\to\model.gguf --serve ${PORT} --gpu
+```
+
+`/health` answers once the model is loaded, which is what llama-swap waits for. Replies are written one at a time. A request that starts like the last one only reads the part that differs.
+
+## Windows
+
+`.github/workflows/windows.yml` builds and tests `blama.exe` on GitHub and keeps it with the run. To build it yourself, see Blood's [Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md).
+
 ## Tests
 
 ```sh
 blood test
 ```
 
-`dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying.
+`dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying. `gpu_tests.blood` does the same on the first card Vulkan offers, and passes without checking anything when there is none.
+
+`tools/compare.py` writes small random models in every format, then compares whole-model scores with the same weights unpacked: `pip install gguf numpy`, then `python tools/compare.py ./blama --card 0`.
 
 ## Files
 
 - `quant.blood`: number formats and matrix multiplication
 - `tokenizer.blood`, `unicode_table.blood`: text to tokens and back
 - `model.blood`: loading, the transformer itself, choosing tokens
+- `gpu.blood`: the transformer on a graphics card
+- `vulkan.blood`: calling the Vulkan driver
+- `shaders/`: the GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
 - `chat.blood`: conversation formats
 - `serve.blood`, `main.blood`: the API and the command line
 

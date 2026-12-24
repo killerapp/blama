@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, and --card N to pick one.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, and --ctx N to set aside room for a conversation of N tokens.\n"
 
 struct BadUse { why: str }
 
@@ -11,10 +11,9 @@ pub fn main() -> u8 {
             try {
                 if run()? is .Some(job) {
                     let Job { seat, path, port } = move job
-                    provide { ChatLive(move std.sync.Shared.new_mutex(move seat), move path), Chat.App } {
-                        std.sys.Stdio.eprintln("blama: chat API at http://127.0.0.1:$port/v1 (Ctrl-C to stop)")
-                        http.serve(port)?
-                    }
+                    let desk = std.sync.Shared.new_mutex(Desk { seat: move seat, open: [] })
+                    defer std.sync.Shared.release_mutex(move desk)
+                    provide { ChatApp(desk, path) } { serve_chat(desk, path, port)? }
                 }
                 0
             } catch {
@@ -45,6 +44,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let gpu = false
     let gpu_layers: Option<u64> = .None
     let card: Option<u64> = .None
+    let room = ROOM
     let taste = Taste {}
     let i: u64 = 0
     while i < args.len() {
@@ -70,6 +70,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         else if a == "--top-p" { taste.top_p = std.num.parse_f64(v)?.to_f32() }
         else if a == "--seed" { taste.seed = std.num.parse_u64(v)? }
         else if a == "--gpu-layers" { gpu = true; gpu_layers = .Some(std.num.parse_u64(v)?) }
+        else if a == "--ctx" { room = std.num.max(std.num.parse_u64(v)?, BATCH) }
         else if a == "--card" { gpu = true; card = .Some(std.num.parse_u64(v)?) }
         else if a == "--dump" { dump = v }
         else if a == "--serve" { port = std.num.parse_u64(v)? }
@@ -82,11 +83,11 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let d = map.view_of()
     let m = Model.load(d)?
     let gpus: Vec<Gpu> = []
-    if gpu { gpus.push(Gpu.open(m, d, gpu_layers, card)?) }
+    if gpu { gpus.push(Gpu.open(m, d, gpu_layers, card, room)?) }
     let mem = Memory.new(m, move gpus)
     if port > 0 {
         if port > 65535 { fail BadUse { why: "--serve needs a port below 65536" } }
-        return .Some(Job { seat: Seat { model: move m, mem: move mem }, path: move path, port: port.to_u16() })
+        return .Some(Job { seat: Seat { model: move m, mem: move mem, seen: [] }, path: move path, port: port.to_u16() })
     }
     let text = if raw { prompt } else { chat_prompt(m, [Turn { role: "user", content: prompt }]) }
     let ids = m.vocab.encode(text, true)

@@ -4,8 +4,9 @@ namespace blama
 pub const BATCH: u64 = 32
 /// How much of a model crosses to the GPU at a time.
 priv const STAGE: u64 = 67108864
-/// Remembered tokens to make room for at first. The room doubles when a conversation outgrows it.
-priv const ROOM: u64 = 2048
+/// Remembered tokens to make room for, unless told otherwise. The room doubles when a conversation
+/// outgrows it.
+pub const ROOM: u64 = 2048
 /// Layers per submission, so that slow cards answer before the system gives up on them.
 priv const STRETCH: u64 = 8
 
@@ -84,8 +85,9 @@ pub fn gpu_list() -> Vec<Graphics> needs { Native } fails { GpuFailure } {
 }
 
 /// Puts the last layers of `m` on a GPU: `layers` of them, or as many as should fit.
-/// `card` is a position in `gpu_list`; without one, the best real graphics card is used.
-pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
+/// `card` is a position in `gpu_list`; without one, the best real graphics card is used. `room` is
+/// how many remembered tokens to make space for at first.
+pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room: u64) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
     let s = m.shape
     let v = Vulkan.open()?
     let cards = v.cards()?
@@ -101,7 +103,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>) -> Gp
     let .Some(c) = c else { fail GpuFailure { what: "there is no GPU $best (see --gpus)" } }
 
     let kv = s.kv_heads * s.head
-    let (_, floats) = places(s, ROOM)
+    let (_, floats) = places(s, room)
     let count: u64 = match layers {
         .Some(n) => std.num.min(n, s.layers),
         .None => {
@@ -110,7 +112,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>) -> Gp
             let used = floats * 4 + STAGE + m.out.size()
             let n: u64 = 0
             while n < s.layers {
-                used += m.layers[s.layers - 1 - n].size() + ROOM * kv * 8
+                used += m.layers[s.layers - 1 - n].size() + room * kv * 8
                 if used > left { break }
                 n += 1
             }
@@ -130,8 +132,8 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>) -> Gp
     for i in first..s.layers {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }
-        let keys = dev.buffer(ROOM * kv * 4, false)?
-        let values = dev.buffer(ROOM * kv * 4, false)?
+        let keys = dev.buffer(room * kv * 4, false)?
+        let values = dev.buffer(room * kv * 4, false)?
         placed.push(Placed {
             q: place(mut dev, stage, d, y.q)?, k: place(mut dev, stage, d, y.k)?, v: place(mut dev, stage, d, y.v)?, o: place(mut dev, stage, d, y.o)?,
             up: place(mut dev, stage, d, y.up)?, gate: place(mut dev, stage, d, y.gate)?, down: place(mut dev, stage, d, y.down)?,
@@ -160,10 +162,10 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>) -> Gp
         }
         if used { muls[i] = dev.pipeline(MUL_SPV, kind.ggml())? }
     }
-    let (at, _) = places(s, ROOM)
+    let (at, _) = places(s, room)
     std.sys.Stdio.eprintln("blama: ${count} of ${s.layers} layers on ${c.name} (${c.what()})")
     Gpu {
-        first, layers: placed, out, out_norm, room: ROOM, at, work, fixed, stage, muls,
+        first, layers: placed, out, out_norm, room, at, work, fixed, stage, muls,
         base: dev.pair(work, fixed)?,
         norm: dev.pipeline(NORM_SPV, 0)?, rotate: dev.pipeline(ROTATE_SPV, 0)?, keep: dev.pipeline(KEEP_SPV, 0)?, attend: dev.pipeline(ATTEND_SPV, 0)?,
         add: dev.pipeline(EACH_SPV, 0)?, silu: dev.pipeline(EACH_SPV, 1)?, sigmoid: dev.pipeline(EACH_SPV, 2)?,
