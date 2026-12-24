@@ -1,0 +1,200 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+// Q4_K times the up to 16 vectors of a round of guesses, rounded to 8 bits by pack.comp. Like bulk.comp, it
+// needs weights where all 256 of a block share one scale and one offset, and has the next block's numbers
+// on their way while it multiplies. With so few vectors, almost all of the time goes into fetching weights,
+// so nothing may hold that up: there are two places for a block, one to multiply from and one to fill, and
+// all of a workgroup waits just once a block. A workgroup makes TALL rows for all 16 vectors. LANES parts of it
+// each take every LANES-th block of those rows, which keeps more reads under way where a matrix has too few
+// rows to keep the whole card busy.
+layout(constant_id = 0) const uint GROUP = 128; // invocations in a workgroup
+layout(constant_id = 1) const uint TALL = 64;
+layout(constant_id = 2) const uint LANES = 1;
+layout(constant_id = 3) const uint EDGE = 16;
+layout(constant_id = 4) const uint DEEP = 32; // columns the hardware adds up at a time; at most 32
+layout(constant_id = 5) const uint SUB = 32; // invocations in a subgroup
+layout(constant_id = 6) const uint DOWN = 1; // tiles from top to bottom in a subgroup's share
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer Work { float w[]; };
+layout(set = 0, binding = 0) readonly buffer Packed { uvec4 p[]; };
+layout(set = 1, binding = 0) readonly buffer Blocks { uvec4 d[]; };
+// `cols` is a multiple of 256. `stride` counts 16-bit halves. `x`, a multiple of 4, is what pack.comp wrote,
+// for 16 vectors.
+layout(push_constant) uniform P { uint cols, rows, stride, x, y, count; };
+
+const uint WIDE = 16;
+const uint SUBS = GROUP / SUB / LANES; // subgroups in a lane
+const uint ACROSS = (TALL / EDGE) * (WIDE / EDGE) / SUBS / DOWN;
+const uint SUBS_DOWN = TALL / EDGE / DOWN;
+const uint HELD = EDGE * EDGE / SUB; // numbers of a tile one invocation holds
+const uint ROWS = LANES * TALL;
+const uint VECS = LANES * WIDE;
+// What one invocation fetches: lots of 32 weights, lots of 16 columns, and what belongs to a row or a vector.
+const uint ROWS_EACH = (ROWS * 8 + GROUP - 1) / GROUP;
+const uint VECS_EACH = (VECS * 16 + GROUP - 1) / GROUP;
+const uint SCALES_EACH = (ROWS + GROUP - 1) / GROUP;
+const uint ABOUT_EACH = (VECS + GROUP - 1) / GROUP;
+shared int spots[EDGE * EDGE];
+shared uint weights[2 * ROWS * 32]; // a block of every row, two weights a byte
+shared uint vectors[2 * VECS * 64]; // the same 256 columns of every vector
+shared vec2 scales[2 * ROWS];
+shared vec2 about[2 * VECS]; // the step of every vector's block, and the block's sum
+shared float part[LANES != 1 ? ROWS * WIDE : 1];
+
+#define Sums coopmat<int, gl_ScopeSubgroup, EDGE, EDGE, gl_MatrixUseAccumulator>
+#define Weights(T) coopmat<T, gl_ScopeSubgroup, EDGE, DEEP, gl_MatrixUseA>
+#define Vectors coopmat<int8_t, gl_ScopeSubgroup, DEEP, EDGE, gl_MatrixUseB>
+
+#define NEXT inout uvec4 next_w[ROWS_EACH], inout uvec4 next_v[VECS_EACH], inout uvec4 next_s[SCALES_EACH], inout vec2 next_a[ABOUT_EACH]
+
+// Asks for every lane's block of round `n`. Past the last row or block, the last one is fetched again.
+void ask(uint n, NEXT) {
+    uint me = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * TALL;
+    uint blocks = cols / 256;
+    [[unroll]] for (uint i = 0; i < ROWS_EACH; i++) {
+        uint at = me + i * GROUP;
+        uint b = min(n * LANES + at / (TALL * 8), blocks - 1);
+        if (at < ROWS * 8) next_w[i] = d[min(r0 + at / 8 % TALL, rows - 1) * (stride / 8) + b * 9 + 1 + at % 8];
+    }
+    [[unroll]] for (uint i = 0; i < SCALES_EACH; i++) {
+        uint at = me + i * GROUP;
+        uint b = min(n * LANES + at / TALL, blocks - 1);
+        if (at < ROWS) next_s[i] = d[min(r0 + at % TALL, rows - 1) * (stride / 8) + b * 9];
+    }
+    [[unroll]] for (uint i = 0; i < VECS_EACH; i++) {
+        uint at = me + i * GROUP;
+        uint b = min(n * LANES + at / (WIDE * 16), blocks - 1);
+        if (at < VECS * 16) next_v[i] = p[x / 4 + (at / 16 % WIDE) * (cols / 16) + b * 16 + at % 16];
+    }
+    [[unroll]] for (uint i = 0; i < ABOUT_EACH; i++) {
+        uint at = me + i * GROUP;
+        uint b = min(n * LANES + at / WIDE, blocks - 1);
+        uint from = x + WIDE * (cols / 4) + ((at % WIDE) * blocks + b) * 2;
+        if (at < VECS) next_a[i] = vec2(w[from], w[from + 1]);
+    }
+}
+
+// Puts what was asked for last in place `to`.
+void put(uint to, NEXT) {
+    uint me = gl_LocalInvocationID.x;
+    [[unroll]] for (uint i = 0; i < ROWS_EACH; i++) {
+        uint at = me + i * GROUP;
+        if (at < ROWS * 8) [[unroll]] for (uint j = 0; j < 4; j++) weights[(to * ROWS * 8 + at) * 4 + j] = next_w[i][j];
+    }
+    [[unroll]] for (uint i = 0; i < SCALES_EACH; i++) {
+        uint at = me + i * GROUP;
+        if (at < ROWS) scales[to * ROWS + at] = unpackHalf2x16(next_s[i].x) * vec2(next_s[i].y & 63, next_s[i].z & 63);
+    }
+    [[unroll]] for (uint i = 0; i < VECS_EACH; i++) {
+        uint at = me + i * GROUP;
+        if (at < VECS * 16) [[unroll]] for (uint j = 0; j < 4; j++) vectors[(to * VECS * 16 + at) * 4 + j] = next_v[i][j];
+    }
+    [[unroll]] for (uint i = 0; i < ABOUT_EACH; i++) {
+        uint at = me + i * GROUP;
+        if (at < VECS) about[to * VECS + at] = next_a[i];
+    }
+}
+
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * TALL;
+    uint lane = gl_SubgroupID / SUBS;
+    uint sub = gl_SubgroupID % SUBS;
+    uint top = (sub % SUBS_DOWN) * DOWN;
+    uint left = (sub / SUBS_DOWN) * ACROSS;
+    uint blocks = cols / 256;
+    uint rounds = (blocks + LANES - 1) / LANES;
+    // Which numbers of a tile an invocation holds is up to the card. This finds out.
+    [[unroll]] for (uint i = me; i < EDGE * EDGE; i += GROUP) spots[i] = int(i);
+    uvec4 next_w[ROWS_EACH];
+    uvec4 next_v[VECS_EACH];
+    uvec4 next_s[SCALES_EACH];
+    vec2 next_a[ABOUT_EACH];
+    [[unroll]] for (uint i = 0; i < ROWS_EACH; i++) next_w[i] = uvec4(0);
+    [[unroll]] for (uint i = 0; i < SCALES_EACH; i++) next_s[i] = uvec4(0);
+    [[unroll]] for (uint i = 0; i < VECS_EACH; i++) next_v[i] = uvec4(0);
+    [[unroll]] for (uint i = 0; i < ABOUT_EACH; i++) next_a[i] = vec2(0.0);
+    ask(0, next_w, next_v, next_s, next_a);
+    put(0, next_w, next_v, next_s, next_a);
+    if (rounds > 1) ask(1, next_w, next_v, next_s, next_a);
+    barrier();
+    Sums where;
+    coopMatLoad(where, spots, 0, EDGE, gl_CooperativeMatrixLayoutRowMajor);
+
+    float total[DOWN * ACROSS * HELD];
+    [[unroll]] for (uint i = 0; i < DOWN * ACROSS * HELD; i++) total[i] = 0.0;
+    for (uint n = 0; n < rounds; n++) {
+        uint from = n & 1;
+        Sums sums[DOWN * ACROSS];
+        [[unroll]] for (uint i = 0; i < DOWN * ACROSS; i++) sums[i] = Sums(0);
+        [[unroll]] for (uint q = 0; q < 4; q++) {
+            [[unroll]] for (uint k = 0; k < 32; k += DEEP) {
+                // A byte holds one weight in its lower half, and in its upper half the one 32 columns on.
+                Vectors low[ACROSS];
+                Vectors high[ACROSS];
+                [[unroll]] for (uint j = 0; j < ACROSS; j++) {
+                    uint at = (from * VECS + lane * WIDE + (left + j) * EDGE) * 64 + q * 16 + k / 4;
+                    coopMatLoad(low[j], vectors, at, 64, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(high[j], vectors, at + 8, 64, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                [[unroll]] for (uint i = 0; i < DOWN; i++) {
+                    Weights(uint8_t) both;
+                    coopMatLoad(both, weights, (from * ROWS + lane * TALL + (top + i) * EDGE) * 32 + q * 8 + k / 4, 32, gl_CooperativeMatrixLayoutRowMajor);
+                    Weights(uint8_t) upper = both / Weights(uint8_t)(uint8_t(16));
+                    Weights(int8_t) one = Weights(int8_t)(both - upper * uint8_t(16));
+                    Weights(int8_t) two = Weights(int8_t)(upper);
+                    [[unroll]] for (uint j = 0; j < ACROSS; j++) {
+                        sums[i * ACROSS + j] = coopMatMulAdd(one, low[j], sums[i * ACROSS + j]);
+                        sums[i * ACROSS + j] = coopMatMulAdd(two, high[j], sums[i * ACROSS + j]);
+                    }
+                }
+            }
+        }
+        // The last round may have fewer blocks than lanes.
+        if (n * LANES + lane < blocks) {
+            [[unroll]] for (uint e = 0; e < HELD; e++) {
+                uint spot = uint(where[e]);
+                [[unroll]] for (uint i = 0; i < DOWN; i++) {
+                    vec2 s = scales[from * ROWS + lane * TALL + (top + i) * EDGE + spot / EDGE];
+                    [[unroll]] for (uint j = 0; j < ACROSS; j++) {
+                        vec2 a = about[from * VECS + lane * WIDE + (left + j) * EDGE + spot % EDGE];
+                        total[(i * ACROSS + j) * HELD + e] += float(sums[i * ACROSS + j][e]) * s.x * a.x - s.y * a.y;
+                    }
+                }
+            }
+        }
+        // Nobody reads that place before the barrier.
+        put(1 - from, next_w, next_v, next_s, next_a);
+        if (n + 2 < rounds) ask(n + 2, next_w, next_v, next_s, next_a);
+        barrier();
+    }
+
+    [[unroll]] for (uint e = 0; e < HELD; e++) {
+        uint spot = uint(where[e]);
+        [[unroll]] for (uint i = 0; i < DOWN; i++) {
+            [[unroll]] for (uint j = 0; j < ACROSS; j++) {
+                uint r = (top + i) * EDGE + spot / EDGE;
+                uint v = (left + j) * EDGE + spot % EDGE;
+                float mine = total[(i * ACROSS + j) * HELD + e];
+                if (LANES != 1) part[(lane * TALL + r) * WIDE + v] = mine;
+                else if (r0 + r < rows && v < count) w[y + v * rows + r0 + r] = mine;
+            }
+        }
+    }
+    if (LANES != 1) {
+        barrier();
+        [[unroll]] for (uint i = me; i < TALL * WIDE; i += GROUP) {
+            float sum = 0.0;
+            [[unroll]] for (uint l = 0; l < LANES; l++) sum += part[l * TALL * WIDE + i];
+            uint r = r0 + i / WIDE;
+            uint v = i % WIDE;
+            if (r < rows && v < count) w[y + v * rows + r] = sum;
+        }
+    }
+}
