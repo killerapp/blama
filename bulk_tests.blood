@@ -59,7 +59,7 @@ test "bulk.comp with 128 invocations, 64 rows by 64 vectors" { bulk_way((128, 64
 
 test "bulk.comp is right on paper for the ends of Glimmer's largest weights" {
     for (cols, rows) in [(6656u64, 19968u64), (19968, 6656)] {
-        let b = bulk_bench(RTX, (256, 64, 128), 1, (cols, rows, 512))
+        let b = bulk_bench(RTX, (256, 64, 64), 1, (cols, rows, 512))
         // The first of one and the last of the other: each takes a while.
         assert why_not(b, if cols < rows { b.groups() - 1 } else { 0 }) == ""
     }
