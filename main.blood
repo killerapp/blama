@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, and --ctx N to set aside room for a conversation of N tokens.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, and --ctx N to set aside room for a conversation of N tokens.\n"
 
 struct BadUse { why: str }
 
@@ -17,6 +17,7 @@ pub fn main() -> u8 {
                 }
                 0
             } catch {
+                BadChat { why } => { std.sys.Stdio.eprintln("blama: $why"); 1 }
                 BadUse { why } => { std.sys.Stdio.eprintln("blama: $why\n$USAGE"); 2 }
                 Unsupported { what } => { std.sys.Stdio.eprintln("blama: can't run this model: $what"); 1 }
                 GpuFailure { what } => { std.sys.Stdio.eprintln("blama: GPU: $what"); 1 }
@@ -32,12 +33,13 @@ pub fn main() -> u8 {
 struct Job { seat: Seat, path: str, port: u16 }
 
 /// Does what the command line says, except serving, which it hands back.
-fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { BadUse, GpuFailure, Unsupported, std.sys.IoError, std.Malformed, std.Overflow } {
+fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { BadUse, BadChat, GpuFailure, Unsupported, std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
     let path = ""
     let prompt = ""
     let dump = ""
     let lora = ""
+    let effort: Effort = .Low
     let lora_scale: f32 = 1.0
     let limit: u64 = 200
     let port: u64 = 0
@@ -75,6 +77,10 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         else if a == "--ctx" { room = std.num.max(std.num.parse_u64(v)?, BATCH) }
         else if a == "--card" { gpu = true; card = .Some(std.num.parse_u64(v)?) }
         else if a == "--dump" { dump = v }
+        else if a == "--effort" {
+            let .Some(e) = Effort.named(v) else { fail BadUse { why: "--effort takes low, medium, high or xhigh" } }
+            effort = e
+        }
         else if a == "--lora" { lora = v }
         else if a == "--lora-scale" { lora_scale = std.num.parse_f64(v)?.to_f32() }
         else if a == "--serve" { port = std.num.parse_u64(v)? }
@@ -92,9 +98,9 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let mem = Memory.new(m, move gpus)
     if port > 0 {
         if port > 65535 { fail BadUse { why: "--serve needs a port below 65536" } }
-        return .Some(Job { seat: Seat { model: move m, mem: move mem, seen: [] }, path: move path, port: port.to_u16() })
+        return .Some(Job { seat: Seat { model: move m, mem: move mem, seen: [], effort }, path: move path, port: port.to_u16() })
     }
-    let text = if raw { prompt } else { chat_prompt(m, [Turn { role: "user", content: prompt }]) }
+    let text = if raw { prompt } else { chat_prompt(m, [Turn { role: "user", content: prompt }], [], effort, today())? }
     let ids = m.vocab.encode(text, true)
     if ids.len() == 0 { fail BadUse { why: "the prompt is empty" } }
     if ids_only {
@@ -123,9 +129,10 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let made: u64 = 0
     let line = "greedy"
     let out = std.bytes.Bytes.new()
-    let ear = Listener.new(m, !raw)
+    let ear = Listener.new(m, !raw, [], false)
     let thinking = false
     while made < limit {
+        ear.guide(m, mut scores.items.slice_mut(scores.len() - words, scores.len()))
         let next = taste.pick(scores[scores.len() - words..scores.len()])
         if ids_only { line.push(" $next") }
         if m.vocab.stops.contains(next) { break }
@@ -145,6 +152,13 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let slow = made.to_f64() * 1e9 / (t2 - t1).to_f64()
     std.sys.Stdio.eprintln("blama: prompt ${tenth(fast)} tok/s, generate ${tenth(slow)} tok/s")
     .None
+}
+
+/// Today's date here, or in Greenwich when the computer doesn't know where it is.
+pub fn today() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let t = std.time.local(now) catch { std.sys.IoError { .. } => std.time.utc(now) }
+    std.time.format_civil(t, "%Y-%m-%d")
 }
 
 priv fn tenth(x: f64) -> str { let n = (x * 10.0).to_u64(); "${n / 10}.${n % 10}" }

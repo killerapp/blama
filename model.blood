@@ -54,6 +54,8 @@ pub struct Model {
     pub layers: Vec<Layer>
     /// How far each pair of values turns per position.
     pub turn: Vec<f32>
+    /// Whether the file's chat template is the one of Glimmer 1.5, the only one with tools here.
+    pub calls_tools: bool
     /// The LoRA's numbers, if one is loaded.
     pub extra: Vec<u8>
 }
@@ -143,6 +145,7 @@ pub fn Model.load(d: [u8]) -> Model fails { Unsupported } {
     Model {
         shape, embed, out, layers, turn,
         extra: [],
+        calls_tools: glimmer && (gguf.get_str(d, "tokenizer.chat_template") ?? "").contains("reasoning_effort_map"),
         out_norm: f.numbers(d, "output_norm.weight")?,
         vocab: Vocab.load(d)?,
     }

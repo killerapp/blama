@@ -2,7 +2,27 @@ namespace blama
 
 /// Text comes as a string, or as a list of parts.
 @derive(std.Json)
-pub struct Heard { pub role: str, pub content: std.json.Value = .Null }
+pub struct Heard {
+    pub role: str
+    pub content: std.json.Value = .Null
+    pub reasoning_content: Option<str> = .None
+    pub reasoning: Option<str> = .None
+    pub tool_calls: Option<Vec<Called>> = .None
+    pub tool_call_id: Option<str> = .None
+    pub name: Option<str> = .None
+}
+
+/// A tool call, as clients send it back and as replies hold it.
+@derive(std.Json)
+pub struct Called { pub id: str = "", @std.Json(rename: "type") pub kind: str = "function", pub function: CalledFunction }
+/// `arguments` is JSON inside a string. Some clients send the object itself.
+@derive(std.Json)
+pub struct CalledFunction { pub name: str, pub arguments: std.json.Value = .Null }
+
+@derive(std.Json)
+pub struct Offered { @std.Json(rename: "type") pub kind: str = "function", pub function: Option<OfferedFunction> = .None }
+@derive(std.Json)
+pub struct OfferedFunction { pub name: str, pub description: Option<str> = .None, pub parameters: std.json.Value = .Null }
 
 @derive(std.Json)
 pub struct StreamOptions { pub include_usage: Option<bool> = .None }
@@ -17,10 +37,16 @@ pub struct Ask {
     pub seed: Option<u64> = .None
     pub stream: Option<bool> = .None
     pub stream_options: Option<StreamOptions> = .None
+    pub tools: Option<Vec<Offered>> = .None
+    /// "auto", "none", "required", or an object that names one function.
+    pub tool_choice: std.json.Value = .Null
+    pub parallel_tool_calls: Option<bool> = .None
+    pub reasoning_effort: Option<str> = .None
+    pub chat_template_kwargs: std.json.Value = .Null
 }
 
 @derive(std.Json)
-pub struct Said { pub role: str, pub content: str, pub reasoning_content: str }
+pub struct Said { pub role: str, pub content: Option<str>, pub reasoning_content: str, @std.Json(omit_empty: true) pub tool_calls: Vec<Called> }
 @derive(std.Json)
 pub struct Choice { pub index: u64, pub message: Said, pub finish_reason: str }
 @derive(std.Json, Copy)
@@ -40,7 +66,7 @@ pub struct Cards { pub object: str, pub data: Vec<Card> }
 
 /// The model, what it remembers, and the tokens behind that memory. A new request that starts like
 /// the last one only reads what differs.
-pub struct Seat { pub model: Model, pub mem: Memory, pub seen: Vec<u32>, pub owner: u64 = 0 }
+pub struct Seat { pub model: Model, pub mem: Memory, pub seen: Vec<u32>, pub owner: u64 = 0, pub effort: Effort }
 
 /// One reply being written.
 pub struct Reply {
@@ -55,6 +81,11 @@ pub struct Reply {
     priv began: u64, priv ready: u64
     /// Why it ended, or nothing while it goes on.
     pub why: str
+    priv tools: Vec<Tool>
+    /// Whether more than one call may be made.
+    priv many: bool
+    /// The call being written, and the finished ones, `told` of which have been sent.
+    priv call: str, priv calls: Vec<Called>, priv told: u64
     priv usage: bool
 }
 
@@ -77,21 +108,108 @@ priv fn words(v: std.json.Value) -> Option<str> {
     }
 }
 
-pub fn Reply.new(m: Model, ask: Ask, now: u64) -> Option<Reply> {
+/// A conversation ready for a model.
+priv struct Request { priv prompt: str, priv tools: Vec<Tool>, priv must: bool }
+
+priv fn read_request(m: Model, ask: Ask, usual: Effort, today: str) -> Request fails { BadChat } {
     let turns: Vec<Turn> = []
+    let names: Map<str, str> = Map.new()
     for h in ask.messages {
-        let .Some(content) = words(h.content) else { return .None }
-        turns.push(Turn { role: h.role.clone(), content })
+        let .Some(content) = words(h.content) else { fail BadChat { why: "messages can hold text only" } }
+        let calls: Vec<ToolCall> = []
+        if h.tool_calls is .Some(list) {
+            for c in list {
+                let args = match c.function.arguments {
+                    .Str { value } => {
+                        let text = if std.text.trim(value) == "" { "{}" } else { value.clone() }
+                        std.json.decode<std.json.Value>(text) catch { std.json.Bad { .. } => fail BadChat { why: "the arguments of a call to ${c.function.name} aren't JSON" } }
+                    }
+                    .Null => std.json.object().finish(),
+                    _ => c.function.arguments.clone(),
+                }
+                if !(args is .Object { .. }) { fail BadChat { why: "the arguments of a call to ${c.function.name} aren't an object" } }
+                let _ = names.insert(c.id.clone(), c.function.name.clone())
+                calls.push(ToolCall { id: c.id.clone(), name: c.function.name.clone(), args })
+            }
+        }
+        let tool = ""
+        if h.role == "tool" {
+            let id = h.tool_call_id.clone() ?? ""
+            tool = h.name.clone() ?? names.get(id) ?? id
+            if tool == "" { fail BadChat { why: "a tool message needs a tool_call_id" } }
+        }
+        turns.push(Turn { role: h.role.clone(), content, thought: h.reasoning_content.clone() ?? h.reasoning.clone() ?? "", calls, tool })
     }
-    if turns.len() == 0 { return .None }
-    let ids = m.vocab.encode(chat_prompt(m, turns), true)
-    if ids.len() == 0 { return .None }
+    if turns.len() == 0 { fail BadChat { why: "messages must hold at least one message" } }
+    let tools: Vec<Tool> = []
+    if ask.tools is .Some(list) {
+        for o in list {
+            let .Some(f) = o.function else { fail BadChat { why: "only function tools can be used" } }
+            let none = f.parameters is .Null
+            tools.push(Tool { name: f.name.clone(), about: f.description.clone() ?? "", takes: if none { std.json.object().finish() } else { f.parameters.clone() } })
+        }
+    }
+    let must = false
+    match ask.tool_choice {
+        .Null => (),
+        .Str { value } => {
+            if value == "none" { tools = [] }
+            else if value == "required" { must = true }
+            else if value != "auto" { fail BadChat { why: "tool_choice can't be $value" } }
+        }
+        _ => {
+            let f = ask.tool_choice.get("function") ?? std.json.Value.Null
+            let .Str { value: only } = f.get("name") ?? std.json.Value.Null else { fail BadChat { why: "tool_choice must name a function" } }
+            let kept: Vec<Tool> = []
+            for t in tools { if t.name == only { kept.push(t.clone()) } }
+            tools = kept
+            must = true
+        }
+    }
+    if must && tools.len() == 0 { fail BadChat { why: "tool_choice asks for a tool that isn't offered" } }
+    let effort = usual
+    let asked = ask.reasoning_effort.clone()
+    if (ask.chat_template_kwargs.get("reasoning_effort") ?? std.json.Value.Null) is .Str { value } { asked = .Some(value.clone()) }
+    if asked is .Some(word) {
+        let .Some(e) = Effort.named(word) else { fail BadChat { why: "reasoning_effort can be low, medium, high or xhigh, not $word" } }
+        effort = e
+    }
+    Request { prompt: chat_prompt(m, turns, tools, effort, today)?, tools, must }
+}
+
+/// Tokens a reply may have when the request doesn't say.
+priv const LONGEST: u64 = 8192
+
+pub fn Reply.new(m: Model, ask: Ask, usual: Effort, now: u64, today: str) -> Reply fails { BadChat } {
+    let q = read_request(m, ask, usual, today)?
+    let ids = m.vocab.encode(q.prompt, true)
+    if ids.len() == 0 { fail BadChat { why: "the messages are empty" } }
     let taste = Taste { heat: (ask.temperature ?? 0.0).to_f32(), top_p: (ask.top_p ?? 0.95).to_f32(), seed: ask.seed ?? 1 }
     let usage = if ask.stream_options is .Some(o) { o.include_usage ?? false } else { false }
-    .Some(Reply {
-        asked: ids.len(), ids, at: 0, reused: 0, limit: ask.max_completion_tokens ?? ask.max_tokens ?? 512, made: 0, key: std.sync.next_unique_id(),
-        taste, ear: Listener.new(m, true), scores: [], held: std.bytes.Bytes.new(), began: now, ready: now, why: "", usage,
-    })
+    let names: Vec<str> = []
+    for t in q.tools { names.push(t.name.clone()) }
+    Reply {
+        asked: ids.len(), ids, at: 0, reused: 0, limit: ask.max_completion_tokens ?? ask.max_tokens ?? LONGEST, made: 0, key: std.sync.next_unique_id(),
+        taste, ear: Listener.new(m, true, names, q.must), scores: [], held: std.bytes.Bytes.new(), began: now, ready: now, why: "", usage,
+        tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true, call: "", calls: [], told: 0,
+    }
+}
+
+/// Turns what was written to a tool into a call. Answers the text itself if it isn't a whole call,
+/// so that nothing the model wrote is lost.
+priv fn Reply.end_call(mut r: Reply) -> str {
+    if r.call == "" { return "" }
+    let text = r.call.clone()
+    r.call = ""
+    for t in r.tools {
+        if t.name != r.ear.tool { continue }
+        let .Some(args) = read_call(text, t) else { return text }
+        // Clients may keep ids across restarts of this server, so they start from the clock.
+        let id = random_step(r.began + r.key * 1000 + r.calls.len())
+        r.calls.push(Called { id: "call_$id", kind: "function", function: CalledFunction { name: t.name.clone(), arguments: .Str { value: args } } })
+        return ""
+    }
+    text
 }
 
 /// How much of `b` is whole characters.
@@ -131,14 +249,27 @@ pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part need
         return .Nothing
     }
     if r.made >= r.limit { r.why = "length"; return .Nothing }
+    r.ear.guide(s.model, mut r.scores.items.slice_mut(0, r.scores.len()))
     let next = r.taste.pick(r.scores)
     r.made += 1
-    if s.model.vocab.stops.contains(next) { r.why = "stop"; return .Nothing }
+    if s.model.vocab.stops.contains(next) {
+        out.push(r.end_call())
+        r.why = if r.calls.len() > 0 { "tool_calls" } else { "stop" }
+        return .Answer
+    }
     let part = r.ear.hear(s.model, next, mut r.held)
     let n = whole(r.held.view_of())
+    // A message to a tool ends where the next label begins, or right after it.
+    if part == .Nothing && r.call != "" {
+        out.push(r.end_call())
+        if r.calls.len() > 0 && !r.many { r.why = "tool_calls" }
+        r.ids.push(next)
+        return .Answer
+    }
     if part != .Nothing && n > 0 {
         let b = r.held.view_of()
-        out.push(std.text.from_utf8_lossy(b[0..n]))
+        let text = std.text.from_utf8_lossy(b[0..n])
+        if part == .Call { r.call.push(text) } else { out.push(text) }
         let rest = std.slice.to_vec(b[n..b.len()])
         r.held.clear()
         r.held.push_bytes(rest)
@@ -175,6 +306,7 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.
         b.add(.Get, "/health", 0)?
         b.add(.Get, "/v1/models", 1)?
         b.add_stream(.Post, "/v1/chat/completions", 2)?
+        b.add(.Post, "/apply-template", 3)?
     }
 
     fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
@@ -186,23 +318,34 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.
             2 => {
                 let ask = try std.json.decode_bytes<Ask>(req.body_bytes())
                 match ask {
-                    .Err(_) => http.Response.error_json(400, "invalid_request", "the request isn't a chat completion this server can read"),
+                    .Err(_) => http.Response.error_json(400, "invalid_request", UNREADABLE),
                     .Ok(ask) => {
                         let live = ask.stream ?? false
-                        let reply = std.sync.Shared.with_mutex(desk, { mut k => Reply.new(k.seat.model, ask, std.sys.Clock.now()) })
-                        if reply is .None {
-                            http.Response.error_json(400, "invalid_request", "messages must hold text only, and at least one")
+                        let reply = std.sync.Shared.with_mutex(desk, { mut k => try Reply.new(k.seat.model, ask, k.seat.effort, std.sys.Clock.now(), today()) })
+                        if reply is .Err(BadChat { why }) {
+                            http.Response.error_json(400, "invalid_request", why)
                         } else if live {
-                            let .Some(reply) = move reply else { return .Respond }
+                            let .Ok(reply) = move reply else { return .Respond }
                             std.sync.Shared.with_mutex(desk, { mut k => k.open.push(Open { id, reply: move reply, greeted: false }) })
                             return .StartSse { config: http.SseConfig {} }
                         } else {
-                            let .Some(reply) = move reply else { return .Respond }
+                            let .Ok(reply) = move reply else { return .Respond }
                             try { http.Response.json(200, whole_reply(desk, move reply, path)?) } catch {
                                 GpuFailure { what } => { std.sys.Stdio.eprintln("blama: GPU: $what"); http.Response.error_json(500, "gpu", what) }
                                 std.sys.IoError { path: p, .. } => http.Response.error_json(500, "model_file", "can't read $p")
                             }
                         }
+                    }
+                }
+            }
+            // Shows the prompt a chat request would become, as llama-server does.
+            3 => {
+                let ask = try std.json.decode_bytes<Ask>(req.body_bytes())
+                match ask {
+                    .Err(_) => http.Response.error_json(400, "invalid_request", UNREADABLE),
+                    .Ok(ask) => {
+                        let q = std.sync.Shared.with_mutex(desk, { k => try read_request(k.seat.model, ask, k.seat.effort, today()) })
+                        match q { .Ok(q) => http.Response.json(200, Laid { prompt: q.prompt.clone() }), .Err(BadChat { why }) => http.Response.error_json(400, "invalid_request", why) }
                     }
                 }
             }
@@ -221,6 +364,9 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.
 
 @derive(std.Json)
 priv struct Health { priv status: str }
+@derive(std.Json)
+priv struct Laid { priv prompt: str }
+priv const UNREADABLE: str = "the request isn't a chat completion this server can read"
 
 priv fn Desk.drop_reply(mut k: Desk, id: http.ConnId) {
     for i in 0..k.open.len() { if k.open[i].id == id { let _ = k.open.remove(i) catch { NotFound { .. } => return }; return } }
@@ -239,12 +385,12 @@ priv fn whole_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>, move r: Reply, 
     std.sync.Shared.with_mutex(desk, { mut k =>
         while r.why == "" {
             let bit = ""
-            match r.step(mut k.seat, map.view_of(), mut bit)? { .Answer => answer.push(bit), .Thought => thought.push(bit), .Nothing => () }
+            match r.step(mut k.seat, map.view_of(), mut bit)? { .Answer => answer.push(bit), .Thought => thought.push(bit), .Nothing | .Call => () }
         }
     })
     Answer {
         id: "chatcmpl-blama", object: "chat.completion", model: model_name(path),
-        choices: [Choice { index: 0, message: Said { role: "assistant", content: answer, reasoning_content: thought }, finish_reason: r.why.clone() }],
+        choices: [Choice { index: 0, message: Said { role: "assistant", content: if answer == "" && r.calls.len() > 0 { .None } else { .Some(answer) }, reasoning_content: thought, tool_calls: r.calls.clone() }, finish_reason: r.why.clone() }],
         usage: r.usage_of(), timings: r.timings(std.sys.Clock.now()),
     }
 }
@@ -268,6 +414,13 @@ priv fn Desk.work(mut k: Desk, d: [u8], model: str) -> Option<(http.ConnId, str,
     if bit != "" {
         let name = if part == .Thought { "reasoning_content" } else { "content" }
         out.push(event(model, "[{\"index\":0,\"delta\":{\"$name\":${std.json.encode(bit)}},\"finish_reason\":null}]", ""))
+    }
+    // A call is sent whole, because its arguments are JSON only once all of them are there.
+    while k.open[0].reply.told < k.open[0].reply.calls.len() {
+        let n = k.open[0].reply.told
+        let call = std.json.encode(k.open[0].reply.calls[n])
+        out.push(event(model, "[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":$n,${call[1..call.len()]}]},\"finish_reason\":null}]", ""))
+        k.open[0].reply.told = n + 1
     }
     let why = k.open[0].reply.why.clone()
     if why == "" { return .Some((id, out, false)) }

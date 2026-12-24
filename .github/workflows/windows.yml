@@ -35,6 +35,8 @@ jobs:
           pip install gguf numpy
           python tools/compare.py .\blama.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools/calls.py .\blama.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           # The build machine has no graphics card, so only check that blama says so and carries on.
           .\blama.exe --gpus
           exit 0

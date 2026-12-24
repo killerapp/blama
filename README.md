@@ -14,11 +14,12 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 | Graphics cards | any with Vulkan 1.1 and 16-bit storage, for every number format above. Layers that don't fit stay on the CPU |
 | LoRA | one GGUF LoRA on top of the model, on the CPU or a card |
 | Running | several threads, conversation memory, temperature / top-k / top-p |
-| Serving | `GET /v1/models`, `POST /v1/chat/completions` with or without streaming, and `GET /health`, on this machine only |
+| Serving | `GET /v1/models`, `POST /v1/chat/completions` with or without streaming, `POST /apply-template`, and `GET /health`, on this machine only |
+| Tool calls | with Muse Glimmer 1.5, several at once, in the shape llama-server returns them |
 
 ## What doesn't
 
-Images and video, speculative decoding (Glimmer's DFlash drafter), tool calls, mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not read.
+Images and video, speculative decoding (Glimmer's DFlash drafter), JSON-only replies (`response_format`), mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
 
 ## Use
 
@@ -61,6 +62,14 @@ models:
 
 `/health` answers once the model is loaded, which is what llama-swap waits for. Replies are written one at a time. A request that starts like the last one only reads the part that differs.
 
+### Tool calls
+
+Send `tools`, and optionally `tool_choice` and `parallel_tool_calls`, to `/v1/chat/completions`, then send each result back as a `tool` message. The model can only address tools that were offered. Its arguments are not forced to fit their schema, so check them as you would any input. A streamed call arrives whole, in one event. If the model writes a call that can't be read, its text is returned as the answer.
+
+### Thinking
+
+Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` sets how much, and a request can choose for itself with `reasoning_effort`. blama starts at `low`, while Glimmer 1.5's own template starts at `xhigh`. A reply ends after 8,192 tokens unless the request sets `max_tokens`.
+
 ## Windows
 
 `.github/workflows/windows.yml` builds and tests `blama.exe` on GitHub and keeps it with the run. To build it yourself, see Blood's [Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md).
@@ -74,6 +83,8 @@ blood test
 `dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying. `gpu_tests.blood` does the same on the first card Vulkan offers, and passes without checking anything when there is none.
 
 `tools/compare.py` writes small random models in every format, then compares whole-model scores with the same weights unpacked, and a LoRA with the same LoRA already added to the weights: `pip install gguf numpy`, then `python tools/compare.py ./blama --card 0`.
+
+`tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming and refusals. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
 
 ## Files
 
