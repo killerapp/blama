@@ -1,0 +1,407 @@
+namespace blama
+
+/// The ggml tensor formats this engine reads.
+@derive(Copy, Eq)
+pub enum Kind { F32, F16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K }
+
+pub fn Kind.from_ggml(t: u32) -> Option<Kind> {
+    match t {
+        0 => .Some(.F32), 1 => .Some(.F16), 2 => .Some(.Q4_0), 6 => .Some(.Q5_0),
+        8 => .Some(.Q8_0), 12 => .Some(.Q4_K), 13 => .Some(.Q5_K), 14 => .Some(.Q6_K), _ => .None,
+    }
+}
+
+/// Weights per block.
+pub fn Kind.span(k: Kind) -> u64 {
+    match k { .F32 | .F16 => 1, .Q4_0 | .Q5_0 | .Q8_0 => 32, .Q4_K | .Q5_K | .Q6_K => 256 }
+}
+
+/// Bytes per block.
+pub fn Kind.size(k: Kind) -> u64 {
+    match k { .F32 => 4, .F16 => 2, .Q4_0 => 18, .Q5_0 => 22, .Q8_0 => 34, .Q4_K => 144, .Q5_K => 176, .Q6_K => 210 }
+}
+
+/// A weight matrix inside the mapped file: `rows` rows of `cols` weights.
+@derive(Copy)
+pub struct Tensor { pub kind: Kind, pub at: u64, pub cols: u64, pub rows: u64 }
+
+pub fn Tensor.stride(t: Tensor) -> u64 { t.cols / t.kind.span() * t.kind.size() }
+
+@inline priv fn half(d: [u8], at: u64) -> f32 {
+    std.f16.from_bits(d[at].to_u16() | (d[at + 1].to_u16() << 8)).to_f32()
+}
+@inline pub fn word(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24)
+}
+@inline pub fn real(d: [u8], at: u64) -> f32 { std.f32.from_bits(word(d, at)) }
+
+/// A vector in 8-bit steps. `sums` holds the total of every 16 values, which lets each kernel
+/// store its weights unsigned and subtract the offset afterwards.
+pub struct Steps { pub q: Vec<i8>, pub scale: Vec<f32>, pub sums: Vec<i32> }
+
+pub fn Steps.new() -> Steps { Steps { q: [], scale: [], sums: [] } }
+
+/// Appends `x` in blocks of `span` (32 or 256), scaled as ggml scales its Q8_0 and Q8_K vectors.
+pub fn Steps.push(mut s: Steps, x: [f32], span: u64) {
+    let b: u64 = 0
+    while b < x.len() {
+        let peak: f32 = 0.0
+        let size: f32 = 0.0
+        for v in x[b..b + span] { if v.abs() > size { size = v.abs(); peak = v } }
+        // ggml keeps the 32-wide scale as a half float; the 256-wide one is exact and signed.
+        let up: f32 = if size == 0.0 { 0.0 } else if span == 32 { 1.0 / (size / 127.0) } else { -127.0 / peak }
+        s.scale.push(if size == 0.0 { 0.0 } else if span == 32 { (size / 127.0).to_f16().to_f32() } else { 1.0 / up })
+        let g: u64 = b
+        while g < b + span {
+            let sum: i32 = 0
+            for v in x[g..g + 16] {
+                let n = (v * up).round_ties_even().to_i32()
+                let q = if n > 127 { 127 } else { n }
+                sum += q
+                s.q.push(q.to_i8())
+            }
+            s.sums.push(sum)
+            g += 16
+        }
+        b += span
+    }
+}
+
+pub fn dot_f32(a: [f32], b: [f32]) -> f32 {
+    let n = a.len()
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let i: u64 = 0
+    while i + 16 <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        i += 16
+    }
+    let out = (s0 + s1).reduce_add()
+    while i < n { out += a[i] * b[i]; i += 1 }
+    out
+}
+
+/// `y += k * x`.
+pub fn axpy(mut y: [f32], k: f32, x: [f32]) {
+    let n = x.len()
+    let kk = std.simd.f32x8.splat(k)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.fma(kk, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)).store_slice(mut y, i)
+        i += 8
+    }
+    while i < n { y[i] = y[i] + k * x[i]; i += 1 }
+}
+
+priv const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]
+priv const PICK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]
+
+/// 16 where the matching bit of the two bytes at `at` is set, else 0.
+@inline priv fn fifth_bits(d: [u8], at: u64) -> simd<u8, 16> {
+    let two: [u8; 16] = [d[at], d[at + 1], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let bit = std.simd.u8x16.from_array(BIT)
+    let have = std.simd.u8x16.swizzle(std.simd.u8x16.from_array(two), std.simd.u8x16.from_array(PICK)) & bit
+    std.simd.u8x16.select(have == bit, std.simd.u8x16.splat(16), std.simd.u8x16.splat(0))
+}
+
+/// The 12 packed bytes of a Q4_K block: eight 6-bit scales, then eight 6-bit minimums.
+@inline priv fn unpack6(d: [u8], at: u64) -> [u8; 16] {
+    let a = word(d, at)
+    let b = word(d, at + 4)
+    let c = word(d, at + 8)
+    let w: [u32; 4] = [
+        a & 0x3f3f3f3f,
+        (c & 0x0f0f0f0f) | (((a >> 6) & 0x03030303) << 4),
+        b & 0x3f3f3f3f,
+        ((c >> 4) & 0x0f0f0f0f) | (((b >> 6) & 0x03030303) << 4),
+    ]
+    let out: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i: u64 in 0..16 { out[i] = ((w[i / 4] >> ((i % 4) * 8).to_u32()) & 255).to_u8() }
+    out
+}
+
+/// Adds `n`'s eight totals, times `k`, to `acc`.
+@inline(always) priv fn gather(acc: simd<f32, 8>, n: simd<i32, 8>, k: f32) -> simd<f32, 8> {
+    std.simd.f32x8.fma(n.to_f32(), std.simd.f32x8.splat(k), acc)
+}
+
+@inline(always) priv fn usdot(w: simd<u8, 32>, q: [i8], at: u64) -> simd<i32, 8> {
+    std.simd.u8x32.usdot(std.simd.i32x8.splat(0), w, std.simd.i8x32.load_slice(q, at))
+}
+
+/// Two half vectors side by side.
+@inline(always) priv fn pair(lo: simd<u8, 16>, hi: simd<u8, 16>) -> simd<u8, 32> {
+    let both: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    lo.store_slice(mut both, 0)
+    hi.store_slice(mut both, 16)
+    std.simd.u8x32.from_array(both)
+}
+
+/// One row of 32-weight blocks. `q`, `sums` and `scale` are the matching vector's own parts.
+@overflow(wrap)
+priv fn row_q8_0(w: [u8], q: [i8], sums: [i32], scale: [f32]) -> f32 {
+    let a0 = std.simd.f32x8.splat(0.0)
+    let a1 = a0
+    let flip = std.simd.u8x32.splat(128)
+    // Weights are stored signed; adding 128 makes them unsigned, and `off` takes it back out.
+    let off: f32 = 0.0
+    let n = scale.len()
+    let b: u64 = 0
+    while b + 2 <= n {
+        let at = b * 34
+        let k0 = half(w, at) * scale[b]
+        let k1 = half(w, at + 34) * scale[b + 1]
+        a0 = gather(a0, usdot(std.simd.u8x32.load(w, at + 2) ^ flip, q, b * 32), k0)
+        a1 = gather(a1, usdot(std.simd.u8x32.load(w, at + 36) ^ flip, q, b * 32 + 32), k1)
+        off += k0 * (sums[b * 2] + sums[b * 2 + 1]).to_f32() + k1 * (sums[b * 2 + 2] + sums[b * 2 + 3]).to_f32()
+        b += 2
+    }
+    if b < n {
+        let k = half(w, b * 34) * scale[b]
+        a0 = gather(a0, usdot(std.simd.u8x32.load(w, b * 34 + 2) ^ flip, q, b * 32), k)
+        off += k * (sums[b * 2] + sums[b * 2 + 1]).to_f32()
+    }
+    (a0 + a1).reduce_add() - 128.0 * off
+}
+
+@overflow(wrap)
+priv fn row_q4_0(w: [u8], q: [i8], sums: [i32], scale: [f32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let low = std.simd.u8x16.splat(15)
+    let off: f32 = 0.0
+    for b in 0..scale.len() {
+        let at = b * 18
+        let k = half(w, at) * scale[b]
+        let raw = std.simd.u8x16.load(w, at + 2)
+        acc = gather(acc, usdot(pair(raw & low, (raw >> std.simd.u8x16.splat(4)) & low), q, b * 32), k)
+        off += k * (sums[b * 2] + sums[b * 2 + 1]).to_f32()
+    }
+    acc.reduce_add() - 8.0 * off
+}
+
+@overflow(wrap)
+priv fn row_q5_0(w: [u8], q: [i8], sums: [i32], scale: [f32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let low = std.simd.u8x16.splat(15)
+    let off: f32 = 0.0
+    for b in 0..scale.len() {
+        let at = b * 22
+        let k = half(w, at) * scale[b]
+        let raw = std.simd.u8x16.load(w, at + 6)
+        let lo = (raw & low) | fifth_bits(w, at + 2)
+        let hi = ((raw >> std.simd.u8x16.splat(4)) & low) | fifth_bits(w, at + 4)
+        acc = gather(acc, usdot(pair(lo, hi), q, b * 32), k)
+        off += k * (sums[b * 2] + sums[b * 2 + 1]).to_f32()
+    }
+    acc.reduce_add() - 16.0 * off
+}
+
+/// One row of 256-weight blocks with 4-bit (or 5-bit, when `five`) weights.
+@overflow(wrap) @inline(always)
+priv fn row_k45(w: [u8], q: [i8], sums: [i32], scale: [f32], five: bool) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let low = std.simd.u8x32.splat(15)
+    let off: f32 = 0.0
+    let size: u64 = if five { 176 } else { 144 }
+    let head: u64 = if five { 48 } else { 16 }
+    for b in 0..scale.len() {
+        let at = b * size
+        let six = unpack6(w, at + 4)
+        let n = std.simd.i32x8.splat(0)
+        let floor: i32 = 0
+        for g: u64 in 0..4 {
+            let raw = std.simd.u8x32.load(w, at + head + g * 32)
+            let p = b * 256 + g * 64
+            let lo = raw & low
+            let hi = (raw >> std.simd.u8x32.splat(4)) & low
+            if five {
+                let bits = std.simd.u8x32.load(w, at + 16) >> std.simd.u8x32.splat((g * 2).to_u8())
+                lo = lo | ((bits & std.simd.u8x32.splat(1)) << std.simd.u8x32.splat(4))
+                hi = hi | ((bits & std.simd.u8x32.splat(2)) << std.simd.u8x32.splat(3))
+            }
+            n = n.wrapping_add(usdot(lo, q, p) * std.simd.i32x8.splat(six[g * 2].to_i32()))
+            n = n.wrapping_add(usdot(hi, q, p + 32) * std.simd.i32x8.splat(six[g * 2 + 1].to_i32()))
+            let s = b * 16 + g * 4
+            floor += six[8 + g * 2].to_i32() * (sums[s] + sums[s + 1]) + six[9 + g * 2].to_i32() * (sums[s + 2] + sums[s + 3])
+        }
+        acc = gather(acc, n, half(w, at) * scale[b])
+        off += half(w, at + 2) * scale[b] * floor.to_f32()
+    }
+    acc.reduce_add() - off
+}
+priv fn row_q4_k(w: [u8], q: [i8], sums: [i32], scale: [f32]) -> f32 { row_k45(w, q, sums, scale, false) }
+priv fn row_q5_k(w: [u8], q: [i8], sums: [i32], scale: [f32]) -> f32 { row_k45(w, q, sums, scale, true) }
+
+@inline(always) priv fn signed(b: u8) -> i32 { if b > 127 { b.to_i32() - 256 } else { b.to_i32() } }
+
+@overflow(wrap)
+priv fn row_q6_k(w: [u8], q: [i8], sums: [i32], scale: [f32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let low = std.simd.u8x32.splat(15)
+    let two = std.simd.u8x32.splat(48)
+    let four = std.simd.u8x32.splat(4)
+    let off: f32 = 0.0
+    for b in 0..scale.len() {
+        let at = b * 210
+        let n = std.simd.i32x8.splat(0)
+        let floor: i32 = 0
+        for part: u64 in 0..2 {
+            // Each 128 weights: 64 bytes of low bits, then 32 bytes holding two high bits for each.
+            let l0 = std.simd.u8x32.load(w, at + part * 64)
+            let l1 = std.simd.u8x32.load(w, at + part * 64 + 32)
+            let h = std.simd.u8x32.load(w, at + 128 + part * 32)
+            let groups: [simd<u8, 32>; 4] = [
+                (l0 & low) | ((h << four) & two),
+                (l1 & low) | ((h << std.simd.u8x32.splat(2)) & two),
+                ((l0 >> four) & low) | (h & two),
+                ((l1 >> four) & low) | ((h >> std.simd.u8x32.splat(2)) & two),
+            ]
+            for j: u64 in 0..4 {
+                let g = part * 8 + j * 2
+                let s0 = signed(w[at + 192 + g])
+                let s1 = signed(w[at + 193 + g])
+                let by = std.simd.i32x8.from_array([s0, s0, s0, s0, s1, s1, s1, s1])
+                n = n.wrapping_add(usdot(groups[j], q, b * 256 + g * 16) * by)
+                floor += s0 * sums[b * 16 + g] + s1 * sums[b * 16 + g + 1]
+            }
+        }
+        let k = half(w, at + 208) * scale[b]
+        acc = gather(acc, n, k)
+        off += k * floor.to_f32()
+    }
+    acc.reduce_add() - 32.0 * off
+}
+
+/// A row of plain 32-bit weights, read in place.
+@overflow(wrap)
+priv fn row_f32(w: [u8], x: [f32]) -> f32 {
+    let a0 = std.simd.f32x8.splat(0.0)
+    let a1 = a0
+    let i: u64 = 0
+    while i + 16 <= x.len() {
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4), std.simd.f32x8.load_slice(x, i), a0)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 32), std.simd.f32x8.load_slice(x, i + 8), a1)
+        i += 16
+    }
+    let out = (a0 + a1).reduce_add()
+    while i < x.len() { out += real(w, i * 4) * x[i]; i += 1 }
+    out
+}
+
+/// One weight row times quantized vector `v` of `x`.
+pub fn dot_row(kind: Kind, w: [u8], cols: u64, x: Steps, v: u64) -> f32 {
+    let blocks = cols / kind.span()
+    let q = x.q[v * cols..(v + 1) * cols]
+    let sums = x.sums[v * cols / 16..(v + 1) * cols / 16]
+    let scale = x.scale[v * blocks..(v + 1) * blocks]
+    match kind {
+        .Q8_0 => row_q8_0(w, q, sums, scale),
+        .Q4_0 => row_q4_0(w, q, sums, scale),
+        .Q5_0 => row_q5_0(w, q, sums, scale),
+        .Q4_K => row_q4_k(w, q, sums, scale),
+        .Q5_K => row_q5_k(w, q, sums, scale),
+        .Q6_K => row_q6_k(w, q, sums, scale),
+        .F32 | .F16 => 0.0,
+    }
+}
+
+/// Row `r` of `t` as plain numbers.
+pub fn read_row(d: [u8], t: Tensor, r: u64, mut out: Vec<f32>) {
+    let base = t.at + r * t.stride()
+    let w = d[base..base + t.stride()]
+    for b in 0..t.cols / t.kind.span() {
+        let at = b * t.kind.size()
+        match t.kind {
+            .F32 => out.push(real(w, at)),
+            .F16 => out.push(half(w, at)),
+            .Q8_0 => {
+                let s = half(w, at)
+                for i: u64 in 0..32 {
+                    let raw = w[at + 2 + i].to_i32()
+                    out.push((if raw > 127 { raw - 256 } else { raw }).to_f32() * s)
+                }
+            }
+            .Q4_0 | .Q5_0 => {
+                let five = t.kind == .Q5_0
+                let s = half(w, at)
+                let start = at + (if five { 6 } else { 2 })
+                for i: u64 in 0..32 {
+                    let two = w[start + i % 16]
+                    let n = (if i < 16 { two & 15 } else { two >> 4 }).to_i32()
+                    if five {
+                        n += ((w[at + 2 + i / 8].to_u32() >> (i % 8).to_u32()) & 1).to_i32() * 16
+                        out.push((n - 16).to_f32() * s)
+                    } else {
+                        out.push((n - 8).to_f32() * s)
+                    }
+                }
+            }
+            .Q4_K | .Q5_K => {
+                let five = t.kind == .Q5_K
+                let start = at + (if five { 48 } else { 16 })
+                let six = unpack6(w, at + 4)
+                let s = half(w, at)
+                let m = half(w, at + 2)
+                for i: u64 in 0..256 {
+                    let two = w[start + (i / 64) * 32 + i % 32]
+                    let n = if (i / 32) % 2 == 0 { two & 15 } else { two >> 4 }
+                    if five { n += ((w[at + 16 + i % 32] >> (i / 32).to_u8()) & 1) * 16 }
+                    out.push(s * six[i / 32].to_f32() * n.to_f32() - m * six[8 + i / 32].to_f32())
+                }
+            }
+            .Q6_K => {
+                let s = half(w, at + 208)
+                for i: u64 in 0..256 {
+                    let part = i / 128
+                    let j = (i % 128) / 32
+                    let l = i % 32
+                    let two = w[at + part * 64 + (j % 2) * 32 + l]
+                    let lo = (if j < 2 { two & 15 } else { two >> 4 }).to_i32()
+                    let hi = ((w[at + 128 + part * 32 + l].to_u32() >> (j * 2).to_u32()) & 3).to_i32()
+                    let raw = w[at + 192 + i / 16].to_i32()
+                    let k = if raw > 127 { raw - 256 } else { raw }
+                    out.push(s * k.to_f32() * (lo + hi * 16 - 32).to_f32())
+                }
+            }
+        }
+    }
+}
+
+/// Below this many weights, waking another thread costs more than it saves.
+priv const SOLO: u64 = 250_000
+
+/// Fills `out` with rows `first..` of `t` times each of the `n` vectors, row by row.
+priv fn fill_rows(d: [u8], t: Tensor, x: [f32], steps: Steps, n: u64, first: u64, mut out: [f32]) {
+    let stride = t.stride()
+    let row: Vec<f32> = []
+    for i in 0..out.len() / n {
+        let r = first + i
+        let w = d[t.at + r * stride..t.at + (r + 1) * stride]
+        if t.kind == .F16 { row.clear(); read_row(d, t, r, mut row) }
+        for v in 0..n {
+            let here = x[v * t.cols..(v + 1) * t.cols]
+            out[i * n + v] = match t.kind { .F32 => row_f32(w, here), .F16 => dot_f32(row, here), _ => dot_row(t.kind, w, t.cols, steps, v) }
+        }
+    }
+}
+
+/// `x` holds `n` vectors of `t.cols`; answers `n` vectors of `t.rows`, rows split over threads.
+pub fn mul(d: [u8], t: Tensor, x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let steps = Steps.new()
+    if t.kind.span() > 1 { steps.push(x, t.kind.span()) }
+    let flip: Vec<f32> = Vec.filled(t.rows * n, 0.0)
+    if t.rows * t.cols * n < SOLO {
+        fill_rows(d, t, x, steps, n, 0, mut flip.items.slice_mut(0, t.rows * n))
+    } else {
+        // A few chunks per thread, so an interrupted thread doesn't hold the rest up.
+        let each = std.num.max(t.rows / (std.tasks.Tasks.width() * 4), 16)
+        std.tasks.par_for_chunks_mut(mut flip.items.slice_mut(0, t.rows * n), each * n) { c, mut out =>
+            fill_rows(d, t, x, steps, n, c * each, mut out)
+        }
+    }
+    if n == 1 { return flip }
+    let out: Vec<f32> = Vec.with_capacity(t.rows * n)
+    for v in 0..n { for r in 0..t.rows { out.push(flip[r * n + v]) } }
+    out
+}

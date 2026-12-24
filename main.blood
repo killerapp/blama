@@ -1,0 +1,120 @@
+namespace blama
+
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n"
+
+struct BadUse { why: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run()?; 0 } catch {
+            BadUse { why } => { std.sys.Stdio.eprintln("blama: $why\n$USAGE"); 2 }
+            Unsupported { what } => { std.sys.Stdio.eprintln("blama: can't run this model: $what"); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("blama: can't read or write $path"); 1 }
+            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => { std.sys.Stdio.eprintln("blama: the API routes clash"); 1 }
+            std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("blama: an option needs a number\n$USAGE"); 2 }
+        }
+    }
+}
+
+fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConflict, Unsupported, std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    let path = ""
+    let prompt = ""
+    let dump = ""
+    let limit: u64 = 200
+    let port: u64 = 0
+    let raw = false
+    let ids_only = false
+    let taste = Taste {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--raw" { raw = true; continue }
+        if a == "--tokens" { raw = true; ids_only = true; continue }
+        if !a.starts_with("-") { path = a; continue }
+        if i >= args.len() { fail BadUse { why: "$a needs a value" } }
+        let v = args[i].clone()
+        i += 1
+        if a == "-p" { prompt = v }
+        else if a == "-f" { prompt = std.sys.Fs.read_text(v)? }
+        else if a == "-n" { limit = std.num.parse_u64(v)? }
+        else if a == "-t" { taste.heat = std.num.parse_f64(v)?.to_f32() }
+        else if a == "--top-k" { taste.top_k = std.num.parse_u64(v)? }
+        else if a == "--top-p" { taste.top_p = std.num.parse_f64(v)?.to_f32() }
+        else if a == "--seed" { taste.seed = std.num.parse_u64(v)? }
+        else if a == "--dump" { dump = v }
+        else if a == "--serve" { port = std.num.parse_u64(v)? }
+        else { fail BadUse { why: "unknown option $a" } }
+    }
+    if path == "" || (prompt == "" && port == 0) { fail BadUse { why: "a model and a prompt are needed" } }
+    if taste.top_k == 0 { fail BadUse { why: "--top-k must be at least 1" } }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer unmap(move map)
+    let d = map.view_of()
+    let m = Model.load(d)?
+    if port > 0 {
+        if port > 65535 { fail BadUse { why: "--serve needs a port below 65536" } }
+        provide { ChatLive(move std.sync.Shared.new_mutex(m), move path), Chat.App } {
+            std.sys.Stdio.eprintln("blama: chat API at http://127.0.0.1:$port/v1 (Ctrl-C to stop)")
+            http.serve(port.to_u16())?
+        }
+        return
+    }
+    let text = if raw { prompt } else { chat_prompt(m, [Turn { role: "user", content: prompt }]) }
+    let ids = m.vocab.encode(text, true)
+    if ids.len() == 0 { fail BadUse { why: "the prompt is empty" } }
+    if ids_only {
+        let line = "tokens"
+        for t in ids { line.push(" $t") }
+        std.sys.Stdio.write_out("$line\n")?
+    }
+    let mem = Memory.new(m)
+    let t0 = std.sys.Clock.now()
+    let scores: Vec<f32> = []
+    let read: u64 = 0
+    let every: Vec<u8> = []
+    while read < ids.len() {
+        let to = std.num.min(read + 32, ids.len())
+        scores = m.read(d, mut mem, ids[read..to], dump != "")
+        if dump != "" {
+            for v in scores {
+                let w = v.to_bits()
+                for k: u32 in 0..4 { every.push(((w >> (k * 8)) & 255).to_u8()) }
+            }
+        }
+        read = to
+    }
+    if dump != "" { std.sys.Fs.write(dump, every)? }
+    let t1 = std.sys.Clock.now()
+    let words = m.shape.words
+    let made: u64 = 0
+    let line = "greedy"
+    let out = std.bytes.Bytes.new()
+    let ear = Listener.new(m, !raw)
+    let thinking = false
+    while made < limit {
+        let next = taste.pick(scores[scores.len() - words..scores.len()])
+        if ids_only { line.push(" $next") }
+        if m.vocab.stops.contains(next) { break }
+        if !ids_only {
+            out.clear()
+            let part = ear.hear(m, next, mut out)
+            if part == .Thought && !thinking { std.sys.Stdio.write_out("[thinking] ")?; thinking = true }
+            if part == .Answer && thinking { std.sys.Stdio.write_out("\n\n")?; thinking = false }
+            std.sys.Stdio.write_out(out)?
+        }
+        made += 1
+        scores = m.read(d, mut mem, [next], false)
+    }
+    let t2 = std.sys.Clock.now()
+    std.sys.Stdio.write_out(if ids_only { "$line\n" } else { "\n" })?
+    let fast = ids.len().to_f64() * 1e9 / (t1 - t0).to_f64()
+    let slow = made.to_f64() * 1e9 / (t2 - t1).to_f64()
+    std.sys.Stdio.eprintln("blama: prompt ${tenth(fast)} tok/s, generate ${tenth(slow)} tok/s")
+}
+
+priv fn tenth(x: f64) -> str { let n = (x * 10.0).to_u64(); "${n / 10}.${n % 10}" }
+
+/// The process is ending, so a failed unmap has nothing left to protect.
+priv fn unmap(move m: std.ReadMap) { try { std.ReadMap.close(move m)? } catch { std.os.Errno { .. } => () } }

@@ -1,0 +1,85 @@
+namespace blama
+
+@derive(std.Json)
+pub struct Ask {
+    pub messages: Vec<Turn>
+    pub model: Option<str> = .None
+    pub max_tokens: Option<u64> = .None
+    pub temperature: Option<f64> = .None
+    pub top_p: Option<f64> = .None
+    pub seed: Option<u64> = .None
+    pub stream: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct Said { pub role: str, pub content: str, pub reasoning_content: str }
+@derive(std.Json)
+pub struct Choice { pub index: u64, pub message: Said, pub finish_reason: str }
+@derive(std.Json)
+pub struct Usage { pub prompt_tokens: u64, pub completion_tokens: u64, pub total_tokens: u64 }
+@derive(std.Json)
+pub struct Answer { pub id: str, pub object: str, pub model: str, pub choices: Vec<Choice>, pub usage: Usage }
+@derive(std.Json)
+pub struct Card { pub id: str, pub object: str }
+@derive(std.Json)
+pub struct Cards { pub object: str, pub data: Vec<Card> }
+
+/// The part of the OpenAI chat API that local chat apps need.
+@derive(http.Api)
+pub service Chat {
+    @http.get(path: "/v1/models")
+    fn models() -> Cards
+
+    @http.post(path: "/v1/chat/completions")
+    @http.body(ask)
+    fn complete(ask: Ask) -> Answer fails { std.Malformed, std.sys.IoError }
+}
+
+/// Answers with the model in `path`. The lock keeps replies one at a time: two at once would only
+/// slow each other down.
+pub layer ChatLive(move model: std.sync.Shared<std.sync.Mutex<Model>>, move path: str): Chat needs { std.tasks.Tasks, std.sys.Fs } {
+    fn models() -> Cards { Cards { object: "list", data: [Card { id: model_name(path), object: "model" }] } }
+
+    fn complete(ask: Ask) -> Answer fails { std.Malformed, std.sys.IoError } {
+        // Streaming isn't supported, and neither is an empty conversation.
+        if ask.messages.len() == 0 || (ask.stream ?? false) { fail std.Malformed { at: 0 } }
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        defer unmap(move map)
+        std.sync.Shared.with_mutex(model, { m => reply(m, map.view_of(), ask, model_name(path)) })
+    }
+}
+
+priv fn model_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].replace(".gguf", "")
+}
+
+fn reply(m: Model, d: [u8], ask: Ask, move name: str) -> Answer needs { std.tasks.Tasks } {
+    let ids = m.vocab.encode(chat_prompt(m, ask.messages), true)
+    let taste = Taste {
+        heat: (ask.temperature ?? 0.0).to_f32(), top_p: (ask.top_p ?? 0.95).to_f32(), seed: ask.seed ?? 1,
+    }
+    let limit = ask.max_tokens ?? 512
+    let mem = Memory.new(m)
+    let scores = m.read_all(d, mut mem, ids)
+    let ear = Listener.new(m, true)
+    let answer = std.bytes.Bytes.new()
+    let thought = std.bytes.Bytes.new()
+    let bit = std.bytes.Bytes.new()
+    let made: u64 = 0
+    let why = "length"
+    while made < limit {
+        let next = taste.pick(scores)
+        made += 1
+        if m.vocab.stops.contains(next) { why = "stop"; break }
+        bit.clear()
+        match ear.hear(m, next, mut bit) { .Answer => answer.push_bytes(bit), .Thought => thought.push_bytes(bit), .Nothing => () }
+        scores = m.read(d, mut mem, [next], false)
+    }
+    let message = Said { role: "assistant", content: std.text.from_utf8_lossy(answer.view_of()), reasoning_content: std.text.from_utf8_lossy(thought.view_of()) }
+    Answer {
+        id: "chatcmpl-blama", object: "chat.completion", model: name,
+        choices: [Choice { index: 0, message, finish_reason: why }],
+        usage: Usage { prompt_tokens: ids.len(), completion_tokens: made, total_tokens: ids.len() + made },
+    }
+}

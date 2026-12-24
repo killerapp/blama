@@ -1,0 +1,360 @@
+namespace blama
+
+/// How a model cuts text before looking up tokens.
+@derive(Copy, Eq)
+pub enum Cut { Spm, Smol, Gpt2, O200k }
+
+pub struct Vocab {
+    pub cut: Cut
+    /// Every token as the raw bytes it prints.
+    pub text: Vec<Vec<u8>>
+    pub score: Vec<f32>
+    pub kind: Vec<u32>
+    pub ids: Map<Vec<u8>, u32>
+    /// left id and right id, to rank and joined id.
+    pub merges: Map<u64, u64>
+    pub special: Vec<u32>
+    pub stops: Set<u32>
+    pub bos: Option<u32>
+    pub space_first: bool
+    pub whole_words: bool
+}
+
+/// 0 other, 1 upper or title, 2 lower, 3 other letter, 4 mark, 5 number, 6 space.
+pub fn char_class(c: u32) -> u8 {
+    let lo: u64 = 0
+    let hi: u64 = CHAR_RUNS.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if (CHAR_RUNS[mid] >> 3) <= c { lo = mid } else { hi = mid }
+    }
+    (CHAR_RUNS[lo] & 7).to_u8()
+}
+
+@derive(Copy)
+priv struct Glyph { priv c: u32, priv at: u64, priv class: u8 }
+
+priv fn glyphs(b: [u8]) -> Vec<Glyph> {
+    let out: Vec<Glyph> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let a = b[i].to_u32()
+        let want: u64 = if a < 0x80 { 1 } else if a >= 0xf0 { 4 } else if a >= 0xe0 { 3 } else if a >= 0xc0 { 2 } else { 1 }
+        let n = if i + want > b.len() { 1 } else { want }
+        let c = if n == 1 { a } else if n == 2 { a & 31 } else if n == 3 { a & 15 } else { a & 7 }
+        for k: u64 in 1..n { c = (c << 6) | (b[i + k].to_u32() & 63) }
+        out.push(Glyph { c, at: i, class: char_class(c) })
+        i += n
+    }
+    out
+}
+
+priv fn letter(k: u8) -> bool { k >= 1 && k <= 3 }
+priv fn newline(c: u32) -> bool { c == 10 || c == 13 }
+
+/// Length of 's 't 're 've 'm 'll 'd at `i`, or 0.
+priv fn contraction(g: Vec<Glyph>, i: u64, end: u64, any_case: bool) -> u64 {
+    if i + 1 >= end || g[i].c != 39 { return 0 }
+    let low = any_case
+    let a = if low && g[i + 1].c >= 65 && g[i + 1].c <= 90 { g[i + 1].c + 32 } else { g[i + 1].c }
+    if a == 's' || a == 't' || a == 'm' || a == 'd' { return 2 }
+    if i + 2 >= end { return 0 }
+    let b = if low && g[i + 2].c >= 65 && g[i + 2].c <= 90 { g[i + 2].c + 32 } else { g[i + 2].c }
+    if (a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l') { 3 } else { 0 }
+}
+
+priv fn run_of(g: Vec<Glyph>, from: u64, end: u64, class: u8) -> u64 {
+    let i = from
+    while i < end && (if class == 1 { letter(g[i].class) } else { g[i].class == class }) { i += 1 }
+    i
+}
+
+/// End of a run that is not space, letter or number.
+priv fn run_punct(g: Vec<Glyph>, from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && (g[i].class == 0 || g[i].class == 4) { i += 1 }
+    i
+}
+
+/// Where the GPT-2 piece starting at `i` ends.
+priv fn gpt2_piece(g: Vec<Glyph>, i: u64, end: u64) -> u64 {
+    let c = contraction(g, i, end, false)
+    if c > 0 { return i + c }
+    let j = if g[i].c == 32 && i + 1 < end && g[i + 1].class != 6 { i + 1 } else { i }
+    let k = g[j].class
+    if letter(k) { return run_of(g, j, end, 1) }
+    if k == 5 { return run_of(g, j, end, 5) }
+    if k != 6 { return run_punct(g, j, end) }
+    let r = run_of(g, i, end, 6)
+    if r == end || r - i == 1 { r } else { r - 1 }
+}
+
+/// Letters split where lower case turns upper; `j` is past any leading symbol.
+priv fn cased_word(g: Vec<Glyph>, j: u64, end: u64, need_lower: bool) -> Option<u64> {
+    let u = j
+    while u < end && (g[u].class == 1 || g[u].class == 3 || g[u].class == 4) { u += 1 }
+    let l = u
+    while l < end && (g[l].class >= 2 && g[l].class <= 4) { l += 1 }
+    if l > u { return if need_lower || u > j { .Some(l) } else { .None } }
+    if !need_lower { return if u > j { .Some(u) } else { .None } }
+    let k = u
+    while k > j {
+        if g[k - 1].class >= 3 { return .Some(k) }
+        k -= 1
+    }
+    .None
+}
+
+priv fn o200k_piece(g: Vec<Glyph>, i: u64, end: u64) -> u64 {
+    let k = g[i].class
+    let lead = !(letter(k) || k == 5 || newline(g[i].c))
+    for need_lower in [true, false] {
+        for skip in [true, false] {
+            if skip && !lead { continue }
+            let from = if skip { i + 1 } else { i }
+            if cased_word(g, from, end, need_lower) is .Some(e) { return e + contraction(g, e, end, true) }
+        }
+    }
+    if k == 5 {
+        let r = run_of(g, i, end, 5)
+        return if r > i + 3 { i + 3 } else { r }
+    }
+    let j = if g[i].c == 32 { i + 1 } else { i }
+    let p = run_punct(g, j, end)
+    if p > j {
+        while p < end && (newline(g[p].c) || g[p].c == 47) { p += 1 }
+        return p
+    }
+    let r = run_of(g, i, end, 6)
+    let n = r
+    while n > i { if newline(g[n - 1].c) { return n }; n -= 1 }
+    if r == end || r - i == 1 { r } else { r - 1 }
+}
+
+/// Byte ranges to tokenize on their own.
+pub fn pieces(cut: Cut, b: [u8]) -> Vec<(u64, u64)> {
+    let g = glyphs(b)
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < g.len() {
+        let e: u64 = i + 1
+        match cut {
+            .O200k => e = o200k_piece(g, i, g.len()),
+            .Gpt2 => e = gpt2_piece(g, i, g.len()),
+            .Smol => if g[i].class != 5 {
+                // Every digit stands alone, and the text between digits is cut by itself.
+                let stop = i
+                while stop < g.len() && g[stop].class != 5 { stop += 1 }
+                e = gpt2_piece(g, i, stop)
+            },
+            .Spm => e = g.len(),
+        }
+        out.push((g[i].at, if e < g.len() { g[e].at } else { b.len() }))
+        i = e
+    }
+    out
+}
+
+pub fn Vocab.find(v: Vocab, b: [u8]) -> Option<u32> {
+    match v.ids.index_of_slice_opt(b) { .Some(i) => .Some(v.ids.values_view()[i]), .None => .None }
+}
+
+priv fn Vocab.merge_piece(v: Vocab, b: [u8], mut out: Vec<u32>) {
+    if v.whole_words { if v.find(b) is .Some(id) { out.push(id); return } }
+    let ids: Vec<u32> = []
+    for i in 0..b.len() { if v.find(b[i..i + 1]) is .Some(id) { ids.push(id) } }
+    while ids.len() > 1 {
+        let best: u64 = std.u64.MAX
+        let spot: u64 = 0
+        for i in 0..ids.len() - 1 {
+            let key = (ids[i].to_u64() << 32) | ids[i + 1].to_u64()
+            if v.merges.get_cloned(key) is .Some(m) { if m < best { best = m; spot = i } }
+        }
+        if best == std.u64.MAX { break }
+        ids[spot] = (best & 0xffff_ffff).to_u32()
+        let _ = ids.remove(spot + 1) ?? 0
+    }
+    for id in ids { out.push(id) }
+}
+
+/// SentencePiece: keep joining the neighbours whose joined token scores highest.
+priv fn Vocab.join_scored(v: Vocab, b: [u8], mut out: Vec<u32>) {
+    let cuts: Vec<u64> = []
+    for g in glyphs(b) { cuts.push(g.at) }
+    cuts.push(b.len())
+    loop {
+        let best: f32 = std.f32.NEG_INFINITY
+        let spot: u64 = 0
+        let i: u64 = 0
+        while i + 2 < cuts.len() {
+            if v.find(b[cuts[i]..cuts[i + 2]]) is .Some(id) {
+                if v.score[id.to_u64()] > best { best = v.score[id.to_u64()]; spot = i + 1 }
+            }
+            i += 1
+        }
+        if spot == 0 { break }
+        let _ = cuts.remove(spot) ?? 0
+    }
+    for i in 0..cuts.len() - 1 {
+        let part = b[cuts[i]..cuts[i + 1]]
+        match v.find(part) {
+            .Some(id) => out.push(id),
+            .None => for byte in part { if v.find([0u8, byte]) is .Some(id) { out.push(id) } },
+        }
+    }
+}
+
+/// Text to tokens. Special tokens written out in `s` are recognised.
+pub fn Vocab.encode(v: Vocab, s: str, first: bool) -> Vec<u32> {
+    let b: [u8] = s
+    let parts: Vec<(u64, u64, u32)> = []
+    if b.len() > 0 { parts.push((0, b.len(), std.u32.MAX)) }
+    for id in v.special {
+        let name = v.text[id.to_u64()].view_of()
+        if name.len() == 0 { continue }
+        let next: Vec<(u64, u64, u32)> = []
+        for p in parts {
+            if p.2 != std.u32.MAX { next.push(p); continue }
+            let from = p.0
+            let i = p.0
+            while i + name.len() <= p.1 {
+                if b[i] == name[0] && b[i..i + name.len()] == name {
+                    if i > from { next.push((from, i, std.u32.MAX)) }
+                    next.push((i, i + name.len(), id))
+                    i += name.len()
+                    from = i
+                } else { i += 1 }
+            }
+            if from < p.1 { next.push((from, p.1, std.u32.MAX)) }
+        }
+        parts = next
+    }
+    let out: Vec<u32> = []
+    if first { if v.bos is .Some(id) { out.push(id) } }
+    let space = v.space_first
+    for p in parts {
+        if p.2 != std.u32.MAX { out.push(p.2); space = v.space_first; continue }
+        let raw = b[p.0..p.1]
+        if v.cut == .Spm {
+            let t: Vec<u8> = []
+            if space { t.push(' ') }
+            for c in raw { t.push(c) }
+            v.join_scored(t, mut out)
+            space = false
+        } else {
+            for r in pieces(v.cut, raw) { v.merge_piece(raw[r.0..r.1], mut out) }
+        }
+    }
+    out
+}
+
+/// GPT-2 writes each byte as a printable character; this undoes it.
+priv fn byte_of(c: u32) -> u8 {
+    if (c >= 33 && c <= 126) || (c >= 161 && c <= 172) || (c >= 174 && c <= 255) { return c.to_u8() }
+    let n = c - 256
+    if n < 33 { n.to_u8() } else if n < 67 { (n - 33 + 127).to_u8() } else { 173 }
+}
+
+priv fn printable(c: u32) -> bool { (c >= 33 && c <= 126) || (c >= 161 && c <= 172) || (c >= 174 && c <= 323) }
+
+priv fn unprint(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for g in glyphs(b) { if !printable(g.c) { return std.slice.to_vec(b) }; out.push(byte_of(g.c)) }
+    out
+}
+
+/// SentencePiece text: U+2581 is a space, and <0xNN> is a lone byte, kept as (0, NN) so it can't
+/// be mistaken for the character it spells.
+priv fn unscore(b: [u8], kind: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if kind == 6 && b.len() == 6 {
+        let n: u8 = 0
+        for c in b[3..5] { n = n * 16 + (if c >= 'A' { c - 'A' + 10 } else { c - '0' }) }
+        return [0, n]
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        if i + 3 <= b.len() && b[i] == 0xe2 && b[i + 1] == 0x96 && b[i + 2] == 0x81 { out.push(' '); i += 3 } else { out.push(b[i]); i += 1 }
+    }
+    out
+}
+
+/// The bytes token `id` prints; control tokens print nothing.
+pub fn Vocab.decode(v: Vocab, id: u32, mut out: std.bytes.Bytes) {
+    let k = v.kind[id.to_u64()]
+    if k == 3 { return }
+    let t = v.text[id.to_u64()].view_of()
+    if k == 6 && t.len() == 2 { out.push_byte(t[1]) } else { out.push_bytes(t) }
+}
+
+priv const STOP_WORDS: [str; 9] = ["<|eot_id|>", "<|im_end|>", "<|end|>", "<|eot|>", "<end_of_turn>", "<|endoftext|>", "</s>", "<|eom_id|>", "<|end_of_text|>"]
+
+pub fn Vocab.load(d: [u8]) -> Vocab fails { Unsupported } {
+    let model = gguf.get_str(d, "tokenizer.ggml.model") ?? ""
+    let pre = gguf.get_str(d, "tokenizer.ggml.pre") ?? "default"
+    let cut: Cut = if model == "llama" { .Spm } else if model != "gpt2" { fail Unsupported { what: "tokenizer $model" } }
+        else if pre == "smollm" { .Smol } else if pre == "gpt-2" { .Gpt2 } else if pre == "inkling2" || pre == "llama4" || pre == "gpt-4o" { .O200k }
+        else { fail Unsupported { what: "text splitter $pre" } }
+    let .Some(entry) = gguf.find_kv(d, "tokenizer.ggml.tokens") else { fail Unsupported { what: "file without a vocabulary" } }
+    let .Some(list) = entry.as_array_info(d) else { fail Unsupported { what: "vocabulary layout" } }
+    let v = Vocab {
+        cut, text: Vec.with_capacity(list.count), score: [], kind: [], ids: Map.with_capacity(list.count), merges: Map.new(),
+        special: [], stops: Set.new(), bos: .None, space_first: cut == .Spm && (gguf.get_bool(d, "tokenizer.ggml.add_space_prefix") ?? true),
+        whole_words: pre == "inkling2",
+    }
+    let kinds = array_at(d, "tokenizer.ggml.token_type")
+    let scores = array_at(d, "tokenizer.ggml.scores")
+    let pos = list.data_offset
+    for i in 0..list.count {
+        let .Some(s) = gguf.read_str_span(d, pos, 1 << 20) else { fail Unsupported { what: "vocabulary entry" } }
+        pos = s.next
+        let raw = d[s.span.offset..s.span.offset + s.span.len]
+        let k: u32 = if kinds is .Some(at) { word(d, at + i * 4) } else { 1 }
+        v.kind.push(k)
+        v.score.push(if scores is .Some(at) { real(d, at + i * 4) } else { 0.0 })
+        let t = if k == 3 || k == 4 { std.slice.to_vec(raw) } else if cut == .Spm { unscore(raw, k) } else { unprint(raw) }
+        let id = i.to_u32()
+        if k == 2 || k == 3 || k == 4 { v.special.push(id) }
+        for w in STOP_WORDS { if raw == std.bytes.of_str(w).view_of() { let _ = v.stops.insert(id) } }
+        if !v.ids.contains(t) { v.ids.insert(t.clone(), id) }
+        v.text.push(t)
+    }
+    // Longest first, as llama.cpp looks for them.
+    let order: Vec<(u64, u32)> = []
+    for id in v.special { order.push((1_000_000 - v.text[id.to_u64()].len(), id)) }
+    order.sort()
+    v.special.clear()
+    for o in order { v.special.push(o.1) }
+    for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
+        if gguf.get_u32(d, key) is .Some(id) { let _ = v.stops.insert(id) }
+    }
+    if gguf.get_bool(d, "tokenizer.ggml.add_bos_token") ?? (cut == .Spm) { v.bos = gguf.get_u32(d, "tokenizer.ggml.bos_token_id") }
+    if gguf.find_kv(d, "tokenizer.ggml.merges") is .Some(m) {
+        let .Some(all) = m.as_array_info(d) else { fail Unsupported { what: "merge list" } }
+        pos = all.data_offset
+        v.merges = Map.with_capacity(all.count)
+        for rank in 0..all.count {
+            let .Some(s) = gguf.read_str_span(d, pos, 1 << 20) else { fail Unsupported { what: "merge entry" } }
+            pos = s.next
+            let raw = d[s.span.offset..s.span.offset + s.span.len]
+            let gap: u64 = 1
+            while gap < raw.len() && raw[gap] != ' ' { gap += 1 }
+            if gap >= raw.len() { continue }
+            let left = unprint(raw[0..gap])
+            let right = unprint(raw[gap + 1..raw.len()])
+            let .Some(a) = v.find(left) else { continue }
+            let .Some(b) = v.find(right) else { continue }
+            left.append_copy(right)
+            let .Some(joined) = v.find(left) else { continue }
+            let key = (a.to_u64() << 32) | b.to_u64()
+            if !v.merges.contains(key) { v.merges.insert(key, (rank << 32) | joined.to_u64()) }
+        }
+    }
+    v
+}
+
+priv fn array_at(d: [u8], key: str) -> Option<u64> {
+    let .Some(e) = gguf.find_kv(d, key) else { return .None }
+    let .Some(a) = e.as_array_info(d) else { return .None }
+    .Some(a.data_offset)
+}

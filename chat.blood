@@ -1,0 +1,58 @@
+namespace blama
+
+/// One turn of a conversation, in the shape chat apps send it.
+@derive(std.Json)
+pub struct Turn { pub role: str, pub content: str }
+
+/// Special tokens spelled out in someone's message would let them fake a turn, so break them up.
+priv fn plain(s: str) -> str { s.replace("<|", "< |") }
+
+/// Lays a conversation out the way each model was trained to see it.
+pub fn chat_prompt(m: Model, turns: Vec<Turn>) -> str {
+    let out = ""
+    if m.shape.family == .MuseGlimmer {
+        let rules = ""
+        for t in turns { if t.role == "system" || t.role == "developer" { rules.push("\n\n${plain(t.content)}") } }
+        out.push("<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.$rules\n\nReasoning strength: low.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>")
+        for t in turns {
+            if t.role == "user" { out.push("<|start|>user<|message|>${plain(t.content)}<|eot|>") }
+            if t.role == "assistant" { out.push("<|start|>assistant to=user<|message|>${plain(t.content)}<|eot|>") }
+        }
+        out.push("<|start|>assistant")
+        return out
+    }
+    if m.vocab.find("<|im_start|>") is .Some(_) {
+        for t in turns { out.push("<|im_start|>${plain(t.role)}\n${plain(t.content)}<|im_end|>\n") }
+        out.push("<|im_start|>assistant\n")
+        return out
+    }
+    for t in turns { out.push(t.content) }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Part { Nothing, Thought, Answer }
+
+/// Follows a reply as it is written. Glimmer labels each message with who it is for, and only
+/// those to the user are the answer.
+pub struct Listener { priv labelled: bool, priv in_label: bool, priv label: std.bytes.Bytes, priv part: Part }
+
+pub fn Listener.new(m: Model, chat: bool) -> Listener {
+    let labelled = chat && m.shape.family == .MuseGlimmer
+    Listener { labelled, in_label: labelled, label: std.bytes.Bytes.new(), part: .Answer }
+}
+
+/// Appends what `id` prints to `out`, and says which part of the reply it belongs to.
+pub fn Listener.hear(mut s: Listener, m: Model, id: u32, mut out: std.bytes.Bytes) -> Part {
+    if !s.labelled { m.vocab.decode(id, mut out); return .Answer }
+    let name = m.vocab.text[id.to_u64()].view_of()
+    if name == std.bytes.of_str("<|start|>").view_of() { s.in_label = true; s.label.clear(); return .Nothing }
+    if name == std.bytes.of_str("<|message|>").view_of() {
+        s.in_label = false
+        s.part = if (s.label.to_str() ?? "").contains("to=self") { .Thought } else { .Answer }
+        return .Nothing
+    }
+    if s.in_label { m.vocab.decode(id, mut s.label); return .Nothing }
+    m.vocab.decode(id, mut out)
+    s.part
+}

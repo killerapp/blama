@@ -1,0 +1,37 @@
+namespace blama
+
+test "the wide dot product is exact at the extremes" {
+    let q: Vec<i8> = Vec.filled(32, 127)
+    assert usdot(std.simd.u8x32.splat(255), q, 0).reduce_add() == 255 * 127 * 32
+}
+
+/// Every packed format: the fast row kernel must agree with unpacking the row and multiplying.
+test "fast kernels agree with plain arithmetic" (seed: u64, mut random: std.Tape) {
+    for kind in [[Kind.Q8_0, Kind.Q4_0, Kind.Q5_0, Kind.Q4_K, Kind.Q5_K, Kind.Q6_K][random.pick(6)]] {
+        let cols: u64 = 256
+        let t = Tensor { kind, at: 0, cols, rows: 1 }
+        let w: Vec<u8> = []
+        for _i in 0..t.stride() { w.push(random.pick(256).to_u8()) }
+        // Keep every half-precision scale small and finite.
+        for b in 0..cols / kind.span() {
+            let at = b * kind.size()
+            let spots = match kind { .Q6_K => [at + 209, at + 209], .Q4_K | .Q5_K => [at + 1, at + 3], _ => [at + 1, at + 1] }
+            for p in spots { w[p] = (w[p] & 3) | 0x2c }
+        }
+        let x: Vec<f32> = []
+        for _i in 0..cols { x.push((random.pick(2001).to_i64() - 1000).to_f32() / 250.0) }
+        let steps = Steps.new()
+        steps.push(x, kind.span())
+        let plain: Vec<f32> = []
+        read_row(w, t, 0, mut plain)
+        let want: f64 = 0.0
+        let size: f64 = 1.0
+        for i in 0..cols {
+            let part = plain[i].to_f64() * steps.q[i].to_f32().to_f64() * steps.scale[i / kind.span()].to_f64()
+            want += part
+            size += part.abs()
+        }
+        let got = dot_row(kind, w, cols, steps, 0).to_f64()
+        assert (got - want).abs() <= size * 0.00002
+    }
+}
