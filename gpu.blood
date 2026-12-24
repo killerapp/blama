@@ -515,7 +515,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
 
     // Each step but the first of a layer leaves `p.a` ready for the next one, so that few steps have to
     // wait for another. order_tests.blood checks that every one that has to does.
-    g.rms(s.width, p.x, p.a, .Some(g.layers[0].attn_norm), s.eps, n)
+    g.rms(s.width, p.x, p.a, .Some(if g.layers.len() > 0 { g.layers[0].attn_norm } else { g.out_norm }), s.eps, n)
     g.step("norms")
     for l in g.first..s.layers {
         let y = m.layers.get_view(l)
