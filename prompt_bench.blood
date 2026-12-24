@@ -134,7 +134,7 @@ priv fn even_weights(size: u64, mut seed: u64) -> Vec<u8> {
 priv fn pace(t: Tensor, n: u64, took: f64) -> str { "${tenth((t.cols * t.rows * n).to_f64() / took)} billion weights/s" }
 
 /// Whether `got` is `right`, but for `slack` times the size of a usual number.
-priv fn verdict(got: Vec<f32>, right: Vec<f32>, slack: f64) -> str {
+pub fn verdict(got: Vec<f32>, right: Vec<f32>, slack: f64) -> str {
     let (far, size) = (0.0f64, 0.0f64)
     for i in 0..right.len() {
         let d = (got[i] - right[i]).to_f64().abs()
@@ -167,7 +167,7 @@ priv fn Device.again(mut d: Device, shots: Vec<Shot>) -> f64 needs { std.sys.Hos
     0.0
 }
 
-priv fn Device.results(mut d: Device, from: Buffer, stage: Buffer, at: u64, n: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
+pub fn Device.results(mut d: Device, from: Buffer, stage: Buffer, at: u64, n: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
     d.hand_over()
     d.carry(from, at * 4, stage, 0, n * 4)
     d.finish()?

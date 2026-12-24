@@ -35,10 +35,10 @@ priv enum Make {
 @derive(Copy)
 pub struct Placing { pub pipe: u64, pub rows: u64, pub vectors: u64, pub whole: bool }
 
-/// The ways to multiply by one vector. The first two are what blama uses without trying any.
+/// The ways to multiply by one vector. The first is what blama uses without trying any.
 pub fn one_layouts(group: u32) -> Vec<Layout> {
     let all: Vec<Layout> = []
-    for (size, tall) in [(32u32, 4u32), (128, 4), (32, 1), (32, 2), (32, 8), (64, 2), (64, 4), (64, 8), (128, 2), (128, 8), (256, 4), (256, 8), (16, 2), (16, 4)] {
+    for (size, tall) in [(128u32, 4u32), (32, 4), (32, 1), (32, 2), (32, 8), (64, 2), (64, 4), (64, 8), (128, 2), (128, 8), (256, 4), (256, 8), (16, 2), (16, 4)] {
         if size > group { continue }
         all.push(Layout { name: "$tall rows for $size invocations", how: .One { group: size, tall }, rows: tall.to_u64(), vectors: 1 })
     }

@@ -299,7 +299,7 @@ priv fn Gpu.check_usual(mut g: Gpu, all: Vec<Question>) needs { Native } fails {
         for n: u64 in [1u64, 3, MANY, 11, FEW, 64] {
             if n > FEW && (all[i].set == g.out || answers_at(t, n) + n * t.rows + EDGE > g.at.packed || (n * t.rows + 2 * EDGE + all[i].x.len()) * 4 > g.stage.size) { continue }
             while !g.ask(all[i], n)? {
-                if n < MANY && t.kind == .Q4_K && g.fast.0 != 0 { g.fast = (0, 0) }
+                if n < MANY && t.kind == .Q4_K && g.fast != 0 { g.fast = 0 }
                 else if g.tiled[k] != 0 { g.tiled[k] = 0 }
                 else if g.few[k] != 0 || g.many[k] != 0 { g.few[k] = 0; g.many[k] = 0 }
                 else { fail GpuFailure { what: "this card or its driver gets plain sums wrong" } }

@@ -63,8 +63,8 @@ pub struct Gpu {
     /// For each of `KINDS`: one vector at a time, many together, a few together, and many on
     /// matrix hardware (0 without it).
     priv muls: Vec<u64>, priv many: Vec<u64>, priv few: Vec<u64>, priv tiled: Vec<u64>
-    /// Q4_K times one vector, for matrices with many rows and with fewer (0 if the card can't).
-    priv fast: (u64, u64)
+    /// Q4_K times one vector (0 if the card can't).
+    priv fast: u64
     /// Q4_K times one vector, and times a few together, in the layouts `tune` settled on, if it has.
     priv one: Pick, priv quick: Pick
     /// Q4_K times a few vectors rounded to 8 bits, if that is wanted, and with 8-bit hardware used twice for
@@ -90,6 +90,8 @@ pub struct Gpu {
     /// Steps that do several small things at once: adding a result to the running vectors and scaling
     /// them for the next step, and getting queries, or keys and values, ready for attention.
     priv join: u64, priv asks: u64, priv answers: u64
+    /// Attention for up to `FEW` new tokens (see recall.blood).
+    pub recall: Recall
 }
 
 pub fn Kind.ggml(k: Kind) -> u32 {
@@ -250,7 +252,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     let many: Vec<u64> = Vec.filled(KINDS.len(), 0)
     let few: Vec<u64> = Vec.filled(KINDS.len(), 0)
     let tiled: Vec<u64> = Vec.filled(KINDS.len(), 0)
-    let fast: (u64, u64) = (0, 0)
+    let fast: u64 = 0
     for i in 0..KINDS.len() {
         let kind = KINDS[i]
         let used = m.out.kind == kind
@@ -282,8 +284,9 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         base: dev.pair(work, fixed)?,
         norm: dev.pipeline(NORM_SPV, [64])?, norm_wide: dev.pipeline(NORM_SPV, [wide])?,
         attend: if s.head == 32 || s.head == 64 || s.head == 128 || s.head == 256 { dev.pipeline(FOCUS_SPV, [head / 32, gated])? } else { dev.pipeline(ATTEND_SPV, [gated])? },
-        join: dev.pipeline(JOIN_SPV, [if s.width >= 1024 { wide } else { 64 }])?, asks: dev.pipeline(HEADS_SPV, [head, 0])?, answers: dev.pipeline(HEADS_SPV, [head, 1])?,
+        join: dev.pipeline(JOIN_SPV, [if s.width >= 1024 { wide } else { 64 }, if s.width % 4 == 0 && s.head % 4 == 0 { 1 } else { 0 }])?, asks: dev.pipeline(HEADS_SPV, [head, 0])?, answers: dev.pipeline(HEADS_SPV, [head, 1])?,
         add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, finals: dev.pipeline(EACH_SPV, [2])?,
+        recall: dev.recall(s.head, s.heads / s.kv_heads, s.family == .MuseGlimmer)?,
         d: dev, draft: [],
     }
 }
@@ -302,15 +305,14 @@ pub fn Device.best_of(mut dev: Device, n: u64) -> (u64, u64) needs { Native } fa
     (dev.pipeline(BEST_SPV, [n.to_u32(), 0])?, dev.pipeline(BEST_SPV, [n.to_u32(), 1])?)
 }
 
-/// fast.comp's settings, the invocations and rows of a workgroup, for a matrix with many rows or with
-/// fewer. A small matrix needs bigger workgroups to keep the whole card reading.
-pub const FAST_SHAPES: [[u32; 2]; 2] = [[32, 4], [128, 4]]
-/// From this many rows on, a matrix has many. llama.cpp draws the line there too.
+/// From this many rows on, a matrix has many, and gets shaders of its own. llama.cpp draws the line there too.
 pub const TALL: u64 = 8193
+/// fast.comp's settings, the invocations and rows of a workgroup. On an RTX 4090 this shape was the
+/// fastest or close to it, for matrices with many rows and with few.
+pub const FAST_SHAPE: [u32; 2] = [128, 4]
 
-priv fn fast_shaders(mut dev: Device) -> (u64, u64) needs { Native } fails { GpuFailure } {
-    if !dev.adds { return (0, 0) }
-    (dev.pipeline(FAST_SPV, FAST_SHAPES[0])?, dev.pipeline(FAST_SPV, FAST_SHAPES[1])?)
+priv fn fast_shaders(mut dev: Device) -> u64 needs { Native } fails { GpuFailure } {
+    if dev.adds { dev.pipeline(FAST_SPV, FAST_SHAPE)? } else { 0 }
 }
 
 /// bytes.comp's settings: how many subgroups share the blocks of a row, tiles from top to bottom, and
@@ -439,7 +441,7 @@ pub fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { 
     else if even && n >= MANY && n <= FEW && g.few[k] != 0 { g.d.run(g.few[k], g.base, set, push, (t.rows + 127) / 128, 1) }
     else if even && n >= MANY && g.many[k] != 0 { g.d.run(g.many[k], g.base, set, push, (t.rows + 63) / 64, (n + 63) / 64) }
     else if even && t.kind == .Q4_K && g.one.of(t) is .Some(l) && t.rows <= 65535 * l.rows { g.d.run(l.pipe, g.base, set, push, (t.rows + l.rows - 1) / l.rows, n) }
-    else if even && t.kind == .Q4_K && g.fast.0 != 0 && t.rows <= 262140 { g.d.run(if t.rows >= TALL { g.fast.0 } else { g.fast.1 }, g.base, set, push, (t.rows + 3) / 4, n) }
+    else if even && t.kind == .Q4_K && g.fast != 0 && t.rows <= 262140 { g.d.run(g.fast, g.base, set, push, (t.rows + 3) / 4, n) }
     else { g.d.run(g.muls[k], g.base, set, push, (t.rows + 7) / 8, n) }
 }
 
@@ -574,6 +576,11 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
                 s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), start.to_u32(), window.to_u32(),
                 p.q.to_u32(), p.mixed.to_u32(), 0, 0, 0, p.open.to_u32(), n.to_u32(),
             ], s.heads, (n + ASKING - 1) / ASKING)
+            g.step("attention")
+            t = n
+        }
+        if g.recall.asks != 0 && n <= FEW {
+            g.recall(g.recall, g.base, on.past, Glance { heads: s.heads, kv_heads: s.kv_heads, head: s.head, start, window, n, block: false, q: p.q, open: p.open, dst: p.mixed, parts: p.look, room: p.looks }, "attention")
             g.step("attention")
             t = n
         }
