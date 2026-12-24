@@ -1,0 +1,235 @@
+namespace blama
+
+// Shows that stream.comp and mend.comp, as compiled into spirv.blood, multiply right on a card like the RTX
+// 4090: on the paper card of paper_tests.blood, with every weight and every vector unknown. The work is
+// a row of units, one for each block of 256 columns of each tile. Three things together make a proof:
+// - every workgroup adds up the blocks of its run and no others, and writes the sum of each tile where it
+//   belongs: at the result if the run has the tile's last block, and among the carries if not;
+// - the runs cover every unit once, in order;
+// - mend.comp adds to a tile all that was carried for it, and nothing else.
+
+/// One workgroup size, one size of weights, and how many workgroups share them.
+priv struct Runs { shape: (u32, u32, u32), cols: u64, rows: u64, count: u64, groups: u64, deal: u64 }
+
+priv fn Runs.across(b: Runs) -> u64 { (b.count + b.shape.2.to_u64() - 1) / b.shape.2.to_u64() }
+priv fn Runs.tiles(b: Runs) -> u64 { (b.rows + b.shape.1.to_u64() - 1) / b.shape.1.to_u64() * b.across() }
+
+/// The units of workgroup `g`, as the shaders work them out.
+priv fn units_of(g: u64, units: u64, groups: u64) -> (u64, u64) { (g * units / groups, (g + 1) * units / groups) }
+
+test "runs cover every unit once" {
+    for units: u64 in 1..200 { for groups: u64 in 1..40 {
+        let next: u64 = 0
+        for g in 0..groups {
+            let (from, to) = units_of(g, units, groups)
+            assert from == next && to >= from
+            next = to
+        }
+        assert next == units
+    } }
+}
+
+/// Runs workgroup `g` of stream.comp and checks all it wrote. `barrier` leaves out one barrier.
+priv fn Runs.prove(b: Runs, g: u64, barrier: Option<u64>) fails { Fault } {
+    let (tall, wide) = (b.shape.1.to_u64(), b.shape.2.to_u64())
+    let (words, blocks, stride, padded) = (b.cols / 4, b.cols / 256, b.cols / 256 * 72, (b.count + 15) / 16 * 16)
+    let gap: u64 = 16
+    let about = gap + padded * words
+    let out = about + padded * blocks * 2 + gap
+    let carry = out + b.rows * b.count
+    let settings: Vec<u32> = []
+    if bulk_settings(RTX, b.shape.0, b.shape.1, b.shape.2) is .Some(s) { settings = s.to_vec() }
+    let code = words_of(STREAM_SPV)
+    if barrier is .Some(nth) {
+        let left = nth
+        for i in 5..code.len() {
+            if code[i] != (4u32 << 16 | 224) { continue }
+            if left == 0 { for j in 0..4 { code[i + j] = 1 << 16 }; break }
+            left -= 1
+        }
+    }
+    let p = Paper.new(code, settings, PaperCard { sub: RTX.sub.to_u64(), deal: b.deal, mixed: b.deal == 3 })?
+    p.length = b.rows * stride / 2
+    p.push = [b.cols.to_u32(), b.rows.to_u32(), stride.to_u32(), gap.to_u32(), out.to_u32(), b.count.to_u32(), padded.to_u32(), b.groups.to_u32(), carry.to_u32()]
+    for i in 0..carry + b.groups * tall * wide { p.work.push(if i >= gap && i < out - gap { part_of(0, i, 0, FULL) } else { BLANK }) }
+    p.all = (b.groups, 1)
+    p.run(g, 0)?
+    let (from, to) = units_of(g, b.tiles() * blocks, b.groups)
+    // How many results there should be.
+    let want: u64 = 0
+    for tile in 0..b.tiles() {
+        let (r0, v0) = (tile / b.across() * tall, tile % b.across() * wide)
+        let (first, last) = (std.num.max(from, tile * blocks), std.num.min(to, (tile + 1) * blocks))
+        if first >= last { continue }
+        let done = last == (tile + 1) * blocks
+        for v in v0..std.num.min(v0 + wide, b.count) { for r in r0..std.num.min(r0 + tall, b.rows) {
+            let at = if done { out + v * b.rows + r } else { carry + (g * wide + v - v0) * tall + r - r0 }
+            if p.work[at] == BLANK { broken<()>("results are missing")? }
+            p.right(p.work[at], r * stride / 2, gap + v * words, about + v * blocks * 2, first - tile * blocks, last - tile * blocks)?
+            want += 1
+        } }
+    }
+    // A place is never written twice, so nothing else was written either.
+    if p.written.len() != want { broken<()>("results nobody asked for")? }
+}
+
+/// Runs mend.comp for tile `tile`, with known numbers this time.
+priv fn Runs.mended(b: Runs, tile: u64) fails { Fault } {
+    let (tall, wide, blocks) = (b.shape.1.to_u64(), b.shape.2.to_u64(), b.cols / 256)
+    let size = b.rows * b.count
+    let p = Paper.new(words_of(MEND_SPV), [b.shape.1, b.shape.2], PaperCard { sub: RTX.sub.to_u64(), deal: 0, mixed: false })?
+    p.push = [blocks.to_u32(), b.rows.to_u32(), 0, b.count.to_u32(), b.groups.to_u32(), size.to_u32()]
+    // Small whole numbers, so that floats add them exactly.
+    let seed: u64 = 5
+    let was: Vec<f32> = []
+    for _i in 0..size + b.groups * tall * wide { seed = random_step(seed); was.push((seed >> 48).to_f32()) }
+    for x in was { p.work.push(x.to_bits().to_u64()) }
+    p.over = true
+    p.all = (b.tiles(), 1)
+    p.run(tile, 0)?
+    let (r0, v0) = (tile / b.across() * tall, tile % b.across() * wide)
+    for v in 0..b.count { for r in 0..b.rows {
+        let want = was[v * b.rows + r]
+        if r >= r0 && r < r0 + tall && v >= v0 && v < v0 + wide {
+            for g in 0..b.groups {
+                let (from, to) = units_of(g, b.tiles() * blocks, b.groups)
+                // Whoever stops inside the tile has carried something for it.
+                if to > from && to > tile * blocks && to < (tile + 1) * blocks { want += was[size + (g * wide + v - v0) * tall + r - r0] }
+            }
+        }
+        if p.work[v * b.rows + r] != want.to_bits().to_u64() { broken<()>("a wrong sum")? }
+    } }
+}
+
+/// Workgroups one after the other, and then tiles.
+priv struct AllRuns { all: Vec<Runs> }
+@derive(Copy, Eq, Hash)
+priv struct Spot_ { runs: u64, at: u64 }
+@derive(Copy, Eq, Hash)
+priv enum Onward { Next }
+
+impl verify.Model<Spot_, Onward> for AllRuns {
+    fn init(m: Self, mut out: Vec<Spot_>) { for i in 0..m.all.len() { out.push(Spot_ { runs: i, at: 0 }) } }
+    fn actions(m: Self, s: Spot_, mut out: Vec<Onward>) { if s.at + 1 < m.all[s.runs].groups + m.all[s.runs].tiles() { out.push(.Next) } }
+    fn step(_m: Self, s: Spot_, _a: Onward) -> Option<Spot_> { .Some(Spot_ { runs: s.runs, at: s.at + 1 }) }
+    fn check(m: Self, s: Spot_, mut broken: Vec<verify.FailureId>) {
+        let b = m.all.get_view(s.runs)
+        let .Some(b) = b else { return }
+        let why = try { if s.at < b.groups { b.prove(s.at, .None)? } else { b.mended(s.at - b.groups)? }; "" } catch { Fault { what } => what }
+        if why.len() > 0 { broken.push(verify.FailureId.invariant("stream.comp", .Custom(why))) }
+    }
+}
+impl verify.Named<Onward> for AllRuns { fn action_name(_m: Self, _a: Onward) -> str { "next workgroup or tile" } }
+
+priv fn all_right(move all: Vec<Runs>) needs { std.test.Asserts } {
+    verify.spec<AllRuns, Spot_, Onward>(AllRuns { all }).try_explore(.{ name: "stream.comp" }).verdict.assert_proved()
+}
+
+/// Runs that end inside tiles, a run of several tiles, one tile each, and more workgroups than units.
+priv fn stream_way(shape: (u32, u32, u32)) needs { std.test.Asserts } {
+    let (tall, wide) = (shape.1.to_u64(), shape.2.to_u64())
+    all_right([
+        Runs { shape, cols: 768, rows: tall + 13, count: wide + 5, groups: 5, deal: 0 },
+        Runs { shape, cols: 512, rows: tall - 3, count: wide - 9, groups: 1, deal: 1 },
+        Runs { shape, cols: 512, rows: 21, count: 17, groups: 3, deal: 3 },
+    ])
+}
+
+test "stream.comp, 128 rows by 32 vectors" { stream_way(SHAPES[0]) }
+test "stream.comp, 256 rows by 32 vectors" { stream_way(SHAPES[1]) }
+test "stream.comp, 64 rows by 64 vectors" { stream_way(SHAPES[2]) }
+test "stream.comp, 256 rows by 64 vectors" { stream_way(SHAPES[3]) }
+test "stream.comp, 192 rows by 96 vectors" { stream_way(SHAPES[4]) }
+test "stream.comp, 256 rows by 96 vectors" { stream_way(SHAPES[5]) }
+test "stream.comp, 128 rows by 128 vectors" { stream_way(SHAPES[6]) }
+test "stream.comp, 192 rows by 128 vectors" { stream_way(SHAPES[7]) }
+
+test "the proof of stream.comp notices a missing barrier" {
+    let b = Runs { shape: SHAPES[2], cols: 512, rows: 77, count: 69, groups: 3, deal: 0 }
+    for nth in 0..4 {
+        let why = ""
+        for g in 0..3 { try { b.prove(g, .Some(nth))? } catch { Fault { what } => { why = what } } }
+        assert why.len() > 0
+    }
+}
+
+/// The whole step on the first card Vulkan offers, against bulk.comp there: the same numbers in, and the same
+/// out but for the order in which floats are added. Does nothing on a card without matrix hardware.
+test "stream.comp agrees with bulk.comp on a card" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let v = Vulkan.open() catch { GpuFailure { .. } => return }
+        let cards = v.cards()?
+        let card = cards.get_view(0)
+        let .Some(card) = card else { return }
+        let .Some(tiles) = card.tiles else { return }
+        let .Some(settings) = bulk_settings(tiles, 128, 64, 32) else { return }
+        let d = v.device(card, 2)?
+        let t = Tensor { kind: .Q4_K, at: 0, cols: 1024, rows: 203 }
+        let (n, padded): (u64, u64) = (85, 96)
+        let packed = t.cols * n
+        let out = packed + padded * (t.cols / 4 + t.cols / 256 * 2)
+        let carry = out + t.rows * n * 2
+        let floats = carry + 40 * 64 * 32
+        let (work, weights, stage) = (d.buffer(floats * 4, false)?, d.buffer(t.size(), false)?, d.buffer(floats * 4, true)?)
+        let seed: u64 = 3
+        stage.write(0, even_weights(t.size(), mut seed))
+        d.carry(stage, 0, weights, 0, t.size())
+        d.finish()?
+        let x: Vec<f32> = []
+        for _i in 0..floats { seed = random_step(seed); x.push((seed >> 40).to_f32() / 8388608.0 - 1.0) }
+        stage.write_f32(0, x)
+        d.carry(stage, 0, work, 0, floats * 4)
+        d.hand_over()
+        let (base, set) = (d.pair(work, work)?, d.pair(weights, weights)?)
+        d.run(d.pipeline(PACK_SPV, [0])?, base, 0, [t.cols.to_u32(), 0, packed.to_u32(), n.to_u32(), padded.to_u32()], t.cols / 256, padded)
+        d.settle()
+        let push: Vec<u32> = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), packed.to_u32(), out.to_u32(), n.to_u32(), padded.to_u32()]
+        d.run(d.pipeline(BULK_SPV, settings)?, base, set, push, 4, 3)
+        let stream = d.pipeline(STREAM_SPV, settings)?
+        let mend = d.pipeline(MEND_SPV, [64, 32])?
+        push[4] = (out + t.rows * n).to_u32()
+        push.push(0)
+        push.push(carry.to_u32())
+        // Twelve tiles of four blocks each.
+        for groups: u32 in [1u32, 5, 7, 12, 13, 31, 40] {
+            push[7] = groups
+            d.run(stream, base, set, push, groups.to_u64(), 1)
+            d.settle()
+            d.run(mend, base, 0, [4, t.rows.to_u32(), push[4], n.to_u32(), groups, carry.to_u32()], 12, 1)
+            d.hand_over()
+            d.carry(work, out * 4, stage, 0, t.rows * n * 8)
+            d.finish()?
+            let got: Vec<f32> = Vec.filled(t.rows * n * 2, 0.0)
+            stage.read_f32(0, mut got.items.slice_mut(0, t.rows * n * 2))
+            let size: f64 = 0.0
+            for i in 0..t.rows * n { size += got[i].to_f64() * got[i].to_f64() }
+            size = std.f64.sqrt(size / (t.rows * n).to_f64())
+            assert size > 0.0
+            for i in 0..t.rows * n { assert (got[i] - got[i + t.rows * n]).to_f64().abs() <= size * 0.0001 }
+        }
+    } }
+}
+
+/// The way the work is shared out for Glimmer's weights on 128 cores.
+test "no core is left waiting for long" {
+    let shapes: Vec<Shaped> = []
+    for (group, tall, wide) in SHAPES {
+        let .Some(s) = bulk_settings(RTX, group, tall, wide) else { continue }
+        shapes.push(Shaped { pipe: 1, mend: 1, tall: tall.to_u64(), wide: wide.to_u64(), beside: if group == 128 { 2 } else { 1 }, rate: rate_of(s) })
+    }
+    assert shapes.len() == SHAPES.len()
+    for (cols, rows) in [(6656u64, 19968u64), (19968, 6656), (6656, 4096), (4096, 6656)] {
+        for n: u64 in [17u64, 32, 64, 128, 195, 278, 300, 448, 512] {
+            let .Some(way) = share_out(shapes, 128, rows, cols / 256, n, 16777216) else { assert false; return }
+            let s = shapes[way.shape]
+            // Work done over work wanted, had the fastest shape run at full speed on every core.
+            let wanted = (rows * n * (cols / 256)).to_f64() / (128.0 * 1.334)
+            // Smaller weights and fewer vectors can't keep 128 cores as busy.
+            if n >= 128 && cols * rows > 100000000 { assert wanted / way.cost > 0.7 }
+            assert way.groups <= 65535 && (way.whole || way.groups * s.tall * s.wide <= 16777216)
+        }
+    }
+    // Without room for what is carried, every workgroup makes a whole tile.
+    let .Some(way) = share_out(shapes, 128, 6656, 78, 512, 0) else { assert false; return }
+    assert way.whole
+}

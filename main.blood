@@ -102,6 +102,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
             if rounded.len() != 3 || rounded[0] > 7 || rounded[1] == 0 || rounded[1] > 16 || rounded[2] == 0 || rounded[2] > 4 { fail BadUse { why: "--round needs three numbers, such as 0,4,1" } }
         }
         else if a == "--bulk" {
+            // One 0 stands for `auto`.
+            if v == "auto" { bulk = [0]; continue }
             for p in v.split(",") { bulk.push(std.num.parse_u32(p)?) }
             if bulk.len() != 3 || bulk[0] == 0 || bulk[0] > 1024 || bulk[1] == 0 || bulk[1] > 256 || bulk[2] == 0 || bulk[2] > 256 { fail BadUse { why: "--bulk needs three numbers, such as 256,64,128" } }
         }
@@ -140,6 +142,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     if gpus.len() > 0 && (guess || layout != "auto") {
         gpus[0].tune(m, if layout == "auto" { .None } else { .Some(std.num.parse_u64(layout)?) }, std.num.min(guesses, FEW - 1) + 1, profile)?
     }
+    if gpus.len() > 0 { gpus[0].warm(m)?; gpus[0].size_up(m, profile)? }
     let mem = Memory.new(m, move gpus)
     if port > 0 {
         if port > 65535 { fail BadUse { why: "--serve needs a port below 65536" } }
@@ -160,7 +163,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let every: Vec<u8> = []
     while read < ids.len() {
         let to = std.num.min(read + (if dump != "" { SCORED } else { mem.stride() }), ids.len())
-        scores = m.read(d, mut mem, ids[read..to], dump != "")?
+        scores = m.read(d, mut mem, ids[read..to], dump != "", if dump != "" { [] } else { std.slice.to_vec(ids[to..std.num.min(to + mem.stride(), ids.len())]) })?
         if dump != "" {
             for v in scores {
                 let w = v.to_bits()
