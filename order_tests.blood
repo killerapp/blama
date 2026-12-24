@@ -309,7 +309,7 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false) -> Gpu needs { Native
     if quick {
         let even: Vec<u64> = []
         for y in layers { for set in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_gate] { even.push(set) } }
-        prompt = Prompt { bulk: BULK, tall: 64, wide: 128, flat: even, together: TOGETHER }
+        prompt = Prompt { bulk: BULK, tall: 64, wide: 128, tail: BULK, flat: even, together: TOGETHER }
     }
     Gpu {
         d, first: 0, layers, bends, out, out_norm: span(mut norms, s.width), room, at, base, work, fixed, stage,
