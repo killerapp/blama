@@ -47,17 +47,17 @@ pub fn Bench_.prove(b: Bench_, g: u64) -> u64 fails { Fault } {
         if at < out { broken<()>("a result among the vectors")? }
         let (r, v) = ((at - out) % b.rows, (at - out) / b.rows)
         if r < r0 || r >= r1 || v < v0 || v >= v1 { broken<()>("a result of another workgroup")? }
-        p.right(p.work[at], r * stride / 2, GAP + v * words, about + v * blocks * 2, blocks)?
+        p.right(p.work[at], r * stride / 2, GAP + v * words, about + v * blocks * 2, 0, blocks)?
     }
     if p.written.len() != (r1 - r0) * (v1 - v0) { broken<()>("results are missing")? }
     p.written.len()
 }
 
 /// Checks that `value` is the row of weights at `row` times the vector at `vector`, whose blocks' steps
-/// and totals are at `about`. Exact up to the rounding of floating-point steps: their order isn't checked.
-priv fn Paper.right(p: Paper, value: u64, row: u64, vector: u64, about: u64, blocks: u64) fails { Fault } {
-    let plus: Vec<bool> = Vec.filled(blocks, false)
-    let minus: Vec<bool> = Vec.filled(blocks, false)
+/// and totals are at `about`. Only blocks `from .. to` may count, and all of them must. Exact up to the rounding of floating-point steps: their order isn't checked.
+pub fn Paper.right(p: Paper, value: u64, row: u64, vector: u64, about: u64, from: u64, to: u64) fails { Fault } {
+    let plus: Vec<bool> = Vec.filled(to, false)
+    let minus: Vec<bool> = Vec.filled(to, false)
     let rest: Vec<(u64, bool)> = [(value, true)]
     while rest.len() > 0 {
         let (v, more) = rest[rest.len() - 1]
@@ -89,7 +89,7 @@ priv fn Paper.right(p: Paper, value: u64, row: u64, vector: u64, about: u64, blo
         }
         let .Some(step) = step else { broken<()>("a product without its step")?; return }
         let place = part_word(step)
-        if part_buffer(step) != 0 || place < about || place >= about + blocks * 2 || step != part_of(0, place, 0, FULL) { broken<()>("the step of another vector")? }
+        if part_buffer(step) != 0 || place < about + from * 2 || place >= about + to * 2 || step != part_of(0, place, 0, FULL) { broken<()>("the step of another vector")? }
         let b = (place - about) / 2
         if (place - about) % 2 != yes(!more) { broken<()>("step and total are swapped")? }
         let block = row + b * 36
@@ -105,7 +105,7 @@ priv fn Paper.right(p: Paper, value: u64, row: u64, vector: u64, about: u64, blo
             minus[b] = true
         }
     }
-    for b in 0..blocks { if !plus[b] || !minus[b] { broken<()>("a block is missing")? } }
+    for b in from..to { if !plus[b] || !minus[b] { broken<()>("a block is missing")? } }
 }
 
 /// Checks that `sum` adds up the 256 weights of a block, each times its own column, once.

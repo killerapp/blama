@@ -133,6 +133,7 @@ priv fn marked(code: [u32]) -> u64 {
 /// them. The drafter's count too.
 pub fn Gpu.find_uneven(mut g: Gpu, m: Model, d: [u8]) needs { Native } fails { GpuFailure } {
     g.uneven = []
+    g.scanned = true
     let all: Vec<(Tensor, u64)> = [(m.out, g.out)]
     for i in 0..g.layers.len() { for p in g.matrices(m, i) { all.push((p.t, p.set)) } }
     let ours = all.len()
@@ -289,8 +290,8 @@ pub fn fits(got: [f32], right: [f32], count: u64) -> bool {
 /// Checks the shaders blama uses without trying others, for every kind of weights, and does without those
 /// that are wrong. Only batches of prompts read with --bulk are left to prompt.blood.
 pub fn Gpu.check_usual(mut g: Gpu, all: Vec<Question>) needs { Native } fails { GpuFailure } {
-    let bulk = g.prompt.bulk
-    g.prompt.bulk = 0
+    let flat = g.prompt.flat.clone()
+    g.prompt.flat = []
     for i in 0..all.len() {
         let t = all[i].t
         let k: u64 = 0
@@ -306,7 +307,7 @@ pub fn Gpu.check_usual(mut g: Gpu, all: Vec<Question>) needs { Native } fails { 
             }
         }
     }
-    g.prompt.bulk = bulk
+    g.prompt.flat = flat
 }
 
 /// Uses `l` for the matrices of `role` from now on.

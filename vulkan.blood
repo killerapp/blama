@@ -54,6 +54,7 @@ pub shareable extern service Call {
 @repr(C) @derive(Copy) priv struct Order { kind: u32, next: u64, on: u32, all: u32, chains: u32 }
 @repr(C) @derive(Copy) priv struct Tiles { kind: u32, next: u64, on: u32, checked: u32 }
 @repr(C) @derive(Copy) priv struct Tile { kind: u32, next: u64, m: u32, n: u32, k: u32, a: u32, b: u32, c: u32, out: u32, capped: u32, scope: u32 }
+@repr(C) @derive(Copy) priv struct Cores { kind: u32, next: u64, count: u32, warps: u32 }
 @repr(C) @derive(Copy) priv struct Subgroup { kind: u32, next: u64, size: u32, stages: u32, can: u32, quads: u32 }
 @repr(C) @derive(Copy) priv struct DeviceInfo { kind: u32, next: u64, flags: u32, queues: u32, queue_info: u64, layers: u32, layer_names: u64, exts: u32, ext_names: u64, features: u64 }
 @repr(C) @derive(Copy) priv struct BufferInfo { kind: u32, next: u64, flags: u32, size: u64, usage: u32, sharing: u32, families: u32, family: u64 }
@@ -144,7 +145,8 @@ pub struct Graphics {
 /// workgroup has `shared` bytes in common. For 8-bit whole numbers it adds up `deep` products at a time,
 /// or can't do them if that is 0.
 @derive(Copy)
-pub struct TileShape { pub edge: u32, pub sub: u32, pub shared: u32, pub deep: u32 }
+/// `cores` is how many workgroups' worth of processors the card has, or 0 if it doesn't say.
+pub struct TileShape { pub edge: u32, pub sub: u32, pub shared: u32, pub deep: u32, pub cores: u32 = 0 }
 
 pub fn Graphics.what(c: Graphics) -> str {
     match c.kind { 1 => "built-in graphics", 2 => "graphics card", 3 => "virtual GPU", 4 => "software, runs on the CPU", _ => "other" }
@@ -230,7 +232,9 @@ priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32, mut offers
     if peek<Small>(small).half == 0 || peek<Order>(order).on == 0 || peek<Tiles>(tiles).on == 0 { return .None }
     let small_too = peek<Small>(small).byte != 0
 
-    let subgroup = v.nest.put(Subgroup { kind: 1000094000, next: 0, size: 0, stages: 0, can: 0, quads: 0 })
+    // Only NVIDIA says how many cores a card has. Others leave this at 0.
+    let cores = v.nest.put(Cores { kind: 1000154001, next: 0, count: 0, warps: 0 })
+    let subgroup = v.nest.put(Subgroup { kind: 1000094000, next: if maker == 0x10de { cores } else { 0 }, size: 0, stages: 0, can: 0, quads: 0 })
     let about = v.nest.room(1024)
     std.ffi.MutPtr.from_raw<u32>(about).write(1000059001)
     std.ffi.MutPtr.from_raw<u64>(about + 8).write(subgroup)
@@ -267,7 +271,7 @@ priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32, mut offers
                 if u.a == 3 && u.b == 3 && u.c == 5 && u.out == 5 && u.m == t.m && u.n == t.m && (u.k == 8 || u.k == 16 || u.k == 32) { deep = std.num.max(deep, u.k) }
                 if u.a == 7 { unsigned = true }
             }
-            return .Some(TileShape { edge: t.m, sub, shared, deep: if small_too && unsigned { deep } else { 0 } })
+            return .Some(TileShape { edge: t.m, sub, shared, deep: if small_too && unsigned { deep } else { 0 }, cores: peek<Cores>(cores).count })
         }
     }
     .None
@@ -379,6 +383,8 @@ pub enum Act {
     HandOver
     /// The CPU has waited for everything, and looks at the shared buffers.
     Look
+    /// `Device.send`.
+    Send
 }
 
 /// Most steps timed in one list of commands.
@@ -685,7 +691,7 @@ pub fn Device.carry(mut d: Device, a: Buffer, at: u64, b: Buffer, to: u64, size:
 /// Starts on what was recorded, and records on in the other list. What comes next still needs a
 /// `settle` before it.
 pub fn Device.send(mut d: Device) needs { Native } fails { GpuFailure } {
-    if d.dry { return }
+    if d.dry { d.acts.push(.Send); return }
     let what = "running GPU work"
     check(Call.r1(d.call.end, d.cmd), what)?
     let cmd = d.nest.put(d.cmd)

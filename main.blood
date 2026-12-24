@@ -106,6 +106,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
             if rounded.len() != 3 || rounded[0] > 7 || rounded[1] == 0 || rounded[1] > 16 || rounded[2] == 0 || rounded[2] > 4 { fail BadUse { why: "--round needs auto or three numbers, such as 6,8,2" } }
         }
         else if a == "--bulk" {
+            // One 0 stands for `auto`.
+            if v == "auto" { bulk = [0]; continue }
             for p in v.split(",") { bulk.push(std.num.parse_u32(p)?) }
             if bulk.len() != 3 || bulk[0] == 0 || bulk[0] > 1024 || bulk[1] == 0 || bulk[1] > 256 || bulk[2] == 0 || bulk[2] > 256 { fail BadUse { why: "--bulk needs three numbers, such as 256,64,128" } }
         }
@@ -132,20 +134,23 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         defer unmap(move more)
         let r = Drafter.load(more.view_of(), m)?
         let g = Gpu.open(m, d, gpu_layers, card, room, r.size(), rounded)?
-        if bulk.len() > 0 || together { g.hurry(m, d, bulk, together)? }
         g.attach(move r, more.view_of())?
         gpus.push(move g)
     } else if gpu {
         let g = Gpu.open(m, d, gpu_layers, card, room, 0, rounded)?
-        if bulk.len() > 0 || together { g.hurry(m, d, bulk, together)? }
         gpus.push(move g)
     }
     if gpus.len() > 0 {
+        let before = std.sys.Clock.now()
         // One sure token is read along with the guesses.
         gpus[0].tune(m, d, Wishes {
             layout: if layout == "auto" { .None } else { .Some(std.num.parse_u64(layout)?) }, n: if guess { std.num.min(guesses, FEW - 1) + 1 } else { 0 },
             eight, again, loud: profile, notes: notes_folder(),
         })?
+        if bulk.len() > 0 || together { gpus[0].hurry(m, d, bulk, together)? }
+        gpus[0].warm(m)?
+        gpus[0].size_up(m, profile)?
+        if profile { std.sys.Stdio.eprintln("blama: ${tenth((std.sys.Clock.now() - before).to_f64() / 1e9)} s of checks and warming up in all") }
     }
     let mem = Memory.new(m, move gpus)
     if port > 0 {
@@ -167,7 +172,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let every: Vec<u8> = []
     while read < ids.len() {
         let to = std.num.min(read + (if dump != "" { SCORED } else { mem.stride() }), ids.len())
-        scores = m.read(d, mut mem, ids[read..to], dump != "")?
+        scores = m.read(d, mut mem, ids[read..to], dump != "", if dump != "" { [] } else { std.slice.to_vec(ids[to..std.num.min(to + mem.stride(), ids.len())]) })?
         if dump != "" {
             for v in scores {
                 let w = v.to_bits()

@@ -28,6 +28,11 @@ priv const TOGETHER: u64 = 16
 /// recall.blood's steps, plus how many queries the first takes at once.
 priv const GLANCE: u64 = 3000
 priv const GATHER: u64 = 4000
+priv const SWISH: u64 = 17
+/// stream.comp and mend.comp for tiles of 128 rows by 64 vectors.
+priv const STREAM: u64 = 18
+priv const MEND: u64 = 19
+priv const TILE: u64 = 128 * 64
 
 /// Numbers `from .. to` of a buffer, which are read, written or both.
 @derive(Copy)
@@ -67,6 +72,20 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
         reads(mut out, on[2], 0, p[1] * p[2] / 2)
         reads(mut out, on[0], p[3], p[6] * (p[0] / 4 + p[0] / 256 * 2))
         writes(mut out, on[0], p[4], p[5] * p[1])
+    } else if pipe == SWISH {
+        reads(mut out, on[0], p[1], p[3] * p[0])
+        reads(mut out, on[0], p[5], p[3] * p[0])
+        writes(mut out, on[0], p[2], p[4] * (p[0] / 4 + p[0] / 256 * 2))
+    } else if pipe == STREAM {
+        reads(mut out, on[2], 0, p[1] * p[2] / 2)
+        reads(mut out, on[0], p[3], p[6] * (p[0] / 4 + p[0] / 256 * 2))
+        writes(mut out, on[0], p[4], p[5] * p[1])
+        // Workgroups that make whole tiles leave nothing behind. Others fill only a part of this, so what is
+        // there already counts.
+        if x != (p[1] + 127) / 128 * ((p[5] + 63) / 64) { both(mut out, on[0], p[8], x * TILE) }
+    } else if pipe == MEND {
+        reads(mut out, on[0], p[5], p[4] * TILE)
+        both(mut out, on[0], p[2], p[3] * p[1])
     } else if pipe == TOGETHER {
         let (seen, n) = ((p[4] + p[12]) * p[3], p[12] * p[1] * head)
         reads(mut out, on[2], 0, seen)
@@ -167,6 +186,7 @@ priv fn plan(d: Device, stage: Buffer, head: u64, gated: bool, without: Option<u
                 Touch { buf: from, from: at / 4, to: (at + size) / 4, reads: true, writes: false },
                 Touch { buf: into, from: to / 4, to: (to + size) / 4, reads: false, writes: true },
             ], copies, copies)),
+            .Send => (),
             .Look => all.push((true, [Touch { buf: stage.buf, from: 0, to: stage.size / 4, reads: true, writes: false }], copies, copies)),
         }
     }
@@ -294,8 +314,8 @@ priv fn weights(mut d: Device) -> u64 needs { Native } fails { GpuFailure } {
 priv fn span(mut norms: u64, n: u64) -> u64 { norms += n; norms - n }
 
 /// `m` on a device that takes notes, with room for `room` remembered tokens. With `quick`, prompts are read
-/// with bulk.comp and together.comp.
-priv fn on_paper(m: Model, room: u64, quick: bool = false) -> Gpu needs { Native } fails { GpuFailure } {
+/// with bulk.comp and together.comp, or with `even` too, with stream.comp and mend.comp.
+priv fn on_paper(m: Model, room: u64, quick: bool = false, even: bool = false) -> Gpu needs { Native } fails { GpuFailure } {
     let s = m.shape
     let d = Device.dry()
     let (at, floats) = places(m, room)
@@ -321,16 +341,20 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false) -> Gpu needs { Native
     let (out, base) = (weights(mut d)?, d.pair(work, fixed)?)
     let prompt = Prompt.none()
     if quick {
-        let even: Vec<u64> = []
-        for y in layers { for set in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_gate] { even.push(set) } }
-        prompt = Prompt { bulk: BULK, tall: 64, wide: 128, tail: BULK, flat: even, together: TOGETHER }
+        let flat: Vec<u64> = []
+        for y in layers { for set in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_gate] { flat.push(set) } }
+        prompt = Prompt { bulk: BULK, tall: 64, wide: 128, tail: BULK, flat, together: TOGETHER }
+        if even {
+            prompt.swish = SWISH
+            prompt.shapes = [Shaped { pipe: STREAM, mend: MEND, tall: 128, wide: 64, beside: 1, rate: 1.0 }]
+        }
     }
     let asks = std.num.min(s.heads / s.kv_heads, 16)
     Gpu {
         d, first: 0, layers, bends, out, out_norm: span(mut norms, s.width), room, at, base, work, fixed, stage,
         muls: mul.clone(), many: mul.clone(), few: mul.clone(), tiled: Vec.filled(KINDS.len(), 0), fast: WEIGHTS,
         one: Pick.none(), quick: Pick.none(), eight: Pick.none(), twice: Pick.none(), brief: 0, top_one: (LISTS + 1, CHOOSE + 1), top_many: (LISTS + TOPS, CHOOSE + TOPS),
-        rounded: [], pack: PACK, split: 0, packed: at.packed, holds: (0, 0, 0), uneven: [], prompt, draft: [],
+        rounded: [], pack: PACK, split: 0, packed: at.packed, holds: (0, 0, 0), uneven: [], scanned: false, prompt, draft: [],
         norm: NORM, norm_wide: NORM, attend: ATTEND, add: ADD, silu: ADD, finals: FINALS, join: JOIN, asks: ASKS, answers: ANSWERS,
         recall: Recall { glance: GLANCE + asks, gather: GATHER + asks, asks, crowd: CROWD },
     }
@@ -344,7 +368,7 @@ priv fn noted_brief(s: Shape, lora: bool, start: u64, n: u64, brief: u64, withou
     let m = hollow(s, lora)
     let g = on_paper(m, std.num.max(ROOM, start + n), quick)?
     g.brief = brief
-    let _ = g.read(m, Vec.filled(n * s.width, 0.0), start, n, false)?
+    let _ = g.read(m, Vec.filled(n * s.width, 0.0), start, n, false, [])?
     plan(g.d, g.stage, s.head, s.family == .MuseGlimmer, without)
 }
 
@@ -393,7 +417,7 @@ priv fn round_of(n: u64, start: u64, held: u64, without: Option<u64>) -> Plan ne
     g.draft[0].kept = Kept { from: start - held, held }
     let file: Vec<u8> = Vec.filled(m.embed.stride(), 0)
     let _ = g.guess(m, file, 0, start, n - 1)?
-    let _ = g.read(m, Vec.filled(n * s.width, 0.0), start, n, true)?
+    let _ = g.read(m, Vec.filled(n * s.width, 0.0), start, n, true, [])?
     let _ = g.guess(m, file, 0, start + n - 1, n - 1)?
     plan(g.d, g.stage, s.head, true, without)
 }
@@ -444,6 +468,71 @@ test "the same for prompts read with bulk.comp and together.comp" {
     } }
 }
 
+/// Reads `sizes` tokens, batch by batch, each knowing what comes next, on a device that takes notes. Its
+/// notes also say where each batch began.
+priv fn in_a_row(s: Shape, lora: bool, sizes: Vec<u64>, start: u64) -> (Gpu, Vec<u64>) needs { Native } fails { GpuFailure } {
+    let m = hollow(s, lora)
+    m.embed = Tensor { kind: .F32, at: 0, cols: s.width, rows: s.words }
+    let g = on_paper(m, 8192, true, true)?
+    let file: Vec<u8> = Vec.filled(m.embed.stride(), 0)
+    let begun: Vec<u64> = []
+    let at = start
+    for i in 0..sizes.len() {
+        g.prompt.ready = []
+        g.prompt.coming = if i + 1 < sizes.len() { Vec.filled(sizes[i + 1], 0) } else { [] }
+        begun.push(g.d.acts.len())
+        let _ = g.read(m, Vec.filled(sizes[i] * s.width, 0.0), at, sizes[i], false, file)?
+        // The next batch is ready, too.
+        assert g.prompt.ready.len() == g.prompt.coming.len() * s.width
+        at += sizes[i]
+    }
+    (move g, begun)
+}
+
+test "the same for batches that follow each other without a break, with stream.comp" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        for (s, lora, sizes, start) in [(glimmer(4), false, [512u64, 278u64, 0], 0u64), (glimmer(4), false, [512, 512, 33], 3000), (glimmer(2), true, [512, 100, 0], 0), (smol(), false, [512, 40, 0], 0)] {
+            let (g, begun) = in_a_row(s, lora, if sizes[2] == 0 { [sizes[0], sizes[1]] } else { sizes.to_vec() }, start)?
+            // Every kind of step is in there, or this would show little.
+            for pipe in [STREAM, MEND, TOGETHER] {
+                let found = false
+                for act in g.d.acts { if act is .Run { pipe: p, .. } { if p == pipe { found = true } } }
+                assert found
+            }
+            // The processor writes to the stage at the beginning of a batch. `send` waits for every list but the
+            // one it sends, so by then two lists must have been sent since the card last had to look there.
+            for b in begun {
+                let sent: u64 = 0
+                for i in 0..b {
+                    match g.d.acts[i] {
+                        .Send => sent += 1,
+                        .Look => sent = 2,
+                        .Carry { from, .. } => if from == g.stage.buf { sent = 0 },
+                        _ => (),
+                    }
+                }
+                assert b == 0 || sent >= 2
+            }
+            walk(plan(g.d, g.stage, s.head, s.family == .MuseGlimmer, .None)).assert_proved()
+        }
+    } }
+}
+
+test "batches that follow each other need every wait" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let checks: Vec<verify.BreakVerdict> = []
+        let (g, begun) = in_a_row(glimmer(2), false, [100, 100], 0)?
+        let head = glimmer(2).head
+        let waits = plan(g.d, g.stage, head, true, .None).waits
+        // The one between the batches is needed by the specification: it keeps copies back until shaders are
+        // done. This proof lets steps begin only in turn, and so doesn't see what it is for.
+        let between: u64 = 0
+        for i in 0..begun[1] { if g.d.acts[i] is .Settle || g.d.acts[i] is .HandOver { between += 1 } }
+        for i in 0..waits { if i + 1 != between { checks.push(verify.breaks("without wait $i", walk(plan(g.d, g.stage, head, true, .Some(i))), op: .Some("memory"), kind: .Some(.Custom("race")))) } }
+        verify.assert_all_break(checks)
+    } }
+}
+
 test "prompts need every wait too" {
     provide { std.Unsafe } { provide { Sys, Call } {
         let waits = noted(glimmer(2), false, 0, 512, .None, true)?.waits
@@ -480,7 +569,7 @@ test "the same for a long prompt with a drafter" {
         g.brief = 1
         g.draft[0].kept = Kept { from: 0, held: DRAFT_ROOM - 100 }
         let start = DRAFT_ROOM - 100
-        for (from, n) in [(start, BATCH), (start + BATCH, BATCH), (start + 2 * BATCH, 100u64)] { let _ = g.read(m, Vec.filled(n * s.width, 0.0), from, n, false)? }
+        for (from, n) in [(start, BATCH), (start + BATCH, BATCH), (start + 2 * BATCH, 100u64)] { let _ = g.read(m, Vec.filled(n * s.width, 0.0), from, n, false, [])? }
         let file: Vec<u8> = Vec.filled(m.embed.stride(), 0)
         let _ = g.guess(m, file, 0, start + 2 * BATCH + 100, 15)?
         walk(plan(g.d, g.stage, s.head, true, .None)).assert_proved()
@@ -542,8 +631,14 @@ test "shaders touch only what the proofs say" {
         if cards[0].tiles is .Some(shape) { tried(WEIGHTS, TENSOR_SPV, tile_settings(.Q4_K, shape), eleven, 1, 1, head)? }
         // Rounded vectors go to 24576. They are made here from whatever is there.
         tried(PACK, PACK_SPV, [0], [512, 64, 24576, 11, 16], 2, 16, head)?
+        tried(SWISH, SWISH_SPV, [0], [512, 64, 24576, 11, 16, 6400], 2, 16, head)?
         if cards[0].tiles is .Some(shape) {
             if bulk_settings(shape, 64, 32, 32) is .Some(s) { tried(BULK, BULK_SPV, s, [512, 44, 144, 24576, 16384, 21, 32], 2, 1, head)? }
+            if bulk_settings(shape, 128, 128, 64) is .Some(s) {
+                // 44 rows and 21 vectors make one tile of two blocks, for one workgroup and for two.
+                for groups: u32 in [1u32, 2] { tried(STREAM, STREAM_SPV, s, [512, 44, 144, 4096, 1024, 21, 32, groups, 16384], groups.to_u64(), 1, head)? }
+                tried(MEND, MEND_SPV, [128, 64], [2, 44, 1024, 21, 2, 16384], 1, 1, head)?
+            }
             for window: u32 in [0u32, 9] {
                 if together_settings(shape, 256, 64, true) is .Some(s) { tried(TOGETHER, TOGETHER_SPV, s, [64, 4, 2, 128, 10, window, 512, 12288, 0, 0, 0, 20992, 33], 4, 2, head)? }
             }
@@ -617,8 +712,8 @@ priv fn tried(pipe: u64, code: [u32], settings: [u32], push: [u32], x: u64, y: u
         }
     }
     let seed: u64 = 11
-    let before = noise(mut seed, pipe == WEIGHTS || pipe == BULK)
-    let other = noise(mut seed, pipe == WEIGHTS || pipe == BULK)
+    let before = noise(mut seed, pipe == WEIGHTS || pipe == BULK || pipe == STREAM)
+    let other = noise(mut seed, pipe == WEIGHTS || pipe == BULK || pipe == STREAM)
     for i in 0..before.len() { if read[i] { other[i] = before[i] } }
     let after = d.once(stage, four, sets, shader, push, x, y, before)?
     let again = d.once(stage, four, sets, shader, push, x, y, other)?
