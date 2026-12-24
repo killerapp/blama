@@ -1,0 +1,571 @@
+namespace blama
+
+// A graphics card on paper: runs a compiled shader, word for word as blama hands it to the driver, by
+// the rules of the SPIR-V and Vulkan specifications. Tile and subgroup sizes are settings here, so it
+// can be an RTX 4090 where Mesa's software driver can't. It stops at whatever the rules forbid or leave
+// open: memory shared without a barrier, numbers nobody wrote, places outside a buffer, matrices that
+// aren't lined up, and invocations that part ways where they must act together.
+//
+// Buffers may hold unknowns instead of numbers. Then the results say which weight was multiplied by
+// which number of which vector, so one run speaks for every content those buffers can have.
+
+@derive(Show)
+pub struct Fault { what: str }
+
+/// A number on the card, 32 bits or fewer, known or not:
+/// - a known one is itself;
+/// - PART: bits of an unknown word. Buffer (1 bit), word (25), shift (5) and mask (32), which stands
+///   for `(word >> shift) & mask`;
+/// - NODE: what a floating-point step made of unknowns, by its place in `nodes`;
+/// - SUM: a sum of products of unknowns, by its place in `sums`;
+/// - BLANK: nobody wrote this yet.
+priv const PART: u64 = 1u64 << 63
+priv const NODE: u64 = 1u64 << 61
+priv const SUM: u64 = 1u64 << 60
+priv const BLANK: u64 = 1u64 << 59
+priv const FULL: u64 = 0xffffffff
+/// "Any invocation of a subgroup": who touches memory in a matrix load or store is up to the card.
+priv const ANYONE: u64 = 65535
+
+priv fn part_of(buffer: u64, word: u64, shift: u64, mask: u64) -> u64 {
+    let left = mask & (FULL >> shift)
+    if left == 0 { 0 } else { PART | (buffer << 62) | (word << 37) | (shift << 32) | left }
+}
+priv fn is_part(v: u64) -> bool { v & PART != 0 }
+priv fn is_known(v: u64) -> bool { v <= FULL }
+priv fn part_buffer(v: u64) -> u64 { (v >> 62) & 1 }
+priv fn part_word(v: u64) -> u64 { (v >> 37) & 0x1ffffff }
+priv fn part_shift(v: u64) -> u64 { (v >> 32) & 31 }
+priv fn part_mask(v: u64) -> u64 { v & FULL }
+
+/// The rules by which steps on unknown words become other parts of those words. "The rules for parts of
+/// words hold" checks each one on real numbers.
+priv fn shift_part(v: u64, by: u64) -> u64 { part_of(part_buffer(v), part_word(v), part_shift(v) + by, part_mask(v) >> by) }
+priv fn mask_part(v: u64, by: u64) -> u64 { part_of(part_buffer(v), part_word(v), part_shift(v), part_mask(v) & by) }
+/// Byte `i` of a word, as a matrix load takes it from memory.
+priv fn byte_part(v: u64, i: u64) -> u64 {
+    if part_mask(v) >> (i * 8) & 255 == 0 { 0 } else { part_of(part_buffer(v), part_word(v), part_shift(v) + i * 8, (part_mask(v) >> (i * 8)) & 255) }
+}
+/// Whether `a - b * 16` is the lower half of the byte `a`.
+priv fn halves(a: u64, b: u64) -> bool {
+    is_part(a) && is_part(b) && part_mask(a) == 255 && part_shift(a) <= 24 && b == part_of(part_buffer(a), part_word(a), part_shift(a) + 4, 15)
+}
+
+@derive(Copy, Eq)
+priv enum Step { ToFloat, SignedToFloat, LowHalf, HighHalf, Times, Plus, Minus, Sixteen }
+@derive(Copy)
+priv struct Node { step: Step, a: u64, b: u64 }
+/// `prev` plus the products `pairs[from..to]`.
+@derive(Copy)
+priv struct Sum { prev: u64, from: u64, to: u64 }
+
+@derive(Copy, Eq)
+priv enum Form { None, Bool, Int, Float, Vector, Array, Open, Struct, Pointer, Matrix }
+/// `size` counts 32-bit places. Matrices have one for each number an invocation holds, and pointers
+/// two: a place, and the end of the array it is in. `inner` is the type of what it holds or points
+/// to, and `n` how many there are, or the bits of a number.
+@derive(Copy)
+priv struct Shape_ { form: Form, size: u64, inner: u64, n: u64, signed: bool, rows: u64, cols: u64, usage: u64, room: u64, at: u64 }
+
+/// What the card is like: invocations in a subgroup, which of the ways to deal a matrix out to them,
+/// and whether subgroups are made of neighbours.
+@derive(Copy)
+pub struct PaperCard { pub sub: u64, pub deal: u64, pub mixed: bool }
+
+pub struct Paper {
+    priv code: [u32], priv card: PaperCard
+    priv types: Vec<Shape_>, priv members: Vec<u64>
+    /// Of every result: its type, and its place among an invocation's numbers.
+    priv kind: Vec<u64>, priv home: Vec<u64>, priv size: u64
+    /// What every invocation starts with: the constants.
+    priv start: Vec<u64>, priv label: Vec<u64>, priv first: u64
+    /// Built-in inputs by result id: 1 the place in the workgroup, 2 the workgroup, 3 the subgroup and 4 the
+    /// place in it.
+    priv given: Vec<u64>
+    priv set: Vec<u64>
+    priv strict: bool
+    pub group: u64, priv own: u64, priv common: u64
+    // One workgroup at work.
+    priv regs: Vec<u64>, priv mine: Vec<u64>, priv shared: Vec<u64>
+    priv wrote: Vec<u64>, priv writer: Vec<u64>, priv read: Vec<u64>, priv reader: Vec<u64>, priv epoch: u64
+    priv at: Vec<u64>, priv from: Vec<u64>, priv state: Vec<u64>
+    priv nodes: Vec<Node>, priv sums: Vec<Sum>, priv pairs: Vec<(u64, u64)>
+    /// Set 0 by its contents. Set 1 is all unknown when `weights` is empty, and `length` words long.
+    pub work: Vec<u64>, pub weights: Vec<u64>, pub length: u64, pub push: Vec<u32>
+    /// Every place in set 0 written so far.
+    pub written: Vec<u64>
+    pub steps: u64
+}
+
+priv fn broken<T>(what: str) -> T fails { Fault } { fail Fault { what: what.clone() } }
+
+/// Reads a shader and settles its constants, as making a pipeline does.
+pub fn Paper.new(code: [u32], settings: [u32], card: PaperCard) -> Paper fails { Fault } {
+    let bound = code[3].to_u64()
+    let none = Shape_ { form: .None, size: 0, inner: 0, n: 0, signed: false, rows: 0, cols: 0, usage: 0, room: 0, at: 0 }
+    let p = Paper {
+        code, card, types: Vec.filled(bound, none), members: [], kind: Vec.filled(bound, 0), home: Vec.filled(bound, 0), size: 0,
+        start: [], label: Vec.filled(bound, 0), first: 0, given: Vec.filled(bound, 0), set: Vec.filled(bound, 0), strict: false,
+        group: 0, own: 0, common: 0, regs: [], mine: [], shared: [], wrote: [], writer: [], read: [], reader: [], epoch: 0,
+        at: [], from: [], state: [], nodes: [], sums: [], pairs: [], work: [], weights: [], length: 0, push: [], written: [], steps: 0,
+    }
+    let spec: Vec<u64> = Vec.filled(bound, 0)
+    let i: u64 = 5
+    let sized: u64 = 0
+    while i < code.len() {
+        let (op, n) = ((code[i] & 0xffff).to_u64(), (code[i] >> 16).to_u64())
+        let a = if n > 1 { code[i + 1].to_u64() } else { 0 }
+        let b = if n > 2 { code[i + 2].to_u64() } else { 0 }
+        let c = if n > 3 { code[i + 3].to_u64() } else { 0 }
+        match op {
+            // The Vulkan memory model, where every use of shared memory says whether others see it.
+            14 => { p.strict = b == 3 }
+            71 => {
+                if b == 1 { spec[a] = c + 1 }
+                if b == 34 { p.set[a] = c }
+                if b == 6 && c % 4 != 0 { broken<()>("an array of odd steps")? }
+                if b == 11 { p.given[a] = match c { 27 => 1, 26 => 2, 40 => 3, 41 => 4, 25 => 5, _ => broken<u64>("built-in $c")? } }
+            }
+            20 => { p.types[a] = Shape_ { form: .Bool, size: 1, ..none } }
+            21 => { p.types[a] = Shape_ { form: .Int, size: 1, n: b, signed: c == 1, ..none } }
+            22 => { p.types[a] = Shape_ { form: .Float, size: 1, n: b, ..none } }
+            23 => { p.types[a] = Shape_ { form: .Vector, size: c * p.types[b].size, inner: b, n: c, ..none } }
+            28 => {
+                let count = p.start[p.home[c]]
+                p.types[a] = Shape_ { form: .Array, size: count * p.types[b].size, inner: b, n: count, ..none }
+            }
+            29 => { p.types[a] = Shape_ { form: .Open, size: 0, inner: b, ..none } }
+            30 => {
+                let size: u64 = 0
+                let at = p.members.len()
+                for j in 2..n { let m = code[i + j].to_u64(); p.members.push(m); p.members.push(size); size += p.types[m].size }
+                p.types[a] = Shape_ { form: .Struct, size, n: n - 2, at, ..none }
+            }
+            32 => { p.types[a] = Shape_ { form: .Pointer, size: 2, inner: c, room: b, ..none } }
+            4456 => {
+                let (scope, rows, cols, usage) = (p.start[p.home[c]], p.start[p.home[code[i + 4].to_u64()]], p.start[p.home[code[i + 5].to_u64()]], p.start[p.home[code[i + 6].to_u64()]])
+                if scope != 3 || rows * cols % card.sub != 0 { broken<()>("a matrix that a subgroup can't share out")? }
+                p.types[a] = Shape_ { form: .Matrix, size: rows * cols / card.sub, inner: b, rows, cols, usage, n: rows * cols / card.sub, ..none }
+            }
+            // Constants, plain and settled now.
+            43 | 50 => {
+                p.keep(b, a)
+                p.start[p.home[b]] = if spec[b] > 0 && spec[b] <= settings.len() { settings[spec[b] - 1].to_u64() } else { c }
+                if p.types[a].n == 8 { p.start[p.home[b]] = p.start[p.home[b]] & 255 }
+            }
+            44 | 51 => {
+                p.keep(b, a)
+                let t = p.types[a]
+                for j in 0..t.n { p.start[p.home[b] + j] = p.start[p.home[code[i + 3 + (if t.form == .Matrix { 0 } else { j })].to_u64()]] }
+                if p.given[b] == 5 { sized = p.start[p.home[b]] }
+            }
+            52 => {
+                p.keep(b, a)
+                let x = p.start[p.home[code[i + 4].to_u64()]]
+                let y = p.start[p.home[code[i + 5].to_u64()]]
+                p.start[p.home[b]] = match c {
+                    132 => x * y & FULL, 134 => x / y, 137 => x % y, 199 => x & y, 171 => if x != y { 1 } else { 0 }, 166 => x | y,
+                    169 => if x != 0 { y } else { p.start[p.home[code[i + 6].to_u64()]] },
+                    _ => broken<u64>("constant step $c")?,
+                }
+            }
+            59 => {
+                p.keep(b, a)
+                let t = p.types[p.types[a].inner]
+                // Function 7, Workgroup 4, StorageBuffer 12, PushConstant 9 and Input 1.
+                if c == 7 { p.start[p.home[b]] = p.own; p.own += t.size; p.start[p.home[b] + 1] = p.own }
+                if c == 4 { p.start[p.home[b]] = p.common; p.common += t.size; p.start[p.home[b] + 1] = p.common }
+                if c == 12 { p.start[p.home[b]] = p.set[b] << 32; p.start[p.home[b] + 1] = p.set[b] << 32 }
+                if c == 9 { p.start[p.home[b]] = 0; p.start[p.home[b] + 1] = t.size }
+                if c == 1 { p.start[p.home[b]] = p.given[b] * 4; p.start[p.home[b] + 1] = p.given[b] * 4 + 3 }
+            }
+            54 => { p.first = i + n }
+            248 => { p.label[a] = i }
+            _ => {
+                // Everything else inside the function that answers something.
+                if p.first != 0 && answers(op) { p.keep(b, a) }
+            }
+        }
+        i += n
+    }
+    p.group = sized
+    if sized % card.sub != 0 { broken<()>("$sized invocations don't make whole subgroups of ${card.sub}")? }
+    p
+}
+
+/// Makes a place for the result `id` of type `t`.
+priv fn Paper.keep(mut p: Paper, id: u64, t: u64) {
+    p.kind[id] = t
+    p.home[id] = p.size
+    let size = p.types[t].size
+    p.size += size
+    for _i in 0..size { p.start.push(BLANK) }
+}
+
+/// Whether an instruction has a result, for those that are used.
+priv fn answers(op: u64) -> bool {
+    !(op == 62 || op == 56 || op == 224 || op == 246 || op == 247 || op == 249 || op == 250 || op == 251 || op == 253 || op == 4458 || op == 255)
+}
+
+/// The place in the workgroup of invocation `mine` of subgroup `sub`.
+priv fn Paper.seat(p: Paper, sub: u64, mine: u64) -> u64 { if p.card.mixed { mine * (p.group / p.card.sub) + sub } else { sub * p.card.sub + mine } }
+
+/// Which number of a matrix, counted row by row, invocation `i` of a subgroup holds as its `e`th. The
+/// specification leaves this open, so there are several ways: runs of a row, every so many of a row,
+/// runs of a column, and scattered.
+priv fn Paper.dealt(p: Paper, t: Shape_, i: u64, e: u64) -> u64 {
+    let all = t.rows * t.cols
+    match p.card.deal {
+        0 => i * t.size + e,
+        1 => e * p.card.sub + i,
+        2 => { let k = i * t.size + e; k % t.rows * t.cols + k / t.rows }
+        _ => ((i * t.size + e) * (t.rows * 2 + 5) + 7 + t.usage) % all,
+    }
+}
+
+/// Runs one workgroup.
+pub fn Paper.run(mut p: Paper, x: u64, y: u64) fails { Fault } {
+    p.regs.clear(); p.mine.clear(); p.shared.clear(); p.nodes.clear(); p.sums.clear(); p.pairs.clear(); p.written.clear()
+    p.at.clear(); p.from.clear(); p.state.clear(); p.wrote.clear(); p.writer.clear(); p.read.clear(); p.reader.clear()
+    p.epoch = 1
+    for _i in 0..p.group { p.regs.append_copy(p.start); p.at.push(p.first); p.from.push(0); p.state.push(0) }
+    for _i in 0..p.group * p.own { p.mine.push(BLANK) }
+    for _i in 0..p.common { p.shared.push(BLANK); p.wrote.push(0); p.writer.push(0); p.read.push(0); p.reader.push(0) }
+    let subs = p.group / p.card.sub
+    while true {
+        for s in 0..subs { for i in 0..p.card.sub { let who = p.seat(s, i); if p.state[who] == 0 { p.go(who, s, i, x, y)? } } }
+        // States: 1 waits for its subgroup, 2 for its workgroup, and 3 is done.
+        let moved = false
+        let waiting: u64 = 0
+        let done: u64 = 0
+        for s in 0..subs {
+            let lead = p.seat(s, 0)
+            for i in 0..p.card.sub {
+                let who = p.seat(s, i)
+                if p.state[who] != p.state[lead] || p.at[who] != p.at[lead] { broken<()>("invocations of a subgroup part ways")? }
+            }
+            if p.state[lead] == 1 {
+                p.together(s)?
+                let n = (p.code[p.at[lead]] >> 16).to_u64()
+                for i in 0..p.card.sub { let who = p.seat(s, i); p.at[who] = p.at[who] + n; p.state[who] = 0 }
+                moved = true
+            } else if p.state[lead] == 2 && p.at[lead] == p.at[p.seat(0, 0)] { waiting += 1 } else if p.state[lead] == 3 { done += 1 }
+        }
+        if done == subs { return }
+        if moved { continue }
+        if waiting != subs { broken<()>("invocations of a workgroup part ways at a barrier")? }
+        p.epoch += 1
+        for who in 0..p.group { p.at[who] = p.at[who] + 4; p.state[who] = 0 }
+    }
+}
+
+priv fn Paper.node(mut p: Paper, step: Step, a: u64, b: u64) -> u64 { p.nodes.push(Node { step, a, b }); NODE | (p.nodes.len() - 1) }
+
+/// A look at shared memory. `who` may be ANYONE.
+priv fn Paper.look(mut p: Paper, i: u64, who: u64) -> u64 fails { Fault } {
+    if p.shared[i] == BLANK { broken<()>("shared memory is read before it is written")? }
+    if p.wrote[i] == p.epoch && (p.writer[i] != who || who == ANYONE) { broken<()>("shared memory is written and read without a barrier between")? }
+    p.reader[i] = if p.read[i] == p.epoch && p.reader[i] != who { ANYONE } else { who }
+    p.read[i] = p.epoch
+    p.shared[i]
+}
+priv fn Paper.leave(mut p: Paper, i: u64, who: u64, v: u64) fails { Fault } {
+    if p.wrote[i] == p.epoch && (p.writer[i] != who || who == ANYONE) { broken<()>("shared memory is written twice without a barrier between")? }
+    if p.read[i] == p.epoch && (p.reader[i] != who || who == ANYONE) { broken<()>("shared memory is read and written without a barrier between")? }
+    p.wrote[i] = p.epoch
+    p.writer[i] = who
+    p.shared[i] = v
+}
+priv fn Paper.fetch(p: Paper, at: u64) -> u64 fails { Fault } {
+    let (set, i) = (at >> 32, at & FULL)
+    if set == 1 {
+        if i >= p.length { broken<()>("a weight outside the buffer")? }
+        return if p.weights.len() == 0 { part_of(1, i, 0, FULL) } else { p.weights[i] }
+    }
+    if i >= p.work.len() || p.work[i] == BLANK { broken<()>("the working buffer is read where nothing was put")? }
+    p.work[i]
+}
+
+/// Matrix loads, stores and products of subgroup `s`.
+priv fn Paper.together(mut p: Paper, s: u64) fails { Fault } {
+    let lead = p.seat(s, 0)
+    let i = p.at[lead]
+    let op = (p.code[i] & 0xffff).to_u64()
+    let n = (p.code[i] >> 16).to_u64()
+    let base = lead * p.size
+    if op == 4459 {
+        let (id, a, b, c) = (p.code[i + 2].to_u64(), p.code[i + 3].to_u64(), p.code[i + 4].to_u64(), p.code[i + 5].to_u64())
+        let (ta, tb, tc, tr) = (p.types[p.kind[a]], p.types[p.kind[b]], p.types[p.kind[c]], p.types[p.kind[id]])
+        if ta.usage != 0 || tb.usage != 1 || tc.usage != 2 || ta.cols != tb.rows || ta.rows != tc.rows || tb.cols != tc.cols { broken<()>("matrices that don't fit together")? }
+        // One bit each says that a, b, c and the result have signs, and the fifth asks for capped sums.
+        let signs = if n > 6 { p.code[i + 6].to_u64() } else { 0 }
+        let want = (if p.types[ta.inner].signed { 1u64 } else { 0 }) | (if p.types[tb.inner].signed { 2 } else { 0 }) | (if p.types[tc.inner].signed { 4 } else { 0 }) | (if p.types[tr.inner].signed { 8 } else { 0 })
+        if signs != want || signs != 15 { broken<()>("signs are lost in a product")? }
+        let left: Vec<u64> = Vec.filled(ta.rows * ta.cols, BLANK)
+        let right: Vec<u64> = Vec.filled(tb.rows * tb.cols, BLANK)
+        for k in 0..p.card.sub {
+            let r = p.seat(s, k) * p.size
+            for e in 0..ta.size { left[p.dealt(ta, k, e)] = p.regs[r + p.home[a] + e] }
+            for e in 0..tb.size { right[p.dealt(tb, k, e)] = p.regs[r + p.home[b] + e] }
+        }
+        for v in left { if v == BLANK { broken<()>("a matrix nobody filled is multiplied")? } }
+        for v in right { if v == BLANK { broken<()>("a matrix nobody filled is multiplied")? } }
+        for k in 0..p.card.sub {
+            let r = p.seat(s, k) * p.size
+            for e in 0..tc.size {
+                let spot = p.dealt(tc, k, e)
+                let (row, col) = (spot / tc.cols, spot % tc.cols)
+                let prev = p.regs[r + p.home[c] + e]
+                if prev == BLANK { broken<()>("products are added to nothing")? }
+                let from = p.pairs.len()
+                let known: i64 = 0
+                for m in 0..ta.cols {
+                    let (x, y) = (left[row * ta.cols + m], right[m * tb.cols + col])
+                    if is_known(x) && is_known(y) { known += small(x) * small(y) } else { p.pairs.push((x, y)) }
+                }
+                if p.pairs.len() == from {
+                    if !is_known(prev) { broken<()>("known and unknown products are mixed")? }
+                    p.regs[r + p.home[id] + e] = (prev.to_i64() + known).to_u64() & FULL
+                } else {
+                    if known != 0 { broken<()>("known and unknown products are mixed")? }
+                    p.sums.push(Sum { prev, from, to: p.pairs.len() })
+                    p.regs[r + p.home[id] + e] = SUM | (p.sums.len() - 1)
+                }
+            }
+        }
+        return
+    }
+    // Loads are type, result, pointer, layout, stride; stores are pointer, matrix, layout, stride.
+    let load = op == 4457
+    let (pointer, matrix, layout, stride, access) = if load { (p.code[i + 3].to_u64(), p.code[i + 2].to_u64(), p.code[i + 4].to_u64(), p.code[i + 5].to_u64(), i + 6) } else { (p.code[i + 1].to_u64(), p.code[i + 2].to_u64(), p.code[i + 3].to_u64(), p.code[i + 4].to_u64(), i + 5) }
+    let t = p.types[p.kind[matrix]]
+    let room = p.types[p.kind[pointer]].room
+    let (at, end, step) = (p.regs[base + p.home[pointer]], p.regs[base + p.home[pointer] + 1], p.regs[base + p.home[stride]])
+    for k in 0..p.card.sub {
+        let r = p.seat(s, k) * p.size
+        if p.regs[r + p.home[pointer]] != at || p.regs[r + p.home[stride]] != step { broken<()>("a subgroup doesn't agree on where a matrix is")? }
+    }
+    let columns = p.regs[base + p.home[layout]] == 1
+    let bytes = p.types[t.inner].n / 8
+    let line = (if columns { t.rows } else { t.cols }) * bytes
+    // VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986. Shared arrays are counted from their own start.
+    let align = std.num.min(line, 16)
+    let whole = if room == 4 { at - p.start_of(at) } else { at & FULL }
+    if whole * 4 % align != 0 || step * 4 % align != 0 { broken<()>("a matrix isn't lined up to $align bytes")? }
+    if room == 4 { p.seen(access, if load { 16 } else { 8 }, i + n)? }
+    if room == 12 && !load { broken<()>("a matrix is stored in a buffer")? }
+    for k in 0..p.card.sub {
+        let r = p.seat(s, k) * p.size
+        for e in 0..t.size {
+            let spot = p.dealt(t, k, e)
+            let (row, col) = (spot / t.cols, spot % t.cols)
+            let place = (if columns { col * step * 4 + row * bytes } else { row * step * 4 + col * bytes })
+            let word = at + place / 4
+            if room == 4 && word >= end { broken<()>("a matrix reaches past its shared array")? }
+            if load {
+                let v = if room == 4 { p.look(word, ANYONE)? } else { p.fetch(word)? }
+                p.regs[r + p.home[matrix] + e] = if bytes == 4 { v } else if is_known(v) { (v >> (place % 4 * 8)) & 255 } else if is_part(v) { byte_part(v, place % 4) } else { broken<u64>("bytes of a number that isn't whole")? }
+            } else {
+                if bytes != 4 { broken<()>("bytes are stored")? }
+                p.leave(word, ANYONE, p.regs[r + p.home[matrix] + e])?
+            }
+        }
+    }
+}
+
+/// Where the shared array around `at` starts.
+priv fn Paper.start_of(p: Paper, at: u64) -> u64 {
+    let best: u64 = 0
+    for id in 0..p.kind.len() {
+        let t = p.types[p.kind[id]]
+        if t.form == .Pointer && t.room == 4 && p.start[p.home[id]] <= at && p.start[p.home[id]] >= best { best = p.start[p.home[id]] }
+    }
+    best
+}
+
+/// Under the Vulkan memory model, shared memory must be marked as such (0x20) and be made visible (16)
+/// or available (8) to the workgroup (scope 2) at each use, or a barrier does nothing for it.
+priv fn Paper.seen(p: Paper, at: u64, need: u64, end: u64) fails { Fault } {
+    if !p.strict { return }
+    if at + 1 >= end || p.code[at].to_u64() & (0x20 | need) != 0x20 | need || p.start[p.home[p.code[at + 1].to_u64()]] != 2 { broken<()>("shared memory is used without showing it to the others")? }
+}
+
+/// An 8-bit whole number with a sign.
+priv fn small(v: u64) -> i64 { let x = (v & 255).to_i64(); if x > 127 { x - 256 } else { x } }
+priv fn whole_(v: u64) -> i64 { if v > 0x7fffffff { v.to_i64() - 0x100000000 } else { v.to_i64() } }
+priv fn real_(v: u64) -> f32 { std.f32.from_bits(v.to_u32()) }
+priv fn bits_(v: f32) -> u64 { v.to_bits().to_u64() }
+priv fn yes(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// Runs one invocation until it is done or has to wait for others.
+priv fn Paper.go(mut p: Paper, who: u64, sub: u64, mine: u64, gx: u64, gy: u64) fails { Fault } {
+    let base = who * p.size
+    let i = p.at[who]
+    while true {
+        p.steps += 1
+        let (op, n) = ((p.code[i] & 0xffff).to_u64(), (p.code[i] >> 16).to_u64())
+        let next = i + n
+        if op == 249 || op == 250 || op == 251 {
+            // A jump. The numbers that depend on the way taken are read before any of them is set.
+            let to = if op == 249 { p.code[i + 1].to_u64() } else {
+                let v = p.regs[base + p.home[p.code[i + 1].to_u64()]]
+                if !is_known(v) { broken<()>("the way taken depends on unknown numbers")? }
+                if op == 251 { if n != 3 { broken<()>("a switch")? }; p.code[i + 2].to_u64() } else { p.code[i + (if v != 0 { 2 } else { 3 })].to_u64() }
+            }
+            let came = p.from[who]
+            p.from[who] = to
+            let j = p.label[to] + 2
+            let moves: Vec<(u64, u64)> = []
+            while (p.code[j] & 0xffff) == 245 {
+                let m = (p.code[j] >> 16).to_u64()
+                let found = false
+                for k in 0..(m - 3) / 2 {
+                    if p.code[j + 4 + k * 2].to_u64() == came {
+                        found = true
+                        let (from, home) = (base + p.home[p.code[j + 3 + k * 2].to_u64()], base + p.home[p.code[j + 2].to_u64()])
+                        for e in 0..p.types[p.code[j + 1].to_u64()].size { moves.push((home + e, p.regs[from + e])) }
+                    }
+                }
+                if !found { broken<()>("a way in that isn't listed")? }
+                j += m
+            }
+            for m in moves { p.regs[m.0] = m.1 }
+            i = j
+            continue
+        }
+        if op == 224 {
+            // Scope 2 is the workgroup. 0x108 passes on what was written to shared memory.
+            for k: u64 in 1..3 { if p.regs[base + p.home[p.code[i + k].to_u64()]] != 2 { broken<()>("a barrier for part of the workgroup")? } }
+            if p.regs[base + p.home[p.code[i + 3].to_u64()]] & 0x108 != 0x108 { broken<()>("a barrier that passes nothing on")? }
+            p.at[who] = i; p.state[who] = 2
+            return
+        }
+        if op == 4457 || op == 4458 || op == 4459 { p.at[who] = i; p.state[who] = 1; return }
+        if op == 253 { p.at[who] = i; p.state[who] = 3; return }
+        if op == 248 { p.from[who] = p.code[i + 1].to_u64(); i = next; continue }
+        if op == 0 || op == 246 || op == 247 || op == 59 { i = next; continue }
+        if op == 62 {
+            let (to, what) = (p.code[i + 1].to_u64(), p.code[i + 2].to_u64())
+            let (at, room) = (p.regs[base + p.home[to]], p.types[p.kind[to]].room)
+            if room == 4 { p.seen(i + 3, 8, next)? }
+            for e in 0..p.types[p.kind[what]].size {
+                let v = p.regs[base + p.home[what] + e]
+                if room == 7 { p.mine[who * p.own + at + e] = v }
+                else if room == 4 { p.leave(at + e, who, v)? }
+                else if room == 12 && at >> 32 == 0 && at + e < p.work.len() {
+                    if p.work[at + e] != BLANK { broken<()>("a result is written over something")? }
+                    if v == BLANK { broken<()>("a result that nobody worked out")? }
+                    p.work[at + e] = v
+                    p.written.push(at + e)
+                } else { broken<()>("a write outside the buffer")? }
+            }
+            i = next
+            continue
+        }
+        let (type, id) = (p.code[i + 1].to_u64(), p.code[i + 2].to_u64())
+        let t = p.types[type]
+        let to = base + p.home[id]
+        if op == 65 {
+            // A pointer to a part of something.
+            let b = p.code[i + 3].to_u64()
+            let (at, end) = (p.regs[base + p.home[b]], p.regs[base + p.home[b] + 1])
+            let inside = p.types[p.kind[b]].inner
+            for k in 4..n {
+                let j = p.regs[base + p.home[p.code[i + k].to_u64()]]
+                let s = p.types[inside]
+                if !is_known(j) { broken<()>("a place that depends on unknown numbers")? }
+                if s.form == .Struct { at += p.members[s.at + j * 2 + 1]; inside = p.members[s.at + j * 2]; continue }
+                if s.form != .Open && j >= s.n { broken<()>("place $j of an array of ${s.n}")? }
+                if s.form == .Array { end = at + s.size }
+                at += j * p.types[s.inner].size
+                inside = s.inner
+            }
+            p.regs[to] = at
+            p.regs[to + 1] = end
+            i = next
+            continue
+        }
+        if op == 61 {
+            let b = p.code[i + 3].to_u64()
+            let (at, room) = (p.regs[base + p.home[b]], p.types[p.kind[b]].room)
+            if room == 4 { p.seen(i + 4, 16, next)? }
+            for e in 0..t.size {
+                p.regs[to + e] = match room {
+                    7 => p.mine[who * p.own + at + e], 4 => p.look(at + e, who)?, 12 => p.fetch(at + e)?, 9 => p.push[at + e].to_u64(),
+                    1 => match (at + e) / 4 { 1 => if (at + e) % 4 == 0 { who } else { 0 }, 2 => match (at + e) % 4 { 0 => gx, 1 => gy, _ => 0 }, 3 => sub, 4 => mine, _ => broken<u64>("an input")? },
+                    _ => broken<u64>("memory of kind $room")?,
+                }
+            }
+            i = next
+            continue
+        }
+        let a = base + p.home[p.code[i + 3].to_u64()]
+        let b = if n > 4 && op != 81 && op != 12 { base + p.home[p.code[i + 4].to_u64()] } else { 0 }
+        if op == 80 {
+            let k = to
+            for j in 3..n { let q = p.code[i + j].to_u64(); for e in 0..p.types[p.kind[q]].size { p.regs[k] = p.regs[base + p.home[q] + e]; k += 1 } }
+        } else if op == 81 { p.regs[to] = p.regs[a + p.code[i + 4].to_u64()] }
+        else if op == 12 {
+            let what = p.code[i + 4].to_u64()
+            let x = base + p.home[p.code[i + 5].to_u64()]
+            let y = if n > 6 { base + p.home[p.code[i + 6].to_u64()] } else { 0 }
+            let z = if n > 7 { base + p.home[p.code[i + 7].to_u64()] } else { 0 }
+            for e in 0..t.size { p.regs[to + e] = p.extra(what, p.regs[x + (if what == 62 { 0 } else { e })], if y == 0 { 0 } else { p.regs[y + e] }, if z == 0 { 0 } else { p.regs[z + e] }, e)? }
+        } else {
+            let wide = if t.form == .Matrix || t.form == .Vector { p.types[t.inner].n } else { t.n }
+            for e in 0..t.size { p.regs[to + e] = p.plain(op, p.regs[a + e], if b == 0 { 0 } else { p.regs[b + (if op == 143 { 0 } else { e })] }, wide)? }
+        }
+        i = next
+    }
+}
+
+/// Arithmetic on one or two numbers of `wide` bits.
+priv fn Paper.plain(mut p: Paper, op: u64, a: u64, b: u64, wide: u64) -> u64 fails { Fault } {
+    if a == BLANK || b == BLANK { broken<()>("a number nobody set is used")? }
+    if is_known(a) && is_known(b) {
+        let v = match op {
+            124 => a, 128 => a + b, 130 => a + 0x100000000 - b, 132 | 143 => a * b, 194 => a >> b, 196 => a << b, 197 => a | b, 199 => a & b,
+            134 => if b == 0 { broken<u64>("division by zero")? } else { a / b }, 137 => if b == 0 { broken<u64>("division by zero")? } else { a % b },
+            170 => yes(a == b), 176 => yes(a < b), 180 => yes(real_(a) == real_(b)),
+            110 => real_(a).to_i64().to_u64(), 111 => bits_(whole_(a).to_f32()), 112 => bits_(a.to_f32()),
+            129 => bits_(real_(a) + real_(b)), 131 => bits_(real_(a) - real_(b)), 133 => bits_(real_(a) * real_(b)), 136 => bits_(real_(a) / real_(b)),
+            _ => broken<u64>("step $op")?,
+        }
+        return v & (if wide == 8 { 255 } else { FULL })
+    }
+    match op {
+        124 => a,
+        194 if is_part(a) && is_known(b) => shift_part(a, b),
+        199 if is_part(a) && is_known(b) => mask_part(a, b),
+        // On bytes: a 16th, 16 times, and what that leaves.
+        134 if wide == 8 && is_part(a) && b == 16 => shift_part(a, 4),
+        143 if wide == 8 && b == 16 => p.node(.Sixteen, a, 0),
+        130 if wide == 8 && b & NODE != 0 && !is_part(b) && p.nodes[b & FULL].step == .Sixteen && halves(a, p.nodes[b & FULL].a) => mask_part(a, 15),
+        111 => p.node(.SignedToFloat, a, 0),
+        112 => p.node(.ToFloat, a, 0),
+        129 => p.node(.Plus, a, b),
+        131 => p.node(.Minus, a, b),
+        133 => p.node(.Times, a, b),
+        _ => broken<u64>("step $op on unknown numbers")?,
+    }
+}
+
+/// Steps from GLSL's own list. `e` is which number of the result it is.
+priv fn Paper.extra(mut p: Paper, what: u64, a: u64, b: u64, c: u64, e: u64) -> u64 fails { Fault } {
+    if a == BLANK || b == BLANK || c == BLANK { broken<()>("a number nobody set is used")? }
+    if what == 62 {
+        if is_known(a) { return bits_(half_bits((a >> (e * 16)) & 65535)) }
+        return p.node(if e == 0 { .LowHalf } else { .HighHalf }, a, 0)
+    }
+    if !is_known(a) || !is_known(b) || !is_known(c) { broken<()>("function $what on unknown numbers")? }
+    match what {
+        38 => std.num.min(a, b),
+        1 => bits_(real_(a).round()),
+        4 => a & 0x7fffffff,
+        40 => if real_(a) < real_(b) { b } else { a },
+        45 => std.num.clamp(whole_(a), whole_(b), whole_(c)).to_u64() & FULL,
+        _ => broken<u64>("function $what")?,
+    }
+}
+
+priv fn half_bits(v: u64) -> f32 { half([(v & 255).to_u8(), (v >> 8).to_u8()], 0) }
