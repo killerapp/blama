@@ -65,7 +65,11 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         if a == "--gpu" { gpu = true; continue }
         if a == "--gpus" {
             let n: u64 = 0
-            for c in gpu_list()? { std.sys.Stdio.write_out("$n: ${c.name}, ${c.what()}, ${c.memory / 1048576} MB${if c.tiles is .Some(_) { ", matrix hardware" } else { "" }}\n")?; n += 1 }
+            for c in gpu_list()? {
+                std.sys.Stdio.write_out("$n: ${c.name}, ${c.what()}, ${c.memory / 1048576} MB${if c.tiles is .Some(_) { ", matrix hardware" } else { "" }}\n")?
+                for o in c.offers { std.sys.Stdio.write_out("    matrices: $o\n")? }
+                n += 1
+            }
             return .None
         }
         if !a.starts_with("-") { path = a; continue }

@@ -123,6 +123,8 @@ pub struct Graphics {
     priv phys: u64, pub name: str, pub kind: u32, pub memory: u64, priv largest: u64
     /// What its matrix hardware works on, if blama can use that.
     pub tiles: Option<TileShape>
+    /// Every shape and mix of number types its matrix hardware offers, in words.
+    pub offers: Vec<str>
 }
 
 /// Hardware that multiplies `edge` by `edge` matrices whole, each held by `sub` invocations. A
@@ -198,8 +200,8 @@ priv fn Vulkan.extended(mut v: Vulkan, phys: u64) -> bool needs { Native } fails
 }
 
 /// The matrix hardware of a card, if tensor.comp can use it: square tiles of 16-bit floats, added up
-/// in 32 bits. `kind` and `maker` come from the card's description.
-priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32) -> Option<TileShape> needs { Native } fails { GpuFailure } {
+/// in 32 bits. `kind` and `maker` come from the card's description. All it offers is added to `offers`.
+priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32, mut offers: Vec<str>) -> Option<TileShape> needs { Native } fails { GpuFailure } {
     // Only tried on NVIDIA cards and in software. Other makers' cards may change their subgroup size
     // from one shader to the next, which tensor.comp doesn't expect.
     if maker != 0x10de && kind != 4 { return .None }
@@ -234,11 +236,21 @@ priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32) -> Option<
     if Call.r3(list, phys, n, at) != 0 { return .None }
     for i in 0..count {
         let t = peek<Tile>(at + i * size)
+        offers.push("${t.m}x${t.k} ${number(t.a)} by ${t.k}x${t.n} ${number(t.b)}, plus ${number(t.c)}, to ${number(t.out)}${if t.capped != 0 { ", capped" } else { "" }}, per ${if t.scope == 3 { "subgroup" } else if t.scope == 2 { "workgroup" } else { "scope ${t.scope}" }}")
+    }
+    for i in 0..count {
+        let t = peek<Tile>(at + i * size)
         // Types: 0 is a 16-bit float, 1 a 32-bit one. Scope 3 is a subgroup.
         let fits = t.a == 0 && t.b == 0 && t.c == 1 && t.out == 1 && t.capped == 0 && t.scope == 3
         if fits && t.m == t.n && t.m == t.k && (t.m == 16 || t.m == 8) && (sub == 8 || sub == 16 || sub == 32) { return .Some(TileShape { edge: t.m, sub, shared }) }
     }
     .None
+}
+
+/// The name of one of Vulkan's number types for matrices.
+priv fn number(t: u32) -> str {
+    let names = ["f16", "f32", "f64", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]
+    if t.to_u64() < names.len() { names[t.to_u64()].clone() } else { "type $t" }
 }
 
 /// Every graphics card, in the driver's order.
@@ -270,9 +282,10 @@ pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { Gpu
             let size = peek<u64>(mem + 264 + h * 16)
             if peek<u32>(mem + 272 + h * 16) & 1 != 0 && size > memory { memory = size }
         }
-        let tiles = v.tiles(phys, peek<u32>(at + 16), peek<u32>(at + 8))?
+        let offers: Vec<str> = []
+        let tiles = v.tiles(phys, peek<u32>(at + 16), peek<u32>(at + 8), mut offers)?
         cards.push(Graphics {
-            tiles, phys, name: std.text.from_utf8_lossy(name), kind: peek<u32>(at + 16), memory,
+            tiles, offers, phys, name: std.text.from_utf8_lossy(name), kind: peek<u32>(at + 16), memory,
             largest: peek<u32>(at + 324).to_u64(),
         })
     }
