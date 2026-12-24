@@ -50,7 +50,7 @@ On a GPU, blama guesses the next tokens when the text repeats something from ear
 
 With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens it guesses at once: 7 unless you say otherwise, 15 at most. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models).
 
-`--bench N` times card N's matrix steps by themselves on random weights, for tuning the shaders. `--profile` runs a prompt while waiting for every step by itself, and prints where the time went; the run as a whole is slower for it.
+`--bench N` times card N's matrix steps by themselves on random weights, for tuning the shaders. `--profile` times every step on the card's own clock while it answers a prompt, and prints where the time went.
 
 ### With a LoRA
 

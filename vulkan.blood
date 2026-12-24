@@ -39,6 +39,9 @@ pub shareable extern service Call {
     @indirect priv fn push(fp: u64, cmd: u64, layout: u64, stages: u32, at: u32, size: u32, data: u64);
     @indirect priv fn dispatch(fp: u64, cmd: u64, x: u32, y: u32, z: u32);
     @indirect priv fn barrier(fp: u64, cmd: u64, before: u32, after: u32, flags: u32, n: u32, all: u64, bn: u32, b: u64, imgs: u32, im: u64);
+    @indirect priv fn stamps(fp: u64, cmd: u64, pool: u64, first: u32, n: u32);
+    @indirect priv fn stamp(fp: u64, cmd: u64, stage: u32, pool: u64, at: u32);
+    @indirect priv fn stamped(fp: u64, dev: u64, pool: u64, first: u32, n: u32, size: std.ffi.CSize, out: u64, step: u64, flags: u32) -> i32;
     @indirect priv fn copy(fp: u64, cmd: u64, src: u64, dst: u64, n: u32, parts: u64);
 }
 
@@ -75,6 +78,7 @@ pub shareable extern service Call {
 @repr(C) @derive(Copy) priv struct Begin { kind: u32, next: u64, flags: u32, parent: u64 }
 @repr(C) @derive(Copy) priv struct Submit { kind: u32, next: u64, waits: u32, wait: u64, wait_at: u64, cmds: u32, cmd: u64, signals: u32, signal: u64 }
 @repr(C) @derive(Copy) priv struct Plain { kind: u32, next: u64, flags: u32 }
+@repr(C) @derive(Copy) priv struct StampPool { kind: u32, next: u64, flags: u32, what: u32, n: u32, more: u32 }
 @repr(C) @derive(Copy) priv struct Barrier { kind: u32, next: u64, before: u32, after: u32 }
 @repr(C) @derive(Copy) priv struct Span { src: u64, dst: u64, size: u64 }
 
@@ -116,11 +120,14 @@ priv struct Calls {
     module: u64, set_shape: u64, pipe_shape: u64, pipes: u64, set_pool: u64, sets: u64, update: u64
     begin: u64, end: u64, bind: u64, bind_sets: u64, push: u64, dispatch: u64, barrier: u64, copy: u64
     submit: u64, wait: u64, reset: u64
+    stamp_pool: u64, stamps: u64, stamp: u64, stamped: u64
 }
 
 /// One graphics card the driver offers.
 pub struct Graphics {
     priv phys: u64, pub name: str, pub kind: u32, pub memory: u64, priv largest: u64
+    /// Nanoseconds in one tick of its clock.
+    priv tick: f32
     /// What its matrix hardware works on, if blama can use that.
     pub tiles: Option<TileShape>
     /// Every shape and mix of number types its matrix hardware offers, in words.
@@ -286,7 +293,7 @@ pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { Gpu
         let tiles = v.tiles(phys, peek<u32>(at + 16), peek<u32>(at + 8), mut offers)?
         cards.push(Graphics {
             tiles, offers, phys, name: std.text.from_utf8_lossy(name), kind: peek<u32>(at + 16), memory,
-            largest: peek<u32>(at + 324).to_u64(),
+            largest: peek<u32>(at + 324).to_u64(), tick: peek<f32>(at + 720),
         })
     }
     cards
@@ -301,7 +308,16 @@ pub struct Device {
     priv types: Vec<u32>
     pub largest: u64
     pub tiles: Option<TileShape>
+    /// For timing steps on the card's own clock: how long a tick is, how many bits it counts in, and,
+    /// once that is on, where times are noted down. Each list of commands has its own half, and
+    /// `names` says what each time in it is the end of.
+    priv tick: f32, priv bits: u32, priv stamps: u64, priv names: Vec<Vec<str>>
+    /// Nanoseconds spent on each kind of step.
+    pub spent: Vec<(str, u64)>
 }
+
+/// Most steps timed in one list of commands.
+priv const STAMPS: u32 = 4096
 
 /// Buffer uses: shader storage, copy source, copy target.
 priv const USES: u32 = 0x23
@@ -365,6 +381,7 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
         bind: v.fun(c"vkCmdBindPipeline")?, bind_sets: v.fun(c"vkCmdBindDescriptorSets")?, push: v.fun(c"vkCmdPushConstants")?,
         dispatch: v.fun(c"vkCmdDispatch")?, barrier: v.fun(c"vkCmdPipelineBarrier")?, copy: v.fun(c"vkCmdCopyBuffer")?,
         submit: v.fun(c"vkQueueSubmit")?, wait: v.fun(c"vkWaitForFences")?, reset: v.fun(c"vkResetFences")?,
+        stamp_pool: v.fun(c"vkCreateQueryPool")?, stamps: v.fun(c"vkCmdResetQueryPool")?, stamp: v.fun(c"vkCmdWriteTimestamp")?, stamped: v.fun(c"vkGetQueryPoolResults")?,
     }
     let what = "setting up ${card.name}"
     let pool_info = v.nest.put(CmdPool { kind: 39, next: 0, flags: 2, family })
@@ -397,7 +414,7 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
     let size = v.nest.put(PoolSize { kind: 7, n: sets * 2 })
     let sets_info = v.nest.put(SetPool { kind: 33, next: 0, flags: 0, sets, sizes: 1, size })
     check(Call.r4(call.set_pool, dev, sets_info, 0, out), what)?
-    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest, tiles: card.tiles }
+    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest, tiles: card.tiles, tick: card.tick, bits: peek<u32>(list + family.to_u64() * 24 + 8), stamps: 0, names: [[], []], spent: [] }
     d.start()?
     d
 }
@@ -504,6 +521,52 @@ pub fn Device.repair(mut d: Device, set: u64, a: Buffer, b: Buffer) needs { Nati
 priv fn Device.start(mut d: Device) needs { Native } fails { GpuFailure } {
     let info = d.nest.put(Begin { kind: 42, next: 0, flags: 1, parent: 0 })
     check(Call.r2(d.call.begin, d.cmd, info), "recording GPU work")?
+    d.stamp_first()
+}
+
+/// Turns on timing. From now on every `mark` counts.
+pub fn Device.time_steps(mut d: Device) needs { Native } fails { GpuFailure } {
+    if d.bits == 0 { fail GpuFailure { what: "this GPU can't time its work" } }
+    let info = d.nest.put(StampPool { kind: 11, next: 0, flags: 0, what: 2, n: STAMPS * 2, more: 0 })
+    let out = d.nest.put<u64>(0)
+    check(Call.r4(d.call.stamp_pool, d.dev, info, 0, out), "timing GPU work")?
+    d.stamps = peek<u64>(out)
+    d.stamp_first()
+}
+
+/// Notes when this list of commands starts.
+priv fn Device.stamp_first(mut d: Device) needs { Native } {
+    if d.stamps == 0 { return }
+    let first = d.now.to_u32() * STAMPS
+    Call.stamps(d.call.stamps, d.cmd, d.stamps, first, STAMPS)
+    Call.stamp(d.call.stamp, d.cmd, 0x2000, d.stamps, first)
+    d.names[d.now] = []
+}
+
+/// Counts the time since the mark before as spent on `what`, if timing is on. Unlike waiting for every
+/// step, this hardly slows the card.
+pub fn Device.mark(mut d: Device, what: str) needs { Native } {
+    if d.stamps == 0 || d.names[d.now].len() + 1 >= STAMPS.to_u64() { return }
+    d.names[d.now].push(what.clone())
+    Call.stamp(d.call.stamp, d.cmd, 0x2000, d.stamps, d.now.to_u32() * STAMPS + d.names[d.now].len().to_u32())
+}
+
+/// Adds up the times of list `i`, which has finished.
+priv fn Device.add_up(mut d: Device, i: u64) needs { Native } fails { GpuFailure } {
+    let n = d.names[i].len()
+    if d.stamps == 0 || n == 0 { return }
+    let out = d.nest.room((n + 1) * 8)
+    check(Call.stamped(d.call.stamped, d.dev, d.stamps, i.to_u32() * STAMPS, n.to_u32() + 1, std.ffi.CSize.from_u64((n + 1) * 8), out, 8, 3), "timing GPU work")?
+    let mask = if d.bits >= 64 { std.u64.MAX } else { (1u64 << d.bits) - 1 }
+    for j in 0..n {
+        let ticks = peek<u64>(out + j * 8 + 8).wrapping_sub(peek<u64>(out + j * 8)) & mask
+        let took = (ticks.to_f64() * d.tick.to_f64()).to_u64()
+        let what = d.names[i][j].clone()
+        let k: u64 = 0
+        while k < d.spent.len() && d.spent[k].0 != what { k += 1 }
+        if k == d.spent.len() { d.spent.push((what, took)) } else { d.spent[k] = (what, d.spent[k].1 + took) }
+    }
+    d.names[i] = []
 }
 
 /// Records one shader run over `x` by `y` groups. `second` is 0 for a shader with one pair.
@@ -561,10 +624,12 @@ priv fn Device.wait(mut d: Device, i: u64) needs { Native } fails { GpuFailure }
     check(Call.wait(d.call.wait, d.dev, 1, fence, 1, std.u64.MAX), "running GPU work")?
     check(Call.reset(d.call.reset, d.dev, 1, fence), "running GPU work")?
     d.sent[i] = false
+    d.add_up(i)?
 }
 
 /// Runs everything recorded, and waits for it.
 pub fn Device.finish(mut d: Device) needs { Native } fails { GpuFailure } {
+    d.mark("copies and scores")
     d.hand_over()
     d.send()?
     d.wait(1 - d.now)?

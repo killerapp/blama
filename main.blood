@@ -129,7 +129,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         for t in ids { line.push(" $t") }
         std.sys.Stdio.write_out("$line\n")?
     }
-    if profile { mem.gpu[0].watch = true }
+    if profile { mem.gpu[0].watch()? }
     let t0 = std.sys.Clock.now()
     let scores: Vec<f32> = []
     let read: u64 = 0
@@ -147,7 +147,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     }
     if dump != "" { std.sys.Fs.write(dump, every)? }
     let t1 = std.sys.Clock.now()
-    if profile { tell_times(mut mem.gpu[0], "reading the prompt") }
+    if profile { tell_times(mut mem.gpu[0], "reading the prompt", t1 - t0) }
     let words = m.shape.words
     let made: u64 = 0
     let line = "greedy"
@@ -172,7 +172,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         scores = ahead.read(m, d, mut mem, ids)?
     }
     let t2 = std.sys.Clock.now()
-    if profile { tell_times(mut mem.gpu[0], "writing") }
+    if profile { tell_times(mut mem.gpu[0], "writing", t2 - t1) }
     std.sys.Stdio.write_out(if ids_only { "$line\n" } else { "\n" })?
     let fast = (ids.len() - made).to_f64() * 1e9 / (t1 - t0).to_f64()
     let slow = made.to_f64() * 1e9 / (t2 - t1).to_f64()
@@ -187,12 +187,13 @@ pub fn today() -> str needs { std.sys.Clock } {
     std.time.format_civil(t, "%Y-%m-%d")
 }
 
-/// Prints where the GPU's time went, and starts over.
-priv fn tell_times(mut g: Gpu, what: str) needs { std.sys.Stdio } {
+/// Prints where the GPU's time went out of `whole` nanoseconds, and starts over.
+priv fn tell_times(mut g: Gpu, what: str, whole: u64) needs { std.sys.Stdio } {
     let line = "blama: $what:"
-    for s in g.spent { line.push(" ${s.0} ${tenth(s.1.to_f64() / 1e6)} ms;") }
+    let sum: u64 = 0
+    for s in g.spent() { line.push(" ${s.0} ${tenth(s.1.to_f64() / 1e6)} ms;"); sum += s.1 }
+    line.push(" card idle ${tenth(whole.saturating_sub(sum).to_f64() / 1e6)} ms")
     std.sys.Stdio.eprintln(line)
-    g.spent = []
 }
 
 pub fn tenth(x: f64) -> str { let n = (x * 10.0).to_u64(); "${n / 10}.${n % 10}" }

@@ -248,7 +248,7 @@ priv fn angles_of(turn: Vec<f32>, start: u64, n: u64) -> Vec<f32> {
 }
 
 /// Lets the drafter remember the `n` tokens from `start` on that the model has just read.
-pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native, std.sys.Clock } fails { GpuFailure } {
+pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native } fails { GpuFailure } {
     if g.draft.len() == 0 { return }
     let p = g.draft[0].at
     let kv_heads = g.draft[0].r.kv_heads
@@ -283,22 +283,22 @@ pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native, std.
     let mine = g.base
     g.base = g.draft[0].base
     g.mul(g.draft[0].r.fuse, g.draft[0].fuse, p.taps, p.a, n)
-    g.step("drafter: remembering")?
+    g.step("drafter: remembering")
     g.rms(m.shape.width, p.a, p.a, .Some(g.draft[0].fuse_norm), eps, n)
-    g.step("drafter: remembering")?
+    g.step("drafter: remembering")
     for l in 0..g.draft[0].layers.len() {
         let y = g.draft[0].layers[l]
         let k = g.draft[0].r.layers[l].k
         let v = g.draft[0].r.layers[l].v
         g.mul(k, y.k, p.a, p.k, n)
         g.mul(v, y.v, p.a, p.v, n)
-        g.step("drafter: remembering")?
+        g.step("drafter: remembering")
         g.rms(head, p.k, p.k, .Some(y.k_norm), eps, n * kv_heads)
-        g.step("drafter: remembering")?
+        g.step("drafter: remembering")
         g.swing(kv_heads, p.k, n)
-        g.step("drafter: remembering")?
+        g.step("drafter: remembering")
         g.spread(g.keep, y.past, [(n * kv).to_u32(), p.k.to_u32(), p.v.to_u32(), (at * kv).to_u32()], n * kv)
-        g.step("drafter: remembering")?
+        g.step("drafter: remembering")
     }
     g.base = mine
 }
@@ -321,13 +321,12 @@ priv fn Gpu.blend(mut g: Gpu, src: u64, dst: u64, base: u64, side: u64, n: u64) 
 
 /// Guesses the `count` tokens after `last`, which is the conversation's token `start`. The model must
 /// have read everything before it.
-pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Native, std.sys.Clock } fails { GpuFailure } {
+pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Native } fails { GpuFailure } {
     let r = g.draft[0].r.view_shape()
     if start < g.draft[0].from || start - g.draft[0].from > g.draft[0].held { return [] }
     let at = start - g.draft[0].from
     let n = std.num.min(count + 1, std.num.min(r.block, PLACES))
     if n < 2 { return [] }
-    if g.watch { g.clock = std.sys.Clock.now() }
     let p = g.draft[0].at
     let x: Vec<f32> = Vec.with_capacity(n * r.width)
     // As they are in the file: only Glimmer itself scales them.
@@ -347,69 +346,68 @@ pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u6
         let (up, gate, down) = (g.draft[0].r.layers[l].up, g.draft[0].r.layers[l].gate, g.draft[0].r.layers[l].down)
         let (attn_blend, ffn_blend) = (g.draft[0].r.layers[l].attn_blend, g.draft[0].r.layers[l].ffn_blend)
         g.rms(r.width, p.x, p.a, .Some(on.attn_norm), r.eps, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.mul(attn_blend, on.attn_blend, p.a, p.dyn, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.blend(p.a, p.b, on.attn_base, 0, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.mul(q, on.q, p.b, p.q, n)
         g.mul(k, on.k, p.b, p.k, n)
         g.mul(v, on.v, p.b, p.v, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.rms(r.head, p.q, p.q, .Some(on.q_norm), r.eps, n * r.heads)
         g.rms(r.head, p.k, p.k, .Some(on.k_norm), r.eps, n * r.kv_heads)
-        g.step("drafter")?
+        g.step("drafter")
         g.swing(r.heads, p.q, n)
         g.swing(r.kv_heads, p.k, n)
-        g.step("drafter")?
+        g.step("drafter")
         // Written after what is remembered, where the next tokens to remember will replace them.
         g.spread(g.keep, on.past, [(n * kv).to_u32(), p.k.to_u32(), p.v.to_u32(), (at * kv).to_u32()], n * kv)
-        g.step("drafter")?
+        g.step("drafter")
         g.d.run(g.draft[0].look, g.base, on.past, [
             r.head.to_u32(), r.heads.to_u32(), (r.heads / r.kv_heads).to_u32(), kv.to_u32(), at.to_u32(), r.window.to_u32(),
             p.q.to_u32(), p.mixed.to_u32(), p.look.to_u32(), 0, n.to_u32(),
         ], r.heads, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.mul(o, on.o, p.mixed, p.a, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.blend(p.a, p.b, on.attn_base, 1, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.each(g.add, n * r.width, p.x, p.b)
-        g.step("drafter")?
+        g.step("drafter")
         g.rms(r.width, p.x, p.a, .Some(on.ffn_norm), r.eps, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.mul(ffn_blend, on.ffn_blend, p.a, p.dyn, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.blend(p.a, p.b, on.ffn_base, 0, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.mul(up, on.up, p.b, p.up, n)
         g.mul(gate, on.gate, p.b, p.gate, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.each(g.silu, n * r.hidden, p.up, p.gate)
-        g.step("drafter")?
+        g.step("drafter")
         g.mul(down, on.down, p.up, p.a, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.blend(p.a, p.b, on.ffn_base, 1, n)
-        g.step("drafter")?
+        g.step("drafter")
         g.each(g.add, n * r.width, p.x, p.b)
-        g.step("drafter")?
+        g.step("drafter")
     }
     // The first place holds the sure token, so nothing is guessed there.
     let many = n - 1
     g.rms(r.width, p.x + r.width, p.a, .Some(g.draft[0].out_norm), r.eps, many)
-    g.step("drafter")?
+    g.step("drafter")
     let ways = p.picks + PLACES * r.top * 2
     let (gate, rank) = (g.draft[0].r.gate, g.draft[0].r.gate.rows)
     g.mul(m.out, g.out, p.a, p.scores, many)
     g.mul(gate, g.draft[0].gate, p.a, ways, many)
-    g.step("drafter")?
+    g.step("drafter")
     g.d.run(g.draft[0].best, g.base, 0, [m.shape.words.to_u32(), p.scores.to_u32(), p.picks.to_u32()], many, 1)
     g.base = mine
     g.d.hand_over()
     let size = PLACES * (r.top * 2 + rank)
     g.d.carry(g.draft[0].work, p.picks * 4, g.stage, 0, size * 4)
     g.d.finish()?
-    if g.watch { g.step("drafter")? }
     let found: Vec<f32> = Vec.filled(size, 0.0)
     g.stage.read_f32(0, mut found.items.slice_mut(0, size))
     g.draft[0].r.choose(found, last, many)

@@ -55,8 +55,6 @@ pub struct Gpu {
     /// Glimmer's drafter, if one is loaded.
     pub draft: Vec<Draft>
     priv norm: u64, priv rotate: u64, priv keep: u64, priv attend: u64, priv add: u64, priv silu: u64, priv sigmoid: u64, priv finals: u64
-    /// When set, waits for every step by itself, and adds up what each kind of step took.
-    pub watch: bool, pub spent: Vec<(str, u64)>, priv clock: u64
 }
 
 pub fn Kind.ggml(k: Kind) -> u32 {
@@ -223,7 +221,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         base: dev.pair(work, fixed)?,
         norm: dev.pipeline(NORM_SPV, [0])?, rotate: dev.pipeline(ROTATE_SPV, [0])?, keep: dev.pipeline(KEEP_SPV, [0])?, attend: if s.head == 32 || s.head == 64 || s.head == 128 || s.head == 256 { dev.pipeline(FOCUS_SPV, [(s.head / 32).to_u32()])? } else { dev.pipeline(ATTEND_SPV, [0])? },
         add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, sigmoid: dev.pipeline(EACH_SPV, [2])?, finals: dev.pipeline(EACH_SPV, [3])?,
-        d: dev, watch: false, spent: [], clock: 0, draft: [],
+        d: dev, draft: [],
     }
 }
 
@@ -353,25 +351,28 @@ priv fn Gpu.turn(mut g: Gpu, s: Shape, heads: u64, at: u64, n: u64) needs { Nati
     g.spread(g.rotate, 0, [s.head.to_u32(), heads.to_u32(), n.to_u32(), at.to_u32(), g.at.angles.to_u32()], n * heads * (s.head / 2))
 }
 
-/// Makes what was recorded finish before what comes next. `what` names it for `watch`.
-pub fn Gpu.step(mut g: Gpu, what: str) needs { Native, std.sys.Clock } fails { GpuFailure } {
-    if !g.watch { g.d.settle(); return }
-    g.d.finish()?
-    let now = std.sys.Clock.now()
-    let took = now - g.clock
-    g.clock = now
-    for i in 0..g.spent.len() { if g.spent[i].0 == what { g.spent[i] = (what.clone(), g.spent[i].1 + took); return } }
-    g.spent.push((what.clone(), took))
+/// Makes what was recorded finish before what comes next. `what` names it for `--profile`.
+pub fn Gpu.step(mut g: Gpu, what: str) needs { Native } {
+    g.d.mark(what)
+    g.d.settle()
+}
+
+/// Times every step from now on.
+pub fn Gpu.watch(mut g: Gpu) needs { Native } fails { GpuFailure } { g.d.time_steps()? }
+/// Nanoseconds spent on each kind of step since the last time this was asked.
+pub fn Gpu.spent(mut g: Gpu) -> Vec<(str, u64)> {
+    let spent = g.d.spent.clone()
+    g.d.spent = []
+    spent
 }
 
 /// Runs this GPU's layers on `x`, which holds `n` tokens that follow `start` earlier ones, and
 /// answers scores for every token, or for the last one only.
-pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool) -> Vec<f32> needs { Native, std.sys.Clock } fails { GpuFailure } {
+pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool) -> Vec<f32> needs { Native } fails { GpuFailure } {
     let s = m.shape
     let glimmer = s.family == .MuseGlimmer
     assert n > 0 && n <= BATCH
     g.grow(m, start + n)?
-    if g.watch { g.clock = std.sys.Clock.now() }
     let p = g.at
     let kv = s.kv_heads * s.head
     let wide = s.heads * s.head
@@ -396,7 +397,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         let on = g.layers[l - g.first]
         g.tap(m, l, n)
         g.rms(s.width, p.x, p.a, .Some(on.attn_norm), s.eps, n)
-        g.step("norms")?
+        g.step("norms")
         g.mul(y.q, on.q, p.a, p.q, n)
         g.mul(y.k, on.k, p.a, p.k, n)
         g.mul(y.v, on.v, p.a, p.v, n)
@@ -405,19 +406,19 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         g.bend(y, on, .K, p.a, p.k, n)
         g.bend(y, on, .V, p.a, p.v, n)
         g.bend(y, on, .AttnGate, p.a, p.open, n)
-        g.step("weights")?
+        g.step("weights")
         if glimmer {
             g.rms(s.head, p.q, p.q, .Some(on.q_norm), s.eps, n * s.heads)
             g.rms(s.head, p.k, p.k, .Some(on.k_norm), s.eps, n * s.kv_heads)
-            g.step("norms")?
+            g.step("norms")
         }
         if !glimmer || y.sliding {
             g.turn(s, s.heads, p.q, n)
             g.turn(s, s.kv_heads, p.k, n)
-            g.step("positions")?
+            g.step("positions")
         }
         g.spread(g.keep, on.past, [(n * kv).to_u32(), p.k.to_u32(), p.v.to_u32(), (start * kv).to_u32()], n * kv)
-        g.step("remembering")?
+        g.step("remembering")
         let window: u64 = if y.sliding { s.window } else { 0 }
         let some = std.num.min(n, std.num.max(p.looks / (s.heads * (start + n)), 1))
         let t: u64 = 0
@@ -427,31 +428,31 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
                 s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), start.to_u32(), window.to_u32(),
                 p.q.to_u32(), p.mixed.to_u32(), p.look.to_u32(), t.to_u32(), 0,
             ], s.heads, now)
-            g.step("attention")?
+            g.step("attention")
             t += now
         }
-        if glimmer { g.each(g.sigmoid, n * wide, p.mixed, p.open); g.step("adding and gates")? }
+        if glimmer { g.each(g.sigmoid, n * wide, p.mixed, p.open); g.step("adding and gates") }
         g.mul(y.o, on.o, p.mixed, p.o, n)
         g.bend(y, on, .O, p.mixed, p.o, n)
-        g.step("weights")?
-        if glimmer { g.rms(s.width, p.o, p.o, .Some(on.attn_post), 1e-8, n); g.step("norms")? }
+        g.step("weights")
+        if glimmer { g.rms(s.width, p.o, p.o, .Some(on.attn_post), 1e-8, n); g.step("norms") }
         g.each(g.add, n * s.width, p.x, p.o)
-        g.step("adding and gates")?
+        g.step("adding and gates")
         g.rms(s.width, p.x, p.a, .Some(on.ffn_norm), s.eps, n)
-        g.step("norms")?
+        g.step("norms")
         g.mul(y.up, on.up, p.a, p.up, n)
         g.mul(y.gate, on.gate, p.a, p.gate, n)
         g.bend(y, on, .Up, p.a, p.up, n)
         g.bend(y, on, .Gate, p.a, p.gate, n)
-        g.step("weights")?
+        g.step("weights")
         g.each(g.silu, n * s.hidden, p.up, p.gate)
-        g.step("adding and gates")?
+        g.step("adding and gates")
         g.mul(y.down, on.down, p.up, p.o, n)
         g.bend(y, on, .Down, p.up, p.o, n)
-        g.step("weights")?
-        if glimmer { g.rms(s.width, p.o, p.o, .Some(on.ffn_post), 1e-8, n); g.step("norms")? }
+        g.step("weights")
+        if glimmer { g.rms(s.width, p.o, p.o, .Some(on.ffn_post), 1e-8, n); g.step("norms") }
         g.each(g.add, n * s.width, p.x, p.o)
-        g.step("adding and gates")?
+        g.step("adding and gates")
         let stretch: u64 = if n > 32 { 1 } else { STRETCH }
         if (l - g.first) % stretch == stretch - 1 { g.d.send()? }
     }
@@ -459,9 +460,9 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
     let count = n - from
     assert count <= SCORED
     g.rms(s.width, p.x + from * s.width, p.a, .Some(g.out_norm), s.eps, count)
-    g.step("norms")?
+    g.step("norms")
     g.mul(m.out, g.out, p.a, p.scores, count)
-    g.step("weights")?
+    g.step("weights")
     if glimmer { g.spread(g.finals, 0, [(count * s.words).to_u32(), p.scores.to_u32(), 0, s.logit_scale.to_bits(), s.logit_cap.to_bits()], count * s.words) }
     g.inform(m, start, n)?
     g.d.hand_over()
