@@ -1,0 +1,16 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Blends each token's numbers with those of the tokens before it, `taps` in all. The weight is a
+// fixed part for each number, plus a part worked out per token for each GROUP numbers.
+layout(constant_id = 0) const uint GROUP = 16;
+layout(push_constant) uniform P { uint count, width, src, dst, base, dyn, step_, taps; };
+void main() {
+    uint n = nth();
+    if (n >= count) return;
+    uint t = n / width, i = n % width;
+    float sum = 0.0;
+    for (uint k = 0; k < taps && k <= t; k++)
+        sum += (fixed_[base + k * width + i] + w[dyn + t * step_ + k * (width / GROUP) + i / GROUP]) * w[src + n - k * width];
+    w[dst + n] = sum;
+}

@@ -38,7 +38,7 @@ def lora(path,fam,W,H,heads,kv,head,layers,rank=3,alpha=6.0):
 def write(path,fam,t,plain,W,H,heads,kv,head,layers,seed=1,words=300,window=5,adds={}):
     rng=np.random.default_rng(seed); w=GGUFWriter(path,fam)
     w.add_block_count(layers); w.add_embedding_length(W); w.add_feed_forward_length(H); w.add_head_count(heads); w.add_head_count_kv(kv)
-    w.add_key_length(head); w.add_layer_norm_rms_eps(1e-5); w.add_context_length(8192); w.add_rope_freq_base(10000.0)
+    w.add_key_length(head); w.add_value_length(head); w.add_layer_norm_rms_eps(1e-5); w.add_context_length(8192); w.add_rope_freq_base(10000.0)
     if fam=='muse-glimmer':
         w.add_sliding_window(window); w.add_float32(fam+'.logit_scale',0.5); w.add_float32(fam+'.final_logit_softcapping',30.0)
     bs=list(range(33,127))+list(range(161,173))+list(range(174,256)); m={b:chr(b) for b in bs}; n=0

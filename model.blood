@@ -60,9 +60,9 @@ pub struct Model {
     pub extra: Vec<u8>
 }
 
-priv struct Reader { priv info: gguf.Info }
+pub struct Reader { pub info: gguf.Info }
 
-priv fn Reader.find(f: Reader, d: [u8], name: str) -> Option<Tensor> fails { Unsupported } {
+pub fn Reader.find(f: Reader, d: [u8], name: str) -> Option<Tensor> fails { Unsupported } {
     let .Some(t) = gguf.find_tensor(d, f.info, name) else { return .None }
     let .Some(kind) = Kind.from_ggml(t.elem_type) else { fail Unsupported { what: "number format ${t.elem_type} (tensor $name)" } }
     let .Some(span) = gguf.tensor_data_span(f.info, t) else { fail Unsupported { what: "position of tensor $name" } }
@@ -70,11 +70,11 @@ priv fn Reader.find(f: Reader, d: [u8], name: str) -> Option<Tensor> fails { Uns
     .Some(Tensor { kind, at: span.offset, cols: t.dims[0], rows: t.dims[1] })
 }
 
-priv fn Reader.need(f: Reader, d: [u8], name: str) -> Tensor fails { Unsupported } {
+pub fn Reader.need(f: Reader, d: [u8], name: str) -> Tensor fails { Unsupported } {
     match f.find(d, name)? { .Some(t) => t, .None => fail Unsupported { what: "file without $name" } }
 }
 
-priv fn Reader.numbers(f: Reader, d: [u8], name: str) -> Vec<f32> fails { Unsupported } {
+pub fn Reader.numbers(f: Reader, d: [u8], name: str) -> Vec<f32> fails { Unsupported } {
     let out: Vec<f32> = []
     read_row(d, f.need(d, name)?, 0, mut out)
     out

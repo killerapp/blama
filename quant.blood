@@ -2,23 +2,23 @@ namespace blama
 
 /// The ggml tensor formats this engine reads.
 @derive(Copy, Eq)
-pub enum Kind { F32, F16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K }
+pub enum Kind { F32, F16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, BF16 }
 
 pub fn Kind.from_ggml(t: u32) -> Option<Kind> {
     match t {
         0 => .Some(.F32), 1 => .Some(.F16), 2 => .Some(.Q4_0), 6 => .Some(.Q5_0),
-        8 => .Some(.Q8_0), 12 => .Some(.Q4_K), 13 => .Some(.Q5_K), 14 => .Some(.Q6_K), _ => .None,
+        8 => .Some(.Q8_0), 12 => .Some(.Q4_K), 13 => .Some(.Q5_K), 14 => .Some(.Q6_K), 30 => .Some(.BF16), _ => .None,
     }
 }
 
 /// Weights per block.
 pub fn Kind.span(k: Kind) -> u64 {
-    match k { .F32 | .F16 => 1, .Q4_0 | .Q5_0 | .Q8_0 => 32, .Q4_K | .Q5_K | .Q6_K => 256 }
+    match k { .F32 | .F16 | .BF16 => 1, .Q4_0 | .Q5_0 | .Q8_0 => 32, .Q4_K | .Q5_K | .Q6_K => 256 }
 }
 
 /// Bytes per block.
 pub fn Kind.size(k: Kind) -> u64 {
-    match k { .F32 => 4, .F16 => 2, .Q4_0 => 18, .Q5_0 => 22, .Q8_0 => 34, .Q4_K => 144, .Q5_K => 176, .Q6_K => 210 }
+    match k { .F32 => 4, .F16 | .BF16 => 2, .Q4_0 => 18, .Q5_0 => 22, .Q8_0 => 34, .Q4_K => 144, .Q5_K => 176, .Q6_K => 210 }
 }
 
 /// A weight matrix inside the mapped file: `rows` rows of `cols` weights.
@@ -302,7 +302,7 @@ pub fn dot_row(kind: Kind, w: [u8], cols: u64, x: Steps, v: u64) -> f32 {
         .Q4_K => row_q4_k(w, q, sums, scale),
         .Q5_K => row_q5_k(w, q, sums, scale),
         .Q6_K => row_q6_k(w, q, sums, scale),
-        .F32 | .F16 => 0.0,
+        .F32 | .F16 | .BF16 => 0.0,
     }
 }
 
@@ -315,6 +315,7 @@ pub fn read_row(d: [u8], t: Tensor, r: u64, mut out: Vec<f32>) {
         match t.kind {
             .F32 => out.push(real(w, at)),
             .F16 => out.push(half(w, at)),
+            .BF16 => out.push(std.f32.from_bits((w[at].to_u32() << 16) | (w[at + 1].to_u32() << 24))),
             .Q8_0 => {
                 let s = half(w, at)
                 for i: u64 in 0..32 {
@@ -378,10 +379,10 @@ priv fn fill_rows(d: [u8], t: Tensor, x: [f32], steps: Steps, n: u64, first: u64
     for i in 0..out.len() / n {
         let r = first + i
         let w = d[t.at + r * stride..t.at + (r + 1) * stride]
-        if t.kind == .F16 { row.clear(); read_row(d, t, r, mut row) }
+        if t.kind == .F16 || t.kind == .BF16 { row.clear(); read_row(d, t, r, mut row) }
         for v in 0..n {
             let here = x[v * t.cols..(v + 1) * t.cols]
-            out[i * n + v] = match t.kind { .F32 => row_f32(w, here), .F16 => dot_f32(row, here), _ => dot_row(t.kind, w, t.cols, steps, v) }
+            out[i * n + v] = match t.kind { .F32 => row_f32(w, here), .F16 | .BF16 => dot_f32(row, here), _ => dot_row(t.kind, w, t.cols, steps, v) }
         }
     }
 }

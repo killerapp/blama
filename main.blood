@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --profile to see where its time goes, --no-guess to read one token at a time, and --ctx N to set aside room for a conversation of N tokens.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --profile to see where its time goes, --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once, --no-guess to read one token at a time, and --ctx N to set aside room for a conversation of N tokens.\n"
 
 struct BadUse { why: str }
 
@@ -48,6 +48,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let gpu = false
     let profile = false
     let guess = true
+    let drafter = ""
+    let guesses: u64 = 7
     let gpu_layers: Option<u64> = .None
     let card: Option<u64> = .None
     let room = ROOM
@@ -85,6 +87,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
             let .Some(e) = Effort.named(v) else { fail BadUse { why: "--effort takes low, medium, high or xhigh" } }
             effort = e
         }
+        else if a == "--drafter" { drafter = v }
+        else if a == "--guesses" { guesses = std.num.parse_u64(v)? }
         else if a == "--lora" { lora = v }
         else if a == "--lora-scale" { lora_scale = std.num.parse_f64(v)?.to_f32() }
         else if a == "--bench" { bench_card(std.num.parse_u64(v)?)?; return .None }
@@ -99,11 +103,19 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let m = Model.load(d)?
     if lora != "" { m.adapt(std.sys.Fs.read(lora)?, lora_scale)? }
     let gpus: Vec<Gpu> = []
-    if gpu { gpus.push(Gpu.open(m, d, gpu_layers, card, room)?) }
+    if drafter != "" {
+        if !gpu { fail BadUse { why: "--drafter needs --gpu" } }
+        let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
+        defer unmap(move more)
+        let r = Drafter.load(more.view_of(), m)?
+        let g = Gpu.open(m, d, gpu_layers, card, room, r.size())?
+        g.attach(move r, more.view_of())?
+        gpus.push(move g)
+    } else if gpu { gpus.push(Gpu.open(m, d, gpu_layers, card, room, 0)?) }
     let mem = Memory.new(m, move gpus)
     if port > 0 {
         if port > 65535 { fail BadUse { why: "--serve needs a port below 65536" } }
-        return .Some(Job { seat: Seat { model: move m, mem: move mem, seen: [], effort, guess }, path: move path, port: port.to_u16() })
+        return .Some(Job { seat: Seat { model: move m, mem: move mem, seen: [], effort, guess, guesses }, path: move path, port: port.to_u16() })
     }
     let text = if raw { prompt } else { chat_prompt(m, [Turn { role: "user", content: prompt }], [], effort, today())? }
     let ids = m.vocab.encode(text, true)
@@ -138,7 +150,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let out = std.bytes.Bytes.new()
     let ear = Listener.new(m, !raw, [], false)
     let thinking = false
-    let ahead = Ahead.new(guess)
+    let ahead = Ahead.new(guess, guesses)
     while made < limit {
         ear.guide(m, mut scores.items.slice_mut(scores.len() - words, scores.len()))
         let next = taste.pick(scores[scores.len() - words..scores.len()])

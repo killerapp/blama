@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Finds the BEST highest of each vector's `width` numbers, highest first: writes their places (as
+// integers), then the numbers.
+layout(constant_id = 0) const uint BEST = 16;
+layout(push_constant) uniform P { uint width, src, dst; };
+shared float top[64 * BEST];
+shared uint who[64 * BEST];
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint at = src + gl_WorkGroupID.x * width;
+    float s[BEST];
+    uint p[BEST];
+    for (uint i = 0; i < BEST; i++) { s[i] = -1e38; p[i] = 0; }
+    for (uint i = me; i < width; i += 64) {
+        float v = w[at + i];
+        if (v <= s[BEST - 1]) continue;
+        uint j = BEST - 1;
+        while (j > 0 && s[j - 1] < v) { s[j] = s[j - 1]; p[j] = p[j - 1]; j--; }
+        s[j] = v;
+        p[j] = i;
+    }
+    for (uint i = 0; i < BEST; i++) { top[me * BEST + i] = s[i]; who[me * BEST + i] = p[i]; }
+    barrier();
+    // Each invocation finds the ranks of its own.
+    for (uint i = 0; i < BEST; i++) {
+        uint rank = 0;
+        for (uint j = 0; j < 64 * BEST; j++) if (top[j] > s[i] || (top[j] == s[i] && who[j] < p[i])) rank++;
+        if (rank < BEST) {
+            uint to = dst + gl_WorkGroupID.x * BEST * 2 + rank;
+            w[to] = uintBitsToFloat(p[i]);
+            w[to + BEST] = s[i];
+        }
+    }
+}

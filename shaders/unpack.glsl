@@ -42,6 +42,10 @@ vec4 four(uint row, uint c, uint j) {
         uint a = row + c * 32 + j * 4;
         return vec4(half_at(a), half_at(a + 1), half_at(a + 2), half_at(a + 3));
     }
+    if (KIND == 30) {
+        uint a = row + c * 32 + j * 4;
+        return uintBitsToFloat(uvec4(h[a], h[a + 1], h[a + 2], h[a + 3]) << 16);
+    }
     if (KIND == 8) return signed_(pair(row + c * 17 + 1 + j * 2));
     if (KIND == 2) return nibbles(pair(row + c * 9 + 1 + (j & 3) * 2) >> (j & 4));
     if (KIND == 6) {

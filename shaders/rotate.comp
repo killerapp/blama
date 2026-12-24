@@ -3,6 +3,7 @@
 #include "common.glsl"
 // Turns each pair of values by its angle. `angles` holds (sin, cos) per token and pair, worked out
 // on the CPU because a GPU's own sin and cos may be coarse.
+layout(constant_id = 0) const uint APART = 0; // 1 pairs number i with i + half a head, 0 with the next one
 layout(push_constant) uniform P { uint head, heads, tokens, at, angles; };
 void main() {
     uint pairs = head / 2;
@@ -10,8 +11,9 @@ void main() {
     if (i >= tokens * heads * pairs) return;
     uint t = i / (heads * pairs);
     uint a = angles + (t * pairs + i % pairs) * 2;
-    uint p = at + i * 2;
-    float x = w[p], y = w[p + 1];
+    uint p = at + (APART != 0 ? i / pairs * head + i % pairs : i * 2);
+    uint r = p + (APART != 0 ? pairs : 1);
+    float x = w[p], y = w[r];
     w[p] = x * w[a + 1] - y * w[a];
-    w[p + 1] = x * w[a] + y * w[a + 1];
+    w[r] = x * w[a] + y * w[a + 1];
 }

@@ -12,13 +12,15 @@ priv const ALIKE: u64 = 3
 /// little time and never changes the reply.
 pub struct Ahead {
     priv on: bool
+    /// How many tokens a drafter guesses at once.
+    priv count: u64
     priv guess: Vec<u32>
     /// Scores after the sure token and after each guess, and how many guesses have come true.
     priv rows: Vec<f32>, priv hits: u64
     pub tried: u64, pub right: u64
 }
 
-pub fn Ahead.new(on: bool) -> Ahead { Ahead { on, guess: [], rows: [], hits: 0, tried: 0, right: 0 } }
+pub fn Ahead.new(on: bool, count: u64) -> Ahead { Ahead { on, count, guess: [], rows: [], hits: 0, tried: 0, right: 0 } }
 
 /// Scores for what follows `ids`. All but the last of them must have been read.
 pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
@@ -32,7 +34,9 @@ pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32
     // Forget the guesses that were wrong.
     mem.rewind(m, ids.len() - 1)
     a.hits = 0
-    a.guess = if a.on && mem.gpu.len() > 0 { repeat_of(ids) } else { [] }
+    a.guess = if !a.on || mem.gpu.len() == 0 { [] }
+        else if mem.gpu[0].draft.len() == 0 { repeat_of(ids) }
+        else { mem.gpu[0].guess(m, d, next, ids.len() - 1, std.num.min(a.count, GUESSES))? }
     if a.guess.len() == 0 { return m.read(d, mut mem, [next], false)? }
     let batch: Vec<u32> = [next]
     batch.append_copy(a.guess)

@@ -52,15 +52,17 @@ pub struct Gpu {
     priv muls: Vec<u64>, priv many: Vec<u64>, priv few: Vec<u64>, priv tiled: Vec<u64>
     /// Q4_K times one vector.
     priv fast: u64
+    /// Glimmer's drafter, if one is loaded.
+    pub draft: Vec<Draft>
     priv norm: u64, priv rotate: u64, priv keep: u64, priv attend: u64, priv add: u64, priv silu: u64, priv sigmoid: u64, priv finals: u64
     /// When set, waits for every step by itself, and adds up what each kind of step took.
     pub watch: bool, pub spent: Vec<(str, u64)>, priv clock: u64
 }
 
 pub fn Kind.ggml(k: Kind) -> u32 {
-    match k { .F32 => 0, .F16 => 1, .Q4_0 => 2, .Q5_0 => 6, .Q8_0 => 8, .Q4_K => 12, .Q5_K => 13, .Q6_K => 14 }
+    match k { .F32 => 0, .F16 => 1, .Q4_0 => 2, .Q5_0 => 6, .Q8_0 => 8, .Q4_K => 12, .Q5_K => 13, .Q6_K => 14, .BF16 => 30 }
 }
-pub const KINDS: [Kind; 8] = [.F32, .F16, .Q4_0, .Q5_0, .Q8_0, .Q4_K, .Q5_K, .Q6_K]
+pub const KINDS: [Kind; 9] = [.F32, .F16, .Q4_0, .Q5_0, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .BF16]
 
 pub fn Tensor.size(t: Tensor) -> u64 { t.stride() * t.rows }
 
@@ -116,8 +118,9 @@ pub fn gpu_list() -> Vec<Graphics> needs { Native } fails { GpuFailure } {
 
 /// Puts the last layers of `m` on a GPU: `layers` of them, or as many as should fit.
 /// `card` is a position in `gpu_list`; without one, the best real graphics card is used. `room` is
-/// how many remembered tokens to make space for at first.
-pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room: u64) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
+/// how many remembered tokens to make space for at first, and `spare` how many bytes to leave free for
+/// a drafter.
+pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room: u64, spare: u64) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
     let s = m.shape
     let v = Vulkan.open()?
     let cards = v.cards()?
@@ -139,7 +142,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         .None => {
             // Leave a tenth of the card for the screen and other programs.
             let left = c.memory / 10 * 9
-            let used = floats * 4 + STAGE + m.out.size()
+            let used = floats * 4 + STAGE + m.out.size() + spare
             let n: u64 = 0
             while n < s.layers {
                 used += m.layers[s.layers - 1 - n].size() + room * kv * 8
@@ -152,7 +155,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     }
     let adjusted: u64 = 0
     for y in m.layers { adjusted += y.bends.len() }
-    let dev = v.device(c, (s.layers * 9 + adjusted * 2 + 2).to_u32())?
+    let dev = v.device(c, (s.layers * 9 + adjusted * 2 + 2 + DRAFT_SETS).to_u32())?
 
     let norms: Vec<f32> = []
     let out_norm = tuck(mut norms, m.out_norm)
@@ -205,10 +208,11 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
             for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_gate ?? y.q] { if t.kind == kind { used = true } }
         }
         if used {
-            muls[i] = dev.pipeline(MUL_SPV, [kind.ggml()])?
-            many[i] = dev.pipeline(MANY_SPV, [kind.ggml(), 8, 2, 8])?
-            few[i] = dev.pipeline(MANY_SPV, [kind.ggml(), 4, 2, 32])?
-            if c.tiles is .Some(shape) { tiled[i] = dev.pipeline(TENSOR_SPV, tile_settings(kind, shape))? }
+            let (a, b, c, d) = mul_shaders(mut dev, kind)?
+            muls[i] = a
+            many[i] = b
+            few[i] = c
+            tiled[i] = d
             if kind == .Q4_K { fast = dev.pipeline(FAST_SPV, [8])? }
         }
     }
@@ -219,8 +223,17 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         base: dev.pair(work, fixed)?,
         norm: dev.pipeline(NORM_SPV, [0])?, rotate: dev.pipeline(ROTATE_SPV, [0])?, keep: dev.pipeline(KEEP_SPV, [0])?, attend: if s.head == 32 || s.head == 64 || s.head == 128 || s.head == 256 { dev.pipeline(FOCUS_SPV, [(s.head / 32).to_u32()])? } else { dev.pipeline(ATTEND_SPV, [0])? },
         add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, sigmoid: dev.pipeline(EACH_SPV, [2])?, finals: dev.pipeline(EACH_SPV, [3])?,
-        d: dev, watch: false, spent: [], clock: 0,
+        d: dev, watch: false, spent: [], clock: 0, draft: [],
     }
+}
+
+/// The shaders that multiply matrices of one format: by one vector, by many, by a few, and by many on
+/// matrix hardware (0 without it).
+priv fn mul_shaders(mut dev: Device, kind: Kind) -> (u64, u64, u64, u64) needs { Native } fails { GpuFailure } {
+    (
+        dev.pipeline(MUL_SPV, [kind.ggml()])?, dev.pipeline(MANY_SPV, [kind.ggml(), 8, 2, 8])?, dev.pipeline(MANY_SPV, [kind.ggml(), 4, 2, 32])?,
+        match dev.tiles { .Some(shape) => dev.pipeline(TENSOR_SPV, tile_settings(kind, shape))?, .None => 0 },
+    )
 }
 
 /// tensor.comp's settings: 128 rows by 128 vectors a workgroup, in square shares.
@@ -292,7 +305,7 @@ priv fn Gpu.grow(mut g: Gpu, m: Model, need: u64) needs { Native } fails { GpuFa
     g.room = room
 }
 
-priv fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { Native } {
+pub fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { Native } {
     let k: u64 = 0
     for i in 0..KINDS.len() { if KINDS[i] == t.kind { k = i } }
     let push: [u32; 6] = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), x.to_u32(), y.to_u32(), n.to_u32()]
@@ -320,19 +333,19 @@ priv fn Gpu.bend(mut g: Gpu, y: Layer, on: Placed, part: Spot, x: u64, out: u64,
 }
 
 /// Normalizes `n` vectors; `by` is where the weights are, if there are any.
-priv fn Gpu.rms(mut g: Gpu, width: u64, src: u64, dst: u64, by: Option<u64>, eps: f32, n: u64) needs { Native } {
+pub fn Gpu.rms(mut g: Gpu, width: u64, src: u64, dst: u64, by: Option<u64>, eps: f32, n: u64) needs { Native } {
     let scaled: u32 = if by is .Some(_) { 1 } else { 0 }
     g.d.run(g.norm, g.base, 0, [width.to_u32(), src.to_u32(), dst.to_u32(), scaled, (by ?? 0).to_u32(), eps.to_bits()], n, 1)
 }
 
 /// Runs a shader that does one of `count` things per invocation.
-priv fn Gpu.spread(mut g: Gpu, pipe: u64, set: u64, push: [u32], count: u64) needs { Native } {
+pub fn Gpu.spread(mut g: Gpu, pipe: u64, set: u64, push: [u32], count: u64) needs { Native } {
     let groups = (count + 63) / 64
     let x = std.num.min(groups, 32768)
     g.d.run(pipe, g.base, set, push, x, (groups + x - 1) / x)
 }
 
-priv fn Gpu.each(mut g: Gpu, pipe: u64, count: u64, a: u64, b: u64) needs { Native } {
+pub fn Gpu.each(mut g: Gpu, pipe: u64, count: u64, a: u64, b: u64) needs { Native } {
     g.spread(pipe, 0, [count.to_u32(), a.to_u32(), b.to_u32()], count)
 }
 
@@ -341,7 +354,7 @@ priv fn Gpu.turn(mut g: Gpu, s: Shape, heads: u64, at: u64, n: u64) needs { Nati
 }
 
 /// Makes what was recorded finish before what comes next. `what` names it for `watch`.
-priv fn Gpu.step(mut g: Gpu, what: str) needs { Native, std.sys.Clock } fails { GpuFailure } {
+pub fn Gpu.step(mut g: Gpu, what: str) needs { Native, std.sys.Clock } fails { GpuFailure } {
     if !g.watch { g.d.settle(); return }
     g.d.finish()?
     let now = std.sys.Clock.now()
@@ -381,6 +394,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         let y = m.layers.get_view(l)
         let .Some(y) = y else { break }
         let on = g.layers[l - g.first]
+        g.tap(m, l, n)
         g.rms(s.width, p.x, p.a, .Some(on.attn_norm), s.eps, n)
         g.step("norms")?
         g.mul(y.q, on.q, p.a, p.q, n)
@@ -411,7 +425,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
             let now = std.num.min(some, n - t)
             g.d.run(g.attend, g.base, on.past, [
                 s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), start.to_u32(), window.to_u32(),
-                p.q.to_u32(), p.mixed.to_u32(), p.look.to_u32(), t.to_u32(),
+                p.q.to_u32(), p.mixed.to_u32(), p.look.to_u32(), t.to_u32(), 0,
             ], s.heads, now)
             g.step("attention")?
             t += now
@@ -449,6 +463,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
     g.mul(m.out, g.out, p.a, p.scores, count)
     g.step("weights")?
     if glimmer { g.spread(g.finals, 0, [(count * s.words).to_u32(), p.scores.to_u32(), 0, s.logit_scale.to_bits(), s.logit_cap.to_bits()], count * s.words) }
+    g.inform(m, start, n)?
     g.d.hand_over()
     g.d.carry(g.work, p.scores * 4, g.stage, 0, count * s.words * 4)
     g.d.finish()?

@@ -66,7 +66,7 @@ pub struct Cards { pub object: str, pub data: Vec<Card> }
 
 /// The model, what it remembers, and the tokens behind that memory. A new request that starts like
 /// the last one only reads what differs.
-pub struct Seat { pub model: Model, pub mem: Memory, pub seen: Vec<u32>, pub owner: u64 = 0, pub effort: Effort, pub guess: bool }
+pub struct Seat { pub model: Model, pub mem: Memory, pub seen: Vec<u32>, pub owner: u64 = 0, pub effort: Effort, pub guess: bool, pub guesses: u64 }
 
 /// One reply being written.
 pub struct Reply {
@@ -190,7 +190,7 @@ pub fn Reply.new(m: Model, ask: Ask, usual: Effort, now: u64, today: str) -> Rep
     for t in q.tools { names.push(t.name.clone()) }
     Reply {
         asked: ids.len(), ids, at: 0, reused: 0, limit: ask.max_completion_tokens ?? ask.max_tokens ?? LONGEST, made: 0, key: std.sync.next_unique_id(),
-        taste, ear: Listener.new(m, true, names, q.must), scores: [], ahead: Ahead.new(false), held: std.bytes.Bytes.new(), began: now, ready: now, why: "", usage,
+        taste, ear: Listener.new(m, true, names, q.must), scores: [], ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, why: "", usage,
         tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true, call: "", calls: [], told: 0,
     }
 }
@@ -230,7 +230,7 @@ priv fn whole(b: [u8]) -> u64 {
 /// Reads some tokens, or writes one. New text is appended to `out`.
 pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
     // Another reply has used the memory since, so find out what is left of this one.
-    if s.owner != r.key { s.owner = r.key; r.at = 0; r.ahead = Ahead.new(s.guess) }
+    if s.owner != r.key { s.owner = r.key; r.at = 0; r.ahead = Ahead.new(s.guess, s.guesses) }
     if r.at < r.ids.len() {
         if r.at == 0 {
             // The last token is always read again, because its scores are what comes next.

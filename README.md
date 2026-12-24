@@ -19,7 +19,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 
 ## What doesn't
 
-Images and video, speculative decoding (Glimmer's DFlash drafter), JSON-only replies (`response_format`), mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
+Images and video, JSON-only replies (`response_format`), mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
 
 ## Use
 
@@ -47,6 +47,8 @@ The GPU multiplies by full-precision vectors, where the CPU first rounds them to
 NVIDIA cards with tensor cores (RTX 20 and later) read prompts of 32 tokens or more on those, through `VK_KHR_cooperative_matrix`. They round weights and vectors to 16-bit floats, as llama.cpp does. Other cards, and older drivers, use ordinary shaders; `--gpus` says "matrix hardware" where it is used.
 
 On a GPU, blama guesses the next tokens when the text repeats something from earlier in the conversation, and checks up to 15 guesses in one go. Only guesses the model would have written itself are kept. `--no-guess` turns this off.
+
+With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens it guesses at once: 7 unless you say otherwise, 15 at most. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models).
 
 `--bench N` times card N's matrix steps by themselves on random weights, for tuning the shaders. `--profile` runs a prompt while waiting for every step by itself, and prints where the time went; the run as a whole is slower for it.
 
@@ -99,6 +101,7 @@ blood test
 - `model.blood`: loading, the transformer itself, choosing tokens
 - `gpu.blood`: the transformer on a graphics card
 - `guess.blood`: guessing tokens ahead
+- `draft.blood`: Glimmer's drafter, on the GPU
 - `vulkan.blood`: calling the Vulkan driver
 - `shaders/`: the GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
 - `chat.blood`: conversation formats

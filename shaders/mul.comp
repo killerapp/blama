@@ -29,6 +29,11 @@ float run(uint row, uint c, uint xs) {
         for (uint i = 0; i < n; i++) sum += half_at(row + c * 32 + i) * w[xs + i];
         return sum;
     }
+    if (KIND == 30) { // BF16, the upper half of a 32-bit float
+        uint n = min(32, cols - c * 32);
+        for (uint i = 0; i < n; i++) sum += uintBitsToFloat(uint(d[row + c * 32 + i]) << 16) * w[xs + i];
+        return sum;
+    }
     if (KIND == 8) { // Q8_0
         uint b = row + c * 17;
         for (uint i = 0; i < 16; i++) {

@@ -9,7 +9,7 @@ layout(constant_id = 0) const uint SIDES = 4; // a head's numbers / 32
 layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
 layout(set = 1, binding = 0) readonly buffer Keys { vec4 keys[]; };
 layout(set = 1, binding = 1) readonly buffer Values { vec4 values[]; };
-layout(push_constant) uniform P { uint head, heads, share, kw, start, window, q, dst, tmp, first; };
+layout(push_constant) uniform P { uint head, heads, share, kw, start, window, q, dst, tmp, first, block; };
 const uint LANES = 64 / SIDES;
 shared float part[64];
 shared vec4 blend[512];
@@ -19,6 +19,8 @@ void main() {
     uint t = first + gl_WorkGroupID.y;
     uint last = start + t;
     uint from = window != 0 && last >= window ? last + 1 - window : 0;
+    // Tokens of a block see each other, later ones too.
+    if (block != 0) last = start + block - 1;
     uint g = (h / share) * head;
     uint at = (t * heads + h) * head;
     uint ask = (q + at) / 4;
