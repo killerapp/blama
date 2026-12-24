@@ -15,6 +15,10 @@ pub struct Prompt {
     pub together: u64
     /// stream.comp in every shape there is to choose from. With any, bulk.comp isn't used.
     pub shapes: Vec<Shaped> = []
+    /// Whether every 32 numbers of a vector get a scale of their own, not every 256.
+    pub fine: bool = false
+    /// pack.comp that way, or 0 to use the same one as rounds of guesses.
+    pub pack: u64 = 0
     /// How many cores share the work.
     pub cores: u64 = CORES
     /// The feed-forward gate that also rounds, or 0.
@@ -80,7 +84,7 @@ priv fn tiles_loaded(share: u32, down: u32) -> u32 { down + 2 * (share / down) }
 
 /// How fast a shape should be. Five shapes that were timed on an RTX 4090 differ from this by 3% at most: a
 /// multiplication costs 0.226, and a load 1.257.
-priv fn rate_of(s: [u32; 7]) -> f64 {
+priv fn rate_of(s: [u32; 8]) -> f64 {
     let share = s[1] / s[3] * (s[2] / s[3]) / (s[0] / s[5])
     1.0 / (0.226 + 1.257 * tiles_loaded(share, s[6]).to_f64() / (2 * share).to_f64())
 }
@@ -122,18 +126,34 @@ pub fn together_settings(t: TileShape, group: u32, head: u32, gated: bool) -> Op
     .Some([group, head, t.edge, t.sub, if gated { 1 } else { 0 }])
 }
 
-/// Turns on what was asked for and the card can do. `bulk` has bulk.comp's invocations, rows and vectors.
+/// What `Gpu.hurry` takes instead of a shape, to have the card choose one, with a scale for every 256 numbers
+/// of a vector or for every 32.
+pub const BULK_AUTO: [u32; 1] = [0]
+pub const BULK_FINE: [u32; 1] = [1]
+
+/// stream.comp's settings, or none if the card can't. Eight scales for every vector have to fit too if `fine`.
+pub fn stream_settings(t: TileShape, group: u32, tall: u32, wide: u32, fine: bool) -> Option<[u32; 8]> {
+    let .Some(s) = bulk_settings(t, group, tall, wide) else { return .None }
+    if fine && taken(t, tall, wide, fine) > t.shared { return .None }
+    .Some([s[0], s[1], s[2], s[3], s[4], s[5], s[6], if fine { 1 } else { 0 }])
+}
+
+/// The shared memory that takes, in bytes.
+priv fn taken(t: TileShape, tall: u32, wide: u32, fine: bool) -> u32 { (tall + wide) * 136 + t.edge * t.edge * 4 + (if fine { wide * 32 } else { 0 }) }
+
+/// Turns on what was asked for and the card can do. `bulk` has bulk.comp's invocations, rows and vectors, or is
+/// `BULK_AUTO` or `BULK_FINE`.
 pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) needs { Native, std.sys.Stdio } fails { GpuFailure } {
     let .Some(tiles) = g.d.tiles else {
         std.sys.Stdio.eprintln("blama: this card has no matrix hardware for --bulk or --together")
         return
     }
     if bulk.len() == 1 {
+        g.prompt.fine = bulk[0] == BULK_FINE[0]
         for (group, tall, wide) in SHAPES {
-            let .Some(settings) = bulk_settings(tiles, group, tall, wide) else { continue }
-            let taken = (tall + wide) * 136 + tiles.edge * tiles.edge * 4
+            let .Some(settings) = stream_settings(tiles, group, tall, wide, g.prompt.fine) else { continue }
             // A core runs up to 256 invocations of these well.
-            let beside: u64 = if group <= 128 && taken * 2 <= tiles.shared { 2 } else { 1 }
+            let beside: u64 = if group <= 128 && taken(tiles, tall, wide, g.prompt.fine) * 2 <= tiles.shared { 2 } else { 1 }
             g.prompt.shapes.push(Shaped {
                 pipe: g.d.pipeline(STREAM_SPV, settings)?, mend: g.d.pipeline(MEND_SPV, [tall, wide])?,
                 tall: tall.to_u64(), wide: wide.to_u64(), beside, rate: rate_of(settings),
@@ -142,7 +162,9 @@ pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) 
         if g.prompt.shapes.len() == 0 { std.sys.Stdio.eprintln("blama: this card can't do --bulk") } else {
             if tiles.cores > 0 { g.prompt.cores = tiles.cores.to_u64() }
             if g.pack == 0 { g.pack = g.d.pipeline(PACK_SPV, [0])? }
-            g.prompt.swish = g.d.pipeline(SWISH_SPV, [0])?
+            let fine: u32 = if g.prompt.fine { 1 } else { 0 }
+            if g.prompt.fine { g.prompt.pack = g.d.pipeline(PACK_SPV, [fine])? }
+            g.prompt.swish = g.d.pipeline(SWISH_SPV, [fine])?
             g.find_flat(m, d)?
         }
     } else if bulk.len() == 3 {
@@ -182,7 +204,7 @@ pub fn Gpu.mul_bulk(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) -> 
     if !g.bulks(t, set, x) { return false }
     let padded = (n + 15) / 16 * 16
     if g.holds != (x, n, t.cols) {
-        g.d.run(g.pack, g.base, 0, [t.cols.to_u32(), x.to_u32(), g.packed.to_u32(), n.to_u32(), padded.to_u32()], t.cols / 256, padded)
+        g.d.run(g.packer(), g.base, 0, [t.cols.to_u32(), x.to_u32(), g.packed.to_u32(), n.to_u32(), padded.to_u32()], t.cols / 256, padded)
         g.d.settle()
         g.holds = (x, n, t.cols)
     }
@@ -198,6 +220,9 @@ pub fn Gpu.mul_bulk(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) -> 
         (t.rows + tall - 1) / tall, (n + wide - 1) / wide)
     true
 }
+
+/// What rounds the vectors of a prompt.
+priv fn Gpu.packer(g: Gpu) -> u64 { if g.prompt.pack != 0 { g.prompt.pack } else { g.pack } }
 
 /// Whether these weights and vectors suit `mul_bulk`.
 priv fn Gpu.bulks(g: Gpu, t: Tensor, set: u64, x: u64) -> bool {
@@ -293,7 +318,7 @@ pub fn Gpu.size_up(mut g: Gpu, m: Model, loud: bool) needs { Native, std.sys.Std
             g.stage.write_f32(0, none)
             g.d.carry(g.stage, 0, g.work, out * 4, none.len() * 4)
             g.d.hand_over()
-            g.d.run(g.pack, g.base, 0, [t.cols.to_u32(), src.to_u32(), g.packed.to_u32(), n.to_u32(), n.to_u32()], blocks, n)
+            g.d.run(g.packer(), g.base, 0, [t.cols.to_u32(), src.to_u32(), g.packed.to_u32(), n.to_u32(), n.to_u32()], blocks, n)
             g.d.settle()
             g.stream(way, t, sets[0], out, n)
             g.mend()

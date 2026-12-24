@@ -96,6 +96,21 @@ test "the 8-bit step for whole prompts agrees with plain arithmetic" {
     }
 }
 
+test "the 8-bit step for whole prompts with a finer scale agrees with plain arithmetic" {
+    let seed: u64 = 14
+    provide { std.Unsafe } {
+        provide { Sys, Call } {
+            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+            if cards.len() == 0 { return }
+            let .Some(tiles) = cards[0].tiles else { return }
+            for shape in [(256u32, 64u32, 64u32), (128, 64, 32), (64, 32, 32)] {
+                let .Some(settings) = stream_settings(tiles, shape.0, shape.1, shape.2, true) else { continue }
+                compare(.Q4_K, STREAM_SPV, settings, 107, 85, 0.00001, (shape.1.to_u64(), shape.2.to_u64()), mut seed)?
+            }
+        }
+    }
+}
+
 test "blocks with one scale are told from others" {
     let w: Vec<u8> = Vec.filled(288, 0)
     let t = Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 1 }
@@ -144,7 +159,9 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
         if kind == .F32 { w[at + 3] = 0x3d }
         if kind == .BF16 { w[at + 1] = 0x3d }
     }
-    let bulk = code == BULK_SPV
+    // stream.comp is run with a scale for every 32 numbers here, and otherwise compared with bulk.comp.
+    let fine = code == STREAM_SPV
+    let bulk = code == BULK_SPV || fine
     let bytes = bulk || code == BYTES_SPV || code == ROUND_SPV
     if bytes { even_out(mut w) }
     let x: Vec<f32> = []
@@ -163,12 +180,12 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
     let padded: u64 = if bulk { (n + 15) / 16 * 16 } else { 16 }
     // Rounded vectors go after the result.
     let packed = (out + t.rows * n + 3) / 4 * 4
-    let packed_words = padded * (t.cols / 4 + t.cols / 256 * 2)
+    let packed_words = padded * (t.cols / 4 + t.cols / 256 * (if fine { 10 } else { 2 }))
     let base = dev.pair(work, work)?
     let set = dev.pair(weights, weights)?
     let mul = dev.pipeline(code, settings)?
     if bytes {
-        let pack = dev.pipeline(PACK_SPV, [0])?
+        let pack = dev.pipeline(PACK_SPV, [if fine { 1 } else { 0 }])?
         dev.run(pack, base, 0, [t.cols.to_u32(), 0, packed.to_u32(), n.to_u32(), padded.to_u32()], t.cols / 256, padded)
         dev.hand_over()
         dev.carry(work, packed * 4, stage, 0, packed_words * 4)
@@ -179,20 +196,27 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
         stage.read_f32(0, mut held.items.slice_mut(0, packed_words))
         for b in 0..x.len() / 256 {
             let step = held[padded * t.cols / 4 + b * 2]
-            let total: i64 = 0
+            let total: f64 = 0.0
             for i in 0..256 {
                 let q = ((held[b * 64 + i / 4].to_bits() >> (i % 4 * 8).to_u32()) & 255).to_i64()
                 if q > 127 { q -= 256 }
-                total += q
+                if fine { step = held[padded * (t.cols / 4 + t.cols / 256 * 2) + b * 8 + i / 32] }
+                total += q.to_f64() * step.to_f64()
                 assert (q.to_f64() * step.to_f64() - x[b * 256 + i].to_f64()).abs() <= step.to_f64() * 0.5001
                 x[b * 256 + i] = q.to_f32() * step
             }
-            assert (held[padded * t.cols / 4 + b * 2 + 1] - total.to_f32() * step).abs() <= step * 0.01
+            assert (held[padded * t.cols / 4 + b * 2 + 1].to_f64() - total).abs() <= step.to_f64() * 0.01
         }
     }
     let push: Vec<u32> = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), if bytes { packed.to_u32() } else { 0 }, out.to_u32(), n.to_u32()]
     if bulk { push.push(padded.to_u32()) }
-    dev.run(mul, base, set, push, (t.rows + group.0 - 1) / group.0, (n + group.1 - 1) / group.1)
+    let (down, across) = ((t.rows + group.0 - 1) / group.0, (n + group.1 - 1) / group.1)
+    if fine {
+        // Every workgroup makes a whole tile, so nothing is carried.
+        push.push((down * across).to_u32())
+        push.push(0)
+        dev.run(mul, base, set, push, down * across, 1)
+    } else { dev.run(mul, base, set, push, down, across) }
     dev.hand_over()
     dev.carry(work, out * 4, stage, 0, t.rows * n * 4)
     dev.finish()?

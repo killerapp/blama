@@ -9,7 +9,8 @@ namespace blama
 // - mend.comp adds to a tile all that was carried for it, and nothing else.
 
 /// One workgroup size, one size of weights, and how many workgroups share them.
-priv struct Runs { shape: (u32, u32, u32), cols: u64, rows: u64, count: u64, groups: u64, deal: u64 }
+/// With `fine`, every 32 numbers of a vector have their own scale.
+priv struct Runs { shape: (u32, u32, u32), cols: u64, rows: u64, count: u64, groups: u64, deal: u64, fine: bool = false }
 
 priv fn Runs.across(b: Runs) -> u64 { (b.count + b.shape.2.to_u64() - 1) / b.shape.2.to_u64() }
 priv fn Runs.tiles(b: Runs) -> u64 { (b.rows + b.shape.1.to_u64() - 1) / b.shape.1.to_u64() * b.across() }
@@ -35,10 +36,11 @@ priv fn Runs.prove(b: Runs, g: u64, barrier: Option<u64>) fails { Fault } {
     let (words, blocks, stride, padded) = (b.cols / 4, b.cols / 256, b.cols / 256 * 72, (b.count + 15) / 16 * 16)
     let gap: u64 = 16
     let about = gap + padded * words
-    let out = about + padded * blocks * 2 + gap
+    let steps = about + padded * blocks * 2
+    let out = steps + (if b.fine { padded * blocks * 8 } else { 0 }) + gap
     let carry = out + b.rows * b.count
     let settings: Vec<u32> = []
-    if bulk_settings(RTX, b.shape.0, b.shape.1, b.shape.2) is .Some(s) { settings = s.to_vec() }
+    if stream_settings(RTX, b.shape.0, b.shape.1, b.shape.2, b.fine) is .Some(s) { settings = s.to_vec() }
     let code = words_of(STREAM_SPV)
     if barrier is .Some(nth) {
         let left = nth
@@ -65,12 +67,83 @@ priv fn Runs.prove(b: Runs, g: u64, barrier: Option<u64>) fails { Fault } {
         for v in v0..std.num.min(v0 + wide, b.count) { for r in r0..std.num.min(r0 + tall, b.rows) {
             let at = if done { out + v * b.rows + r } else { carry + (g * wide + v - v0) * tall + r - r0 }
             if p.work[at] == BLANK { broken<()>("results are missing")? }
-            p.right(p.work[at], r * stride / 2, gap + v * words, about + v * blocks * 2, first - tile * blocks, last - tile * blocks)?
+            let (row, vector, own) = (r * stride / 2, gap + v * words, about + v * blocks * 2)
+            if b.fine { p.right_fine(p.work[at], row, vector, own, steps + v * blocks * 8, first - tile * blocks, last - tile * blocks)? }
+            else { p.right(p.work[at], row, vector, own, first - tile * blocks, last - tile * blocks)? }
             want += 1
         } }
     }
     // A place is never written twice, so nothing else was written either.
     if p.written.len() != want { broken<()>("results nobody asked for")? }
+}
+
+/// `Paper.right` for vectors with a step for every 32 numbers, at `steps`. A result is the sum, over its blocks,
+/// of `scale * (step * products + ...) - offset * total`, with eight steps for the block's eight times 32 weights.
+priv fn Paper.right_fine(p: Paper, value: u64, row: u64, vector: u64, about: u64, steps: u64, from: u64, to: u64) fails { Fault } {
+    let (plus, minus): (Vec<bool>, Vec<bool>) = (Vec.filled(to * 8, false), Vec.filled(to, false))
+    let rest: Vec<(u64, bool)> = [(value, true)]
+    while rest.len() > 0 {
+        let (v, more) = rest[rest.len() - 1]
+        rest.truncate(rest.len() - 1)
+        if v == 0 { continue }
+        if v & PART != 0 || v & NODE == 0 { broken<()>("something else is added")? }
+        let n = p.nodes[v & FULL]
+        if n.step == .Plus { rest.push((n.a, more)); rest.push((n.b, more)); continue }
+        if n.step == .Minus { rest.push((n.a, more)); rest.push((n.b, !more)); continue }
+        let (half, most, total, grown): (Option<u64>, Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None, .None)
+        let factors: Vec<u64> = [v]
+        let count: u64 = 0
+        while factors.len() > 0 {
+            let f = factors[factors.len() - 1]
+            factors.truncate(factors.len() - 1)
+            if is_part(f) { total = .Some(f); count += 1; continue }
+            if f & NODE == 0 { broken<()>("a product with something else")? }
+            let m = p.nodes[f & FULL]
+            // What a block's eight parts add up to is a sum, or one product if it is all there is.
+            let sums = m.step == .Plus || (m.step == .Times && (is_part(m.a) || is_part(m.b)) && more)
+            if sums { grown = .Some(f); count += 1; continue }
+            match m.step {
+                .Times => { factors.push(m.a); factors.push(m.b) }
+                .LowHalf => { if !more { broken<()>("scale and offset are swapped")? }; half = .Some(m.a); count += 1 }
+                .HighHalf => { if more { broken<()>("scale and offset are swapped")? }; half = .Some(m.a); count += 1 }
+                .ToFloat => { most = .Some(m.a); count += 1 }
+                _ => broken<()>("a product with something else")?,
+            }
+        }
+        if count != 3 { broken<()>("a product of too many things")? }
+        // Which block of the row this is.
+        let .Some(half) = half else { broken<()>("a block without its scale")?; return }
+        if !is_part(half) || part_word(half) < row || (part_word(half) - row) % 36 != 0 { broken<()>("the scale of another block")? }
+        let b = (part_word(half) - row) / 36
+        let block = row + b * 36
+        if b < from || b >= to || half != part_of(1, block, 0, FULL) || most != .Some(part_of(1, block + (if more { 1 } else { 2 }), 0, 63)) { broken<()>("the scale of another block")? }
+        if !more {
+            if minus[b] || total != .Some(part_of(0, about + b * 2 + 1, 0, FULL)) { broken<()>("the total of another block")? }
+            minus[b] = true
+            continue
+        }
+        let .Some(grown) = grown else { broken<()>("a block without its products")?; return }
+        let parts: Vec<u64> = [grown]
+        while parts.len() > 0 {
+            let f = parts[parts.len() - 1]
+            parts.truncate(parts.len() - 1)
+            if f == 0 { continue }
+            if f & PART != 0 || f & NODE == 0 { broken<()>("something else is added in a block")? }
+            let m = p.nodes[f & FULL]
+            if m.step == .Plus { parts.push(m.a); parts.push(m.b); continue }
+            if m.step != .Times { broken<()>("something else is added in a block")? }
+            let (step, sum) = if is_part(m.a) { (m.a, m.b) } else { (m.b, m.a) }
+            if !is_part(step) || is_part(sum) || sum & NODE == 0 || p.nodes[sum & FULL].step != .SignedToFloat { broken<()>("a part without its step")? }
+            let place = part_word(step)
+            if place < steps + b * 8 || place >= steps + b * 8 + 8 || step != part_of(0, place, 0, FULL) { broken<()>("the step of another part")? }
+            let k = place - steps
+            if plus[k] { broken<()>("a part counts twice")? }
+            plus[k] = true
+            p.block_right(p.nodes[sum & FULL].a, block, vector + b * 64, k % 8 * 32, 32)?
+        }
+    }
+    for b in from..to { if !minus[b] { broken<()>("a total is missing")? } }
+    for k in from * 8..to * 8 { if !plus[k] { broken<()>("a part is missing")? } }
 }
 
 /// Runs mend.comp for tile `tile`, with known numbers this time.
@@ -126,12 +199,12 @@ priv fn all_right(move all: Vec<Runs>) needs { std.test.Asserts } {
 }
 
 /// Runs that end inside tiles, a run of several tiles, one tile each, and more workgroups than units.
-priv fn stream_way(shape: (u32, u32, u32)) needs { std.test.Asserts } {
+priv fn stream_way(shape: (u32, u32, u32), fine: bool = false) needs { std.test.Asserts } {
     let (tall, wide) = (shape.1.to_u64(), shape.2.to_u64())
     all_right([
-        Runs { shape, cols: 768, rows: tall + 13, count: wide + 5, groups: 5, deal: 0 },
-        Runs { shape, cols: 512, rows: tall - 3, count: wide - 9, groups: 1, deal: 1 },
-        Runs { shape, cols: 512, rows: 21, count: 17, groups: 3, deal: 3 },
+        Runs { shape, cols: 768, rows: tall + 13, count: wide + 5, groups: 5, deal: 0, fine },
+        Runs { shape, cols: 512, rows: tall - 3, count: wide - 9, groups: 1, deal: 1, fine },
+        Runs { shape, cols: 512, rows: 21, count: 17, groups: 3, deal: 3, fine },
     ])
 }
 
@@ -144,12 +217,30 @@ test "stream.comp, 256 rows by 96 vectors" { stream_way(SHAPES[5]) }
 test "stream.comp, 128 rows by 128 vectors" { stream_way(SHAPES[6]) }
 test "stream.comp, 192 rows by 128 vectors" { stream_way(SHAPES[7]) }
 
+test "stream.comp with fine scales, 128 rows by 32 vectors" { stream_way(SHAPES[0], true) }
+test "stream.comp with fine scales, 256 rows by 32 vectors" { stream_way(SHAPES[1], true) }
+test "stream.comp with fine scales, 64 rows by 64 vectors" { stream_way(SHAPES[2], true) }
+test "stream.comp with fine scales, 256 rows by 64 vectors" { stream_way(SHAPES[3], true) }
+test "stream.comp with fine scales, 192 rows by 96 vectors" { stream_way(SHAPES[4], true) }
+test "stream.comp with fine scales, 128 rows by 128 vectors" { stream_way(SHAPES[6], true) }
+test "stream.comp with fine scales, 192 rows by 128 vectors" { stream_way(SHAPES[7], true) }
+
+test "one shape has no room for fine scales on an RTX 4090" {
+    for i in 0..SHAPES.len() {
+        let (group, tall, wide) = SHAPES[i]
+        assert (stream_settings(RTX, group, tall, wide, true) is .Some(_)) == (i != 5)
+        assert stream_settings(RTX, group, tall, wide, false) is .Some(_)
+    }
+}
+
 test "the proof of stream.comp notices a missing barrier" {
-    let b = Runs { shape: SHAPES[2], cols: 512, rows: 77, count: 69, groups: 3, deal: 0 }
-    for nth in 0..4 {
-        let why = ""
-        for g in 0..3 { try { b.prove(g, .Some(nth))? } catch { Fault { what } => { why = what } } }
-        assert why.len() > 0
+    for fine in [false, true] {
+        let b = Runs { shape: SHAPES[2], cols: 512, rows: 77, count: 69, groups: 3, deal: 0, fine }
+        for nth in 0..4 {
+            let why = ""
+            for g in 0..3 { try { b.prove(g, .Some(nth))? } catch { Fault { what } => { why = what } } }
+            assert why.len() > 0
+        }
     }
 }
 
@@ -214,7 +305,7 @@ test "stream.comp agrees with bulk.comp on a card" {
 test "no core is left waiting for long" {
     let shapes: Vec<Shaped> = []
     for (group, tall, wide) in SHAPES {
-        let .Some(s) = bulk_settings(RTX, group, tall, wide) else { continue }
+        let .Some(s) = stream_settings(RTX, group, tall, wide, false) else { continue }
         shapes.push(Shaped { pipe: 1, mend: 1, tall: tall.to_u64(), wide: wide.to_u64(), beside: if group == 128 { 2 } else { 1 }, rate: rate_of(s) })
     }
     assert shapes.len() == SHAPES.len()

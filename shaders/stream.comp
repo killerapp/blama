@@ -18,6 +18,7 @@ layout(constant_id = 3) const uint EDGE = 16;
 layout(constant_id = 4) const uint DEEP = 32; // columns the hardware adds up at a time; at most 32
 layout(constant_id = 5) const uint SUB = 32; // invocations in a subgroup
 layout(constant_id = 6) const uint DOWN = 2; // tiles from top to bottom in a subgroup's share
+layout(constant_id = 7) const uint FINE = 0; // whether every 32 numbers of a vector have their own scale (see pack.glsl)
 layout(local_size_x_id = 0) in;
 layout(set = 0, binding = 0) buffer Work { float w[]; };
 layout(set = 0, binding = 0) readonly buffer Packed { uvec4 p[]; };
@@ -37,6 +38,7 @@ shared uint weights[TALL * 32]; // a block of every row, two weights a byte
 shared uint vectors[WIDE * 32]; // 128 columns of every vector
 shared vec2 scales[TALL];
 shared vec2 about[WIDE]; // the step of every vector's block, and the block's sum
+shared float steps[FINE != 0 ? WIDE * 8 : 1]; // with FINE, the steps of its eight parts
 
 #define Sums coopmat<int, gl_ScopeSubgroup, EDGE, EDGE, gl_MatrixUseAccumulator>
 #define Weights(T) coopmat<T, gl_ScopeSubgroup, EDGE, DEEP, gl_MatrixUseA>
@@ -97,12 +99,16 @@ void main() {
             uint at = totals + (min(v0 + i, count - 1) * blocks + b) * 2;
             about[i] = vec2(w[at], w[at + 1]);
         }
+        if (FINE != 0) [[unroll]] for (uint i = me; i < WIDE * 8; i += GROUP)
+            steps[i] = w[totals + padded * blocks * 2 + (min(v0 + i / 8, count - 1) * blocks + b) * 8 + i % 8];
         [[unroll]] for (uint i = 0; i < ROWS_EACH; i++) {
             uint at = me + i * GROUP;
             if (at < TALL * 8) [[unroll]] for (uint j = 0; j < 4; j++) weights[at * 4 + j] = next_w[i][j];
         }
         Sums sums[DOWN * ACROSS];
         [[unroll]] for (uint i = 0; i < DOWN * ACROSS; i++) sums[i] = Sums(0);
+        float grown[FINE != 0 ? DOWN * ACROSS * HELD : 1];
+        if (FINE != 0) [[unroll]] for (uint i = 0; i < DOWN * ACROSS * HELD; i++) grown[i] = 0.0;
         [[unroll]] for (uint half_ = 0; half_ < 2; half_++) {
             [[unroll]] for (uint i = 0; i < VECS_EACH; i++) {
                 uint at = me + i * GROUP;
@@ -141,8 +147,18 @@ void main() {
                         Weights(int8_t) one = Weights(int8_t)(both - upper * uint8_t(16));
                         Weights(int8_t) two = Weights(int8_t)(upper);
                         [[unroll]] for (uint j = 0; j < ACROSS; j++) {
-                            sums[i * ACROSS + j] = coopMatMulAdd(one, low[j], sums[i * ACROSS + j]);
-                            sums[i * ACROSS + j] = coopMatMulAdd(two, high[j], sums[i * ACROSS + j]);
+                            if (FINE != 0) {
+                                // The columns of `low` share one step, and those of `high` the next.
+                                Sums a = coopMatMulAdd(one, low[j], Sums(0));
+                                Sums c = coopMatMulAdd(two, high[j], Sums(0));
+                                [[unroll]] for (uint e = 0; e < HELD; e++) {
+                                    uint at = ((left + j) * EDGE + uint(where[e]) % EDGE) * 8 + half_ * 4 + q * 2;
+                                    grown[(i * ACROSS + j) * HELD + e] += float(a[e]) * steps[at] + float(c[e]) * steps[at + 1];
+                                }
+                            } else {
+                                sums[i * ACROSS + j] = coopMatMulAdd(one, low[j], sums[i * ACROSS + j]);
+                                sums[i * ACROSS + j] = coopMatMulAdd(two, high[j], sums[i * ACROSS + j]);
+                            }
                         }
                     }
                 }
@@ -155,7 +171,8 @@ void main() {
                 vec2 s = scales[(top + i) * EDGE + spot / EDGE];
                 [[unroll]] for (uint j = 0; j < ACROSS; j++) {
                     vec2 a = about[(left + j) * EDGE + spot % EDGE];
-                    total[(i * ACROSS + j) * HELD + e] += float(sums[i * ACROSS + j][e]) * s.x * a.x - s.y * a.y;
+                    uint at = (i * ACROSS + j) * HELD + e;
+                    total[at] += (FINE != 0 ? grown[at] * s.x : float(sums[i * ACROSS + j][e]) * s.x * a.x) - s.y * a.y;
                 }
             }
         }

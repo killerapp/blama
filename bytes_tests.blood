@@ -114,8 +114,9 @@ pub fn Paper.right(p: Paper, value: u64, row: u64, vector: u64, about: u64, from
     for h in 0..halves { for b in from..to { if !plus[h * to + b] || !minus[h * to + b] { broken<()>("a block is missing")? } } }
 }
 
-/// Checks that `sum` adds up the 256 weights of a block, each times its own column, once.
-priv fn Paper.block_right(p: Paper, sum: u64, block: u64, vector: u64) fails { Fault } {
+/// Checks that `sum` adds up the 256 weights of a block, or `n` of them from the one in column `first` on, each
+/// times its own column, once.
+pub fn Paper.block_right(p: Paper, sum: u64, block: u64, vector: u64, first: u64 = 0, n: u64 = 256) fails { Fault } {
     let seen: [u64; 4] = [0, 0, 0, 0]
     let count: u64 = 0
     let left = sum
@@ -132,8 +133,8 @@ priv fn Paper.block_right(p: Paper, sum: u64, block: u64, vector: u64) fails { F
         left = s.prev
     }
     // At most this many products of 15 and 127 keep any order of adding within 32 bits.
-    if count != 256 { broken<()>("$count products in a block")? }
-    for s in seen { if s != std.u64.MAX { broken<()>("a weight is left out")? } }
+    if count != n { broken<()>("$count products in a block")? }
+    for c in first..first + n { if seen[c / 64] >> (c % 64) & 1 == 0 { broken<()>("a weight is left out")? } }
 }
 
 /// Which column of its block the unknown `w` is the weight of, in Q4_K. "Weights are where the rest of
@@ -375,27 +376,39 @@ test "pack.comp rounds as its comment says" {
     let seed: u64 = 11
     let x: Vec<f32> = []
     for i in 0..cols * n { x.push(if i / 256 == 3 { 0.0 } else { (pick(mut seed, 2001).to_i64() - 1000).to_f32() / 250.0 }) }
-    let p = Paper.new(PACK_SPV, [0], PaperCard { sub: 32, deal: 0, mixed: false })?
-    let to = cols * n
-    p.push = [cols.to_u32(), 0, to.to_u32(), n.to_u32(), 16]
-    for v in x { p.work.push(bits_(v)) }
-    for _i in 0..16 * (cols / 4 + blocks * 2) { p.work.push(BLANK) }
-    for v: u64 in 0..16 { for b in 0..blocks { p.run(b, v)? } }
-    for v in p.work { assert v != BLANK }
-    for v: u64 in 0..16 {
-        for b in 0..blocks {
-            let about = to + 16 * cols / 4 + (v * blocks + b) * 2
-            let step = real_(p.work[about])
-            let total: i64 = 0
-            for i in 0..256 {
-                let q = small((p.work[to + v * cols / 4 + b * 64 + i / 4] >> (i % 4 * 8)) & 255)
-                let want = if v < n { x[v * cols + b * 256 + i] } else { 0.0 }
-                total += q
-                // Half a step, and a little for rounding on the way.
-                assert (q.to_f64() * step.to_f64() - want.to_f64()).abs() <= step.to_f64() * 0.50001
-                assert q >= -127 && q <= 127
+    // A scale for every 256 numbers, then one for every 32.
+    for fine: u64 in 0..2 {
+        let p = Paper.new(PACK_SPV, [fine.to_u32()], PaperCard { sub: 32, deal: 0, mixed: false })?
+        let to = cols * n
+        p.push = [cols.to_u32(), 0, to.to_u32(), n.to_u32(), 16]
+        for v in x { p.work.push(bits_(v)) }
+        for _i in 0..16 * (cols / 4 + blocks * (2 + fine * 8)) { p.work.push(BLANK) }
+        for v: u64 in 0..16 { for b in 0..blocks { p.run(b, v)? } }
+        for v in p.work { assert v != BLANK }
+        for v: u64 in 0..16 {
+            for b in 0..blocks {
+                let about = to + 16 * cols / 4 + (v * blocks + b) * 2
+                let steps = to + 16 * (cols / 4 + blocks * 2) + (v * blocks + b) * 8
+                let step = real_(p.work[about])
+                if fine == 1 { assert step == 1.0 }
+                let total: f64 = 0.0
+                for i in 0..256 {
+                    let q = small((p.work[to + v * cols / 4 + b * 64 + i / 4] >> (i % 4 * 8)) & 255)
+                    let want = if v < n { x[v * cols + b * 256 + i] } else { 0.0 }
+                    if fine == 1 { step = real_(p.work[steps + i / 32]) }
+                    total += q.to_f64() * step.to_f64()
+                    // Half a step, and a little for rounding on the way.
+                    assert (q.to_f64() * step.to_f64() - want.to_f64()).abs() <= step.to_f64() * 0.50001
+                    assert q >= -127 && q <= 127
+                    // No finer step would do: the largest number takes all of it.
+                    if fine == 1 && i % 32 == 31 {
+                        let peak: f32 = 0.0
+                        for k in 0..32 { peak = std.num.max(peak, (if v < n { x[v * cols + b * 256 + i - k] } else { 0.0 }).abs()) }
+                        assert (step * 127.0 - peak).abs() <= peak * 0.000001
+                    }
+                }
+                assert (real_(p.work[about + 1]).to_f64() - total).abs() <= std.num.max(total.abs(), 1.0) * 0.00001
             }
-            assert real_(p.work[about + 1]) == step * total.to_f32()
         }
     }
 }

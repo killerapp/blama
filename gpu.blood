@@ -159,8 +159,9 @@ priv fn places(m: Model, room: u64) -> (Places, u64) {
     (Places { x, a, q, k, v, mixed, open, up, gate, o, angles, scores, small, more, look, looks, packed, tops, lists }, next)
 }
 
-/// Floats' worth of room for a batch of vectors of `cols` numbers, rounded by pack.comp.
-pub fn packed_size(cols: u64) -> u64 { BATCH * (cols / 4 + (cols / 256 + 1) * 2) }
+/// Floats' worth of room for a batch of vectors of `cols` numbers, rounded by pack.comp in the way that takes
+/// the most.
+pub fn packed_size(cols: u64) -> u64 { BATCH * (cols / 4 + (cols / 256 + 1) * 10) }
 
 /// Floats' worth of room for what best.comp's first step finds among one vector's `width` numbers.
 pub fn lists_size(width: u64, best: u64) -> u64 { (width + CHUNK - 1) / CHUNK * best * 2 }
