@@ -69,23 +69,62 @@ pub struct Card { pub id: str, pub object: str }
 @derive(std.Json)
 pub struct Cards { pub object: str, pub data: Vec<Card> }
 
-/// The model, what it remembers, and the tokens behind that memory. A new request that starts like
-/// the last one only reads what differs.
-pub struct Seat { pub model: Model, pub mem: Memory, pub seen: Vec<u32>, pub owner: u64 = 0, pub effort: Effort, pub guess: bool, pub guesses: u64, pub eyes: Option<Eyes> = .None }
+/// The model, and the conversations it remembers. A new request that starts like one of them only reads what differs. There may be
+/// `most` of them, each for one reply at a time; only an NVIDIA card takes more than one. `room` is how many tokens a new one gets memory for.
+pub struct Seat { pub model: Model, pub mem: Memory, pub places: Vec<Place>, pub most: u64, pub room: u64, pub effort: Effort, pub guess: bool, pub guesses: u64, pub eyes: Option<Eyes> = .None, priv clock: u64 = 0, priv refused: u64 = 0 }
+
+/// A conversation in the model's memory, number so and so of `CudaModel.talks`: the tokens behind it, the reply that has it now, or 0, and
+/// when one last had it.
+@derive(Eq, Show)
+pub struct Place { pub seen: Vec<u32> = [], pub taker: u64 = 0, pub used: u64 = 0 }
+
+/// How many tokens of `ids` come first in `seen` too. The last never counts: it is always read again, because its scores are what
+/// comes next.
+pub fn shared(seen: Vec<u32>, ids: Vec<u32>) -> u64 {
+    let same: u64 = 0
+    while same < seen.len() && same + 1 < ids.len() && seen[same] == ids[same] { same += 1 }
+    same
+}
+
+/// The free place that shares most with `ids`, and of equals the one that has been free the longest.
+pub fn best_place(places: Vec<Place>, ids: Vec<u32>) -> Option<u64> {
+    let best: Option<(u64, u64)> = .None
+    for i in 0..places.len() {
+        if places[i].taker != 0 { continue }
+        let same = shared(places[i].seen, ids)
+        if best is .Some((at, most)) && (same < most || (same == most && places[i].used >= places[at].used)) { continue }
+        best = .Some((i, same))
+    }
+    match best { .Some((i, _)) => .Some(i), .None => .None }
+}
+
+/// A place for reply `key`, whose prompt is `ids`, or nothing while all are taken. A new one is only made then, since it takes memory on
+/// the card for good.
+priv fn Seat.place_for(mut s: Seat, ids: Vec<u32>, key: u64) -> Option<u64> needs { Native, CudaCall, std.sys.Stdio } fails { GpuFailure } {
+    if best_place(s.places, ids) is .Some(i) { return .Some(i) }
+    if s.places.len() >= s.most || s.mem.cuda.len() == 0 || s.refused == key { return .None }
+    // The card's room may change, so the next reply that has to wait asks again.
+    s.refused = key
+    if !s.mem.cuda[0].has_room(s.room)? { return .None }
+    let made = s.mem.cuda[0].open_talk(s.room) catch { GpuFailure { what } => { std.sys.Stdio.eprintln("blama: no room for another conversation: $what"); return .None } }
+    assert made == s.places.len()
+    s.places.push(Place {})
+    .Some(made)
+}
 
 /// One reply being written.
 pub struct Reply {
     /// The prompt's `asked` tokens, then the `made` ones written so far. The model has read `at` of
     /// them.
-    priv ids: Vec<u32>, priv at: u64, priv asked: u64, priv made: u64, priv limit: u64, priv reused: u64
+    ids: Vec<u32>, at: u64, asked: u64, priv made: u64, priv limit: u64, priv reused: u64
     /// Its pictures, and where they are in the prompt.
     priv shown: Vec<Shown>, priv looks: Vec<Framed>
-    /// Tells replies apart, because they share one memory.
-    priv key: u64
-    priv taste: Taste, priv ear: Listener, priv next: After, priv ahead: Ahead
+    /// Tells replies apart, and which of the model's conversations it has, once there is one for it.
+    priv key: u64, place: Option<u64>
+    priv taste: Taste, priv ear: Listener, next: After, ahead: Ahead
     /// Bytes of a character that isn't complete yet.
     priv held: std.bytes.Bytes
-    priv began: u64, priv ready: u64, priv begun: bool
+    priv began: u64, priv ready: u64
     /// The texts that end it, and the end of the answer that may be the start of one.
     priv stops: Vec<str>, priv tail: str
     /// When it was asked for, in seconds since 1970.
@@ -252,10 +291,18 @@ pub fn Reply.new(mut s: Seat, ask: Ask, now: u64, stamp: u64, today: str) -> Rep
     let usage = if ask.stream_options is .Some(o) { o.include_usage ?? false } else { false }
     let names: Vec<str> = []
     for t in q.tools { names.push(t.name.clone()) }
+    let plain = Reply.plain(s.model, ids, room(ask.max_completion_tokens ?? ask.max_tokens ?? -1), now)
     Reply {
-        asked: ids.len(), ids, shown, looks, at: 0, reused: 0, limit: room(ask.max_completion_tokens ?? ask.max_tokens ?? -1), made: 0, key: std.sync.next_unique_id(),
-        taste, ear: Listener.new(s.model, true, names, q.must), next: After { tops: Tops { ids: [], scores: [] }, all: [] }, ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, begun: false, stops: stops_of(ask.stop)?, tail: "", stamp, why: "", usage,
-        tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true, call: "", calls: [], told: 0,
+        shown, looks, taste, ear: Listener.new(s.model, true, names, q.must), stops: stops_of(ask.stop)?, stamp, usage, tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true,
+        ..move plain
+    }
+}
+/// One that goes on from the tokens `ids`, for up to `limit` more, and takes the likeliest each time. Nothing in it is a label.
+pub fn Reply.plain(m: Model, ids: Vec<u32>, limit: u64, now: u64) -> Reply {
+    Reply {
+        asked: ids.len(), ids: ids.clone(), shown: [], looks: [], at: 0, reused: 0, limit, made: 0, key: std.sync.next_unique_id(), place: .None,
+        taste: Taste {}, ear: Listener.new(m, false, [], false), next: After { tops: Tops { ids: [], scores: [] }, all: [] }, ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, stops: [], tail: "", stamp: 0, why: "", usage: false,
+        tools: [], many: true, call: "", calls: [], told: 0,
     }
 }
 
@@ -291,13 +338,97 @@ priv fn whole(b: [u8]) -> u64 {
     n
 }
 
-/// Reads some tokens, looks at a picture, or writes a token. `sight` is the picture file, if there is one. New text is appended to `out`. An answer ends at a stop text.
-pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
-    if r.stops.is_empty() { return r.advance(mut s, d, sight, mut out)? }
+/// What a reply that has a place needs next.
+@derive(Copy, Eq, Show)
+pub enum Due {
+    /// To choose a token.
+    Word
+    /// What follows its last token, which was guessed, so the card has worked it out already.
+    Known
+    /// To have its last token read, with guesses of what follows. Several replies can do that together.
+    Round
+    /// To have more of its prompt read.
+    Prompt
+}
+
+pub fn Reply.due(r: Reply) -> Due {
+    if r.at == r.ids.len() { return .Word }
+    if r.at + 1 < r.ids.len() || r.ids[r.at] >= PICTURED { return .Prompt }
+    if r.ahead.knows(r.ids) { .Known } else { .Round }
+}
+/// How many of the likeliest tokens it chooses from, or 0 for all.
+priv fn Reply.wants(r: Reply) -> u64 { if r.ear.guides() { 0 } else { r.taste.needs_top() } }
+
+/// Takes place `p`, and finds out how much of its conversation is there already.
+priv fn Reply.sit(mut r: Reply, mut s: Seat, p: u64) needs { std.sys.Clock } {
+    // Waiting for a place isn't reading.
+    r.began = std.sys.Clock.now()
+    r.place = .Some(p)
+    r.ahead = Ahead.new(s.guess, s.guesses)
+    s.places[p].taker = r.key
+    s.mem.turn_to(p)
+    r.at = s.mem.rewind(s.model, shared(s.places[p].seen, r.ids))
+    s.places[p].seen.truncate(r.at)
+    r.reused = r.at
+}
+
+/// Notes that the model has read its tokens up to `to`.
+priv fn Reply.has_read(mut r: Reply, mut s: Seat, to: u64) needs { std.sys.Clock } {
+    let p = r.place ?? 0
+    for i in r.at..to { s.places[p].seen.push(r.ids[i]) }
+    r.at = to
+    if r.made > 0 { return }
+    // The next request may leave out what comes next, such as the thoughts before an answer.
+    if to == r.ids.len() { s.mem.mark() }
+    r.ready = std.sys.Clock.now()
+}
+
+/// Reads up to `most` tokens of its prompt, or looks at a picture that is in them. `sight` is the picture file, if there is one.
+priv fn Reply.read_on(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], most: u64) needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+    s.mem.turn_to(r.place ?? 0)
+    let stride = std.num.min(s.mem.stride(), most)
+    let to = std.num.min(r.at + stride, r.ids.len())
+    // Tokens that come right after these must have their vectors too.
+    for g in r.looks {
+        if g.at >= to + stride || g.at + r.shown[g.shown].tokens() <= r.at || s.model.pictures.has(g.page) { continue }
+        let .Some(e) = s.eyes else { break }
+        s.model.pictures.keep(g.page, s.mem.see(e, sight, r.shown[g.shown])?)
+        return
+    }
+    r.next = After { tops: Tops { ids: [], scores: [] }, all: s.model.read(d, mut s.mem, r.ids[r.at..to], false, std.slice.to_vec(r.ids[to..std.num.min(to + stride, r.ids.len())]))? }
+    r.has_read(mut s, to)
+}
+
+/// Finds out what follows its last token, by itself. Costs nothing if that was guessed.
+priv fn Reply.go_on(mut r: Reply, mut s: Seat, d: [u8]) needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+    s.mem.turn_to(r.place ?? 0)
+    r.next = r.ahead.read(s.model, d, mut s.mem, r.ids, r.wants())?
+    r.has_read(mut s, r.ids.len())
+}
+
+/// The same in two steps, between which several replies' tokens are read together. This is the first: its last token with guesses of what
+/// follows, `most` tokens at most, and whose those are.
+priv fn Reply.guess(mut r: Reply, mut s: Seat, d: [u8], most: u64) -> (Vec<u32>, Bunch) needs { Native, CudaCall } fails { GpuFailure } {
+    let who = r.place ?? 0
+    s.mem.turn_to(who)
+    let batch = r.ahead.prepare(s.model, d, mut s.mem, r.ids, most)?
+    let bunch = Bunch { who, start: r.at, n: batch.len(), before: r.ahead.before.clone() }
+    (batch, bunch)
+}
+/// The second takes the likeliest `each` tokens after every one of them. The first of them was the `from`th token read.
+pub fn Reply.learn(mut r: Reply, mut s: Seat, move rows: Vec<f32>, each: u64, from: u64) needs { std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+    s.mem.turn_to(r.place ?? 0)
+    r.ahead.take(move rows, each, from)
+    r.next = r.ahead.after(s.model, mut s.mem, r.wants())?
+    r.has_read(mut s, r.ids.len())
+}
+
+/// Writes a token. New text is appended to `out`. An answer ends at a stop text.
+priv fn Reply.step(mut r: Reply, m: Model, mut out: str) -> Part {
+    if r.stops.is_empty() { return r.write_one(m, mut out) }
     let bit = ""
     let made = r.made
-    let part = r.advance(mut s, d, sight, mut bit)?
-    // It was only reading, maybe again because another reply came between.
+    let part = r.write_one(m, mut bit)
     if r.made == made && r.why == "" { return part }
     if part == .Answer {
         r.tail.push(bit)
@@ -309,48 +440,17 @@ pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], mut out: str)
     part
 }
 
-priv fn Reply.advance(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
-    // Waiting behind another reply isn't reading.
-    if !r.begun { r.begun = true; r.began = std.sys.Clock.now() }
-    // Another reply has used the memory since, so find out what is left of this one.
-    if s.owner != r.key { s.owner = r.key; r.at = 0; r.ahead = Ahead.new(s.guess, s.guesses) }
-    if r.at < r.ids.len() {
-        if r.at == 0 {
-            // The last token is always read again, because its scores are what comes next.
-            let same: u64 = 0
-            while same < s.seen.len() && same + 1 < r.ids.len() && s.seen[same] == r.ids[same] { same += 1 }
-            same = s.mem.rewind(s.model, same)
-            s.seen.truncate(same)
-            r.at = same
-            if r.made == 0 { r.reused = same }
-        }
-        let to = std.num.min(r.at + s.mem.stride(), r.ids.len())
-        // Tokens that come right after these must have their vectors too.
-        for g in r.looks {
-            if g.at >= to + s.mem.stride() || g.at + r.shown[g.shown].tokens() <= r.at || s.model.pictures.has(g.page) { continue }
-            let .Some(e) = s.eyes else { break }
-            s.model.pictures.keep(g.page, s.mem.see(e, sight, r.shown[g.shown])?)
-            return .Nothing
-        }
-        r.next = if to == r.ids.len() && to - r.at == 1 { r.ahead.read(s.model, d, mut s.mem, r.ids, if r.ear.guides() { 0 } else { r.taste.needs_top() })? }
-            else { After { tops: Tops { ids: [], scores: [] }, all: s.model.read(d, mut s.mem, r.ids[r.at..to], false, std.slice.to_vec(r.ids[to..std.num.min(to + s.mem.stride(), r.ids.len())]))? } }
-        for i in r.at..to { s.seen.push(r.ids[i]) }
-        r.at = to
-        // The next request may leave out what comes next, such as the thoughts before an answer.
-        if r.made == 0 && to == r.ids.len() { s.mem.mark() }
-        if r.made == 0 { r.ready = std.sys.Clock.now() }
-        return .Nothing
-    }
+priv fn Reply.write_one(mut r: Reply, m: Model, mut out: str) -> Part {
     if r.made >= r.limit { r.why = "length"; return .Nothing }
-    if r.next.all.len() > 0 { r.ear.guide(s.model, mut r.next.all.items.slice_mut(0, r.next.all.len())) }
+    if r.next.all.len() > 0 { r.ear.guide(m, mut r.next.all.items.slice_mut(0, r.next.all.len())) }
     let next = if r.next.all.len() > 0 { r.taste.pick(r.next.all) } else { r.taste.choose(r.next.tops) }
     r.made += 1
-    if s.model.vocab.stops.contains(next) {
+    if m.vocab.stops.contains(next) {
         out.push(r.end_call())
         r.why = if r.calls.len() > 0 { "tool_calls" } else { "stop" }
         return .Answer
     }
-    let part = r.ear.hear(s.model, next, mut r.held)
+    let part = r.ear.hear(m, next, mut r.held)
     let n = whole(r.held.view_of())
     // A message to a tool ends where the next label begins, or right after it.
     if part == .Nothing && r.call != "" {
@@ -389,12 +489,15 @@ priv fn Reply.timings(r: Reply, now: u64) -> Timings {
 }
 
 /// Everything the server shares between requests.
-pub struct Desk { pub seat: Seat, pub open: Vec<Open> }
-pub struct Open { pub id: http.ConnId, pub reply: Reply, pub greeted: bool }
+pub struct Desk { pub seat: Seat, pub open: Vec<Open>, priv prompted: bool = false, priv busy: Vec<http.ConnId> = [] }
+/// A reply and who waits for it. One that isn't `live` is sent whole at its end, and until then its texts are kept here.
+pub struct Open { pub id: http.ConnId, pub reply: Reply, pub live: bool, pub greeted: bool = false, pub answer: str = "", pub thought: str = "" }
+/// What to send for a reply, and whether that is all.
+pub struct Sending { pub id: http.ConnId, pub live: bool, pub bytes: str, pub last: bool }
 
 /// The part of the OpenAI chat API that local chat apps need, and llama-server's health check.
-/// Streamed replies are written between requests, by `serve_chat`; others are written at once.
-pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight: str): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native, CudaCall } {
+/// Replies are written between requests, by `serve_chat`.
+pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native, CudaCall } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
         b.add(.Get, "/v1/models", 1)?
@@ -417,16 +520,13 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight:
                         let reply = std.sync.Shared.with_mutex(desk, { mut k => try Reply.new(mut k.seat, ask, std.sys.Clock.now(), seconds(), today()) })
                         if reply is .Err(BadChat { why }) {
                             refusal(400, "invalid_request", why)
-                        } else if live {
-                            let .Ok(reply) = move reply else { return .Respond }
-                            std.sync.Shared.with_mutex(desk, { mut k => k.open.push(Open { id, reply: move reply, greeted: false }) })
-                            return .StartSse { config: http.SseConfig {} }
                         } else {
                             let .Ok(reply) = move reply else { return .Respond }
-                            try { http.Response.json(200, whole_reply(desk, move reply, path, sight)?) } catch {
-                                GpuFailure { what } => { std.sys.Stdio.eprintln("blama: GPU: $what"); refusal(500, "gpu", what) }
-                                std.sys.IoError { path: p, .. } => refusal(500, "model_file", "can't read $p")
-                            }
+                            std.sync.Shared.with_mutex(desk, { mut k => k.open.push(Open { id, reply: move reply, live }) })
+                            if live { return .StartSse { config: http.SseConfig {} } }
+                            // The rest follows in one piece, once it is known whether all went well.
+                            tx.push_bytes(std.bytes.of_str(BEGINNING))
+                            return .StartSse { config: http.SseConfig { max_queue_bytes: 1 << 26 } }
                         }
                     }
                 }
@@ -459,10 +559,23 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight:
 priv struct Health { priv status: str }
 @derive(std.Json)
 priv struct Laid { priv prompt: str }
+/// How every reply begins, and so all that can be said of one before it is there.
+priv const BEGINNING: str = "HTTP/1.1 "
 priv const UNREADABLE: str = "the request isn't a chat completion this server can read"
 
-priv fn Desk.drop_reply(mut k: Desk, id: http.ConnId) {
-    for i in 0..k.open.len() { if k.open[i].id == id { let _ = k.open.remove(i) catch { NotFound { .. } => return }; return } }
+pub fn Desk.drop_reply(mut k: Desk, id: http.ConnId) {
+    for i in 0..k.open.len() { if k.open[i].id == id {
+        k.seat.leave(k.open[i].reply)
+        let _ = k.open.remove(i) catch { NotFound { .. } => return }
+        return
+    } }
+}
+/// Frees the place of `r`. What it holds stays, for a request that goes on from there.
+priv fn Seat.leave(mut s: Seat, r: Reply) {
+    let .Some(p) = r.place else { return }
+    s.clock += 1
+    s.places[p].taker = 0
+    s.places[p].used = s.clock
 }
 
 priv fn model_name(path: str) -> str {
@@ -470,24 +583,21 @@ priv fn model_name(path: str) -> str {
     parts[parts.len() - 1].replace(".gguf", "")
 }
 
-priv fn whole_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>, move r: Reply, path: str, sight: str) -> Answer needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, Native, CudaCall } fails { GpuFailure, std.sys.IoError } {
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
-    defer unmap(move map)
-    let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(if sight == "" { path } else { sight }))?
-    defer unmap(move more)
-    let answer = ""
-    let thought = ""
-    std.sync.Shared.with_mutex(desk, { mut k =>
-        while r.why == "" {
-            let bit = ""
-            match r.step(mut k.seat, map.view_of(), more.view_of(), mut bit)? { .Answer => answer.push(bit), .Thought => thought.push(bit), .Nothing | .Call => () }
-        }
+/// A reply that is sent whole, without its `BEGINNING`.
+priv fn whole_reply(o: Open, model: str, now: u64) -> http.Response {
+    let r = o.reply.calls.clone()
+    http.Response.json(200, Answer {
+        id: "chatcmpl-blama", object: "chat.completion", created: o.reply.stamp, model: model.clone(),
+        choices: [Choice { index: 0, message: Said { role: "assistant", content: if o.answer == "" && r.len() > 0 { .None } else { .Some(o.answer.clone()) }, reasoning_content: o.thought.clone(), tool_calls: r }, finish_reason: o.reply.why.clone() }],
+        usage: o.reply.usage_of(), timings: o.reply.timings(now),
     })
-    Answer {
-        id: "chatcmpl-blama", object: "chat.completion", created: r.stamp, model: model_name(path),
-        choices: [Choice { index: 0, message: Said { role: "assistant", content: if answer == "" && r.calls.len() > 0 { .None } else { .Some(answer) }, reasoning_content: thought, tool_calls: r.calls.clone() }, finish_reason: r.why.clone() }],
-        usage: r.usage_of(), timings: r.timings(std.sys.Clock.now()),
-    }
+}
+/// `r` as it goes to a client that has its `BEGINNING`.
+priv fn ending(move r: http.Response) -> str needs { std.sys.Clock } {
+    let all = std.bytes.Bytes.new()
+    let dates = http.DateCache.new()
+    http.write_response(mut all, move r, dates.now().date, true, .Full)
+    std.text.from_utf8_lossy(all.view_of()[BEGINNING.len()..all.len()])
 }
 
 /// An error in the shape OpenAI's clients read.
@@ -510,40 +620,126 @@ priv fn failure(what: str) -> str {
     "data: ${std.json.encode(Refusal { error: Trouble { code: 500, message: what.clone(), kind: "gpu" } })}\n\n"
 }
 
-/// Moves the oldest streamed reply, if there is one, on by one step. Answers its connection, the
-/// events to send, and whether they are its last.
-priv fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Option<(http.ConnId, str, bool)> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
-    if k.open.len() == 0 { return .None }
-    let id = k.open[0].id
-    let first = !k.open[0].greeted
-    k.open[0].greeted = true
-    let stamp = k.open[0].reply.stamp
+/// Most tokens of a prompt to read at once while other replies are being written, so that those don't stop for long. The
+/// card takes about a tenth of a second for them.
+priv const BESIDE: u64 = 512
+
+/// Moves all replies on by one step, each in a place of its own as far as there are any, and answers what to send. If it fails, `busy`
+/// says for whom.
+pub fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Vec<Sending> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
+    k.busy = []
+    // First come, first served.
+    for i in 0..k.open.len() {
+        if k.open[i].reply.place is .Some(_) { continue }
+        k.busy = [k.open[i].id]
+        let .Some(p) = k.seat.place_for(k.open[i].reply.ids, k.open[i].reply.key)? else { break }
+        k.open[i].reply.sit(mut k.seat, p)
+    }
+    // Then whatever takes no work from the card. The next batch replaces the scores that some of it may need, so all of this comes before any.
+    let out: Vec<Sending> = []
+    let (known, rounds, prompts): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for i in 0..k.open.len() {
+        if k.open[i].reply.place is .None { continue }
+        match k.open[i].reply.due() {
+            .Word => out.push(k.open[i].write(k.seat.model, model)),
+            .Known => known.push(i),
+            .Round => rounds.push(i),
+            .Prompt => prompts.push(i),
+        }
+    }
+    for i in known { k.busy = [k.open[i].id]; k.open[i].reply.go_on(mut k.seat, d)? }
+    if out.len() + known.len() > 0 { return out }
+    // Prompts and rounds take turns, so that a long prompt doesn't stop everybody else. The shortest prompt goes first.
+    if prompts.len() > 0 && (rounds.len() == 0 || !k.prompted) {
+        k.prompted = true
+        let next = prompts[0]
+        for i in prompts { if k.open[i].reply.left() < k.open[next].reply.left() { next = i } }
+        k.busy = [k.open[next].id]
+        k.open[next].reply.read_on(mut k.seat, d, sight, if rounds.len() > 0 { BESIDE } else { std.u64.MAX })?
+        return out
+    }
+    k.prompted = false
+    if rounds.len() > 0 { k.round(d, rounds)? }
+    out
+}
+priv fn Reply.left(r: Reply) -> u64 { r.ids.len() - r.at }
+
+/// Finds out what follows the last tokens of these replies, with one trip through the weights for all of them.
+priv fn Desk.round(mut k: Desk, d: [u8], these: Vec<u64>) needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+    k.busy = [k.open[i].id for i in these]
+    if these.len() == 1 { k.open[these[0]].reply.go_on(mut k.seat, d)?; return }
+    // They share the places in the batch evenly.
+    let most = ABREAST / these.len()
+    let each: u64 = 0
+    let tokens: Vec<u32> = []
+    let bunches: Vec<Bunch> = []
+    for i in these {
+        let (batch, bunch) = k.open[i].reply.guess(mut k.seat, d, most)?
+        each = std.num.max(each, asked_of(k.seat.model, k.open[i].reply.wants()))
+        bunches.push(move bunch)
+        tokens.append_copy(batch)
+    }
+    let rows = k.seat.model.read_together(d, mut k.seat.mem, tokens, bunches, each)?
+    let size = rows.len() / tokens.len()
+    let from: u64 = 0
+    for j in 0..these.len() {
+        let (i, n) = (these[j], bunches[j].n)
+        k.open[i].reply.learn(mut k.seat, std.slice.to_vec(rows[from * size..(from + n) * size]), each, from)?
+        from += n
+    }
+}
+
+/// Writes a token of this reply, and answers what to send of it.
+priv fn Open.write(mut o: Open, m: Model, model: str) -> Sending needs { std.sys.Clock } {
     let bit = ""
-    let part = k.open[0].reply.step(mut k.seat, d, sight, mut bit)?
+    let part = o.reply.step(m, mut bit)
+    let last = o.reply.why != ""
+    if !o.live {
+        match part { .Answer => o.answer.push(bit), .Thought => o.thought.push(bit), .Nothing | .Call => () }
+        return Sending { id: o.id, live: false, bytes: if last { ending(whole_reply(o, model, std.sys.Clock.now())) } else { "" }, last }
+    }
+    let stamp = o.reply.stamp
     let out = ""
-    if first { out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]", "")) }
+    if !o.greeted { out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]", "")) }
+    o.greeted = true
     if bit != "" {
         let name = if part == .Thought { "reasoning_content" } else { "content" }
         out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"$name\":${std.json.encode(bit)}},\"finish_reason\":null}]", ""))
     }
     // A call is sent whole, because its arguments are JSON only once all of them are there.
-    while k.open[0].reply.told < k.open[0].reply.calls.len() {
-        let n = k.open[0].reply.told
-        let call = std.json.encode(k.open[0].reply.calls[n])
+    while o.reply.told < o.reply.calls.len() {
+        let n = o.reply.told
+        let call = std.json.encode(o.reply.calls[n])
         out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":$n,${call[1..call.len()]}]},\"finish_reason\":null}]", ""))
-        k.open[0].reply.told = n + 1
+        o.reply.told = n + 1
     }
-    let why = k.open[0].reply.why.clone()
-    if why == "" { return .Some((id, out, false)) }
-    let timings = std.json.encode(k.open[0].reply.timings(std.sys.Clock.now()))
-    out.push(event(stamp, model, "[{\"index\":0,\"delta\":{},\"finish_reason\":\"$why\"}]", ",\"timings\":$timings"))
-    if k.open[0].reply.usage { out.push(event(stamp, model, "[]", ",\"usage\":${std.json.encode(k.open[0].reply.usage_of())}")) }
-    out.push("data: [DONE]\n\n")
-    .Some((id, out, true))
+    if last {
+        let timings = std.json.encode(o.reply.timings(std.sys.Clock.now()))
+        out.push(event(stamp, model, "[{\"index\":0,\"delta\":{},\"finish_reason\":\"${o.reply.why}\"}]", ",\"timings\":$timings"))
+        if o.reply.usage { out.push(event(stamp, model, "[]", ",\"usage\":${std.json.encode(o.reply.usage_of())}")) }
+        out.push("data: [DONE]\n\n")
+    }
+    Sending { id: o.id, live: true, bytes: out, last }
 }
 
-/// Serves the chat API on this machine only. One thread answers requests, and moves one streamed
-/// reply on between them, so a client that hangs up stops its reply.
+/// What to send to those whom the card has failed. Nobody knows what is left of their conversations, so those are forgotten.
+priv fn Desk.give_up(mut k: Desk, what: str) -> Vec<Sending> needs { std.sys.Clock } {
+    let out: Vec<Sending> = []
+    for i in 0..k.open.len() {
+        if !k.busy.contains(k.open[i].id) { continue }
+        let o = k.open.get_view(i)
+        let .Some(o) = o else { break }
+        out.push(Sending { id: o.id, live: o.live, bytes: if o.live { failure(what) } else { ending(refusal(500, "gpu", what)) }, last: true })
+        let .Some(p) = o.reply.place else { continue }
+        k.seat.places[p].seen = []
+        k.seat.mem.turn_to(p)
+        let _ = k.seat.mem.rewind(k.seat.model, 0)
+    }
+    out
+}
+
+/// Serves the chat API on this machine only. One thread answers requests, and moves all
+/// replies on between them, so a client that hangs up stops its reply.
 pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight: str, port: u16) needs { http.StreamApp, std.tasks.Tasks, std.sys.Host, Native, CudaCall } fails { http.RouteConflict, std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer unmap(move map)
@@ -572,21 +768,17 @@ pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight:
             if (r.stream_queued(id) ?? 0) > 0 { left.push(id) } else { let _ = r.close_stream_sockets(t, id) }
         }
         done = move left
-        let step: Option<(http.ConnId, str, bool)> = try { std.sync.Shared.with_mutex(desk, { mut k => k.work(map.view_of(), more.view_of(), model)? }) } catch {
+        let steps: Vec<Sending> = try { std.sync.Shared.with_mutex(desk, { mut k => k.work(map.view_of(), more.view_of(), model)? }) } catch {
             GpuFailure { what } => {
                 std.sys.Stdio.eprintln("blama: GPU: $what")
-                let id = std.sync.Shared.with_mutex(desk, { mut k => k.open[0].id })
-                let _ = r.push_sse_raw_sockets(t, id, std.bytes.of_str(failure(what)), std.sys.Clock.now() / 1000000)
-                std.sync.Shared.with_mutex(desk, { mut k => k.drop_reply(id) })
-                done.push(id)
-                .None
+                std.sync.Shared.with_mutex(desk, { mut k => k.give_up(what) })
             }
         }
-        if step is .Some((id, events, last)) {
-            if events != "" { let _ = r.push_sse_raw_sockets(t, id, std.bytes.of_str(events), std.sys.Clock.now() / 1000000) }
-            if last {
-                std.sync.Shared.with_mutex(desk, { mut k => k.drop_reply(id) })
-                done.push(id)
+        for s in steps {
+            if s.bytes != "" { let _ = r.push_sse_raw_sockets(t, s.id, std.bytes.of_str(s.bytes), std.sys.Clock.now() / 1000000) }
+            if s.last {
+                std.sync.Shared.with_mutex(desk, { mut k => k.drop_reply(s.id) })
+                done.push(s.id)
             }
         }
     }

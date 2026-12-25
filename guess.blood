@@ -17,14 +17,14 @@ pub struct Ahead {
     priv on: bool
     /// How many tokens a drafter guesses at once.
     priv count: u64
-    priv guess: Vec<u32>
+    guess: Vec<u32>
     /// Which token of the batch each one follows, if guesses branch. The first is the sure token.
     pub before: Vec<u64>
     /// The likeliest tokens after the sure token and after each guess, as `Gpu.read` answers them, how
     /// many of each there are, and the places in the batch of the guesses that have come true.
     priv rows: Vec<f32>, priv each: u64, priv taken: Vec<u64>
     /// Where the batch begins among all tokens that were read with it.
-    priv base: u64
+    base: u64
     /// Whether guesses may branch.
     pub branch: bool = true
     pub tried: u64, pub right: u64

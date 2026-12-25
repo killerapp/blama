@@ -209,13 +209,12 @@ priv fn Cuda.draft_mul(mut c: Cuda, a: CudaDraft, h: Halved, from: u64, to: u64,
     c.times_half(a.halvers, h, a.at.packed, to, stride, n)?
 }
 
-/// Gives the card the angles for tokens that are `deep` after `start`, and a first running vector if there is one.
-priv fn Cuda.draft_begin(mut c: Cuda, mut a: CudaDraft, x: Vec<f32>, start: u64, deep: Vec<u64>) needs { Cudas } fails { GpuFailure } {
+/// Gives the card the angles for some tokens, and a first running vector if there is one.
+priv fn Cuda.draft_begin(mut c: Cuda, mut a: CudaDraft, x: Vec<f32>, angles: Vec<f32>) needs { Cudas } fails { GpuFailure } {
     let turn = a.turn
     a.turn = (turn + 1) % a.stages.len()
     let moment = a.stages[turn].1
     c.wait_for(moment)?
-    let angles = angles_of(a.r.turn, start, deep)
     if x.len() > 0 {
         c.lay(a.stages[turn].0, 0, x)
         c.bring(a.stages[turn].0, 0, a.work, a.at.x - a.work.at, x.len() * 4)?
@@ -225,26 +224,39 @@ priv fn Cuda.draft_begin(mut c: Cuda, mut a: CudaDraft, x: Vec<f32>, start: u64,
     c.set_moment(moment)?
 }
 
-/// Gets `n` tokens' keys and values at `keys` ready and puts them into the memory of layer `l` from place `at` on.
-priv fn Cuda.draft_keep(mut c: Cuda, a: CudaDraft, p: DraftPast, l: u64, keys: u64, stride: u64, at: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+/// Gets `n` tokens' keys and values at `keys` ready and puts them into the memory of layer `l` from place `at` on. Their angles begin with
+/// those of token `first`.
+priv fn Cuda.draft_keep(mut c: Cuda, a: CudaDraft, p: DraftPast, l: u64, keys: u64, stride: u64, first: u64, at: u64, n: u64) needs { Cudas } fails { GpuFailure } {
     let kv = a.r.kv_heads * a.r.head
     let (k, v) = p.layers[l]
-    c.run(a.answers, [keys, a.layers[l].k_norm, a.at.angles, keys + kv * 4, k.at + at * kv * 2, v.at + at * kv * 2], [stride.to_u32()], a.r.kv_heads, n)?
+    c.run(a.answers, [keys, a.layers[l].k_norm, a.at.angles + first * a.r.head * 4, keys + kv * 4, k.at + at * kv * 2, v.at + at * kv * 2], [stride.to_u32()], a.r.kv_heads, n)?
 }
 
-/// Lets the drafter remember the `n` tokens from `start` on that the model has just read. `before` says which of
-/// them each one follows, as in `sights_of`. Doesn't wait for the card.
-pub fn Cuda.inform(mut c: Cuda, mut a: CudaDraft, mut p: DraftPast, start: u64, n: u64, before: Vec<u64>) needs { Cudas } fails { GpuFailure } {
+/// Lets the drafter remember the tokens that the model has just read, which belong to conversations of `talks` as `shares` says. Doesn't wait for the
+/// card.
+pub fn Cuda.inform(mut c: Cuda, mut a: CudaDraft, mut talks: Vec<CudaTalk>, shares: Vec<Bunch>) needs { Cudas } fails { GpuFailure } {
     let (width, kv) = (a.r.width, a.r.kv_heads * a.r.head)
-    let Berth { at, moved } = p.kept.take(start, n, a.r.window, a.room)
-    if moved is .Some(from) { for (keys, values) in p.layers { c.slide(keys, values, from, a.r.window, kv * 2)? } }
-    c.draft_begin(mut a, [], start, depths_of(before, n))?
+    let places: Vec<u64> = []
+    let angles: Vec<f32> = []
+    let n: u64 = 0
+    for s in shares {
+        let Berth { at, moved } = talks[s.who].draft[0].kept.take(s.start, s.n, a.r.window, a.room)
+        if moved is .Some(from) { for (keys, values) in talks[s.who].draft[0].layers { c.slide(keys, values, from, a.r.window, kv * 2)? } }
+        places.push(at)
+        angles.append_copy(angles_of(a.r.turn, s.start, depths_of(s.before, s.n)))
+        n += s.n
+    }
+    c.draft_begin(mut a, [], angles)?
     c.draft_mul(a, a.fuse, a.at.taps, a.at.a, width, n)?
     c.run(a.norm, [a.at.a, a.at.a, a.fuse_norm], [], n, 1)?
     c.round_half(a.halvers, width, a.at.a, width, a.at.packed, n)?
     for l in 0..a.layers.len() {
         c.times_half(a.halvers, a.layers[l].past, a.at.packed, a.at.looked, 2 * kv, n)?
-        c.draft_keep(a, p, l, a.at.looked, 2 * kv, at, n)?
+        let first: u64 = 0
+        for i in 0..shares.len() {
+            c.draft_keep(a, talks[shares[i].who].draft[0], l, a.at.looked + first * 2 * kv * 4, 2 * kv, first, places[i], shares[i].n)?
+            first += shares[i].n
+        }
     }
     c.mark("drafter: remembering")?
 }
@@ -298,7 +310,7 @@ pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, past: DraftPast, m: Model, w
     // As they are in the file: only Glimmer itself scales them.
     let x: Vec<f32> = Vec.with_capacity(width)
     read_row(whole, m.embed, last.to_u64(), mut x)
-    c.draft_begin(mut a, x, start, depths_of([], n))?
+    c.draft_begin(mut a, x, angles_of(a.r.turn, start, depths_of([], n)))?
     c.carry(a.blank, 0, a.work, p.x - a.work.at + width * 4, (n - 1) * width * 4)?
     // They all see each other.
     let sight = sights_of([], n, true, a.r.window)
@@ -313,7 +325,7 @@ pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, past: DraftPast, m: Model, w
         c.mark("drafter: weights")?
         c.run(a.asks, [p.looked, on.q_norm, p.angles], [beside.to_u32()], a.r.heads, n)?
         // Written after what is remembered, where the next tokens to remember will replace them.
-        c.draft_keep(a, past, l, p.looked + all * 4, beside, at, n)?
+        c.draft_keep(a, past, l, p.looked + all * 4, beside, 0, at, n)?
         let (keys, values) = past.layers[l]
         c.look(a.lookers, p.looked, p.looked, p.mixed, keys, values, p.look, a.look_room, at, a.r.window, n, .Some(sight.clone()), beside, all)?
         c.mark("drafter: attention")?

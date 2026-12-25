@@ -62,6 +62,16 @@ pub fn CudaModel.open_talk(mut g: CudaModel, room: u64) -> u64 needs { Cudas } f
     g.talks.push(move t)
     g.talks.len() - 1
 }
+/// Whether the card has room to spare for one more conversation of `room` tokens. As at the start, a tenth of the card stays free for the screen
+/// and other programs. Windows would move what doesn't fit to the computer's own memory and tell nobody, and then everything is slow.
+pub fn CudaModel.has_room(mut g: CudaModel, room: u64) -> bool needs { Cudas } fails { GpuFailure } {
+    g.c.use_here()?
+    let most = g.talks[0].past.forget.most
+    let size: u64 = 0
+    for slides in g.sliding { size += (if slides { std.num.min(room, most) } else { room }) * g.shape.each() * 2 }
+    if g.draft.len() > 0 { for (keys, values) in g.talks[0].draft[0].layers { size += keys.size + values.size } }
+    g.c.free()? >= size + g.c.memory / 10
+}
 /// Gives back what conversation `i` holds. Those after it move up by one. It can't be the one the model is at.
 pub fn CudaModel.close_talk(mut g: CudaModel, i: u64) needs { Cudas } fails { GpuFailure } {
     assert i != g.now && i < g.talks.len()

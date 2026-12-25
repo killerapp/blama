@@ -221,6 +221,17 @@ What forgetting costs:
 
 On a card, `lower.comp` does the first half of an adjustment, a few long rows whose columns are shared out, and `raise.comp` adds the second half right to the result. General matrix shaders share out rows, so with a LoRA of 2 rows most of the card had nothing to do: an RTX 4090 read a prompt of 195 tokens at 720 a second with such a LoRA and 2,014 without. With these two it reads that prompt at about 2,000 to 2,100 with the LoRA.
 
+### Several people at once
+
+A server with `--cuda` answers up to four conversations at the same time, or as many as `--at-once N` says. Each has a memory of its own on the card. All of their next tokens go through the weights in one batch: those have to be fetched from the card's memory once either way, which took an RTX 4090 190 microseconds for one token, 187 for 16 and 197 for 32. Only attention looks at each conversation by itself, so nobody sees anything of the others.
+
+- **Speed.** Alone, nothing changes. Together, everybody's guesses share a batch of 64 tokens: 16 for each of four people, which is what one person's round has by default. The drafter still guesses for one after the other. By the times of its parts, two people together should get 1.7 times what one gets, and four about 2.5 times, so that each one's reply comes more slowly than alone but much sooner than after waiting. **This is an estimate. It hasn't been run on a real card yet.** `python tools/crowd.py PORT` measures it.
+- **Memory.** A second conversation is only given memory when a request comes in while the others are busy, and keeps it from then on: about 0.45 GB with `--ctx 16384` and 0.7 GB with 32,768. If less than that and a tenth of the card is free, the request waits its turn instead, as with `--at-once 1`.
+- **Long prompts.** While somebody else's reply is being written, a prompt is read 512 tokens at a time, in turns with it. So that reply goes on, but slowly, until the prompt is read. Of several prompts, the shortest goes first.
+- **Wording.** blama rounds a batch's vectors to 8 bits, with one column of each block kept apart that the whole batch agrees on. So who else is being answered can change the last digits of a score, and now and then the wording of a reply, as it already does between a prompt read in one batch or in two.
+
+With `--gpu` or on the processor there is room for one conversation, and requests wait for each other.
+
 ### Behind llama-swap
 
 ```yaml
@@ -229,7 +240,7 @@ models:
     cmd: C:\path\to\blama.exe C:\path\to\model.gguf --serve ${PORT} --gpu
 ```
 
-`-m FILE` names the model too, as in llama-server. `/health` answers once the model is loaded, which is what llama-swap waits for. Replies are written one at a time. A request that starts like the last one only reads the part that differs. `temperature`, `top_p`, `top_k` (40 at most), `seed`, `stop` and the token limits are used; other options, such as `min_p` and the penalties, are ignored.
+`-m FILE` names the model too, as in llama-server. `/health` answers once the model is loaded, which is what llama-swap waits for. With `--cuda`, up to four replies are written at the same time (see "Several people at once"); otherwise one after the other. A request that starts like an earlier one that is still remembered only reads the part that differs. `temperature`, `top_p`, `top_k` (40 at most), `seed`, `stop` and the token limits are used; other options, such as `min_p` and the penalties, are ignored.
 
 ### Tool calls
 

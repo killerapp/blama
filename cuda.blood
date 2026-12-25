@@ -165,10 +165,16 @@ pub fn Cuda.open(nth: u64) -> Cuda needs { Cudas } fails { GpuFailure } {
         events: [], names: [], timing: false, spent: [], paper: [],
     }
     c.use_here()?
-    let two = c.nest.room(16)
-    cuda_check(CudaCall.c2(cuda_fun(lib, c"cuMemGetInfo_v2")?, two, two + 8), "asking for the card's free memory")?
-    c.spare = peek<u64>(two)
+    c.spare = c.free()?
     c
+}
+
+/// How many bytes of the card nobody uses right now.
+pub fn Cuda.free(mut c: Cuda) -> u64 needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() > 0 { return c.spare }
+    let two = c.nest.room(16)
+    cuda_check(CudaCall.c2(cuda_fun(cuda_library(), c"cuMemGetInfo_v2")?, two, two + 8), "asking for the card's free memory")?
+    peek<u64>(two)
 }
 
 /// Makes the calling thread the one that uses the card.
