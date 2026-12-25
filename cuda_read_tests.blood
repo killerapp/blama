@@ -3,7 +3,7 @@ namespace blama
 // The weight steps for NVIDIA cards, run as PTX text on the pretend card of ptx_run_tests.blood. That shows that their
 // answers are right and that no thread uses what another may still be writing. It says nothing about speed.
 
-priv const ALL_ROUNDS: [Bytes8; 4] = [.Blocks(0), .Blocks(1), .Blocks(2), .Token]
+priv const ALL_ROUNDS: [Bytes8; 5] = [.Blocks(0), .Blocks(1), .Blocks(2), .Worth, .Token]
 
 test "bytes of a vector each have their own place" {
     let seen: Vec<bool> = Vec.filled(256, false)
@@ -120,7 +120,7 @@ test "vectors are rounded as the processor does it" {
         assert c.words(apart, right.apart.len())? == right.apart
         let got = c.floats(about, right.about.len())?
         for i in 0..got.len() { assert got[i] == right.about[i] }
-        if rounds.kept() == 0 { continue }
+        if rounds.kept() == 0 || rounds == .Worth { continue }
         let program = vote_program(s.cols, rounds.kept())
         let c = PtxCard.new(program.text.clone())?
         let (from, to) = (c.give_floats(far), c.room(right.columns.len() * 4))
@@ -167,7 +167,7 @@ test "weights are taken apart as the processor does it" {
 
 test "write the programs down for NVIDIA's assembler" {
     provide { std.sys.Host } { if std.sys.Env.var("BLAMA_PTX") is .Some(to) {
-        for (name, rounds) in [("0", Bytes8.Blocks(0)), ("1", .Blocks(1)), ("2", .Blocks(2)), ("token", .Token)] {
+        for (name, rounds) in [("0", Bytes8.Blocks(0)), ("1", .Blocks(1)), ("2", .Blocks(2)), ("worth", .Worth), ("token", .Token)] {
             for (size, g) in [("large", LARGE), ("middle", MIDDLE), ("small", SMALL)] { for cols: u64 in [4096u64, 6656, 19968] {
                 std.sys.write_text("$to/$size-$name-$cols.ptx", read_program(cols, rounds, g).text)?
             } }

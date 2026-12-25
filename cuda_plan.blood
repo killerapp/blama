@@ -77,6 +77,9 @@ pub fn split_weights(d: [u8], t: Tensor) -> (Vec<u8>, Vec<f32>) {
 /// Rounded vectors, as `round_program` leaves them.
 pub struct Rounded { pub vectors: Vec<u8>, pub about: Vec<f32>, pub apart: Vec<u32>, pub columns: Vec<u32> }
 
+/// With `Bytes8.Worth`, a column is kept apart if at least one in so many vectors has its largest number there.
+pub const WORTH: u64 = 4
+
 /// The processor's version of `vote_program` and `round_program`, for vectors of `cols` numbers in `x`.
 pub fn round_vectors(x: [f32], cols: u64, rounds: Bytes8) -> Rounded {
     let (count, blocks, kept) = (x.len() / cols, cols / 256, rounds.kept())
@@ -94,7 +97,7 @@ pub fn round_vectors(x: [f32], cols: u64, rounds: Bytes8) -> Rounded {
         }
         let best: u64 = 0
         for c in 0..256u64 { if votes[c] > votes[best] { best = c } }
-        columns.push(best.to_u32())
+        columns.push(if rounds == .Worth && votes[best] * WORTH < std.num.min(count, 64) { 256 } else { best.to_u32() })
     } }
     let r = Rounded { vectors: Vec.filled(count * cols, 0), about: [], apart: [], columns }
     for v in 0..count {
@@ -130,7 +133,8 @@ pub fn round_vectors(x: [f32], cols: u64, rounds: Bytes8) -> Rounded {
 /// `padded` vectors.
 pub struct Sample { pub rows: u64, pub cols: u64, pub count: u64, pub padded: u64, pub file: Vec<u8>, pub x: Vec<f32>, pub weights: Vec<u8>, pub scales: Vec<f32>, pub rounded: Rounded }
 
-/// Random weights and vectors. As in Glimmer, some columns stand far out in all vectors.
+/// Random weights and vectors. As in Glimmer, some columns stand far out in all vectors. For `Worth`, every other block
+/// has none that does.
 pub fn weigh_sample(rows: u64, cols: u64, count: u64, rounds: Bytes8, seed: u64) -> Sample {
     let s = seed
     let file = even_weights(rows * cols / 256 * 144, mut s)
@@ -138,7 +142,8 @@ pub fn weigh_sample(rows: u64, cols: u64, count: u64, rounds: Bytes8, seed: u64)
     for _v in 0..count { for c in 0..cols {
         s = random_step(s)
         let one = ((s >> 40) % 20001).to_f32() / 10000.0 - 1.0
-        x.push(if c % 256 == c / 256 * 37 % 256 { one * 40.0 } else if c % 256 == 201 { 9.0 + one } else { one })
+        let plain = rounds == .Worth && c / 256 % 2 == 1
+        x.push(if plain { one } else if c % 256 == c / 256 * 37 % 256 { one * 40.0 } else if c % 256 == 201 { 9.0 + one } else { one })
     } }
     let padded = padded_vectors(count)
     let all = x.clone()
@@ -248,7 +253,7 @@ pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: Bytes8, with: Option
         v += if all || v + 1 == count { 1 } else { std.num.min(37, count - 1 - v) }
     }
     let program = run.weigh.program(cols, rounds)
-    program.name = "$rows by $cols weights, $count tokens, ${match rounds { .Token => "one scale a token", .Blocks(0) => "a scale for 256", .Blocks(n) => "a scale for 256 and $n apart" }}, ${match run.weigh { .Few(w) => "few ${w.wide},${w.down},${w.parts}", .Read(g) => "groups of ${g.rows()} by ${g.vectors()}" }}"
+    program.name = "$rows by $cols weights, $count tokens, ${match rounds { .Token => "one scale a token", .Blocks(0) => "a scale for 256", .Worth => "a scale for 256 and 1 apart in every other", .Blocks(n) => "a scale for 256 and $n apart" }}, ${match run.weigh { .Few(w) => "few ${w.wide},${w.down},${w.parts}", .Read(g) => "groups of ${g.rows()} by ${g.vectors()}" }}"
     CudaCase { program, given, counts: run.counts(rows, count), x: run.x, y: run.y, out: 6, want, slack: 0.0001, weights: ((run.to - run.from) * cols * count).to_f64() / 1000000000.0 }
 }
 
