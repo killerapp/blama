@@ -48,7 +48,7 @@ priv fn paper_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Cudas, std.
     let c = Cuda.on_paper()
     let by = c.splitter()?
     let out = c.join(by, d, [m.out])?
-    let weighers = c.weighers([(512, 300)], .Blocks(1))?
+    let weighers = c.weighers([(512, 300)], 0, .Blocks(1))?
     let packed = c.span(1 << 18)?
     // The model's weight step may read past the last vector, and mustn't care what is there.
     c.fill(packed, 0, 0x5a5a5a5a, packed.size / 4)?

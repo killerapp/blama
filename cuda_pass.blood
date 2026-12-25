@@ -9,7 +9,7 @@ priv struct Fixed { attn: u64, ffn: u64, attn_post: u64, ffn_post: u64, q: u64, 
 
 /// The small steps, compiled. Queries and keys come twice: without angles, and with them for layers with a window.
 @derive(Copy)
-priv struct Steady { norm: Kernel, join: Kernel, queries: [Kernel; 2], keys: [Kernel; 2], gate: Kernel, finals: Kernel, one: [Kernel; 2], many: [Kernel; 2] }
+priv struct Steady { rows: Kernel, norm: Kernel, join: Kernel, queries: [Kernel; 2], keys: [Kernel; 2], gate: Kernel, finals: Kernel, one: [Kernel; 2], many: [Kernel; 2] }
 
 /// Glimmer on a card, with what it remembers of one conversation.
 pub struct CudaModel {
@@ -51,6 +51,8 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     // Rounded vectors come in 128 at least.
     assert batch >= 128
     let s = m.shape
+    // Weights come in blocks of 256 columns, tokens' rows too.
+    assert s.width % 256 == 0
     let kv = s.kv_heads * s.head
     let past = CudaPast.new(s.window, kv * 2, batch, whole)
     let (spots, floats) = spots(s, batch, room)
@@ -78,11 +80,11 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     }
     let out = c.join(by, d, [m.out])?
     c.drop_splitter(by)?
-    let weighers = c.weighers(sizes_of(s), if fast { .Token } else { .Blocks(1) })?
+    let weighers = c.weighers(sizes_of(s), s.hidden, if fast { .Token } else { .Blocks(1) })?
     let lookers = c.lookers(Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: true, asks: 0, branching: false })?
     let h = Heading { head: s.head, keep: false, scaled: true, turned: false, apart: false, eps: s.eps }
     let steady = Steady {
-        norm: c.load(norm_program(s.width, s.eps))?, join: c.load(join_program(s.width, true, 1e-8, s.eps))?,
+        rows: c.load(rows_program(s.width, s.eps))?, norm: c.load(norm_program(s.width, s.eps))?, join: c.load(join_program(s.width, true, 1e-8, s.eps))?,
         queries: [c.load(heads_program(h))?, c.load(heads_program(Heading { turned: true, ..h }))?],
         keys: [c.load(heads_program(Heading { keep: true, ..h }))?, c.load(heads_program(Heading { keep: true, turned: true, ..h }))?],
         gate: c.load(swish_program(s.hidden))?, finals: c.load(finals_program(s.words, s.logit_scale, s.logit_cap))?,
@@ -102,7 +104,7 @@ priv fn sizes_of(s: Shape) -> Vec<(u64, u64)> {
 /// Has the weight step round vectors by `rounds` from now on.
 pub fn CudaModel.round_by(mut g: CudaModel, rounds: Bytes8) needs { Cudas } fails { GpuFailure } {
     g.c.use_here()?
-    g.weighers = g.c.weighers(sizes_of(g.shape), rounds)?
+    g.weighers = g.c.weighers(sizes_of(g.shape), g.shape.hidden, rounds)?
 }
 /// The programs of the weight step, for `use_weighers` to go back to.
 pub fn CudaModel.its_weighers(g: CudaModel) -> Weighers { g.weighers.clone() }
@@ -134,8 +136,25 @@ priv fn CudaModel.weigh(mut g: CudaModel, j: Joined, x: u64, stride: u64, y: u64
 /// them or the last one, or with `brief` the likeliest tokens. With `more`, others follow and nobody needs scores for these, so it answers
 /// none and leaves the card at work.
 pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+    assert x.len() == n * g.shape.width
+    g.pass(m, x, [], [], start, n, all, more)?
+}
+
+/// Whether `read_tokens` can take `tokens`: pieces of pictures aren't in the model's list.
+pub fn CudaModel.knows(g: CudaModel, m: Model, tokens: [u32]) -> bool {
+    if m.embed.kind != .Q4_K || m.embed.cols != g.shape.width { return false }
+    for t in tokens { if t.to_u64() >= m.embed.rows { return false } }
+    true
+}
+/// The same as `read`, but the card makes the vectors for `tokens` by itself. `d` is the model's file.
+pub fn CudaModel.read_tokens(mut g: CudaModel, m: Model, d: [u8], tokens: [u32], start: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+    g.pass(m, [], d, tokens, start, tokens.len(), all, more)?
+}
+
+/// Either of these: the vectors are in `x`, or `tokens` say which rows of the model's list in `d` they are made from.
+priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens: [u32], start: u64, n: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
     let s = g.shape
-    assert n > 0 && n <= g.batch && x.len() == n * s.width
+    assert n > 0 && n <= g.batch
     // A server's threads take turns.
     g.c.use_here()?
     g.tidy_up()?
@@ -160,13 +179,27 @@ pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u6
     g.turn = (turn + 1) % g.stages.len()
     let moment = g.stages[turn].1
     g.c.wait_for(moment)?
-    g.c.lay(g.stages[turn].0, 0, x)
-    g.c.lay(g.stages[turn].0, x.len() * 4, angles)
-    g.c.bring(g.stages[turn].0, 0, g.work, p.x * 4, x.len() * 4)?
-    g.c.bring(g.stages[turn].0, x.len() * 4, g.work, p.angles * 4, angles.len() * 4)?
-    g.c.set_moment(moment)?
-
     let k = g.steady
+    let size = if tokens.len() > 0 { n * m.embed.stride() } else { x.len() * 4 }
+    g.c.lay(g.stages[turn].0, 0, angles)
+    g.c.bring(g.stages[turn].0, 0, g.work, p.angles * 4, angles.len() * 4)?
+    // Behind the most angles there can be, so that they begin at a multiple of 16.
+    let behind = g.batch * s.head * 4
+    if tokens.len() > 0 {
+        for i in 0..n {
+            let row = m.embed.at + tokens[i].to_u64() * m.embed.stride()
+            g.c.lay_bytes(g.stages[turn].0, behind + i * m.embed.stride(), d[row..row + m.embed.stride()])
+        }
+        // Nothing is where the layers' results go yet.
+        g.c.bring(g.stages[turn].0, behind, g.work, p.o * 4, size)?
+        g.c.set_moment(moment)?
+        g.c.run(k.rows, [at + p.o * 4, at + p.x * 4], [], n, 1)?
+    } else {
+        g.c.lay(g.stages[turn].0, behind, x)
+        g.c.bring(g.stages[turn].0, behind, g.work, p.x * 4, size)?
+        g.c.set_moment(moment)?
+    }
+
     g.c.run(k.norm, [at + p.x * 4, at + p.a * 4, g.fixed[0].attn], [], n, 1)?
     g.c.mark("norms")?
     for l in 0..s.layers {
@@ -205,9 +238,14 @@ pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u6
         g.weigh(on.feeds, a, s.width, fed, many)?
         g.c.mark("weights")?
         g.c.bend(g.benders, y, [(.Up, fed), (.Gate, fed + s.hidden * 4)], a, s.width, both, many)?
-        g.c.run(k.gate, [fed, fed + s.hidden * 4], [both.to_u32()], parts_of(s.hidden), many)?
-        g.c.mark("feed-forward gate")?
-        g.weigh(on.down, fed, both, o, many)?
+        // The gate goes together with rounding. Only a LoRA needs what it lets through in full size.
+        let bent = false
+        for b in y.bends { if b.part == .Down { bent = true } }
+        if bent {
+            g.c.run(k.gate, [fed, fed + s.hidden * 4], [both.to_u32()], parts_of(s.hidden), many)?
+            g.c.mark("feed-forward gate")?
+        }
+        g.c.weigh(g.weighers, on.down, fed, both, o, many, g.work.at + p.packed * 4, !bent)?
         g.c.mark("weights")?
         g.c.bend(g.benders, y, [(.Down, o)], fed, both, s.width, many)?
         g.c.run(k.join, [o, x, a, f.ffn_post, if last { g.out_norm } else { g.fixed[l + 1].attn }], [], many, 1)?

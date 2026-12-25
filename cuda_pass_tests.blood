@@ -101,10 +101,16 @@ priv fn Pair.new(bent: bool = false) -> Pair needs { Cudas, std.test.Asserts } f
     let mem = Memory.new(m, [])
     Pair { m: move m, d: move d, g: move g, f: move f, mem: move mem }
 }
-priv fn Pair.on_card(mut p: Pair, ids: Vec<u32>, start: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas } fails { Fault, GpuFailure } {
-    let x: Vec<f32> = []
-    p.m.embed_all(p.d, ids, mut x)
-    let _ = p.g.read(p.m, x, start, ids.len(), all, more)?
+priv fn Pair.on_card(mut p: Pair, ids: Vec<u32>, start: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
+    // Both ways of handing over the tokens take turns.
+    if start % 2 == 0 {
+        assert p.g.knows(p.m, ids)
+        let _ = p.g.read_tokens(p.m, p.d, ids, start, all, more)?
+    } else {
+        let x: Vec<f32> = []
+        p.m.embed_all(p.d, ids, mut x)
+        let _ = p.g.read(p.m, x, start, ids.len(), all, more)?
+    }
     p.f.follow(mut p.g.c)?
     if more { return [] }
     p.f.memory.floats(p.g.work.at + p.g.spots.scores * 4, (if all { ids.len() } else { 1 }) * 512)?
@@ -157,7 +163,7 @@ test "every way of rounding gives the processor's scores on the paper NVIDIA car
         let want = p.m.read(p.d, mut p.mem, ids, true)?
         let seen: Vec<Vec<f32>> = []
         let ways: Vec<Weighers> = []
-        for rounds in [Bytes8.Blocks(2), .Blocks(1), .Token] {
+        for rounds in [Bytes8.Blocks(2), .Blocks(1), .Worth, .Token] {
             p.g.round_by(rounds)?
             ways.push(p.g.its_weighers())
             seen.push(p.on_card(ids, 0, true, false)?)
@@ -208,6 +214,22 @@ test "guesses that branch and the likeliest tokens on the paper NVIDIA card" {
     } }
 }
 
+test "tokens' rows and their vectors give the same scores on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let ids = some_words(3, 5)
+        let (a, b) = (Pair.new()?, Pair.new()?)
+        let got = a.on_card(ids, 0, true, false)?
+        let x: Vec<f32> = []
+        b.m.embed_all(b.d, ids, mut x)
+        let _ = b.g.read(b.m, x, 0, 5, true, false)?
+        b.f.follow(mut b.g.c)?
+        // The processor adds up squares with twice the digits, so the last ones differ, and 8 bits may be a step off.
+        assert off_on_average(got, b.f.memory.floats(b.g.work.at + b.g.spots.scores * 4, 5 * 512)?) < 0.01
+        // A piece of a picture has no row.
+        assert !a.g.knows(a.m, [ids[0], PICTURED])
+    } }
+}
+
 test "a pass on a real NVIDIA card gives the processor's scores" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
         let c = Cuda.open(0) catch { GpuFailure { .. } => return }
@@ -221,7 +243,7 @@ test "a pass on a real NVIDIA card gives the processor's scores" {
             let ids = some_words(start, n)
             let x: Vec<f32> = []
             m.embed_all(d, ids, mut x)
-            let got = g.read(m, x, start, n, n == 16, more)?
+            let got = if n % 2 == 0 { g.read_tokens(m, d, ids, start, n == 16, more)? } else { g.read(m, x, start, n, n == 16, more)? }
             let want = m.read(d, mut mem, ids, n == 16)?
             if !more { alike(got, want) }
             start += n

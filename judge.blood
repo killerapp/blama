@@ -155,7 +155,7 @@ pub fn unpack_sat(d: [u8], mark: u64) -> Vec<Sat> fails { GpuFailure } {
 }
 
 /// The ways of rounding that `judge_cuda` compares, from the finest on.
-priv const WAYS: [(Bytes8, str); 3] = [(.Blocks(2), "2 columns apart"), (.Blocks(1), "1 column apart"), (.Token, "one scale a token")]
+priv const WAYS: [(Bytes8, str); 4] = [(.Blocks(2), "2 columns apart"), (.Blocks(1), "1 column apart"), (.Worth, "1 column apart where many need it"), (.Token, "one scale a token")]
 
 /// Reads each text through CUDA with every way of rounding to 8 bits, and prints how the readings compare with each
 /// other, and with the 16-bit ones in `plain` if there are any. Takes at most `most` tokens of a text.
