@@ -16,6 +16,9 @@ SC={T.Q8_0:[(1,)],T.Q4_0:[(1,)],T.Q5_0:[(1,)],T.Q4_K:[(1,),(3,)],T.Q5_K:[(1,),(3
 def tensor(rng,rows,cols,t):
     if t==T.F32: return (rng.standard_normal((rows,cols))/np.sqrt(cols)*1.5).astype(np.float32)
     if t==T.F16: return (rng.standard_normal((rows,cols))/np.sqrt(cols)*1.5).astype(np.float16)
+    if t==T.Q4_1: # a scale, and what is added: about -7.5 times as much, so values centre on zero
+        b=rng.integers(0,256,(rows,cols//32,20),dtype=np.uint8); b[:,:,1]=0x20|(b[:,:,1]&3); b[:,:,2]=b[:,:,0]; b[:,:,3]=0x80|(b[:,:,1]+0x0c)
+        return b.reshape(rows,-1)
     sp,sz=SPAN[t]; n=cols//sp
     b=rng.integers(0,256,(rows,n,sz),dtype=np.uint8)
     hi={T.Q8_0:0x10,T.Q4_0:0x20,T.Q5_0:0x1c,T.Q4_K:0x10,T.Q5_K:0x0c,T.Q6_K:0x04}[t]
@@ -35,7 +38,7 @@ def lora(path,fam,W,H,heads,kv,head,layers,rank=3,alpha=6.0):
             key=f'blk.{i}.{name}.weight'; w.add_tensor(key+'.lora_a',a); w.add_tensor(key+'.lora_b',b); adds[key]=b@a*(alpha/rank)
     w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
     return adds
-def write(path,fam,t,plain,W,H,heads,kv,head,layers,seed=1,words=300,window=5,adds={}):
+def write(path,fam,t,plain,W,H,heads,kv,head,layers,seed=1,words=300,window=5,adds={},special=()):
     rng=np.random.default_rng(seed); w=GGUFWriter(path,fam)
     w.add_block_count(layers); w.add_embedding_length(W); w.add_feed_forward_length(H); w.add_head_count(heads); w.add_head_count_kv(kv)
     w.add_key_length(head); w.add_value_length(head); w.add_layer_norm_rms_eps(1e-5); w.add_context_length(8192); w.add_rope_freq_base(10000.0)
@@ -44,8 +47,8 @@ def write(path,fam,t,plain,W,H,heads,kv,head,layers,seed=1,words=300,window=5,ad
     bs=list(range(33,127))+list(range(161,173))+list(range(174,256)); m={b:chr(b) for b in bs}; n=0
     for b in range(256):
         if b not in m: m[b]=chr(256+n); n+=1
-    toks=[m[b] for b in range(256)]+[f'<x{i}>' for i in range(words-256)]
-    w.add_tokenizer_model('gpt2'); w.add_tokenizer_pre('gpt-2'); w.add_token_list(toks); w.add_token_types([1]*words); w.add_token_merges(['a b'])
+    toks=[m[b] for b in range(256)]+[f'<x{i}>' for i in range(words-256-len(special))]+list(special)
+    w.add_tokenizer_model('gpt2'); w.add_tokenizer_pre('gpt-2'); w.add_token_list(toks); w.add_token_types([1]*(words-len(special))+[3]*len(special)); w.add_token_merges(['a b'])
     def mat(name,rows,cols):
         a=tensor(rng,rows,cols,t)
         if name in adds: w.add_tensor(name,((a if t in(T.F32,T.F16) else dequantize(a,t))+adds[name]).astype(np.float32))
