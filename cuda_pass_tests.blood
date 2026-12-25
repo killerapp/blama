@@ -214,6 +214,45 @@ test "guesses that branch and the likeliest tokens on the paper NVIDIA card" {
     } }
 }
 
+test "a round of 32 tokens on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        // With one scale a token, a token's rounding doesn't depend on the others in its batch. So what a chain gives in a round is
+        // what it gives alone, but for the order that sums are taken in. That can tip a number to the next of its 255 steps, which small
+        // vectors like these notice, but only now and then.
+        let (p, q) = (Pair.new()?, Pair.new()?)
+        let first = some_words(0, 11)
+        p.g.round_by(.Token)?
+        q.g.round_by(.Token)?
+        // More than a pair has, so that the round fits without moving anything.
+        p.g.past.forget.most = 80
+        q.g.past.forget.most = 80
+        let _ = p.on_card(first, 0, false, true)?
+        let _ = q.on_card(first, 0, false, true)?
+        // Two chains of 15 and 14 guesses, and a short one.
+        let ids = some_words(100, CUDA_ROUND)
+        for t in 0..CUDA_ROUND { p.g.before.push(if t == 0 || t == 16 || t == 30 { 0 } else { t - 1 }) }
+        let got = p.on_card(ids, 11, true, false)?
+        // Most of the second chain comes true.
+        let taken: Vec<u64> = []
+        for t: u64 in 16..29 { taken.push(t) }
+        let some: Vec<u32> = [ids[0]]
+        for t in taken { some.push(ids[t]) }
+        let want = q.on_card(some, 11, true, false)?
+        let offs: Vec<f32> = []
+        for i in 0..some.len() {
+            let at = if i == 0 { 0 } else { taken[i - 1] }
+            offs.push(off_on_average(std.slice.to_vec(got[at * 512..(at + 1) * 512]), std.slice.to_vec(want[i * 512..(i + 1) * 512])))
+        }
+        p.g.keep(11, taken)
+        p.g.before = []
+        let more = some_words(200, 1)
+        offs.push(off_on_average(p.on_card(more, 25, false, false)?, q.on_card(more, 25, false, false)?))
+        dbg("apart by $offs")
+        let tipped: u64 = 0
+        for off in offs { if off > 0.001 { tipped += 1 }; assert off < 0.06 }
+        assert tipped <= 2
+    } }
+}
 test "tokens' rows and their vectors give the same scores on the paper NVIDIA card" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
         let ids = some_words(3, 5)

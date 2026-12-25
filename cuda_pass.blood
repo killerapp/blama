@@ -166,6 +166,9 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     let (wide, kv, both) = (s.heads * s.head, s.kv_heads * s.head, s.hidden * 2)
     let row = (wide + kv) * 2
     let rolling = g.c.make_way(mut g.past, start, n)?
+    // What the new tokens see in layers that remember everything, and in those with a window.
+    let (far, near): (Option<Outlook>, Option<Outlook>) = (.None, .None)
+    if before.len() > 0 { far = .Some(sights_of(before, n, false, 0)); near = .Some(sights_of(before, n, false, s.window)) }
 
     let angles: Vec<f32> = Vec.with_capacity(n * s.head)
     for t in 0..n {
@@ -222,7 +225,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
         // The last layer's keys and values are all that later tokens need of it.
         if last && more { break }
         let window: u64 = if sliding { s.window } else { 0 }
-        let sight: Option<Sight> = if before.len() > 0 { .Some(sight_of(before, n, false, window)) } else { .None }
+        let sight = if sliding { near.clone() } else { far.clone() }
         g.c.look(g.lookers, looked, looked + (wide + kv * 2) * 4, at + p.mixed * 4, on.keys, on.values, at + p.look * 4, g.work.size / 4 - p.look, place, window, n, sight, row, wide)?
         g.c.mark("attention")?
         // Nothing after the last layer's attention looks at other tokens. So where only the last token's
