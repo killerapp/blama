@@ -143,6 +143,18 @@ pub fn stream_settings(t: TileShape, group: u32, tall: u32, wide: u32, fine: boo
 /// The shared memory that takes, in bytes.
 priv fn taken(t: TileShape, tall: u32, wide: u32, fine: bool) -> u32 { (tall + wide) * 136 + std.num.max(t.edge * t.edge, if fine { wide } else { 0 }) * 4 }
 
+/// Whether `BULK_FINE` and `together` are worth turning on unasked: on a real card that has the hardware for both,
+/// for a model with weights they can do.
+pub fn Gpu.can_hurry(g: Gpu, m: Model) -> bool {
+    let .Some(tiles) = g.d.tiles else { return false }
+    if !g.d.real || tiles.deep == 0 || g.layers.len() == 0 { return false }
+    if together_settings(tiles, 256, m.shape.head.to_u32(), m.shape.family == .MuseGlimmer) is .None { return false }
+    let fits = false
+    for (group, tall, wide) in SHAPES { if stream_settings(tiles, group, tall, wide, true) is .Some(_) { fits = true } }
+    let t = m.layers[g.first].down
+    fits && t.kind == .Q4_K && t.cols % 256 == 0
+}
+
 /// Turns on what was asked for and the card can do. `bulk` has bulk.comp's invocations, rows and vectors, or is
 /// `BULK_AUTO` or `BULK_FINE`.
 pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) needs { Native, std.sys.Stdio } fails { GpuFailure } {
