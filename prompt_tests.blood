@@ -29,9 +29,9 @@ test "attention for many tokens at once agrees with plain arithmetic" {
         let .Some(tiles) = cards[0].tiles else { return }
         // New tokens, remembered ones, window, numbers in a head, and whether there's a gate.
         for (n, start, window, head, gated) in [(40u64, 0u64, 0u64, 64u64, false), (33, 150, 0, 128, true), (64, 150, 90, 64, true), (70, 5, 9, 128, false)] {
-            for (group, asks, _each) in LOOKERS {
+            for (group, asks, _each, padded) in LOOKERS {
                 if group > cards[0].group { continue }
-                let .Some(settings) = together_settings(tiles, group, head.to_u32(), gated, asks) else { continue }
+                let .Some(settings) = together_settings(tiles, group, head.to_u32(), gated, asks, padded) else { continue }
                 look_back(settings, n, start, window, head, mut seed)?
             }
         }
@@ -104,4 +104,31 @@ priv fn plain_look(q: Vec<f32>, open: Vec<f32>, keys: Vec<f32>, values: Vec<f32>
         want += part * values[p * kw + g + i].to_f64()
     }
     want / total / (if gated { 1.0 + std.f64.exp(-open[at + i].to_f64()) } else { 1.0 })
+}
+
+/// A tile of 16 rows of 32 bytes dealt out as NVIDIA's CUDA documents it for 32 invocations: each holds
+/// four bytes of a row and four of the row eight below, twice.
+priv fn dealt(wide: bool) -> Vec<u64> {
+    let places: Vec<u64> = []
+    for lane: u64 in 0..32 {
+        let (row, at) = (lane / 4, lane % 4)
+        for e: u64 in 0..16 {
+            let col = if wide { at * 8 + e % 4 + e / 8 * 4 } else { at * 4 + e % 4 + e / 8 * 16 }
+            places.push((row + e / 4 % 2 * 8) * 32 + col)
+        }
+    }
+    places
+}
+
+test "rows of 32 words make tile loads wait for each other, and spare words don't" {
+    // Four words an invocation, so four turns at best.
+    for wide in [false, true] {
+        assert least_turns(dealt(wide), 32, 16) == 4
+        assert bank_turns(dealt(wide), 32, 16, 32, 32) == 32
+    }
+    // Which spare words help depends on how the card deals a tile out, which is why the benchmark asks it.
+    assert bank_turns(dealt(false), 32, 16, 32, 36) == 4
+    // Dealt the other way, every other word is skipped, and no row length does better than two turns a word.
+    for pitch: u64 in 32..65 { assert bank_turns(dealt(true), 32, 16, 32, pitch) >= 8 }
+    assert bank_turns(dealt(true), 32, 16, 32, 36) == 8
 }

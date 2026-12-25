@@ -1,7 +1,8 @@
 name: Windows
 
+# Only runs when started by hand, on any branch, from the Actions page, to save the account's Actions
+# minutes. Tests run on Linux, and Windows builds on the machine with the card.
 on:
-  push:
   workflow_dispatch:
 
 permissions:
@@ -45,8 +46,7 @@ jobs:
           exit 0
       # GitHub's storage for these is small and shared by all of the account's private repositories.
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
         with:
           name: blama-windows
           path: blama.exe
-          retention-days: 14
+          retention-days: 3

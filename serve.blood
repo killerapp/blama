@@ -85,7 +85,7 @@ pub struct Reply {
     priv taste: Taste, priv ear: Listener, priv next: After, priv ahead: Ahead
     /// Bytes of a character that isn't complete yet.
     priv held: std.bytes.Bytes
-    priv began: u64, priv ready: u64
+    priv began: u64, priv ready: u64, priv begun: bool
     /// The texts that end it, and the end of the answer that may be the start of one.
     priv stops: Vec<str>, priv tail: str
     /// When it was asked for, in seconds since 1970.
@@ -254,7 +254,7 @@ pub fn Reply.new(mut s: Seat, ask: Ask, now: u64, stamp: u64, today: str) -> Rep
     for t in q.tools { names.push(t.name.clone()) }
     Reply {
         asked: ids.len(), ids, shown, looks, at: 0, reused: 0, limit: room(ask.max_completion_tokens ?? ask.max_tokens ?? -1), made: 0, key: std.sync.next_unique_id(),
-        taste, ear: Listener.new(s.model, true, names, q.must), next: After { tops: Tops { ids: [], scores: [] }, all: [] }, ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, stops: stops_of(ask.stop)?, tail: "", stamp, why: "", usage,
+        taste, ear: Listener.new(s.model, true, names, q.must), next: After { tops: Tops { ids: [], scores: [] }, all: [] }, ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, begun: false, stops: stops_of(ask.stop)?, tail: "", stamp, why: "", usage,
         tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true, call: "", calls: [], told: 0,
     }
 }
@@ -310,6 +310,8 @@ pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], mut out: str)
 }
 
 priv fn Reply.advance(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
+    // Waiting behind another reply isn't reading.
+    if !r.begun { r.begun = true; r.began = std.sys.Clock.now() }
     // Another reply has used the memory since, so find out what is left of this one.
     if s.owner != r.key { s.owner = r.key; r.at = 0; r.ahead = Ahead.new(s.guess, s.guesses) }
     if r.at < r.ids.len() {
@@ -502,6 +504,12 @@ priv fn event(stamp: u64, model: str, choices: str, rest: str) -> str {
     "data: {\"id\":\"chatcmpl-blama\",\"object\":\"chat.completion.chunk\",\"created\":$stamp,\"model\":${std.json.encode(model)},\"choices\":$choices$rest}\n\n"
 }
 
+/// The last event of a streamed reply that the card broke off, as llama-server sends it. No [DONE] follows,
+/// since the reply isn't.
+priv fn failure(what: str) -> str {
+    "data: ${std.json.encode(Refusal { error: Trouble { code: 500, message: what.clone(), kind: "gpu" } })}\n\n"
+}
+
 /// Moves the oldest streamed reply, if there is one, on by one step. Answers its connection, the
 /// events to send, and whether they are its last.
 priv fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Option<(http.ConnId, str, bool)> needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
@@ -568,6 +576,7 @@ pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight:
             GpuFailure { what } => {
                 std.sys.Stdio.eprintln("blama: GPU: $what")
                 let id = std.sync.Shared.with_mutex(desk, { mut k => k.open[0].id })
+                let _ = r.push_sse_raw_sockets(t, id, std.bytes.of_str(failure(what)), std.sys.Clock.now() / 1000000)
                 std.sync.Shared.with_mutex(desk, { mut k => k.drop_reply(id) })
                 done.push(id)
                 .None

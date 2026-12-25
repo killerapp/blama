@@ -158,9 +158,11 @@ test "the 8-bit step for whole prompts with a number apart agrees with plain ari
             let cards = gpu_list() catch { GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
             let .Some(tiles) = cards[0].tiles else { return }
-            for shape in [(256u32, 64u32, 64u32), (128, 64, 32), (64, 32, 32)] {
-                let .Some(settings) = stream_settings(tiles, shape.0, shape.1, shape.2, true) else { continue }
-                compare(.Q4_K, STREAM_SPV, settings, 107, 85, 0.00001, (shape.1.to_u64(), shape.2.to_u64()), mut seed)?
+            for (group, tall, wide) in [(256u32, 64u32, 64u32), (128, 64, 32), (64, 32, 32)] {
+                for (pitch, halved) in [(32u32, false), (36, false), (40, false), (36, true), (32, true)] {
+                    let .Some(settings) = stream_settings(tiles, StreamShape { group, tall, wide, pitch, halved }, true) else { continue }
+                    compare(.Q4_K, STREAM_SPV, settings, 107, 85, 0.00001, (tall.to_u64(), wide.to_u64()), mut seed)?
+                }
             }
         }
     }
@@ -174,8 +176,10 @@ test "the 8-bit step for whole prompts with one column apart agrees with plain a
             if cards.len() == 0 { return }
             let .Some(tiles) = cards[0].tiles else { return }
             for (shape, n) in [((256u32, 64u32, 64u32), 85u64), ((128, 64, 32), 23)] {
-                let .Some(settings) = stream_settings(tiles, shape.0, shape.1, shape.2, true, true) else { continue }
-                compare(.Q4_K, STREAM_SPV, settings, 107, n, 0.00001, (shape.1.to_u64(), shape.2.to_u64()), mut seed)?
+                for (pitch, halved) in [(32u32, false), (36, false), (36, true)] {
+                    let .Some(settings) = stream_settings(tiles, StreamShape { group: shape.0, tall: shape.1, wide: shape.2, pitch, halved }, true, true) else { continue }
+                    compare(.Q4_K, STREAM_SPV, settings, 107, n, 0.00001, (shape.1.to_u64(), shape.2.to_u64()), mut seed)?
+                }
             }
         }
     }

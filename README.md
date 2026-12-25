@@ -44,7 +44,20 @@ The part of Glimmer that sees comes in a file of its own, the one llama.cpp take
 
 A picture is stretched to whole squares of 28 by 28 pixels, each of which becomes a token, and shrunk if there would be more than 1,024 of them. `--image-max-tokens N` changes that, up to 4,096: finer detail for more time. The sizes and the way of shrinking are llama.cpp's.
 
-With `--gpu`, the card looks at pictures too. Their weights, 1.6 GB, stay in the computer's memory and cross to the card layer by layer for each picture, so that they take about 65 MB there instead of room for the conversation. Working on a picture takes the memory that is there for reading prompts; only with more than about 1,500 tokens for a picture does blama set aside more. On matrix hardware, blama compares its answers to a few questions with those of ordinary shaders at the start, and uses those if they differ. How long a picture takes on a real card hasn't been measured yet. Without `--gpu` the processor does it, which is slow for Glimmer.
+With `--gpu`, the card looks at pictures too. Their weights, 1.6 GB, stay in the computer's memory and cross to the card layer by layer for each picture, so that they take about 65 MB there instead of room for the conversation. Working on a picture takes the memory that is there for reading prompts; only with more than about 1,500 tokens for a picture does blama set aside more. On matrix hardware, blama compares its answers to a few questions with those of ordinary shaders at the start, and uses those if they differ. Without `--gpu` the processor does it, which is slow for Glimmer.
+
+Measured once on an RTX 4090 with Meta's INT4 Glimmer, from asking about a new picture to the first token, in seconds:
+
+| Picture | blama, on the card | llama.cpp, on the card | llama.cpp, picture part on the processor |
+|---|---|---|---|
+| Shapes, up to 1,024 tokens | 2.03 (the first since the start) | 0.88 | 22.6 |
+| Chart, up to 1,024 | 0.98 | 0.65 | 23.3 |
+| Stock list, up to 1,024 | 0.98 | 0.67 | 22.9 |
+| Shapes, up to 4,096 | 1.35 | 1.06 | |
+| Chart, up to 4,096 | 1.14 | 0.85 | |
+| Stock list, up to 4,096 (4,190 tokens in all) | 3.40 | 3.67 | |
+
+The card's memory peaked at 19.4 GB for blama with its drafter and 19.3 for llama.cpp without one at 1,024 tokens, and at 19.8 and 20.3 at 4,096, about 1.9 of it other programs. blama answered all six questions right. llama.cpp's answers can't be compared: it was still thinking when it reached the 300 tokens it was given.
 
 A picture that comes back in the next request, as in any longer chat, isn't looked at again. blama knows it by its contents and keeps the last 512 MB of what it saw.
 
@@ -81,7 +94,7 @@ Meta trained the INT4 version of Glimmer 1.5 for 8-bit vectors. The table of qua
 
 Two more steps read prompts faster on cards with 8-bit matrix hardware. blama uses both by itself where the card can and the model has Q4_K weights; `--bulk off` turns them off. An RTX 4090 with Glimmer read prompts of 790 and 3,959 tokens at about 3,000 a second with them, against 730 and 590 for an earlier build without.
 
-- `--bulk` multiplies Q4_K weights by batches of 17 tokens or more. It needs the same kind of weights as `--round`. It picks a shape of workgroup by the size of each matrix and batch, out of eight that the card checks and times at the start, and shares the work evenly over all cores, so that none waits for the last few workgroups (`stream.comp` and `mend.comp`, known as Stream-K, which llama.cpp uses too). It also puts the feed-forward gate and the rounding after it in one step.
+- `--bulk` multiplies Q4_K weights by batches of 17 tokens or more. It needs the same kind of weights as `--round`. It picks a shape of workgroup by the size of each matrix and batch, out of sixteen that the card checks and times at the start, and shares the work evenly over all cores, so that none waits for the last few workgroups (`stream.comp` and `mend.comp`, known as Stream-K, which llama.cpp uses too). It also puts the feed-forward gate and the rounding after it in one step. Half of those shapes are new and not yet timed on a real card. They keep each row of a tile a few words longer in the card's shared memory, so that the eight rows a tile load reads at once don't wait for the same memory banks (llama.cpp pads its rows for the same reason), and some of them part the two weights of a byte before loading a tile, with a few word operations, where the others do it afterwards on every number of the tile. `--together` got the same longer rows. `--bench-prompts` times every shape and prints how the card deals a tile's numbers out to its invocations (`probe.comp`), which no driver tells and which decides how long the rows should be.
 - `--together` lets 32 or 64 tokens of a prompt look back at earlier ones in one go, on 16-bit matrix hardware, and does the same for rounds of guesses (`glimpse.comp`). With 64, half as much of what earlier tokens left has to be fetched, and fewer pieces are loaded for each multiplication, but small batches leave more of the card idle. blama checks and times three shapes at the start and picks one for each batch (`--profile` lists them). On that card, 512 tokens after 1,536 took 0.30 ms a layer with 64 and 0.37 to 0.39 with 32.
 
 Vectors are rounded to 8 bits in one of two ways. With `--bulk fine`, the one blama uses by itself, the number that stands far out in most blocks of 256 is left out of the scale they share, and what it then lacks is multiplied by its weight separately. That takes a look-up for every result. So for what goes into attention and into the feed-forward step, two thirds of the weights, the same column is left out for all tokens of a batch, the one where most have their largest number (`vote.comp`), and one look-up serves a row, which made that card read 7 to 9% faster. All this stays closest to the 16-bit text (see below). `--bulk auto` leaves that out: it read 12 to 14% faster on that card, but its text strays a little more. `--bulk GROUP,ROWS,VECTORS` uses one fixed shape, such as `256,128,128`, with `auto`'s rounding. Asking for `--bulk` or `--together` by name turns on only what is asked for.
@@ -185,7 +198,7 @@ Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` se
 
 ## Windows
 
-`.github/workflows/windows.yml` builds and tests `blama.exe` on GitHub. Runs on `main`, and runs started by hand, keep it for 14 days. To build it yourself, see Blood's [Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md).
+`.github/workflows/windows.yml` builds and tests `blama.exe` on GitHub. It only runs when started by hand (Actions, Windows, Run workflow), and keeps the program for 3 days. To build it yourself, see Blood's [Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md).
 
 ## Tests
 
