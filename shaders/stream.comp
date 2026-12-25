@@ -18,7 +18,7 @@ layout(constant_id = 3) const uint EDGE = 16;
 layout(constant_id = 4) const uint DEEP = 32; // columns the hardware adds up at a time; at most 32
 layout(constant_id = 5) const uint SUB = 32; // invocations in a subgroup
 layout(constant_id = 6) const uint DOWN = 2; // tiles from top to bottom in a subgroup's share
-layout(constant_id = 7) const uint FINE = 0; // whether every 32 numbers of a vector have their own scale (see pack.glsl)
+layout(constant_id = 7) const uint APART = 0; // whether the largest number of a vector's block is kept apart (see pack.glsl)
 layout(local_size_x_id = 0) in;
 layout(set = 0, binding = 0) buffer Work { float w[]; };
 layout(set = 0, binding = 0) readonly buffer Packed { uvec4 p[]; };
@@ -33,12 +33,14 @@ const uint SUBS_DOWN = TALL / EDGE / DOWN;
 const uint HELD = EDGE * EDGE / SUB; // numbers of a tile one invocation holds
 const uint ROWS_EACH = (TALL * 8 + GROUP - 1) / GROUP; // lots of 32 weights one invocation fetches
 const uint VECS_EACH = (WIDE * 8 + GROUP - 1) / GROUP; // lots of 16 columns
-shared int spots[EDGE * EDGE];
+const uint SPOTS = EDGE * EDGE;
+// First what tells which numbers of a tile an invocation holds. With APART then, for the block of every vector,
+// what pack.glsl kept apart: there is hardly room for both.
+shared int spots[APART != 0 && WIDE > SPOTS ? WIDE : SPOTS];
 shared uint weights[TALL * 32]; // a block of every row, two weights a byte
 shared uint vectors[WIDE * 32]; // 128 columns of every vector
 shared vec2 scales[TALL];
 shared vec2 about[WIDE]; // the step of every vector's block, and the block's sum
-shared float steps[FINE != 0 ? WIDE * 8 : 1]; // with FINE, the steps of its eight parts
 
 #define Sums coopmat<int, gl_ScopeSubgroup, EDGE, EDGE, gl_MatrixUseAccumulator>
 #define Weights(T) coopmat<T, gl_ScopeSubgroup, EDGE, DEEP, gl_MatrixUseA>
@@ -53,6 +55,7 @@ void main() {
     barrier();
     Sums where;
     coopMatLoad(where, spots, 0, EDGE, gl_CooperativeMatrixLayoutRowMajor);
+    if (APART != 0) barrier();
 
     uint blocks = cols / 256;
     uint totals = x + padded * (cols / 4);
@@ -98,17 +101,14 @@ void main() {
         [[unroll]] for (uint i = me; i < WIDE; i += GROUP) {
             uint at = totals + (min(v0 + i, count - 1) * blocks + b) * 2;
             about[i] = vec2(w[at], w[at + 1]);
+            if (APART != 0) spots[i] = floatBitsToInt(w[totals + (padded * 2 + min(v0 + i, count - 1)) * blocks + b]);
         }
-        if (FINE != 0) [[unroll]] for (uint i = me; i < WIDE * 8; i += GROUP)
-            steps[i] = w[totals + padded * blocks * 2 + (min(v0 + i / 8, count - 1) * blocks + b) * 8 + i % 8];
         [[unroll]] for (uint i = 0; i < ROWS_EACH; i++) {
             uint at = me + i * GROUP;
             if (at < TALL * 8) [[unroll]] for (uint j = 0; j < 4; j++) weights[at * 4 + j] = next_w[i][j];
         }
         Sums sums[DOWN * ACROSS];
         [[unroll]] for (uint i = 0; i < DOWN * ACROSS; i++) sums[i] = Sums(0);
-        float grown[FINE != 0 ? DOWN * ACROSS * HELD : 1];
-        if (FINE != 0) [[unroll]] for (uint i = 0; i < DOWN * ACROSS * HELD; i++) grown[i] = 0.0;
         [[unroll]] for (uint half_ = 0; half_ < 2; half_++) {
             [[unroll]] for (uint i = 0; i < VECS_EACH; i++) {
                 uint at = me + i * GROUP;
@@ -147,18 +147,8 @@ void main() {
                         Weights(int8_t) one = Weights(int8_t)(both - upper * uint8_t(16));
                         Weights(int8_t) two = Weights(int8_t)(upper);
                         [[unroll]] for (uint j = 0; j < ACROSS; j++) {
-                            if (FINE != 0) {
-                                // The columns of `low` share one step, and those of `high` the next.
-                                Sums a = coopMatMulAdd(one, low[j], Sums(0));
-                                Sums c = coopMatMulAdd(two, high[j], Sums(0));
-                                [[unroll]] for (uint e = 0; e < HELD; e++) {
-                                    uint at = ((left + j) * EDGE + uint(where[e]) % EDGE) * 8 + half_ * 4 + q * 2;
-                                    grown[(i * ACROSS + j) * HELD + e] += float(a[e]) * steps[at] + float(c[e]) * steps[at + 1];
-                                }
-                            } else {
-                                sums[i * ACROSS + j] = coopMatMulAdd(one, low[j], sums[i * ACROSS + j]);
-                                sums[i * ACROSS + j] = coopMatMulAdd(two, high[j], sums[i * ACROSS + j]);
-                            }
+                            sums[i * ACROSS + j] = coopMatMulAdd(one, low[j], sums[i * ACROSS + j]);
+                            sums[i * ACROSS + j] = coopMatMulAdd(two, high[j], sums[i * ACROSS + j]);
                         }
                     }
                 }
@@ -168,11 +158,18 @@ void main() {
         [[unroll]] for (uint e = 0; e < HELD; e++) {
             uint spot = uint(where[e]);
             [[unroll]] for (uint i = 0; i < DOWN; i++) {
-                vec2 s = scales[(top + i) * EDGE + spot / EDGE];
+                uint r = (top + i) * EDGE + spot / EDGE;
+                vec2 s = scales[r];
                 [[unroll]] for (uint j = 0; j < ACROSS; j++) {
                     vec2 a = about[(left + j) * EDGE + spot % EDGE];
-                    uint at = (i * ACROSS + j) * HELD + e;
-                    total[at] += (FINE != 0 ? grown[at] * s.x : float(sums[i * ACROSS + j][e]) * s.x * a.x) - s.y * a.y;
+                    total[(i * ACROSS + j) * HELD + e] += float(sums[i * ACROSS + j][e]) * s.x * a.x - s.y * a.y;
+                    if (APART != 0) {
+                        // What the largest number lacks, times the weight in its column.
+                        uint apart = uint(spots[(left + j) * EDGE + spot % EDGE]);
+                        uint k = apart & 255;
+                        uint one = weights[r * 32 + k / 64 * 8 + k % 32 / 4] >> (k % 4 * 8 + k / 32 % 2 * 4) & 15;
+                        total[(i * ACROSS + j) * HELD + e] += uintBitsToFloat(apart & 0xffffff00u) * s.x * float(one);
+                    }
                 }
             }
         }

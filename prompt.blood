@@ -15,7 +15,7 @@ pub struct Prompt {
     pub together: u64
     /// stream.comp in every shape there is to choose from. With any, bulk.comp isn't used.
     pub shapes: Vec<Shaped> = []
-    /// Whether every 32 numbers of a vector get a scale of their own, not every 256.
+    /// Whether the largest of every 256 numbers of a vector is kept apart, so that the others round better.
     pub fine: bool = false
     /// pack.comp that way, or 0 to use the same one as rounds of guesses.
     pub pack: u64 = 0
@@ -126,12 +126,12 @@ pub fn together_settings(t: TileShape, group: u32, head: u32, gated: bool) -> Op
     .Some([group, head, t.edge, t.sub, if gated { 1 } else { 0 }])
 }
 
-/// What `Gpu.hurry` takes instead of a shape, to have the card choose one, with a scale for every 256 numbers
-/// of a vector or for every 32.
+/// What `Gpu.hurry` takes instead of a shape, to have the card choose one, and for `BULK_FINE` to keep the
+/// largest of every 256 numbers of a vector apart.
 pub const BULK_AUTO: [u32; 1] = [0]
 pub const BULK_FINE: [u32; 1] = [1]
 
-/// stream.comp's settings, or none if the card can't. Eight scales for every vector have to fit too if `fine`.
+/// stream.comp's settings, or none if the card can't. What is kept apart has to fit too if `fine`.
 pub fn stream_settings(t: TileShape, group: u32, tall: u32, wide: u32, fine: bool) -> Option<[u32; 8]> {
     let .Some(s) = bulk_settings(t, group, tall, wide) else { return .None }
     if fine && taken(t, tall, wide, fine) > t.shared { return .None }
@@ -139,7 +139,7 @@ pub fn stream_settings(t: TileShape, group: u32, tall: u32, wide: u32, fine: boo
 }
 
 /// The shared memory that takes, in bytes.
-priv fn taken(t: TileShape, tall: u32, wide: u32, fine: bool) -> u32 { (tall + wide) * 136 + t.edge * t.edge * 4 + (if fine { wide * 32 } else { 0 }) }
+priv fn taken(t: TileShape, tall: u32, wide: u32, fine: bool) -> u32 { (tall + wide) * 136 + std.num.max(t.edge * t.edge, if fine { wide } else { 0 }) * 4 }
 
 /// Turns on what was asked for and the card can do. `bulk` has bulk.comp's invocations, rows and vectors, or is
 /// `BULK_AUTO` or `BULK_FINE`.

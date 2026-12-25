@@ -37,7 +37,7 @@ priv const TILE: u64 = 128 * 64
 priv const CUT: u64 = 20
 priv const ROUND: u64 = 21
 priv const HALVES: u64 = 22
-/// pack.comp, swish.comp and stream.comp with a scale for every 32 numbers, which takes more room.
+/// pack.comp, swish.comp and stream.comp that keep the largest of 256 numbers apart, which takes more room.
 priv const FINE_PACK: u64 = 23
 priv const FINE_SWISH: u64 = 24
 priv const FINE_STREAM: u64 = 25
@@ -57,7 +57,7 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
     for v in push { p.push(v.to_u64()) }
     let out: Vec<Touch> = []
     // What is kept with every 256 rounded numbers.
-    let kept: u64 = if pipe == FINE_PACK || pipe == FINE_SWISH || pipe == FINE_STREAM { 10 } else { 2 }
+    let kept: u64 = if pipe == FINE_PACK || pipe == FINE_SWISH || pipe == FINE_STREAM { 3 } else { 2 }
     if pipe == WEIGHTS {
         reads(mut out, on[2], 0, p[1] * p[2] / 2)
         reads(mut out, on[0], p[3], p[5] * p[0])
@@ -362,7 +362,7 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false, even: bool = false) -
         for y in layers { for set in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_gate] { flat.push(set) } }
         prompt = Prompt { bulk: BULK, tall: 64, wide: 128, tail: BULK, flat, together: TOGETHER }
         if even {
-            // With a scale for every 32 numbers. The other way touches the same but less of it.
+            // With the largest numbers kept apart. The other way touches the same but less of it.
             prompt.fine = true
             prompt.pack = FINE_PACK
             prompt.swish = FINE_SWISH
@@ -746,8 +746,8 @@ test "shaders touch only what the proofs say" {
     } }
 }
 
-/// The same with a scale for every 32 numbers.
-test "shaders with a finer scale touch only what the proofs say" {
+/// The same with the largest of every 256 numbers kept apart.
+test "shaders that keep a number apart touch only what the proofs say" {
     provide { std.Unsafe } { provide { Sys, Call } {
         let cards = gpu_list() catch { GpuFailure { .. } => [] }
         if cards.len() == 0 { return }

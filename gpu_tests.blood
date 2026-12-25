@@ -96,7 +96,7 @@ test "the 8-bit step for whole prompts agrees with plain arithmetic" {
     }
 }
 
-test "the 8-bit step for whole prompts with a finer scale agrees with plain arithmetic" {
+test "the 8-bit step for whole prompts with a number apart agrees with plain arithmetic" {
     let seed: u64 = 14
     provide { std.Unsafe } {
         provide { Sys, Call } {
@@ -159,7 +159,7 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
         if kind == .F32 { w[at + 3] = 0x3d }
         if kind == .BF16 { w[at + 1] = 0x3d }
     }
-    // stream.comp is run with a scale for every 32 numbers here, and otherwise compared with bulk.comp.
+    // stream.comp is run with the largest numbers kept apart here, and otherwise compared with bulk.comp.
     let fine = code == STREAM_SPV
     let bulk = code == BULK_SPV || fine
     let bytes = bulk || code == BYTES_SPV || code == ROUND_SPV
@@ -180,7 +180,7 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
     let padded: u64 = if bulk { (n + 15) / 16 * 16 } else { 16 }
     // Rounded vectors go after the result.
     let packed = (out + t.rows * n + 3) / 4 * 4
-    let packed_words = padded * (t.cols / 4 + t.cols / 256 * (if fine { 10 } else { 2 }))
+    let packed_words = padded * (t.cols / 4 + t.cols / 256 * (if fine { 3 } else { 2 }))
     let base = dev.pair(work, work)?
     let set = dev.pair(weights, weights)?
     let mul = dev.pipeline(code, settings)?
@@ -200,10 +200,14 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
             for i in 0..256 {
                 let q = ((held[b * 64 + i / 4].to_bits() >> (i % 4 * 8).to_u32()) & 255).to_i64()
                 if q > 127 { q -= 256 }
-                if fine { step = held[padded * (t.cols / 4 + t.cols / 256 * 2) + b * 8 + i / 32] }
-                total += q.to_f64() * step.to_f64()
-                assert (q.to_f64() * step.to_f64() - x[b * 256 + i].to_f64()).abs() <= step.to_f64() * 0.5001
-                x[b * 256 + i] = q.to_f32() * step
+                let near = q.to_f64() * step.to_f64()
+                if fine {
+                    let word = held[padded * (t.cols / 4 + t.cols / 256 * 2) + b].to_bits()
+                    if i.to_u32() == word & 255 { near += std.f32.from_bits(word & 0xffffff00).to_f64() }
+                }
+                total += near
+                assert (near - x[b * 256 + i].to_f64()).abs() <= step.to_f64() * 0.5001
+                x[b * 256 + i] = near.to_f32()
             }
             assert (held[padded * t.cols / 4 + b * 2 + 1].to_f64() - total).abs() <= step.to_f64() * 0.01
         }

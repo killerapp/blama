@@ -93,6 +93,8 @@ pub struct Paper {
     priv nodes: Vec<Node>, priv sums: Vec<Sum>, priv pairs: Vec<(u64, u64)>
     /// Set 0 by its contents. Set 1 is all unknown when `weights` is empty, and `length` words long.
     pub work: Vec<u64>, pub weights: Vec<u64>, pub second: Vec<u64>, pub length: u64, pub push: Vec<u32>
+    /// The lowest 8 bits of words of set 0 from `tagged` on, which are known even if the other 24 aren't.
+    pub tagged: u64 = 0, pub tags: Vec<u64> = []
     /// Every place in set 0 written so far.
     pub over: bool = false, written: Vec<u64>
     pub steps: u64
@@ -173,7 +175,7 @@ pub fn Paper.new(code: [u32], settings: [u32], card: PaperCard) -> Paper fails {
                 let x = p.start[p.home[code[i + 4].to_u64()]]
                 let y = p.start[p.home[code[i + 5].to_u64()]]
                 p.start[p.home[b]] = match c {
-                    128 => (x + y) & FULL, 130 => (x + 0x100000000 - y) & FULL, 132 => x * y & FULL, 134 => x / y, 137 => x % y, 199 => x & y, 171 => if x != y { 1 } else { 0 }, 166 => x | y,
+                    128 => (x + y) & FULL, 130 => (x + 0x100000000 - y) & FULL, 132 => x * y & FULL, 134 => x / y, 137 => x % y, 199 => x & y, 171 => if x != y { 1 } else { 0 }, 166 => x | y, 167 => x & y, 172 => yes(x > y),
                     169 => if x != 0 { y } else { p.start[p.home[code[i + 6].to_u64()]] },
                     _ => broken<u64>("constant step $c")?,
                 }
@@ -268,7 +270,7 @@ pub fn Paper.run(mut p: Paper, x: u64, y: u64) fails { Fault } {
     }
 }
 
-priv fn Paper.node(mut p: Paper, step: Step, a: u64, b: u64) -> u64 { p.nodes.push(Node { step, a, b }); NODE | (p.nodes.len() - 1) }
+pub fn Paper.node(mut p: Paper, step: Step, a: u64, b: u64) -> u64 { p.nodes.push(Node { step, a, b }); NODE | (p.nodes.len() - 1) }
 
 /// A look at shared memory. `who` may be ANYONE.
 priv fn Paper.look(mut p: Paper, i: u64, who: u64) -> u64 fails { Fault } {
@@ -546,6 +548,11 @@ priv fn Paper.go(mut p: Paper, who: u64, sub: u64, mine: u64, gx: u64, gy: u64) 
     }
 }
 
+/// Whether `v` is a whole word whose lowest 8 bits are known.
+priv fn Paper.has_tag(p: Paper, v: u64) -> bool {
+    is_part(v) && v == part_of(0, part_word(v), 0, FULL) && part_word(v) >= p.tagged && part_word(v) < p.tagged + p.tags.len()
+}
+
 /// Arithmetic on one or two numbers of `wide` bits.
 priv fn Paper.plain(mut p: Paper, op: u64, a: u64, b: u64, wide: u64) -> u64 fails { Fault } {
     if a == BLANK || b == BLANK { broken<()>("a number nobody set is used")? }
@@ -553,7 +560,7 @@ priv fn Paper.plain(mut p: Paper, op: u64, a: u64, b: u64, wide: u64) -> u64 fai
         let v = match op {
             124 | 115 => a, 127 => a ^ 0x80000000, 171 => yes(a != b), 174 => yes(a >= b), 178 => yes(a <= b), 168 => yes(a == 0), 128 => a + b, 130 => a + 0x100000000 - b, 132 | 143 => a * b, 194 => a >> b, 196 => a << b, 197 => a | b, 199 => a & b,
             134 => if b == 0 { broken<u64>("division by zero")? } else { a / b }, 137 => if b == 0 { broken<u64>("division by zero")? } else { a % b },
-            166 => a | b, 167 => a & b, 170 => yes(a == b), 172 => yes(a > b), 176 => yes(a < b), 180 => yes(real_(a) == real_(b)),
+            166 => a | b, 167 => a & b, 170 => yes(a == b), 172 => yes(a > b), 176 => yes(a < b), 180 => yes(real_(a) == real_(b)), 183 => yes(real_(a) != real_(b)), 186 => yes(real_(a) > real_(b)),
             110 => real_(a).to_i64().to_u64(), 111 => bits_(whole_(a).to_f32()), 112 => bits_(a.to_f32()),
             129 => bits_(real_(a) + real_(b)), 131 => bits_(real_(a) - real_(b)), 133 => bits_(real_(a) * real_(b)), 136 => bits_(real_(a) / real_(b)),
             _ => broken<u64>("step $op")?,
@@ -563,6 +570,7 @@ priv fn Paper.plain(mut p: Paper, op: u64, a: u64, b: u64, wide: u64) -> u64 fai
     match op {
         124 => a,
         194 if is_part(a) && is_known(b) => shift_part(a, b),
+        199 if b == 255 && p.has_tag(a) => p.tags[part_word(a) - p.tagged],
         199 if is_part(a) && is_known(b) => mask_part(a, b),
         // On bytes: a 16th, 16 times, and what that leaves.
         134 if wide == 8 && is_part(a) && b == 16 => shift_part(a, 4),
