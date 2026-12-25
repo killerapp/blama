@@ -189,3 +189,44 @@ priv fn long_talk(whole: bool, together: bool) -> Vec<u32> needs { Native, std.s
     }
     out
 }
+
+/// The same with stream.comp, one shape at a time. Cutting the work inside tiles adds up a row's blocks in another
+/// order, so one shape rounds differently from the next, with or without forgetting: on a card that picks its shape
+/// by the clock, two starts may differ in the last bits. With the same shape, forgetting must change nothing.
+test "with the same shape for prompts, forgetting changes no bit" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
+        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        if cards.len() == 0 { return }
+        let seen: Vec<Vec<u32>> = []
+        for shape in 0..SHAPES.len() {
+            let some = streamed(shape, false)?
+            // The card can't do more of them.
+            if some.len() == 0 { break }
+            assert some == streamed(shape, true)?
+            if !seen.contains(some) { seen.push(some) }
+        }
+        std.sys.Stdio.eprintln("shapes that round differently: ${seen.len()}")
+    } }
+}
+
+/// The bits of the scores after each batch of 1,324 tokens, or nothing if the card can't do that shape.
+priv fn streamed(shape: u64, whole: bool) -> Vec<u32> needs { Native, std.sys.Stdio } fails { GpuFailure } {
+    let (m, _r, d) = small_pair(1536)
+    let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [], whole)?
+    g.hurry(m, d, std.slice.to_vec(BULK_FINE), true)?
+    if shape >= g.prompt.shapes.len() { return [] }
+    g.prompt.shapes = [g.prompt.shapes[shape]]
+    // Few enough that sharing the work out evenly cuts it inside tiles.
+    g.prompt.cores = 7
+    assert g.prompt.flat.len() > 0
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    for n in [512u64, 512, 300] {
+        let text: Vec<u32> = []
+        for i in at..at + n { text.push(((i * 37 + i / 7) % 300).to_u32()) }
+        for v in g.read(m, rows_of(m, d, text[0..n]), at, n, false, [])? { out.push(v.to_bits()) }
+        at += n
+    }
+    assert whole || g.forget.kept.from > 0
+    out
+}

@@ -104,7 +104,11 @@ When it starts, blama reads a batch of made-up tokens, so that the card is awake
 
 These are calculated from the sizes of the buffers for keys and values. Room is set aside in steps that double, so a conversation of 40,000 tokens takes as much as one of 65,536. Weights and working space come on top.
 
-The replies are the same, bit for bit: `forget_tests.blood` compares the two on a card, and proves for a small conversation that no layer ever misses a token it looks at. What it costs:
+Forgetting itself changes no reply. `forget_tests.blood` compares the scores with and without it, bit for bit, and proves for a small conversation that no layer ever misses a token it looks at.
+
+Still, two starts of blama on a real card can word a long reply differently, with or without forgetting. When it starts, blama times the shapes that `--bulk` can use, and goes by that when it picks one for each matrix and batch, so a near tie can go either way. Workgroups that stop inside a tile add the same numbers in another order. For a matrix of 6,656 rows by 4,096 columns and 426 tokens, results of up to 2.6 then differed by 0.0000007 at most between two shapes, on a software driver. Sooner or later that can tip the choice of a word. `--bulk 256,128,128` leaves nothing to the clock there, which makes two starts easier to compare. It rounds as `--bulk auto` does.
+
+What forgetting costs:
 
 - **Going back can mean rereading.** Up to 5,120 tokens, a conversation can be taken back to any point. A longer one only goes back to where the rolling memory last moved, or to the end of one of the last four prompts, and blama rereads what comes after that. So dropping the thoughts from the last reply, or asking for it again, stays quick. Changing something before those four prompts means reading everything again: at the speed above, about 40 seconds for 100,000 tokens.
 - **The same long instructions in a new conversation** are read again the first time, if the last conversation outgrew the 5,120 tokens. The point where the two part then counts as the end of a prompt, so going back there is quick while it is among the last four.
