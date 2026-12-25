@@ -1,7 +1,7 @@
 namespace blama
 
 /// Most tokens guessed at once. With the one before them they make 16, which is what the shaders
-/// for small batches take in one go.
+/// for small batches take in one go. Through CUDA it can be `CUDA_ROUND`.
 priv const GUESSES: u64 = 15
 /// How many of the latest tokens must have come up before, in the same order, to guess from there.
 priv const ALIKE: u64 = 3
@@ -52,7 +52,7 @@ pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32
     a.guess = if !a.on || !mem.on_card() { [] }
         else if !mem.has_drafter() { repeat_of(ids) }
         else {
-            let count = std.num.min(a.count, GUESSES)
+            let count = std.num.min(a.count, if mem.cuda.len() > 0 { CUDA_ROUND - 1 } else { GUESSES })
             if mem.noting() {
                 // Every token gets guesses, so none is kept to be checked with the ones after it.
                 let _ = mem.guess(m, d, next, ids.len() - 1, count)?

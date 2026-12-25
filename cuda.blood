@@ -276,6 +276,16 @@ pub fn Cuda.lay(mut c: Cuda, n: Near_, at: u64, numbers: [f32]) needs { Cudas } 
     let _ = Sys.give_f32(n.at + at, numbers, std.ffi.CSize.from_u64(numbers.len() * 4))
 }
 
+/// The same with bytes, a multiple of 4.
+pub fn Cuda.lay_bytes(mut c: Cuda, n: Near_, at: u64, bytes: [u8]) needs { Cudas } {
+    assert at + bytes.len() <= n.size && bytes.len() % 4 == 0
+    if c.paper.len() > 0 {
+        let _ = c.noted(.Give { at: n.at + at, words: [word_at(bytes, i * 4) for i in 0..bytes.len() / 4] })
+        return
+    }
+    let _ = Sys.give(n.at + at, bytes, std.ffi.CSize.from_u64(bytes.len()))
+}
+
 /// A point in the order of steps that this computer can wait for.
 @derive(Copy)
 pub struct Moment_ { priv event: u64 }

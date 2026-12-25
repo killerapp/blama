@@ -364,7 +364,9 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, 
         mem.gpu[0].prompt.ready = []
         mem.gpu[0].prompt.coming = coming.clone()
     }
-    if x.len() == 0 { m.embed_all(d, tokens, mut x) }
+    // An NVIDIA card makes the vectors itself, unless there are pictures among them.
+    let there = mem.cuda.len() > 0 && mem.cuda[0].knows(m, tokens)
+    if x.len() == 0 && !there { m.embed_all(d, tokens, mut x) }
     let here: u64 = if mem.gpu.len() > 0 { mem.gpu[0].first } else if mem.cuda.len() > 0 { 0 } else { s.layers }
     for l in 0..here {
         let y = m.layers.get_view(l)
@@ -419,7 +421,7 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, 
     let scores: Vec<f32> = if mem.gpu.len() > 0 {
         mem.gpu[0].read(m, x, start, n, all, d)?
     } else if mem.cuda.len() > 0 {
-        mem.cuda[0].read(m, x, start, n, all, coming.len() > 0)?
+        if there { mem.cuda[0].read_tokens(m, d, tokens, start, all, coming.len() > 0)? } else { mem.cuda[0].read(m, x, start, n, all, coming.len() > 0)? }
     } else {
         let from: u64 = if all { 0 } else { n - 1 }
         let tail = std.slice.to_vec(x[from * s.width..n * s.width])

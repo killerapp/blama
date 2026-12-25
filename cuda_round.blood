@@ -17,29 +17,106 @@ priv fn Ptx.all_of(mut k: Ptx, op: str, one: Val) -> Val {
 /// Where vector `nth` begins, `stride` floats after the one before.
 priv fn Ptx.vector(mut k: Ptx, from: Val, nth: Val, stride: Val) -> Val { k.longs("add.s64", [from, k.longs("shl.b64", [k.longs("mul.wide.u32", [nth, stride]), .Num(2)])]) }
 
-/// The eight numbers of a lane in block `block`.
-priv fn Ptx.lane_of(mut k: Ptx, x: Val, block: Val) -> [Val; 8] {
-    let v = [k.real(), k.real(), k.real(), k.real(), k.real(), k.real(), k.real(), k.real()]
-    let at = k.reach(x, block, 1024)
-    k.line("ld.global.v4.f32 ${braced([v[0], v[1], v[2], v[3]])}, ${spot_text(at, 0)}")
-    k.line("ld.global.v4.f32 ${braced([v[4], v[5], v[6], v[7]])}, ${spot_text(at, 128)}")
+/// Four numbers at `at + off`. With `gate`, which isn't 0, each goes through the feed-forward gate that lies so many bytes further on, as
+/// `swish_program` does it.
+priv fn Ptx.gated4(mut k: Ptx, at: Val, off: i64, gate: i64) -> [Val; 4] {
+    let v = k.load4(at, off)
+    if gate == 0 { return v }
+    let z = k.load4(at, off + gate)
+    for e in 0..4 { v[e] = k.reals("mul.rn.f32", [v[e], k.reals("mul.rn.f32", [z[e], k.sigmoid(z[e])])]) }
     v
+}
+
+/// The first column of a lane, which has eight numbers that are next to each other afterwards: four columns, and the
+/// four 32 columns on.
+priv fn Ptx.first_column(mut k: Ptx, lane: Val) -> Val {
+    let column = k.words("shl.b32", [k.words("and.b32", [lane, .Num(3)]), .Num(2)])
+    for (up, by) in [(2i64, 16i64), (3, 64), (4, 128)] { column = k.times(k.words("and.b32", [k.words("shr.u32", [lane, .Num(up)]), .Num(1)]), by, column) }
+    column
+}
+/// How far the `e`th number of a lane is from its first column.
+priv fn beyond(e: u64) -> i64 { (e / 4 * 32 + e % 4).to_i64() }
+
+/// The eight numbers of a lane whose first is at `at`.
+priv fn Ptx.lane_of(mut k: Ptx, at: Val, gate: i64) -> [Val; 8] {
+    let (a, b) = (k.gated4(at, 0, gate), k.gated4(at, 128, gate))
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+}
+
+/// Where what a warp makes of one block of a vector goes: a lane's eight bytes, and the block's words in `about` and `apart`.
+@derive(Copy)
+priv struct Into { bytes: Val, about: Val, apart: Val }
+
+/// Rounds a warp's block, of which a lane has `v` from `column` on. `apart` are the columns kept apart, and `whole` the
+/// vector's scale with `.Token`. The first lane writes what goes with the block.
+priv fn Ptx.round_block(mut k: Ptx, rounds: Bytes8, v: [Val; 8], column: Val, apart: [Val], whole: Val, is_first: Val, to: Into) {
+    // Whether each number is in a column kept apart.
+    let own: Vec<Vec<Val>> = []
+    for c in apart {
+        let mine: Vec<Val> = []
+        for e: u64 in 0..8 { mine.push(k.asks("setp.eq.u32", [c, k.add(column, .Num(beyond(e)))])) }
+        own.push(mine)
+    }
+    let step = whole
+    if rounds != .Token {
+        let top = k.reals("mov.f32", [.Float(0.0)])
+        for e: u64 in 0..8 {
+            let size = k.reals("abs.f32", [v[e]])
+            for i in 0..apart.len() { size = k.reals("selp.f32", [.Float(0.0), size, own[i][e]]) }
+            top = k.reals("max.f32", [top, size])
+        }
+        step = k.reals("div.rn.f32", [k.all_of("max.f32", top), .Float(127.0)])
+    }
+    // Where all numbers are nothing, a step is nothing too, and may not be divided by.
+    let by = k.reals("selp.f32", [.Float(1.0), step, k.asks("setp.eq.f32", [step, .Float(0.0)])])
+    let sum = k.words("mov.b32", [.Num(0)])
+    let lacks: Vec<Val> = []
+    for _c in apart { lacks.push(k.words("mov.b32", [.Num(0)])) }
+    let bytes = [k.words("mov.b32", [.Num(0)]), k.words("mov.b32", [.Num(0)])]
+    for e: u64 in 0..8 {
+        let n = k.words("cvt.rni.s32.f32", [k.reals("div.rn.f32", [v[e], by])])
+        // Only a number in a column kept apart can be too large for 8 bits. What it lacks has 16.
+        let limit: i64 = if apart.len() > 0 { 32767 } else { 127 }
+        n = k.words("max.s32", [k.words("min.s32", [n, .Num(limit)]), .Num(-limit)])
+        k.op("add.s32", sum, [sum, n])
+        if apart.len() > 0 {
+            let small = k.words("max.s32", [k.words("min.s32", [n, .Num(127)]), .Num(-127)])
+            let rest = k.words("sub.s32", [n, small])
+            for i in 0..apart.len() { k.op("add.s32", lacks[i], [lacks[i], k.words("selp.b32", [rest, .Num(0), own[i][e]])]) }
+            n = small
+        }
+        k.op("bfi.b32", bytes[e / 4], [n, bytes[e / 4], .Num((e % 4 * 8).to_i64()), .Num(8)])
+    }
+    k.line("st.global.v2.b32 ${spot_text(to.bytes, 0)}, ${braced(bytes)}")
+    let all = k.reals("cvt.rn.f32.s32", [k.all_of("add.s32", sum)])
+    if rounds == .Token { k.only(is_first, "st.global.f32 ${spot_text(to.about, 0)}, ${all.text()}") } else {
+        k.only(is_first, "st.global.v2.f32 ${spot_text(to.about, 0)}, ${braced([step, k.reals("mul.rn.f32", [all, step])])}")
+    }
+    if apart.len() > 0 {
+        // Two columns may be the same one, where a block has nothing else. Then the first has it all.
+        let two = k.words("and.b32", [k.all_of("add.s32", lacks[0]), .Num(65535)])
+        if apart.len() > 1 {
+            let second = k.words("selp.b32", [.Num(0), k.all_of("add.s32", lacks[1]), k.asks("setp.eq.u32", [apart[0], apart[1]])])
+            two = k.words("bfi.b32", [second, two, .Num(16), .Num(16)])
+        }
+        k.only(is_first, "st.global.b32 ${spot_text(to.apart, 0)}, ${two.text()}")
+    }
 }
 
 /// Rounds vectors of `cols` numbers. A group does one vector, and a warp every eighth block of it. It takes the
 /// addresses of the numbers, as floats; of what `read_program` calls `vectors`, `about` and `apart`; and of
 /// `columns`, which have to be known already (see `vote_program`); then how many floats there are from the start of one vector
-/// to that of the next.
-pub fn round_program(cols: u64, rounds: Bytes8) -> Program {
+/// to that of the next. With `gated`, every vector has its feed-forward gates right after it, and what is rounded is what they
+/// let through.
+pub fn round_program(cols: u64, rounds: Bytes8, gated: bool) -> Program {
     assert cols % 256 == 0 && cols > 0
     let k = Ptx.new()
     let blocks = (cols / 256).to_i64()
+    let gate = if gated { cols.to_i64() * 4 } else { 0 }
     let (from, vectors, about, apart, columns) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
     let (me, nth) = (k.given("%tid.x"), k.given("%ctaid.x"))
     let (warp, lane) = (k.words("shr.u32", [me, .Num(5)]), k.words("and.b32", [me, .Num(31)]))
-    // A lane has eight numbers that are next to each other afterwards: four columns, and the four 32 columns on.
-    let column = k.words("shl.b32", [k.words("and.b32", [lane, .Num(3)]), .Num(2)])
-    for (up, by) in [(2i64, 16i64), (3, 64), (4, 128)] { column = k.times(k.words("and.b32", [k.words("shr.u32", [lane, .Num(up)]), .Num(1)]), by, column) }
+    let column = k.first_column(lane)
     let x = k.reach(k.vector(from, nth, k.count(5)), column, 4)
     let to = k.reach(k.reach(vectors, nth, blocks * 256), lane, 8)
     let to_about = k.reach(about, nth, blocks * rounds.wide().to_i64())
@@ -47,13 +124,13 @@ pub fn round_program(cols: u64, rounds: Bytes8) -> Program {
     let is_first = k.asks("setp.eq.u32", [lane, .Num(0)])
     let block = k.words("mov.b32", [warp])
     let past = k.asks("setp.ge.u32", [block, .Num(blocks)])
-    let (step, whole): (Val, Val) = (k.real(), k.real())
+    let step = k.real()
     if rounds == .Token {
         // The largest number of the vector: first of a warp's blocks, then of all warps.
         let top = k.reals("mov.f32", [.Float(0.0)])
         k.only(past, "bra seen")
         let turn = k.label()
-        for v in k.lane_of(x, block) { k.op("max.f32", top, [top, k.reals("abs.f32", [v])]) }
+        for v in k.lane_of(k.reach(x, block, 1024), gate) { k.op("max.f32", top, [top, k.reals("abs.f32", [v])]) }
         k.op("add.s32", block, [block, .Num(8)])
         k.again(turn, k.asks("setp.lt.u32", [block, .Num(blocks)]))
         k.mark("seen")
@@ -73,75 +150,125 @@ pub fn round_program(cols: u64, rounds: Bytes8) -> Program {
     }
     k.only(past, "bra done")
     let turn = k.label()
-    let v = k.lane_of(x, block)
-    // Whether each number is in a column kept apart.
-    let (own, columns_): (Vec<Vec<Val>>, Vec<Val>) = ([], [])
+    let v = k.lane_of(k.reach(x, block, 1024), gate)
+    let columns_: Vec<Val> = []
     for i in 0..rounds.kept() {
         let c = k.word()
         k.load("ld.global.u32", c, k.reach(columns, block, rounds.kept().to_i64() * 4), i.to_i64() * 4)
         columns_.push(c)
-        let mine: Vec<Val> = []
-        for e: u64 in 0..8 { mine.push(k.asks("setp.eq.u32", [c, k.add(column, .Num((e / 4 * 32 + e % 4).to_i64()))])) }
-        own.push(mine)
     }
-    if rounds != .Token {
-        let top = k.reals("mov.f32", [.Float(0.0)])
-        for e: u64 in 0..8 {
-            let size = k.reals("abs.f32", [v[e]])
-            for i in 0..rounds.kept() { size = k.reals("selp.f32", [.Float(0.0), size, own[i][e]]) }
-            top = k.reals("max.f32", [top, size])
-        }
-        k.op("div.rn.f32", step, [k.all_of("max.f32", top), .Float(127.0)])
-    }
-    // Where all numbers are nothing, a step is nothing too, and may not be divided by.
-    let empty = k.asks("setp.eq.f32", [step, .Float(0.0)])
-    let by = k.reals("selp.f32", [.Float(1.0), step, empty])
-    let sum = k.words("mov.b32", [.Num(0)])
-    let lacks: Vec<Val> = []
-    for _i in 0..rounds.kept() { lacks.push(k.words("mov.b32", [.Num(0)])) }
-    let bytes = [k.words("mov.b32", [.Num(0)]), k.words("mov.b32", [.Num(0)])]
-    for e: u64 in 0..8 {
-        let n = k.words("cvt.rni.s32.f32", [k.reals("div.rn.f32", [v[e], by])])
-        // Only a number in a column kept apart can be too large for 8 bits. What it lacks has 16.
-        let limit: i64 = if rounds.kept() > 0 { 32767 } else { 127 }
-        n = k.words("max.s32", [k.words("min.s32", [n, .Num(limit)]), .Num(-limit)])
-        k.op("add.s32", sum, [sum, n])
-        if rounds.kept() > 0 {
-            let small = k.words("max.s32", [k.words("min.s32", [n, .Num(127)]), .Num(-127)])
-            let rest = k.words("sub.s32", [n, small])
-            for i in 0..rounds.kept() { k.op("add.s32", lacks[i], [lacks[i], k.words("selp.b32", [rest, .Num(0), own[i][e]])]) }
-            n = small
-        }
-        k.op("bfi.b32", bytes[e / 4], [n, bytes[e / 4], .Num((e % 4 * 8).to_i64()), .Num(8)])
-    }
-    k.line("st.global.v2.b32 ${spot_text(k.reach(to, block, 256), 0)}, ${braced(bytes)}")
-    let all = k.reals("cvt.rn.f32.s32", [k.all_of("add.s32", sum)])
-    let at = k.reach(to_about, block, rounds.wide().to_i64())
-    if rounds == .Token { k.only(is_first, "st.global.f32 ${spot_text(at, 0)}, ${all.text()}") } else {
-        k.op("mul.rn.f32", whole, [all, step])
-        k.only(is_first, "st.global.v2.f32 ${spot_text(at, 0)}, ${braced([step, whole])}")
-    }
-    if rounds.kept() > 0 {
-        // Two columns may be the same one, where a block has nothing else. Then the first has it all.
-        let two = k.words("and.b32", [k.all_of("add.s32", lacks[0]), .Num(65535)])
-        if rounds.kept() > 1 {
-            let second = k.words("selp.b32", [.Num(0), k.all_of("add.s32", lacks[1]), k.asks("setp.eq.u32", [columns_[0], columns_[1]])])
-            two = k.words("bfi.b32", [second, two, .Num(16), .Num(16)])
-        }
-        k.only(is_first, "st.global.b32 ${spot_text(k.reach(to_apart, block, 4), 0)}, ${two.text()}")
-    }
+    let into = Into { bytes: k.reach(to, block, 256), about: k.reach(to_about, block, rounds.wide().to_i64()), apart: if rounds == .Token { to_apart } else { k.reach(to_apart, block, 4) } }
+    k.round_block(rounds, v, column, columns_, step, is_first, into)
     k.op("add.s32", block, [block, .Num(8)])
     k.again(turn, k.asks("setp.lt.u32", [block, .Num(blocks)]))
     k.mark("done")
-    move k.done("rounding $cols numbers", 256, if rounds == .Token { 32 } else { 0 }, 5, 1)
+    move k.done("${if gated { "gating and " } else { "" }}rounding $cols numbers", 256, if rounds == .Token { 32 } else { 0 }, 5, 1)
+}
+
+/// The most vectors that `ready_program` takes.
+pub const READIED: u64 = 64
+
+/// `vote_program` and `round_program` in one, for up to `most` vectors, 16 or `READIED`. With so few, starting a step and
+/// waiting for the card's memory take longer than the work itself. So one start does both, and no group has to go
+/// through a vector block by block. A group does one block of all vectors, and a warp every eighth of them. It takes the addresses that
+/// `round_program` takes, then how many vectors there are and the floats from one to the next.
+pub fn ready_program(cols: u64, rounds: Bytes8, gated: bool, most: u64) -> Program {
+    assert cols % 256 == 0 && cols > 0 && rounds != .Token && (most == 16 || most == READIED)
+    let k = Ptx.new()
+    let blocks = (cols / 256).to_i64()
+    let gate = if gated { cols.to_i64() * 4 } else { 0 }
+    let kept = rounds.kept()
+    let (from, vectors, about, apart, columns) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
+    let (count, stride) = (k.count(5), k.count(6))
+    let (me, block) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    let (warp, lane) = (k.words("shr.u32", [me, .Num(5)]), k.words("and.b32", [me, .Num(31)]))
+    let column = k.first_column(lane)
+    let x = k.reach(k.reach(from, block, 1024), column, 4)
+    let is_first = k.asks("setp.eq.u32", [lane, .Num(0)])
+    let nth = k.words("mov.b32", [warp])
+    let idle = k.asks("setp.ge.u32", [warp, count])
+    let won: Vec<Val> = []
+    let stage: Val = if kept > 0 { k.stage() } else { .Num(0) }
+    for round in 0..kept {
+        // Every vector votes for the column of its largest number, the first of equals, or for 256 without one.
+        let off = (round * most * 8).to_i64()
+        let mine = k.times(me, 4, stage)
+        let slot = k.asks("setp.lt.u32", [me, .Num(most.to_i64())])
+        k.only(slot, "st.shared.b32 ${spot_text(mine, off)}, 256")
+        k.meet()
+        k.op("mov.b32", nth, [warp])
+        k.only(idle, "bra looked$round")
+        let turn = k.label()
+        let v = k.lane_of(k.vector(x, nth, stride), gate)
+        let (top, place) = (k.reals("mov.f32", [.Float(0.0)]), k.words("mov.b32", [.Num(256)]))
+        for e: u64 in 0..8 {
+            let (size, c) = (k.reals("abs.f32", [v[e]]), k.add(column, .Num(beyond(e))))
+            let more = k.asks("setp.gt.f32", [size, top])
+            for w in won { more = k.asks("and.pred", [more, k.asks("setp.ne.u32", [c, w])]) }
+            k.op("selp.f32", top, [size, top, more])
+            k.op("selp.b32", place, [c, place, more])
+        }
+        let whole = k.all_of("max.f32", top)
+        let here = k.asks("setp.eq.f32", [top, whole])
+        let first = k.all_of("min.u32", k.words("selp.b32", [place, .Num(256), here]))
+        k.only(is_first, "st.shared.b32 ${spot_text(k.times(nth, 4, stage), off)}, ${first.text()}")
+        k.op("add.s32", nth, [nth, .Num(8)])
+        k.again(turn, k.asks("setp.lt.u32", [nth, count]))
+        k.mark("looked$round")
+        k.meet()
+        won.push(k.winner(stage, off, most, k.words("and.b32", [me, .Num(most.to_i64() - 1)]), slot, if rounds == .Worth { .Some(count) } else { .None }))
+        let one = k.asks("setp.eq.u32", [me, .Num(0)])
+        k.only(one, "st.global.b32 ${spot_text(k.reach(columns, block, kept.to_i64() * 4), round.to_i64() * 4)}, ${won[round].text()}")
+    }
+    k.op("mov.b32", nth, [warp])
+    k.only(idle, "bra done")
+    let turn = k.label()
+    let v = k.lane_of(k.vector(x, nth, stride), gate)
+    let on = k.times(nth, blocks, block)
+    let into = Into { bytes: k.reach(k.reach(vectors, on, 256), lane, 8), about: k.reach(about, on, 8), apart: k.reach(apart, on, 4) }
+    k.round_block(rounds, v, column, won, .Num(0), is_first, into)
+    k.op("add.s32", nth, [nth, .Num(8)])
+    k.again(turn, k.asks("setp.lt.u32", [nth, count]))
+    k.mark("done")
+    move k.done("${if gated { "gating, " } else { "" }}voting and rounding $cols numbers", 256, kept * most * 8, 5, 2)
+}
+
+/// Counts the `most` votes at `stage + off` for places up to 255, where 256 is none. The most wins, and of places with
+/// equally many the first. Uses as much room again behind them. Everyone answers it, with `seat` one of the votes, and those
+/// with `writes` have one each. With `worth`, which is how many vectors voted, it is 256 unless enough of them did for the
+/// winner (see `Bytes8.Worth`).
+priv fn Ptx.winner(mut k: Ptx, stage: Val, off: i64, most: u64, seat: Val, writes: Val, worth: Option<Val>) -> Val {
+    let mine = k.times(seat, 4, stage)
+    let place = k.word()
+    k.load("ld.shared.b32", place, mine, off)
+    let same = k.words("mov.b32", [.Num(0)])
+    for j in 0..most / 4 {
+        let v = four(mut k)
+        k.near16(v, stage, off + j.to_i64() * 16)
+        for y in v { k.op("add.s32", same, [same, k.words("selp.b32", [.Num(1), .Num(0), k.asks("setp.eq.u32", [y, place])])]) }
+    }
+    let vote = k.words("sub.s32", [k.words("mad.lo.s32", [same, .Num(256), .Num(255)]), place])
+    vote = k.words("selp.b32", [.Num(255), vote, k.asks("setp.eq.u32", [place, .Num(256)])])
+    let behind = off + most.to_i64() * 4
+    k.only(writes, "st.shared.b32 ${spot_text(mine, behind)}, ${vote.text()}")
+    k.meet()
+    let best = k.words("mov.b32", [.Num(0)])
+    for j in 0..most / 4 {
+        let v = four(mut k)
+        k.near16(v, stage, behind + j.to_i64() * 16)
+        for y in v { k.op("max.u32", best, [best, y]) }
+    }
+    let won = k.words("sub.s32", [.Num(255), k.words("and.b32", [best, .Num(255)])])
+    let .Some(voters) = worth else { return won }
+    let enough = k.asks("setp.ge.u32", [k.times(k.words("shr.u32", [best, .Num(8)]), WORTH.to_i64(), .Num(0)), voters])
+    k.words("selp.b32", [won, .Num(256), enough])
 }
 
 /// Finds the columns to keep apart: for every block, the one where most vectors have their largest number, and with
-/// `kept` 2 the one where most have the largest of what is left. A group does one block, and a thread looks at one vector:
-/// up to 64 of them, evenly spread. It takes the addresses of the numbers and of `columns`, how many vectors
-/// there are, and the floats from one to the next. vote.comp does the same for Vulkan. With `Bytes8.Worth`, it answers
-/// 256 for a block where fewer than one in `WORTH` of the vectors it looks at agree.
-pub fn vote_program(cols: u64, rounds: Bytes8) -> Program {
+/// `.Blocks(2)` the one where most have the largest of what is left. With `.Worth`, it is 256 if too few agree. A group
+/// does one block, and a thread looks at one vector: up to 64 of them, evenly spread. It takes the addresses of the numbers and of `columns`, how many vectors
+/// there are, and the floats from one to the next. `gated` is as in `round_program`. vote.comp does the same for Vulkan.
+pub fn vote_program(cols: u64, rounds: Bytes8, gated: bool) -> Program {
     let kept = rounds.kept()
     assert cols % 256 == 0 && kept > 0 && kept <= 2
     let k = Ptx.new()
@@ -154,6 +281,7 @@ pub fn vote_program(cols: u64, rounds: Bytes8) -> Program {
     let to = k.reach(columns, block, kept.to_i64() * 4)
     let is_first = k.asks("setp.eq.u32", [me, .Num(0)])
     let before: Val = .Num(256)
+    let gate = if gated { cols.to_i64() * 4 } else { 0 }
     for round in 0..kept {
         // The place of a vector's largest number, or 256 without one.
         let place = k.words("mov.b32", [.Num(256)])
@@ -162,47 +290,27 @@ pub fn vote_program(cols: u64, rounds: Bytes8) -> Program {
         k.line("@!${on.text()} bra looked$round")
         let (top, at, i) = (k.reals("mov.f32", [.Float(0.0)]), k.longs("mov.b64", [x]), k.words("mov.b32", [.Num(0)]))
         let turn = k.label()
-        let v = [k.real(), k.real(), k.real(), k.real()]
-        k.line("ld.global.v4.f32 ${braced(v)}, ${spot_text(at, 0)}")
-        for e: u64 in 0..4 {
-            let (size, c) = (k.reals("abs.f32", [v[e]]), k.add(i, .Num(e.to_i64())))
+        // 128 bytes at once, which the card's memory brings together, so that a thread waits for them only once.
+        let some: Vec<[Val; 4]> = []
+        for j: i64 in 0..8 { some.push(k.gated4(at, j * 16, gate)) }
+        for j in 0..some.len() { for e: u64 in 0..4 {
+            let (size, c) = (k.reals("abs.f32", [some[j][e]]), k.add(i, .Num((j * 4 + e).to_i64())))
             let more = k.asks("setp.gt.f32", [size, top])
             if round > 0 { more = k.asks("and.pred", [more, k.asks("setp.ne.u32", [c, before])]) }
             k.op("selp.f32", top, [size, top, more])
             k.op("selp.b32", place, [c, place, more])
-        }
-        k.op("add.s64", at, [at, .Num(16)])
-        k.op("add.s32", i, [i, .Num(4)])
+        } }
+        k.op("add.s64", at, [at, .Num(128)])
+        k.op("add.s32", i, [i, .Num(32)])
         k.again(turn, k.asks("setp.lt.u32", [i, .Num(256)]))
         k.mark("looked$round")
         k.store("st.shared.b32", mine, off, place)
         k.meet()
-        // How many have the same place. Of places with equally many, the first wins.
-        let same = k.words("mov.b32", [.Num(0)])
-        for j: i64 in 0..16 {
-            let v = four(mut k)
-            k.near16(v, stage, off + j * 16)
-            for y in v { k.op("add.s32", same, [same, k.words("selp.b32", [.Num(1), .Num(0), k.asks("setp.eq.u32", [y, place])])]) }
-        }
-        let vote = k.words("sub.s32", [k.words("mad.lo.s32", [same, .Num(256), .Num(255)]), place])
-        vote = k.words("selp.b32", [.Num(255), vote, k.asks("setp.eq.u32", [place, .Num(256)])])
-        k.store("st.shared.b32", mine, off + 256, vote)
-        k.meet()
-        let best = k.words("mov.b32", [.Num(0)])
-        for j: i64 in 0..16 {
-            let v = four(mut k)
-            k.near16(v, stage, off + 256 + j * 16)
-            for y in v { k.op("max.u32", best, [best, y]) }
-        }
-        let winner = k.words("sub.s32", [.Num(255), k.words("and.b32", [best, .Num(255)])])
-        if rounds == .Worth {
-            let few = k.asks("setp.lt.u32", [k.words("mul.lo.u32", [k.words("shr.u32", [best, .Num(8)]), .Num(WORTH.to_i64())]), k.words("min.u32", [count, .Num(64)])])
-            winner = k.words("selp.b32", [.Num(256), winner, few])
-        }
+        let winner = k.winner(stage, off, 64, me, k.asks("setp.lt.u32", [me, .Num(64)]), if rounds == .Worth { .Some(k.words("min.u32", [count, .Num(64)])) } else { .None })
         k.only(is_first, "st.global.b32 ${spot_text(to, round.to_i64() * 4)}, ${winner.text()}")
         before = winner
     }
-    move k.done("voting on $cols columns", 64, kept * 512, 2, 2)
+    move k.done("voting on $cols${if gated { " gated" } else { "" }} columns", 64, kept * 512, 2, 2)
 }
 
 /// Takes weights apart as they are in a model file into the two planes the weight steps read. A thread does one block.

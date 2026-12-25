@@ -1,0 +1,80 @@
+namespace blama
+
+// Getting vectors ready for the weight step, with numbers to work on and the answers that the processor gives, for `cuda_cases`.
+
+/// Which program to try, with how many vectors of how many numbers.
+priv struct Readying { cols: u64, n: u64, rounds: Bytes8, gated: bool }
+
+/// Random vectors, each followed by its gates (or numbers that don't matter), and what the processor makes of them. As in Glimmer,
+/// one column of a block is far larger than the rest.
+priv fn Readying.sample(r: Readying) -> (Vec<f32>, Rounded) {
+    // Only a few differ, so that large cases don't take the processor long.
+    let few = std.num.min(r.n, 8)
+    let seed: u64 = 31
+    let (x, z) = (mixed_up(mut seed, few * r.cols, 1.0), mixed_up(mut seed, few * r.cols, 4.0))
+    for i in 0..x.len() { if i % 256 == i % r.cols / 256 * 37 % 256 { x[i] = 30.0 + x[i]; z[i] = 3.0 } }
+    let (one, seen): (Vec<f32>, Vec<f32>) = ([], [])
+    for v in 0..few {
+        one.append_copy(std.slice.to_vec(x[v * r.cols..(v + 1) * r.cols]))
+        one.append_copy(std.slice.to_vec(z[v * r.cols..(v + 1) * r.cols]))
+    }
+    for i in 0..x.len() { seen.push(if r.gated { (x[i].to_f64() * z[i].to_f64() / (1.0 + std.f64.exp(-(z[i].to_f64())))).to_f32() } else { x[i] }) }
+    let all: Vec<f32> = Vec.with_capacity(r.n * r.cols * 2)
+    for v in 0..r.n { all.append_copy(std.slice.to_vec(one[v % few * r.cols * 2..(v % few + 1) * r.cols * 2])) }
+    // Every eighth vector is the same, so eight vote as all do.
+    (move all, round_vectors(seen, r.cols, r.rounds))
+}
+
+/// `vote_program` by itself.
+priv fn Readying.vote_case(r: Readying) -> CudaCase {
+    let (x, right) = r.sample()
+    let blocks = r.cols / 256
+    // Whole numbers, compared bit by bit.
+    let want: Vec<(u64, f32)> = [(i, std.f32.from_bits(right.columns[i])) for i in 0..right.columns.len()]
+    CudaCase { program: vote_program(r.cols, r.rounds, r.gated), given: [.Words(bits_of(x)), .Room(right.columns.len())], counts: [r.n.to_u32(), (r.cols * 2).to_u32()], x: blocks, y: 1, out: 1, want, slack: 0.0 }
+}
+
+/// `round_program`, or with `joint` the one that votes too. Checks each block's scale and the sum of what was rounded.
+priv fn Readying.round_case(r: Readying, joint: bool) -> CudaCase {
+    let (x, right) = r.sample()
+    let (blocks, few) = (r.cols / 256, std.num.min(r.n, 8))
+    let (want, bounds): (Vec<(u64, f32)>, Vec<f64>) = ([], [])
+    for v in 0..r.n {
+        if v >= 16 && v % 37 != 0 && v + 1 != r.n { continue }
+        for b in 0..blocks {
+            let at = (v % few * blocks + b) * 2
+            let step = right.about[at].to_f64()
+            want.push(((v * blocks + b) * 2, right.about[at]))
+            bounds.push(step * 1e-5)
+            // The gate's last digits may tip a few of the 256 numbers to the next step.
+            want.push(((v * blocks + b) * 2 + 1, right.about[at + 1]))
+            bounds.push(if r.gated { step * 4.0 + right.about[at + 1].abs().to_f64() * 1e-5 } else { right.about[at + 1].abs().to_f64() * 1e-6 })
+        }
+    }
+    let program = if joint { ready_program(r.cols, r.rounds, r.gated, if r.n <= 16 { 16 } else { READIED }) } else { round_program(r.cols, r.rounds, r.gated) }
+    program.name = "${program.name}, ${r.n} vectors"
+    let counts: Vec<u32> = if joint { [r.n.to_u32(), (r.cols * 2).to_u32()] } else { [(r.cols * 2).to_u32()] }
+    let columns: Given = if joint { .Room(right.columns.len()) } else { .Words(right.columns.clone()) }
+    CudaCase { program, given: [.Words(bits_of(x)), .Room(r.n * r.cols / 4), .Room(r.n * blocks * 2), .Room(r.n * blocks), columns], counts, x: if joint { blocks } else { r.n }, y: 1, out: 2, want, slack: 0.0, bounds }
+}
+
+/// Small ones, for the paper card too.
+pub fn round_cases() -> Vec<CudaCase> {
+    let r = Readying { cols: 2560, n: 5, rounds: .Blocks(1), gated: true }
+    [
+        r.vote_case(), Readying { gated: false, n: 70, ..r }.vote_case(), r.round_case(false), Readying { gated: false, ..r }.round_case(false),
+        r.round_case(true), Readying { n: 21, gated: false, ..r }.round_case(true), Readying { rounds: .Worth, ..r }.round_case(true),
+    ]
+}
+/// Glimmer's largest vectors, the ones that go through the gate: one, a round of 16 or 32, and part of a prompt. First in two steps, then in one.
+/// `long_step_cases` has the gate alone.
+pub fn long_round_cases() -> Vec<CudaCase> {
+    let all: Vec<CudaCase> = []
+    for n: u64 in [1u64, 16, 32, 512] { for gated in [false, true] {
+        let r = Readying { cols: 19968, n, rounds: .Blocks(1), gated }
+        all.push(r.vote_case())
+        all.push(r.round_case(false))
+        if n <= READIED { all.push(r.round_case(true)) }
+    } }
+    all
+}
