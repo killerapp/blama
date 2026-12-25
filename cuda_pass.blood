@@ -24,6 +24,8 @@ pub struct CudaModel {
     lookers: Lookers, weighers: Weighers, steady: Steady
     /// Two places to put numbers for the card, used in turns, and when it is done with each.
     stages: Vec<(Near_, Moment_)>, turn: u64
+    /// Its drafter, or none. See cuda_draft.blood.
+    pub draft: Vec<CudaDraft> = []
     /// What moves remembered tokens next to each other, and the batch that needs it: its first token, and which of it came true.
     tidy: Kernel, untidy: Option<(u64, Vec<u64>)>
 }
@@ -164,6 +166,7 @@ pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u6
     g.c.run(k.norm, [at + p.x * 4, at + p.a * 4, g.fixed[0].attn], [], n, 1)?
     g.c.mark("norms")?
     for l in 0..s.layers {
+        if g.draft.len() > 0 { g.c.tap(g.draft[0], l, at + p.x * 4, n)? }
         let (on, f, sliding) = (g.layers[l].clone(), g.fixed[l], g.sliding[l])
         let (looked, last) = (at + p.looked * 4, l + 1 == s.layers)
         g.weigh(on.looks, at + p.a * 4, s.width, looked, n)?
@@ -199,7 +202,10 @@ pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u6
         g.c.run(k.join, [o, x, a, f.ffn_post, if last { g.out_norm } else { g.fixed[l + 1].attn }], [], many, 1)?
         g.c.mark("adding and norms")?
     }
-    if more { return [] }
+    if more {
+        g.inform(start, n, before)?
+        return []
+    }
     let from: u64 = if all { 0 } else { n - 1 }
     let count = n - from
     assert count <= SCORED
@@ -210,6 +216,7 @@ pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u6
     let few = std.num.min(g.brief, s.words)
     if few == 0 {
         g.c.mark("final scores")?
+        g.inform(start, n, before)?
         return g.c.read_f32(g.work, p.scores * 4, count * s.words)?
     }
     assert few <= TOPS
@@ -217,7 +224,13 @@ pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u6
     g.c.run(pair[0], [scores, at + p.lists * 4], [], (s.words + BEST_PART - 1) / BEST_PART, count)?
     g.c.run(pair[1], [at + p.lists * 4, at + p.tops * 4], [], 1, count)?
     g.c.mark("final scores")?
+    g.inform(start, n, before)?
     g.c.read_f32(g.work, p.tops * 4, count * asked * 2)?
+}
+
+/// Lets the drafter remember what was just read. The card has the steps for the scores first, and nobody waits for these.
+priv fn CudaModel.inform(mut g: CudaModel, start: u64, n: u64, before: Vec<u64>) needs { Cudas } fails { GpuFailure } {
+    if g.draft.len() > 0 { g.c.inform(mut g.draft[0], start, n, before)? }
 }
 
 /// Notes that of the batch read at `start`, the tokens at `taken` came true, one after the other. The first
@@ -227,7 +240,7 @@ pub fn CudaModel.keep(mut g: CudaModel, start: u64, taken: Vec<u64>) {
     for i in 0..taken.len() { if taken[i] != i + 1 { g.untidy = .Some((start, taken.clone())) } }
 }
 /// Moves what is remembered of them side by side, before anything else is read.
-priv fn CudaModel.tidy_up(mut g: CudaModel) needs { Cudas } fails { GpuFailure } {
+pub fn CudaModel.tidy_up(mut g: CudaModel) needs { Cudas } fails { GpuFailure } {
     let .Some((start, taken)) = g.untidy.clone() else { return }
     g.untidy = .None
     let each = g.shape.kv_heads * g.shape.head * 2
@@ -235,6 +248,7 @@ priv fn CudaModel.tidy_up(mut g: CudaModel) needs { Cudas } fails { GpuFailure }
     for i in 0..g.layers.len() { if !g.sliding[i] { all.push((g.layers[i].keys, g.layers[i].values)) } }
     g.c.tidy(g.tidy, all, each, start, taken)?
     if g.past.forget.kept.place(start) is .Some(at) { g.c.tidy(g.tidy, g.past.layers, each, at, taken)? }
+    if g.draft.len() > 0 { g.c.settle(g.draft[0], start, taken)? }
 }
 
 /// Every score after the `i`th token the last `read` answered for. They stay on the card until the next.

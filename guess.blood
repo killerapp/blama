@@ -50,19 +50,19 @@ pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32
     a.taken = []
     a.before = []
     a.guess = if !a.on || !mem.on_card() { [] }
-        else if mem.cuda.len() > 0 || mem.gpu[0].draft.len() == 0 { repeat_of(ids) }
+        else if !mem.has_drafter() { repeat_of(ids) }
         else {
             let count = std.num.min(a.count, GUESSES)
-            if mem.gpu[0].draft[0].noting {
+            if mem.noting() {
                 // Every token gets guesses, so none is kept to be checked with the ones after it.
-                let _ = mem.gpu[0].guess(m, d, next, ids.len() - 1, count)?
+                let _ = mem.guess(m, d, next, ids.len() - 1, count)?
                 []
             } else if copy_of(ids, count) is .Some(same) { same }
-            else if a.branch && mem.gpu[0].recall.asks != 0 {
-                let (guess, before) = mem.gpu[0].branch(m, d, next, ids.len() - 1, count)?
+            else if a.branch && mem.can_branch() {
+                let (guess, before) = mem.branch(m, d, next, ids.len() - 1, count)?
                 a.before = before
                 guess
-            } else { mem.gpu[0].guess(m, d, next, ids.len() - 1, count)? }
+            } else { mem.guess(m, d, next, ids.len() - 1, count)? }
         }
     if !mem.on_card() { return After { tops: Tops { ids: [], scores: [] }, all: m.read(d, mut mem, [next], false)? } }
     let batch: Vec<u32> = [next]
@@ -76,6 +76,20 @@ pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32
     a.rows = rows?
     a.after(m, mut mem, want)?
 }
+
+/// A drafter goes with whichever card has the model. These hand on to it: see `Gpu.guess` and `Gpu.branch`.
+priv fn Memory.has_drafter(mem: Memory) -> bool { if mem.cuda.len() > 0 { mem.cuda[0].draft.len() > 0 } else { mem.gpu[0].draft.len() > 0 } }
+priv fn Memory.noting(mem: Memory) -> bool { if mem.cuda.len() > 0 { mem.cuda[0].draft[0].noting } else { mem.gpu[0].draft[0].noting } }
+priv fn Memory.can_branch(mem: Memory) -> bool { mem.cuda.len() > 0 || mem.gpu[0].recall.asks != 0 }
+priv fn Memory.guess(mut mem: Memory, m: Model, d: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Native, CudaCall } fails { GpuFailure } {
+    if mem.cuda.len() > 0 { mem.cuda[0].guess(m, d, last, start, count)? } else { mem.gpu[0].guess(m, d, last, start, count)? }
+}
+priv fn Memory.branch(mut mem: Memory, m: Model, d: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Native, CudaCall } fails { GpuFailure } {
+    if mem.cuda.len() > 0 { mem.cuda[0].branch(m, d, last, start, count)? } else { mem.gpu[0].branch(m, d, last, start, count)? }
+}
+/// Starts to note what the drafter weighs, for `--log-guesses`.
+pub fn Memory.note_guesses(mut mem: Memory) { if mem.cuda.len() > 0 { mem.cuda[0].draft[0].noting = true } else { mem.gpu[0].draft[0].noting = true } }
+pub fn Memory.guess_notes(mem: Memory) -> Vec<u8> { if mem.cuda.len() > 0 { mem.cuda[0].draft[0].notes.clone() } else { mem.gpu[0].draft[0].notes.clone() } }
 
 /// Whether `next` was guessed to follow the last guess that came true. If so, it has come true as well.
 priv fn Ahead.hit(mut a: Ahead, next: u32) -> bool {

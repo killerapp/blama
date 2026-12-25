@@ -183,8 +183,9 @@ priv fn is_small(k: u64) -> bool { k == TS8 || k == TU8 }
 /// A copy under way.
 @derive(Copy)
 priv struct Copying { who: u64, group: u64, to: u64, n: u64 }
-/// A buffer in the card's memory. `by` is the thread of this launch that wrote a byte, plus 1.
-priv struct Area { base: u64, bytes: Vec<u8>, known: Vec<bool>, by: Vec<u32>, when: Vec<u32> }
+/// A buffer in the card's memory. `by` is the thread of this launch that wrote a byte, plus 1, and `touched` the places and lengths
+/// of what was written, so that the next launch needs to clear only those.
+priv struct Area { base: u64, bytes: Vec<u8>, known: Vec<bool>, by: Vec<u32>, when: Vec<u32>, touched: Vec<(u64, u64)> = [] }
 
 /// Where shared memory begins. Any multiple of 16 would do, so a kernel that counts on 0 is caught.
 priv const NEAR_BASE: u64 = 0x10010
@@ -675,7 +676,13 @@ priv fn PtxCard.prepare(mut c: PtxCard, grid: (u64, u64, u64), group: (u64, u64,
     let all = c.fixed + stage
     c.shared = Vec.filled(all, 0)
     // Every launch comes after what earlier ones wrote.
-    for a in 0..c.areas.len() { for i in 0..c.areas[a].by.len() { c.areas[a].by[i] = 0 } }
+    for a in 0..c.areas.len() {
+        for j in 0..c.areas[a].touched.len() {
+            let (i, n) = c.areas[a].touched[j]
+            for k in i..i + n { c.areas[a].by[k] = 0 }
+        }
+        c.areas[a].touched.clear()
+    }
 }
 
 priv fn PtxCard.run_group(mut c: PtxCard, x: u64, y: u64, z: u64) fails { Fault } {
@@ -1085,6 +1092,7 @@ priv fn PtxCard.leave_far(mut c: PtxCard, at: u64, n: u64, t: u64, v: u64) fails
     if at % n != 0 { broken<()>("address $at isn't a multiple of $n")? }
     let (a, i) = c.find(at, n)?
     let me = (c.number * c.threads + t).to_u32() + 1
+    c.areas[a].touched.push((i, n))
     for k in i..i + n {
         let by = c.areas[a].by[k]
         if by != 0 && by != me && !((by.to_u64() - 1) / c.threads == c.number && c.areas[a].when[k] < c.epoch) { broken<()>("byte $k of buffer $a is written by two threads")? }
