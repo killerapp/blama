@@ -393,7 +393,7 @@ priv const STAMPS: u32 = 4096
 /// Buffer uses: shader storage, copy source, copy target.
 priv const USES: u32 = 0x23
 priv const COMPUTE: u32 = 0x20
-priv const PUSH_BYTES: u32 = 64
+priv const PUSH_BYTES: u32 = 96
 
 /// Opens `card` with room for `sets` pairs of buffers.
 pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs { Native } fails { GpuFailure } {

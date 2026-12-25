@@ -167,6 +167,8 @@ pub struct Draft {
     lay: u64, asks: u64, answers: u64, look: u64, conv: u64, best: (u64, u64)
     /// Attention in pieces, or no queries to use `look` instead (see recall.blood).
     recall: Recall
+    /// For `--log-guesses`: whether to note what was weighed for every guess, and the notes.
+    pub noting: bool = false, pub notes: Vec<u8> = []
 }
 
 /// Which part of the conversation a drafter remembers: `held` tokens from the conversation's token
@@ -195,6 +197,42 @@ pub fn Kept.take(mut k: Kept, start: u64, n: u64, window: u64, room: u64) -> Ber
     }
     k.held = at + n
     Berth { at, moved }
+}
+
+/// Guesses that came true, by their places in the batch they were read in, and where that batch begins in the
+/// memory of layers without a window, of those with one, and of the drafter.
+pub struct Untidy { taken: Vec<u64>, all: u64, rolling: Option<u64>, draft: Option<u64> }
+
+/// Notes that of the batch read at `start`, the tokens at `taken` came true, one after the other. The first
+/// token of the batch isn't among them.
+pub fn Gpu.keep(mut g: Gpu, start: u64, taken: Vec<u64>) {
+    g.untidy = .None
+    for i in 0..taken.len() {
+        if taken[i] == i + 1 { continue }
+        g.untidy = .Some(Untidy { taken: taken.clone(), all: start, rolling: g.forget.kept.place(start), draft: if g.draft.len() > 0 { g.draft[0].kept.place(start) } else { .None } })
+        return
+    }
+}
+
+/// Moves what is remembered of them side by side. This must happen before anything else is read or guessed.
+pub fn Gpu.tidy_up(mut g: Gpu, m: Model) needs { Native } {
+    let .Some(u) = g.untidy.clone() else { return }
+    g.untidy = .None
+    let from: [u32; 2] = [0, 0]
+    // tidy.comp counts from the place after the batch's first token.
+    for i in 0..u.taken.len() { from[i / 8] |= (u.taken[i] - 1).to_u32() << (i % 8 * 4).to_u32() }
+    let count = u.taken.len().to_u32()
+    let lots = m.shape.kv_heads * m.shape.head / 4
+    for i in 0..g.layers.len() {
+        let at = if m.layers[g.first + i].sliding { u.rolling } else { Option.Some(u.all) }
+        if at is .Some(at) { g.d.run(g.tidy, g.base, g.layers[i].past, [lots.to_u32(), (at + 1).to_u32(), count, from[0], from[1]], (lots + 63) / 64, 1) }
+    }
+    if u.draft is .Some(at) {
+        let lots = g.draft[0].r.kv_heads * g.draft[0].r.head / 4
+        for y in g.draft[0].layers { g.d.run(g.tidy, g.base, y.past, [lots.to_u32(), (at + 1).to_u32(), count, from[0], from[1]], (lots + 63) / 64, 1) }
+    }
+    g.d.mark("tidying up")
+    g.d.hand_over()
 }
 
 /// Puts a drafter on the card. `d` is its file.
@@ -280,12 +318,12 @@ pub fn Gpu.tap(mut g: Gpu, m: Model, l: u64, n: u64) needs { Native } {
     }
 }
 
-/// The sine and cosine of every pair's angle, for `n` tokens from `start` on.
-priv fn angles_of(turn: Vec<f32>, start: u64, n: u64) -> Vec<f32> {
+/// The sine and cosine of every pair's angle, for tokens that are `deep` after `start`.
+priv fn angles_of(turn: Vec<f32>, start: u64, deep: Vec<u64>) -> Vec<f32> {
     let out: Vec<f32> = []
-    for t in start..start + n {
+    for t in deep {
         for by in turn {
-            let (sin, cos) = std.f32.sin_cos(t.to_f32() * by)
+            let (sin, cos) = std.f32.sin_cos((start + t).to_f32() * by)
             out.push(sin)
             out.push(cos)
         }
@@ -316,7 +354,7 @@ pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native } fai
     }
 
     // `Gpu.read` has used the start of the stage already, and the card is done with it only later.
-    let angles = angles_of(g.draft[0].r.turn, start, n)
+    let angles = angles_of(g.draft[0].r.turn, start, depths_of(g.before, n))
     let to = g.stage.size - angles.len() * 4
     assert to >= n * (m.shape.width + m.shape.head) * 4
     g.stage.write_f32(to, angles)
@@ -379,10 +417,31 @@ priv fn Gpu.blend(mut g: Gpu, src: u64, dst: u64, base: u64, side: u64, n: u64) 
 /// Guesses the `count` tokens after `last`, which is the conversation's token `start`. The model must
 /// have read everything before it.
 pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Native } fails { GpuFailure } {
+    let (found, many) = g.consider(m, d, last, start, count)?
+    if many == 0 { return [] }
+    let chosen = g.draft[0].r.choose(found, last, many)
+    if g.draft[0].noting {
+        let line = g.draft[0].r.weighed(found, last, start, chosen)
+        g.draft[0].notes.append_copy(line)
+    }
+    chosen
+}
+
+/// The same, but where the drafter isn't sure, some of the `count` guesses are other choices for the same place.
+/// Answers the guesses, and for each token of the batch, `last` and then these, which one it follows.
+pub fn Gpu.branch(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Native } fails { GpuFailure } {
+    let (found, many) = g.consider(m, d, last, start, count)?
+    if many == 0 { return ([], []) }
+    g.draft[0].r.choose_branches(found, last, many)
+}
+
+/// What the drafter makes of the `count` places after `last`, as `choose` takes it, and how many places it did.
+priv fn Gpu.consider(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> (Vec<f32>, u64) needs { Native } fails { GpuFailure } {
+    g.tidy_up(m)
     let r = g.draft[0].r.view_shape()
-    let .Some(at) = g.draft[0].kept.place(start) else { return [] }
+    let .Some(at) = g.draft[0].kept.place(start) else { return ([], 0) }
     let n = std.num.min(count + 1, std.num.min(r.block, PLACES))
-    if n < 2 { return [] }
+    if n < 2 { return ([], 0) }
     let p = g.draft[0].at
     let x: Vec<f32> = Vec.with_capacity(n * r.width)
     // As they are in the file: only Glimmer itself scales them.
@@ -391,7 +450,7 @@ pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u6
     let blank: Vec<f32> = Vec.with_capacity(r.width)
     read_row(d, m.embed, r.mask.to_u64(), mut blank)
     for _i in 1..n { x.append_copy(blank) }
-    let angles = angles_of(g.draft[0].r.turn, start, n)
+    let angles = angles_of(g.draft[0].r.turn, start, depths_of([], n))
     g.stage.write_f32(0, x)
     g.stage.write_f32(x.len() * 4, angles)
     g.d.carry(g.stage, 0, g.draft[0].work, p.x * 4, x.len() * 4)
@@ -471,8 +530,41 @@ pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u6
     g.d.finish()?
     let found: Vec<f32> = Vec.filled(size, 0.0)
     g.stage.read_f32(0, mut found.items.slice_mut(0, size))
-    g.draft[0].r.choose(found, last, many)
+    (found, many)
 }
+
+/// What `choose` weighed, as 32-bit words: the place of the sure token, that token, the number of guesses and
+/// the guesses. Then for each place its 16 likeliest tokens and their scores, and how well each of them goes
+/// after every one of the place before (at the first, after the sure token).
+priv fn Drafter.weighed(r: Drafter, found: Vec<f32>, last: u32, start: u64, chosen: Vec<u32>) -> Vec<u8> {
+    let rank = r.gate.rows
+    let out: Vec<u8> = []
+    for v in [start.to_u32(), last, chosen.len().to_u32()] { put_word(mut out, v) }
+    for v in chosen { put_word(mut out, v) }
+    let earlier: Vec<u32> = [last]
+    let (way, to): (Vec<f32>, Vec<f32>) = ([], [])
+    for i in 0..chosen.len() {
+        let these: Vec<u32> = []
+        for c in 0..r.top { these.push(found[i * r.top * 2 + c].to_bits()) }
+        for c in 0..r.top * 2 { put_word(mut out, found[i * r.top * 2 + c].to_bits()) }
+        to.clear()
+        for id in these { read_row(r.pairs, r.after, id.to_u64(), mut to) }
+        for before in earlier {
+            way.clear()
+            read_row(r.pairs, r.before, before.to_u64(), mut way)
+            for c in 0..r.top {
+                let sum: f32 = 0.0
+                for j in 0..rank { sum += way[j] * found[PLACES * r.top * 2 + i * rank + j] * to[c * rank + j] }
+                put_word(mut out, sum.to_bits())
+            }
+        }
+        earlier = these
+    }
+    out
+}
+
+/// Adds the four bytes of `v`, lowest first.
+pub fn put_word(mut out: Vec<u8>, v: u32) { for k: u32 in 0..4 { out.push(((v >> (k * 8)) & 255).to_u8()) } }
 
 @derive(Copy)
 priv struct DraftShape { block: u64, mask: u32, width: u64, hidden: u64, heads: u64, kv_heads: u64, head: u64, window: u64, eps: f32, top: u64 }
@@ -482,7 +574,7 @@ priv fn Drafter.view_shape(r: Drafter) -> DraftShape {
 
 /// Walks through the places, taking the likely token that goes best after the one before it. `found`
 /// has each place's likely tokens and their scores, then what matters at each place.
-priv fn Drafter.choose(r: Drafter, found: Vec<f32>, last: u32, many: u64) -> Vec<u32> {
+pub fn Drafter.choose(r: Drafter, found: Vec<f32>, last: u32, many: u64) -> Vec<u32> {
     let rank = r.gate.rows
     let out: Vec<u32> = []
     let before = last
@@ -504,4 +596,70 @@ priv fn Drafter.choose(r: Drafter, found: Vec<f32>, last: u32, many: u64) -> Vec
         before = best
     }
     out
+}
+
+/// A guess that could be checked: its place, which of the likely tokens there it is, the guess it follows (its
+/// number among those taken, or none for the sure token), and how likely the text is to get there.
+@derive(Copy)
+priv struct Twig { place: u64, which: u64, after: Option<u64>, chance: f32 }
+
+/// Takes the `many` guesses that the text is most likely to reach, if the drafter's scores are turned into
+/// chances the usual way. A guess is never likelier than the one it follows, so that one is always taken too.
+/// The likeliest chain comes first, so that nothing needs tidying up when it is right.
+pub fn Drafter.choose_branches(r: Drafter, found: Vec<f32>, last: u32, many: u64) -> (Vec<u32>, Vec<u64>) {
+    let rank = r.gate.rows
+    let taken: Vec<Twig> = []
+    let open: Vec<Twig> = []
+    // What goes after another token, for the likely ones of each place that was looked at.
+    let rows: Vec<Vec<f32>> = []
+    let way: Vec<f32> = []
+    let tip: Option<u64> = .None
+    while true {
+        let (place, before, so_far): (u64, u32, f32) = match tip {
+            .Some(i) => (taken[i].place + 1, found[taken[i].place * r.top * 2 + taken[i].which].to_bits(), taken[i].chance),
+            .None => (0, last, 1.0),
+        }
+        if place < many {
+            if place == rows.len() {
+                let all: Vec<f32> = Vec.with_capacity(r.top * rank)
+                for c in 0..r.top { read_row(r.pairs, r.after, found[place * r.top * 2 + c].to_bits().to_u64(), mut all) }
+                rows.push(all)
+            }
+            way.clear()
+            read_row(r.pairs, r.before, before.to_u64(), mut way)
+            let scores: Vec<f32> = []
+            let high = std.f32.NEG_INFINITY
+            for c in 0..r.top {
+                let sum = found[place * r.top * 2 + r.top + c]
+                for j in 0..rank { sum += way[j] * found[PLACES * r.top * 2 + place * rank + j] * rows[place][c * rank + j] }
+                scores.push(sum)
+                high = std.num.max(high, sum)
+            }
+            let all: f32 = 0.0
+            for s in scores { all += std.f32.exp(s - high) }
+            for c in 0..r.top { open.push(Twig { place, which: c, after: tip, chance: so_far * std.f32.exp(scores[c] - high) / all }) }
+        }
+        if taken.len() == many { break }
+        let best: u64 = 0
+        for i in 1..open.len() { if open[i].chance > open[best].chance { best = i } }
+        tip = .Some(taken.len())
+        taken.push(open[best])
+        open[best] = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+    }
+    // Guesses were taken from the likeliest on, so the first that follows another is the likeliest that does.
+    let order: Vec<u64> = []
+    let end: Option<u64> = .None
+    for i in 0..taken.len() { if taken[i].after == end { order.push(i); end = .Some(i) } }
+    for i in 0..taken.len() { if !order.contains(i) { order.push(i) } }
+    let ids: Vec<u32> = []
+    let follows: Vec<u64> = [0]
+    let places: Vec<u64> = Vec.filled(taken.len(), 0)
+    for k in 0..order.len() {
+        let t = taken[order[k]]
+        places[order[k]] = k + 1
+        ids.push(found[t.place * r.top * 2 + t.which].to_bits())
+        follows.push(match t.after { .Some(i) => places[i], .None => 0 })
+    }
+    (ids, follows)
 }

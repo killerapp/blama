@@ -91,6 +91,10 @@ pub struct Gpu {
     priv prompt: Prompt
     /// Glimmer's drafter, if one is loaded.
     pub draft: Vec<Draft>
+    /// Which new token each one follows, for the next `read` of guesses that branch (see `sight_of`), or none.
+    pub before: Vec<u64> = []
+    /// Guesses that came true and don't lie side by side yet, and tidy.comp, which moves them.
+    pub untidy: Option<Untidy> = .None, priv tidy: u64 = 0
     priv norm: u64, priv norm_wide: u64, priv attend: u64, priv add: u64, priv silu: u64, priv finals: u64
     /// Steps that do several small things at once: adding a result to the running vectors and scaling
     /// them for the next step, and getting queries, or keys and values, ready for attention.
@@ -335,6 +339,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, finals: dev.pipeline(EACH_SPV, [2])?,
         recall: dev.recall(s.head, s.heads / s.kv_heads, s.family == .MuseGlimmer)?, glimpse: Recall.none(), slim,
         lift: if adjusted > 0 { dev.lift()? } else { Lift.none() },
+        tidy: dev.pipeline(TIDY_SPV, [])?,
         d: dev, draft: [],
     }
 }
@@ -619,8 +624,11 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
     let s = m.shape
     let glimmer = s.family == .MuseGlimmer
     assert n > 0 && n <= BATCH
+    g.tidy_up(m)
     g.grow(m, start + n)?
     let p = g.at
+    let before = g.before.clone()
+    let deep = depths_of(before, n)
     let kv = s.kv_heads * s.head
     let more = g.prompt.coming.len() > 0
     let rolling = g.make_way(m, start, n)?
@@ -628,7 +636,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
     let angles: Vec<f32> = Vec.with_capacity(n * s.head)
     for t in 0..n {
         for i in 0..s.head / 2 {
-            let (sin, cos) = std.f32.sin_cos((start + t).to_f32() * m.turn[i])
+            let (sin, cos) = std.f32.sin_cos((start + deep[t]).to_f32() * m.turn[i])
             angles.push(sin)
             angles.push(cos)
         }
@@ -674,7 +682,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         }
         if g.recall.asks != 0 && n <= FEW {
             let how = if g.glimpse.asks != 0 && n * (s.heads / s.kv_heads) >= GLIMPSED { g.glimpse } else { g.recall }
-            g.recall(how, g.base, on.past, Glance { heads: s.heads, kv_heads: s.kv_heads, head: s.head, start: at, window, n, block: false, q: p.q, open: p.open, dst: p.mixed, parts: p.look, room: p.looks }, "attention")
+            g.recall(how, g.base, on.past, Glance { heads: s.heads, kv_heads: s.kv_heads, head: s.head, start: at, window, n, block: false, q: p.q, open: p.open, dst: p.mixed, parts: p.look, room: p.looks, sight: .Some(sight_of(before, n, false, window)) }, "attention")
             g.step("attention")
             t = n
         }

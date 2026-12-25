@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -14,9 +15,7 @@ layout(local_size_x_id = 0) in;
 layout(set = 0, binding = 0) buffer Work4 { vec4 w4[]; };
 layout(set = 1, binding = 0) readonly buffer Keys { vec4 keys[]; };
 layout(set = 1, binding = 1) readonly buffer Values { vec4 values[]; };
-// `count` new tokens follow `start` others. A piece has `size` tokens, and there are `pieces`. With
-// `block`, new tokens see each other, later ones too. `open` and `dst` are for gather.comp.
-layout(push_constant) uniform P { uint heads, share, kw, start, window, q, parts, count, size, pieces, block, open, dst; };
+#include "sight.glsl"
 const float LEAST = -1e38;
 // Subgroups have at least 4 invocations.
 shared float part[(LOTS + 3) / 4 * STEP * ASKS];
@@ -34,15 +33,14 @@ void main() {
     uint p1 = min(p0 + size, end);
     vec4 asked[ASKS], mix_[ASKS];
     float top[ASKS], sum[ASKS];
-    // The remembered tokens a query may see: from `low` to `high`.
-    uint low[ASKS], high[ASKS];
+    uint low[ASKS], news[ASKS];
     [[unroll]] for (uint a = 0; a < ASKS; a++) {
         // Past the last query, one is done again that sees nothing.
         uint i = lot * ASKS + a;
         uint t = min(i / share, count - 1);
         asked[a] = w4[(q + (t * heads + kh * share + i % share) * head) / 4 + me] / sqrt(float(head));
-        low[a] = window != 0 && start + t >= window ? start + t + 1 - window : 0;
-        high[a] = i >= count * share ? 0 : block != 0 ? end : start + t + 1;
+        low[a] = i >= count * share ? start : low_of(t);
+        news[a] = i >= count * share ? 0 : new_of(t);
         mix_[a] = vec4(0.0);
         top[a] = LEAST;
         sum[a] = 0.0;
@@ -71,7 +69,7 @@ void main() {
             float best = top[a];
             bool sees[STEP];
             [[unroll]] for (uint j = 0; j < STEP; j++) {
-                sees[j] = p + j < p1 && p + j >= low[a] && p + j < high[a];
+                sees[j] = p + j < p1 && in_sight(p + j, low[a], news[a]);
                 if (sees[j]) best = max(best, s[j * ASKS + a]);
             }
             float less = exp(top[a] - best);
