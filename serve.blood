@@ -61,6 +61,8 @@ pub struct Usage { pub prompt_tokens: u64, pub completion_tokens: u64, pub total
 pub struct Timings {
     pub cache_n: u64, pub prompt_n: u64, pub prompt_ms: f64, pub prompt_per_second: f64
     pub predicted_n: u64, pub predicted_ms: f64, pub predicted_per_second: f64
+    /// Guesses that were checked, and those that came true.
+    pub draft_n: u64, pub draft_n_accepted: u64
 }
 @derive(std.Json)
 pub struct Answer { pub id: str, pub object: str, pub created: u64, pub model: str, pub choices: Vec<Choice>, pub usage: Usage, pub timings: Timings }
@@ -403,6 +405,7 @@ priv fn Reply.timings(r: Reply, now: u64) -> Timings {
     Timings {
         cache_n: r.reused, prompt_n: fresh, prompt_ms: read, prompt_per_second: rate(fresh, read),
         predicted_n: r.made, predicted_ms: wrote, predicted_per_second: rate(r.made, wrote),
+        draft_n: r.ahead.tried, draft_n_accepted: r.ahead.right,
     }
 }
 

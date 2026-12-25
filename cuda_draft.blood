@@ -186,7 +186,7 @@ pub fn Cuda.attach(mut c: Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8],
     CudaDraft {
         layers, fuse, gate, fuse_norm: fixed.at + fuse_norm * 4, out_norm: fixed.at + out_norm * 4, past, kept: Kept { from: 0, held: 0 }, room,
         work, at: r.cuda_spots(m.shape.words, batch, work.at).0, look_room: r.look_room(batch), blank, stages, turn: 0, halvers,
-        lookers: c.lookers(Looks { head: r.head, kv_heads: r.kv_heads, share: r.heads / r.kv_heads, asks: 16, branching: false, gated: false })?,
+        lookers: c.lookers(Looks { head: r.head, kv_heads: r.kv_heads, share: r.heads / r.kv_heads, asks: 0, branching: false, gated: false })?,
         lay: c.load(lay_program(r.width))?, blend: c.load(blend_program(r.width))?, norm: c.load(norm_program(r.width, r.eps))?, join: c.load(join_program(r.width, false, r.eps, r.eps))?,
         asks: c.load(heads_program(heading))?, answers: c.load(heads_program(Heading { keep: true, ..heading }))?, swish: c.load(swish_program(r.hidden))?,
         list: c.load(best_program(m.shape.words, r.top, false))?, choose: c.load(best_program(m.shape.words, r.top, true))?, tidy: c.load(tidy_program(r.kv_heads * r.head * 2))?,
