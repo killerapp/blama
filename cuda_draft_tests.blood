@@ -1,7 +1,7 @@
 namespace blama
 
 /// The small drafter of rollback_tests.blood with heads that CUDA's attention takes, and fixed numbers that all differ.
-priv fn draft_pair() -> (Model, Drafter, Vec<u8>) {
+pub fn draft_pair() -> (Model, Drafter, Vec<u8>) {
     let (m, r, d) = small_pair(512, 128)
     r.window = 10
     r.fuse_norm = near_one(1, 512)
@@ -53,6 +53,8 @@ priv fn paper_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Cudas, std.
     // The model's weight step may read past the last vector, and mustn't care what is there.
     c.fill(packed, 0, 0x5a5a5a5a, packed.size / 4)?
     let a = c.attach(move r, d, m, d, 12)?
+    let talks: Vec<CudaTalk> = [c.new_talk(m.shape, [], 128, 64, false)?]
+    talks[0].draft = [c.draft_past(a)?]
     let x = c.span(12 * 512 * 4)?
     let card = Follower.new()?
     let found: Vec<Vec<f32>> = []
@@ -65,11 +67,11 @@ priv fn paper_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Cudas, std.
             c.write_f32(x, 0, these)?
             c.tap(a, l, x.at, t.n)?
         }
-        c.inform(mut a, t.start, t.n, t.before)?
+        c.inform(mut a, mut talks, [Bunch { who: 0, start: t.start, n: t.n, before: t.before.clone() }])?
         let next = t.start + if t.taken.len() > 0 { 1 + t.taken.len() } else { t.n }
-        if t.taken.len() > 0 { c.settle(a, t.start, t.taken)? }
+        if t.taken.len() > 0 { c.settle(a, talks[0].draft[0], t.start, t.taken)? }
         if t.count == 0 { continue }
-        assert c.consider(mut a, m, d, weighers, out, packed.at, t.last, next, t.count)? == t.count
+        assert c.consider(mut a, talks[0].draft[0], m, d, weighers, out, packed.at, t.last, next, t.count)? == t.count
         card.follow(mut c)?
         let (at, _) = a.found_at()
         let one = card.memory.floats(at, t.count * 32)?
@@ -223,4 +225,56 @@ test "the texts of the drafter's small steps" {
         std.sys.write_text("$to/lay.ptx", lay_program(6656).text)?
         std.sys.write_text("$to/blend.ptx", blend_program(6656).text)?
     }
+}
+
+/// What the drafter finds after a prompt and a round in each of two conversations. With `together`, both rounds are one batch.
+priv fn two_with_drafter(together: bool) -> Vec<Vec<f32>> needs { Cudas, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { GpuFailure, Fault } {
+    let (m, r, d) = draft_pair()
+    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, .Token)?
+    g.attach(move r, d, m, d)?
+    assert g.open_talk(64)? == 1
+    g.c.fill(g.work, g.spots.packed * 4, 0x5a5a5a5a, g.spots.tops - g.spots.packed)?
+    let f = Follower.new()?
+    let round: Vec<Bunch> = [Bunch { who: 0, start: 11, n: 4, before: [0, 0, 0, 1] }, Bunch { who: 1, start: 6, n: 3, before: [] }]
+    let x: Vec<f32> = []
+    for i: u64 in 0..7 { read_row(d, m.embed, 40 + i * 31 % 250, mut x) }
+    for (who, n) in [(0u64, 11u64), (1, 6)] {
+        g.now = who
+        let prompt: Vec<f32> = []
+        for i in 0..n { read_row(d, m.embed, (who * 50 + i * 37) % 300, mut prompt) }
+        let _ = g.read(m, prompt, 0, n, false, false)?
+    }
+    if together { let _ = g.read_together(m, d, x, [], round)? }
+    else {
+        let from: u64 = 0
+        for b in round {
+            g.now = b.who
+            g.before = b.before.clone()
+            let _ = g.read(m, std.slice.to_vec(x[from * 512..(from + b.n) * 512]), b.start, b.n, true, false)?
+            g.before = []
+            from += b.n
+        }
+    }
+    let found: Vec<Vec<f32>> = []
+    for (who, next) in [(0u64, 14u64), (1, 9)] {
+        g.now = who
+        // The first and third guess came true.
+        if who == 0 { g.keep(11, [1, 3]) }
+        let _ = g.branch(m, d, 9, next, 3)?
+        f.follow(mut g.c)?
+        found.push(f.memory.floats(g.draft[0].found_at().0, 3 * 32)?)
+    }
+    found
+}
+
+test "the drafter remembers two conversations read together as it does each alone" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let (both, alone) = (two_with_drafter(true)?, two_with_drafter(false)?)
+        for who: u64 in 0..2 {
+            let far = apart(both[who], alone[who])
+            dbg("conversation $who: off by $far")
+            assert far < 0.01
+        }
+        assert apart(both[0], both[1]) > 0.1
+    } }
 }

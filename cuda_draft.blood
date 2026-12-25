@@ -33,8 +33,8 @@ priv struct CudaDraftSpots { taps: u64, x: u64, a: u64, b: u64, blend: u64, look
 pub struct CudaDraft {
     pub r: Drafter
     priv layers: Vec<CudaDraftLayer>, priv fuse: Halved, priv gate: Halved, priv fuse_norm: u64, priv out_norm: u64
-    /// Keys and values of each layer, and which part of the conversation those are.
-    priv past: Vec<(Span_, Span_)>, pub kept: Kept, priv room: u64
+    /// How many tokens it remembers of a conversation at most.
+    priv room: u64
     priv work: Span_, priv at: CudaDraftSpots, priv look_room: u64
     /// What stands for the tokens to be guessed, as often as there may be some.
     priv blank: Span_
@@ -135,9 +135,7 @@ pub fn Cuda.attach(mut c: Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8],
     let norms: Vec<f32> = []
     let halvers = Halvers.new()
     let layers: Vec<CudaDraftLayer> = []
-    let past: Vec<(Span_, Span_)> = []
     let room = r.cuda_room(batch)
-    let kept = (room + PLACES) * r.kv_heads * r.head * 2
     for i in 0..r.layers.len() {
         let y = r.layers.get_view(i)
         let .Some(y) = y else { break }
@@ -156,7 +154,6 @@ pub fn Cuda.attach(mut c: Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8],
         c.halvers(mut halvers, on.ffn_blend, PLACES)?
         c.halvers(mut halvers, on.past, batch)?
         layers.push(on)
-        past.push((c.span(kept)?, c.span(kept)?))
     }
     let (fuse, gate) = (c.halve_all(d, [r.fuse])?, c.halve_all(d, [r.gate])?)
     c.halvers(mut halvers, fuse, batch)?
@@ -184,7 +181,7 @@ pub fn Cuda.attach(mut c: Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8],
     for _i: u64 in 0..2 { stages.push((c.near((r.width + std.num.max(batch, PLACES) * r.head) * 4)?, c.moment()?)) }
     let heading = Heading { head: r.head, keep: false, scaled: true, turned: true, apart: true, eps: r.eps }
     CudaDraft {
-        layers, fuse, gate, fuse_norm: fixed.at + fuse_norm * 4, out_norm: fixed.at + out_norm * 4, past, kept: Kept { from: 0, held: 0 }, room,
+        layers, fuse, gate, fuse_norm: fixed.at + fuse_norm * 4, out_norm: fixed.at + out_norm * 4, room,
         work, at: r.cuda_spots(m.shape.words, batch, work.at).0, look_room: r.look_room(batch), blank, stages, turn: 0, halvers,
         lookers: c.lookers(Looks { head: r.head, kv_heads: r.kv_heads, share: r.heads / r.kv_heads, asks: 0, branching: false, gated: false })?,
         lay: c.load(lay_program(r.width))?, blend: c.load(blend_program(r.width))?, norm: c.load(norm_program(r.width, r.eps))?, join: c.load(join_program(r.width, false, r.eps, r.eps))?,
@@ -192,6 +189,12 @@ pub fn Cuda.attach(mut c: Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8],
         list: c.load(best_program(m.shape.words, r.top, false))?, choose: c.load(best_program(m.shape.words, r.top, true))?, tidy: c.load(tidy_program(r.kv_heads * r.head * 2))?,
         r: move r,
     }
+}
+
+/// Memory for what `a` remembers of a conversation.
+pub fn Cuda.draft_past(mut c: Cuda, a: CudaDraft) -> DraftPast needs { Cudas } fails { GpuFailure } {
+    let each = a.r.kv_heads * a.r.head * 2
+    DraftPast { layers: c.span_pairs(Vec.filled(a.layers.len(), (a.room + PLACES) * each))?, kept: Kept { from: 0, held: 0 }, each, window: a.r.window }
 }
 
 /// Keeps what layer `l` of the model is about to be given, if the drafter wants it: `n` vectors at address `x`.
@@ -207,13 +210,12 @@ priv fn Cuda.draft_mul(mut c: Cuda, a: CudaDraft, h: Halved, from: u64, to: u64,
     c.times_half(a.halvers, h, a.at.packed, to, stride, n)?
 }
 
-/// Gives the card the angles for tokens that are `deep` after `start`, and a first running vector if there is one.
-priv fn Cuda.draft_begin(mut c: Cuda, mut a: CudaDraft, x: Vec<f32>, start: u64, deep: Vec<u64>) needs { Cudas } fails { GpuFailure } {
+/// Gives the card the angles for some tokens, and a first running vector if there is one.
+priv fn Cuda.draft_begin(mut c: Cuda, mut a: CudaDraft, x: Vec<f32>, angles: Vec<f32>) needs { Cudas } fails { GpuFailure } {
     let turn = a.turn
     a.turn = (turn + 1) % a.stages.len()
     let moment = a.stages[turn].1
     c.wait_for(moment)?
-    let angles = angles_of(a.r.turn, start, deep)
     if x.len() > 0 {
         c.lay(a.stages[turn].0, 0, x)
         c.bring(a.stages[turn].0, 0, a.work, a.at.x - a.work.at, x.len() * 4)?
@@ -223,26 +225,39 @@ priv fn Cuda.draft_begin(mut c: Cuda, mut a: CudaDraft, x: Vec<f32>, start: u64,
     c.set_moment(moment)?
 }
 
-/// Gets `n` tokens' keys and values at `keys` ready and puts them into the memory of layer `l` from place `at` on.
-priv fn Cuda.draft_keep(mut c: Cuda, a: CudaDraft, l: u64, keys: u64, stride: u64, at: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+/// Gets `n` tokens' keys and values at `keys` ready and puts them into the memory of layer `l` from place `at` on. Their angles begin with
+/// those of token `first`.
+priv fn Cuda.draft_keep(mut c: Cuda, a: CudaDraft, p: DraftPast, l: u64, keys: u64, stride: u64, first: u64, at: u64, n: u64) needs { Cudas } fails { GpuFailure } {
     let kv = a.r.kv_heads * a.r.head
-    let (k, v) = a.past[l]
-    c.run(a.answers, [keys, a.layers[l].k_norm, a.at.angles, keys + kv * 4, k.at + at * kv * 2, v.at + at * kv * 2], [stride.to_u32()], a.r.kv_heads, n)?
+    let (k, v) = p.layers[l]
+    c.run(a.answers, [keys, a.layers[l].k_norm, a.at.angles + first * a.r.head * 4, keys + kv * 4, k.at + at * kv * 2, v.at + at * kv * 2], [stride.to_u32()], a.r.kv_heads, n)?
 }
 
-/// Lets the drafter remember the `n` tokens from `start` on that the model has just read. `before` says which of
-/// them each one follows, as in `sights_of`. Doesn't wait for the card.
-pub fn Cuda.inform(mut c: Cuda, mut a: CudaDraft, start: u64, n: u64, before: Vec<u64>) needs { Cudas } fails { GpuFailure } {
+/// Lets the drafter remember the tokens that the model has just read, which belong to conversations of `talks` as `shares` says. Doesn't wait for the
+/// card.
+pub fn Cuda.inform(mut c: Cuda, mut a: CudaDraft, mut talks: Vec<CudaTalk>, shares: Vec<Bunch>) needs { Cudas } fails { GpuFailure } {
     let (width, kv) = (a.r.width, a.r.kv_heads * a.r.head)
-    let Berth { at, moved } = a.kept.take(start, n, a.r.window, a.room)
-    if moved is .Some(from) { for (keys, values) in a.past { c.slide(keys, values, from, a.r.window, kv * 2)? } }
-    c.draft_begin(mut a, [], start, depths_of(before, n))?
+    let places: Vec<u64> = []
+    let angles: Vec<f32> = []
+    let n: u64 = 0
+    for s in shares {
+        let Berth { at, moved } = talks[s.who].draft[0].kept.take(s.start, s.n, a.r.window, a.room)
+        if moved is .Some(from) { for (keys, values) in talks[s.who].draft[0].layers { c.slide(keys, values, from, a.r.window, kv * 2)? } }
+        places.push(at)
+        angles.append_copy(angles_of(a.r.turn, s.start, depths_of(s.before, s.n)))
+        n += s.n
+    }
+    c.draft_begin(mut a, [], angles)?
     c.draft_mul(a, a.fuse, a.at.taps, a.at.a, width, n)?
     c.run(a.norm, [a.at.a, a.at.a, a.fuse_norm], [], n, 1)?
     c.round_half(a.halvers, width, a.at.a, width, a.at.packed, n)?
     for l in 0..a.layers.len() {
         c.times_half(a.halvers, a.layers[l].past, a.at.packed, a.at.looked, 2 * kv, n)?
-        c.draft_keep(a, l, a.at.looked, 2 * kv, at, n)?
+        let first: u64 = 0
+        for i in 0..shares.len() {
+            c.draft_keep(a, talks[shares[i].who].draft[0], l, a.at.looked + first * 2 * kv * 4, 2 * kv, first, places[i], shares[i].n)?
+            first += shares[i].n
+        }
     }
     c.mark("drafter: remembering")?
 }
@@ -257,8 +272,8 @@ priv fn Cuda.draft_blend(mut c: Cuda, a: CudaDraft, from: u64, to: u64, base: u6
 /// Guesses the `count` tokens after `last`, which is the conversation's token `start`. The model must have read everything
 /// before it. `whole` is the model's file, `out` its `m.out` on
 /// the card, and `packed` where `Cuda.weigh` has room for rounded vectors.
-pub fn Cuda.guess(mut c: Cuda, mut a: CudaDraft, m: Model, whole: [u8], weighers: Weighers, out: Joined, packed: u64, last: u32, start: u64, count: u64) -> Vec<u32> needs { Cudas } fails { GpuFailure } {
-    let many = c.consider(mut a, m, whole, weighers, out, packed, last, start, count)?
+pub fn Cuda.guess(mut c: Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: Weighers, out: Joined, packed: u64, last: u32, start: u64, count: u64) -> Vec<u32> needs { Cudas } fails { GpuFailure } {
+    let many = c.consider(mut a, past, m, whole, weighers, out, packed, last, start, count)?
     if many == 0 { return [] }
     let found = c.considered(a)?
     let chosen = a.r.choose(found, last, many)
@@ -271,8 +286,8 @@ pub fn Cuda.guess(mut c: Cuda, mut a: CudaDraft, m: Model, whole: [u8], weighers
 
 /// The same, but where the drafter isn't sure, some of the guesses are other choices for the same place. See `Gpu.branch`. With a
 /// `count` above 15 it takes that many where they are worth it (see `DEARER`).
-pub fn Cuda.branch(mut c: Cuda, mut a: CudaDraft, m: Model, whole: [u8], weighers: Weighers, out: Joined, packed: u64, last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Cudas } fails { GpuFailure } {
-    let many = c.consider(mut a, m, whole, weighers, out, packed, last, start, count)?
+pub fn Cuda.branch(mut c: Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: Weighers, out: Joined, packed: u64, last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Cudas } fails { GpuFailure } {
+    let many = c.consider(mut a, past, m, whole, weighers, out, packed, last, start, count)?
     if many == 0 { return ([], []) }
     a.r.choose_branches(c.considered(a)?, last, many, if count >= PLACES { count } else { many })
 }
@@ -286,8 +301,8 @@ priv fn Cuda.considered(mut c: Cuda, a: CudaDraft) -> Vec<f32> needs { Cudas } f
 pub fn CudaDraft.found_at(a: CudaDraft) -> (u64, u64) { (a.at.picks, PLACES * (a.r.top * 2 + a.r.gate.rows)) }
 
 /// Lets the drafter work out what it makes of the `count` places after `last`. Answers how many places it does.
-pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, m: Model, whole: [u8], weighers: Weighers, out: Joined, packed: u64, last: u32, start: u64, count: u64) -> u64 needs { Cudas } fails { GpuFailure } {
-    let .Some(at) = a.kept.place(start) else { return 0 }
+pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: Weighers, out: Joined, packed: u64, last: u32, start: u64, count: u64) -> u64 needs { Cudas } fails { GpuFailure } {
+    let .Some(at) = past.kept.place(start) else { return 0 }
     let n = std.num.min(count + 1, std.num.min(a.r.block, PLACES))
     if n < 2 { return 0 }
     let (p, width, hidden) = (a.at, a.r.width, a.r.hidden)
@@ -296,7 +311,7 @@ pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, m: Model, whole: [u8], weigh
     // As they are in the file: only Glimmer itself scales them.
     let x: Vec<f32> = Vec.with_capacity(width)
     read_row(whole, m.embed, last.to_u64(), mut x)
-    c.draft_begin(mut a, x, start, depths_of([], n))?
+    c.draft_begin(mut a, x, angles_of(a.r.turn, start, depths_of([], n)))?
     c.carry(a.blank, 0, a.work, p.x - a.work.at + width * 4, (n - 1) * width * 4)?
     // They all see each other.
     let sight = sights_of([], n, true, a.r.window)
@@ -311,8 +326,8 @@ pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, m: Model, whole: [u8], weigh
         c.mark("drafter: weights")?
         c.run(a.asks, [p.looked, on.q_norm, p.angles], [beside.to_u32()], a.r.heads, n)?
         // Written after what is remembered, where the next tokens to remember will replace them.
-        c.draft_keep(a, l, p.looked + all * 4, beside, at, n)?
-        let (keys, values) = a.past[l]
+        c.draft_keep(a, past, l, p.looked + all * 4, beside, 0, at, n)?
+        let (keys, values) = past.layers[l]
         c.look(a.lookers, p.looked, p.looked, p.mixed, keys, values, p.look, a.look_room, at, a.r.window, n, .Some(sight.clone()), beside, all)?
         c.mark("drafter: attention")?
         c.draft_mul(a, on.o, p.mixed, p.a, width, n)?
@@ -350,15 +365,16 @@ pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, m: Model, whole: [u8], weigh
 
 /// Puts what is remembered of the guesses at `taken` in the batch read at `start` side by side, as `CudaModel.tidy_up` does for
 /// the model.
-pub fn Cuda.settle(mut c: Cuda, a: CudaDraft, start: u64, taken: Vec<u64>) needs { Cudas } fails { GpuFailure } {
-    let .Some(at) = a.kept.place(start) else { return }
-    c.tidy(a.tidy, a.past, a.r.kv_heads * a.r.head * 2, at, taken)?
+pub fn Cuda.settle(mut c: Cuda, a: CudaDraft, p: DraftPast, start: u64, taken: Vec<u64>) needs { Cudas } fails { GpuFailure } {
+    let .Some(at) = p.kept.place(start) else { return }
+    c.tidy(a.tidy, p.layers, a.r.kv_heads * a.r.head * 2, at, taken)?
 }
 
 /// Puts a drafter next to its model. `d` is its file and `whole` the model's.
 pub fn CudaModel.attach(mut g: CudaModel, move r: Drafter, d: [u8], m: Model, whole: [u8]) needs { Cudas } fails { GpuFailure } {
     g.c.use_here()?
     let a = g.c.attach(move r, d, m, whole, g.batch)?
+    for t in mut g.talks { t.draft = [g.c.draft_past(a)?] }
     g.draft = [move a]
 }
 /// Tries the drafter's steps on this card, as `CudaModel.prove` does the model's. Fails if one is wrong.
@@ -369,11 +385,11 @@ pub fn CudaModel.prove_drafter(mut g: CudaModel) needs { Cudas } fails { GpuFail
 /// Like `Gpu.guess` and `Gpu.branch`.
 pub fn CudaModel.guess(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Cudas } fails { GpuFailure } {
     g.c.use_here()?
-    g.tidy_up()?
-    g.c.guess(mut g.draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
+    g.tidy_up(g.now)?
+    g.c.guess(mut g.draft[0], g.talks[g.now].draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
 }
 pub fn CudaModel.branch(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Cudas } fails { GpuFailure } {
     g.c.use_here()?
-    g.tidy_up()?
-    g.c.branch(mut g.draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
+    g.tidy_up(g.now)?
+    g.c.branch(mut g.draft[0], g.talks[g.now].draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
 }

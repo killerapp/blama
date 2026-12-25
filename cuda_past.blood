@@ -5,7 +5,7 @@ namespace blama
 
 /// `layers` are the keys and values of the layers with a window, and `each` how many bytes a token's keys take, as many as its
 /// values.
-pub struct CudaPast { pub forget: Forget, pub layers: Vec<(Span_, Span_)>, priv each: u64, priv window: u64, priv slots: Vec<Near_> }
+pub struct CudaPast { pub forget: Forget, pub layers: Vec<(Span_, Span_)>, each: u64, window: u64, slots: Vec<Near_> }
 
 /// For batches of up to `batch` tokens. `forget.most` says how many tokens the layers' memory needs room for at most.
 pub fn CudaPast.new(window: u64, each: u64, batch: u64, whole: bool) -> CudaPast {
@@ -15,6 +15,18 @@ pub fn CudaPast.new(window: u64, each: u64, batch: u64, whole: bool) -> CudaPast
     CudaPast { forget, layers: [], each, window, slots: [] }
 }
 
+/// Copies what a step back needs of a slot to where the next tokens look for it.
+pub fn Cuda.put_back(mut c: Cuda, mut p: CudaPast) needs { Cudas } fails { GpuFailure } {
+    let .Some((slot, count)) = p.forget.back else { return }
+    let span = p.forget.span() * p.each
+    for j in 0..p.layers.len() {
+        let (keys, values) = p.layers[j]
+        c.bring(p.slots[slot], j * 2 * span, keys, 0, count * p.each)?
+        c.bring(p.slots[slot], (j * 2 + 1) * span, values, 0, count * p.each)?
+    }
+    p.forget.back = .None
+}
+
 /// Gets these layers ready for `n` tokens from the conversation's token `start` on, and answers where in their memory those
 /// go. Everything on the card happens in order, so nothing waits here.
 pub fn Cuda.make_way(mut c: Cuda, mut p: CudaPast, start: u64, n: u64) -> u64 needs { Cudas } fails { GpuFailure } {
@@ -22,15 +34,8 @@ pub fn Cuda.make_way(mut c: Cuda, mut p: CudaPast, start: u64, n: u64) -> u64 ne
         p.forget.kept = Kept { from: 0, held: start + n }
         return start
     }
+    c.put_back(mut p)?
     let span = p.forget.span() * p.each
-    if p.forget.back is .Some((slot, count)) {
-        for j in 0..p.layers.len() {
-            let (keys, values) = p.layers[j]
-            c.bring(p.slots[slot], j * 2 * span, keys, 0, count * p.each)?
-            c.bring(p.slots[slot], (j * 2 + 1) * span, values, 0, count * p.each)?
-        }
-        p.forget.back = .None
-    }
     let room = p.layers[0].0.size / p.each
     let (berth, saves) = p.forget.take(start, n, room)
     for s in saves {
@@ -45,6 +50,11 @@ pub fn Cuda.make_way(mut c: Cuda, mut p: CudaPast, start: u64, n: u64) -> u64 ne
         for (keys, values) in p.layers { c.slide(keys, values, from, p.window, p.each)? }
     }
     berth.at
+}
+
+/// Gives back the computer's memory that `p` saved something in.
+pub fn Cuda.drop_slots(mut c: Cuda, move p: CudaPast) needs { Cudas } fails { GpuFailure } {
+    for s in move p.slots { c.drop_near(move s)? }
 }
 
 /// Moves `count` tokens of `each` bytes from place `from` to the front.
