@@ -29,7 +29,7 @@ pub fn paper_desk(most: u64) -> (Desk, Vec<u8>, Follower) needs { Cudas } fails 
 
 /// Has it answer `asks`, of which the later ones come in after `late` steps. Answers every reply's tokens, how many batches it took, and the most
 /// conversations in one of them.
-priv fn answered(most: u64, asks: Vec<Vec<u32>>, late: u64) -> (Vec<Vec<u32>>, u64, u64) needs { Cudas, Call, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.test.Asserts } fails { Fault, GpuFailure } {
+priv fn answered(most: u64, asks: Vec<Vec<u32>>, late: u64) -> (Vec<Vec<u32>>, u64, u64) needs { Cudas, Call, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Fault, GpuFailure } {
     let (k, d, f) = paper_desk(most)?
     let made: Vec<Vec<u32>> = [[] for _a in asks]
     let (steps, batches, crowd, over): (u64, u64, u64, u64) = (0, 0, 0, 0)

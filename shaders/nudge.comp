@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// The small steps between the matrices of a picture's layers. All but the last can add fixed_[by..] to every
+// The small steps between the matrices of a picture's layers. The first four can add fixed_[by..] to every
 // vector first, if `biased`.
 layout(constant_id = 0) const uint WAY = 0;
 layout(push_constant) uniform P { uint count, width, dst, src, by, biased, head, angles; };
@@ -41,6 +41,14 @@ void main() {
         // Joins 2 by 2 patches: number `c` of all four, then the next. `angles` has which patches.
         uint t = i / (width * 4);
         w[dst + i] = w[src + uint(w[angles + t * 4 + (i & 3)]) * width + i / 4 % width];
+        return;
+    }
+    if (WAY == 5) {
+        // The average of 2 by 2 patches, for videos. `angles` has which.
+        uint t = angles + i / width * 4;
+        float sum = 0.0;
+        for (uint k = 0; k < 4; k++) sum += w[src + uint(w[t + k]) * width + i % width];
+        w[dst + i] = sum * 0.25;
         return;
     }
     float more = biased != 0 ? fixed_[by + i % width] : 0.0;
