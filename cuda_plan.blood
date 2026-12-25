@@ -241,7 +241,7 @@ pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: Bytes8, with: Option
     }
     let program = run.weigh.program(cols, rounds)
     program.name = "$rows by $cols weights, $count tokens, ${match rounds { .Token => "one scale a token", .Blocks(0) => "a scale for 256", .Blocks(n) => "a scale for 256 and $n apart" }}, ${match run.weigh { .Few(w) => "few ${w.wide},${w.down},${w.parts}", .Read(g) => "groups of ${g.rows()} by ${g.vectors()}" }}"
-    CudaCase { program, given, counts: run.counts(rows, count), x: run.x, y: run.y, out: 6, want, slack: 0.0001, weights: (rows * cols * count).to_f64() / 1000000000.0 }
+    CudaCase { program, given, counts: run.counts(rows, count), x: run.x, y: run.y, out: 6, want, slack: 0.0001, weights: ((run.to - run.from) * cols * count).to_f64() / 1000000000.0 }
 }
 
 /// Small weight steps, for the pretend card and to begin with on a real one.
