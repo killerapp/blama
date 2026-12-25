@@ -3,7 +3,7 @@ namespace blama
 // The programs of cuda_steps.blood with numbers to work on and the answers plain sums give, for `cuda_cases`.
 
 /// `n` numbers between -`size` and `size` that look random, and are the same every time.
-priv fn mixed_up(mut seed: u64, n: u64, size: f32) -> Vec<f32> {
+pub fn mixed_up(mut seed: u64, n: u64, size: f32) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(n)
     for _i in 0..n {
         seed = (seed * 1103515245 + 12345) & 0x7fffffff
@@ -11,7 +11,7 @@ priv fn mixed_up(mut seed: u64, n: u64, size: f32) -> Vec<f32> {
     }
     out
 }
-priv fn bits_of(x: Vec<f32>) -> Vec<u32> { [v.to_bits() for v in x] }
+pub fn bits_of(x: Vec<f32>) -> Vec<u32> { [v.to_bits() for v in x] }
 /// Answers to check: about `few` of `all`, spread out, with the last.
 priv fn some_of(all: Vec<f32>, few: u64) -> Vec<(u64, f32)> {
     let step = all.len() / few | 1

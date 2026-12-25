@@ -49,7 +49,8 @@ pub fn sum_case(each: u64, groups: u64) -> CudaCase {
 /// Small cases with every answer known. The first is the simplest: if it fails, nothing else will tell more.
 pub fn cuda_cases() -> Vec<CudaCase> {
     let all = [sum_case(128, 5), sum_case(4096, 200)]
-    for t in step_cases() { all.push(t) }
+    all.append(step_cases())
+    all.append(look_cases())
     all
 }
 
