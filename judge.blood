@@ -155,7 +155,7 @@ pub fn unpack_sat(d: [u8], mark: u64) -> Vec<Sat> fails { GpuFailure } {
 }
 
 /// The ways of rounding that `judge_cuda` compares, from the finest on.
-priv const WAYS: [(Bytes8, str); 4] = [(.Blocks(2), "2 columns apart"), (.Blocks(1), "1 column apart"), (.Worth, "1 column apart where many need it"), (.Token, "one scale a token")]
+priv const WAYS: [(Bytes8, str); 4] = [(.Blocks(2), "2 columns apart"), (.Blocks(1), "1 column apart"), (.Worth, "1 column apart where it helps"), (.Token, "one scale a token")]
 
 /// Reads each text through CUDA with every way of rounding to 8 bits, and prints how the readings compare with each
 /// other, and with the 16-bit ones in `plain` if there are any. Takes at most `most` tokens of a text.
@@ -189,6 +189,18 @@ pub fn judge_cuda(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, mo
             else if i == 0 { std.sys.Stdio.eprintln("blama:   ${WAYS[0].1}: surprise ${places_of(weigh(notes, notes).before, 4)}") }
             for j in 0..i { std.sys.Stdio.eprintln("blama:   ${WAYS[i].1}, after ${WAYS[j].1}: ${weigh(read[j], notes).line()}") }
             read.push(notes)
+            if WAYS[i].0 != .Worth { continue }
+            // How often that is, in batches as large as a prompt's. Fetching the columns makes this reading slow.
+            let _ = mem.rewind(m, 0)
+            mem.cuda[0].kept = Vec.filled(MATRICES.len(), (0, 0))
+            let _ = m.read_all(d, mut mem, ids)?
+            let line = "blama:   blocks with a column apart then, $BATCH tokens at a time:"
+            for j in 0..MATRICES.len() {
+                let (some, blocks) = mem.cuda[0].kept[j]
+                line.push("${if j > 0 { "," } else { "" }} ${MATRICES[j]} ${places_of(some.to_f64() * 100.0 / std.num.max(blocks, 1).to_f64(), 1)}%")
+            }
+            mem.cuda[0].kept = []
+            std.sys.Stdio.eprintln(line)
         }
     }
     mem.cuda[0].use_weighers(first)

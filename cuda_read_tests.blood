@@ -88,6 +88,24 @@ test "a plan does every row once" {
     } } }
 }
 
+test "a column is kept apart only where enough vectors agree" {
+    // The first block has a column that stands out in a quarter of 100 vectors, though of those only 64 are looked at. In the second it stands out in
+    // too few, and the third has nothing at all.
+    let x: Vec<f32> = Vec.filled(100 * 768, 0.0)
+    for v: u64 in 0..100 {
+        for c: u64 in 0..512 { x[v * 768 + c] = if c % 256 == v { 1.0 } else { 0.5 } }
+        if v % 4 < 2 { x[v * 768 + 200] = 9.0 }
+        if v % 16 == 0 { x[v * 768 + 256 + 201] = 9.0 }
+    }
+    assert round_vectors(x, 768, .Worth).columns == [200, 256, 256]
+    assert round_vectors(x, 768, .Blocks(1)).columns == [200, 201, 0]
+    let program = vote_program(768, .Worth, false)
+    let c = PtxCard.new(program.text.clone())?
+    let (from, to) = (c.give_floats(x), c.room(12))
+    c.launch((3, 1, 1), (program.threads, 1, 1), program.shared, [from, to, 100, 768])?
+    assert c.words(to, 3)? == [200, 256, 256]
+}
+
 test "a plan in two parts makes the whole" {
     // On a card of 2 cores, the last of three rounds would leave one idle.
     let s = weigh_sample(5 * 128, 256, 200, .Blocks(1), 3)

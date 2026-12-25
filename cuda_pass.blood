@@ -30,15 +30,17 @@ pub struct CudaModel {
     benders: Vec<Benders>
     /// Its drafter, or none. See cuda_draft.blood.
     pub draft: Vec<CudaDraft> = []
+    /// For each of `sizes_of`, how many blocks had a column kept apart and how many there were; or nothing, which is faster.
+    pub kept: Vec<(u64, u64)> = []
     /// What moves remembered tokens next to each other, and the batch that needs it: its first token, and which of it came true.
     tidy: Kernel, untidy: Option<(u64, Vec<u64>)>
 }
 
 /// Puts `m` on the card, with room for `room` remembered tokens at first. It reads up to `batch` tokens at once. With `whole`,
-/// layers with a window remember everything too. With `fast`,
-/// a vector that is rounded to 8 bits has one scale instead of one for every 256 numbers. If it fails, the card is given back.
-pub fn CudaModel.open(move c: Cuda, m: Model, d: [u8], batch: u64, room: u64, whole: bool, fast: bool) -> CudaModel needs { Cudas } fails { GpuFailure } {
-    let g = c.settle_in(m, d, batch, room, whole, fast) catch { GpuFailure { what } => {
+/// layers with a window remember everything too. `rounds` is how
+/// vectors are rounded to 8 bits. If it fails, the card is given back.
+pub fn CudaModel.open(move c: Cuda, m: Model, d: [u8], batch: u64, room: u64, whole: bool, rounds: Bytes8) -> CudaModel needs { Cudas } fails { GpuFailure } {
+    let g = c.settle_in(m, d, batch, room, whole, rounds) catch { GpuFailure { what } => {
         c.close()?
         fail GpuFailure { what }
     } }
@@ -46,7 +48,7 @@ pub fn CudaModel.open(move c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     g
 }
 /// Everything of `open` that may fail. The model has a paper card, which `open` replaces.
-priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, whole: bool, fast: bool) -> CudaModel needs { Cudas } fails { GpuFailure } {
+priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, whole: bool, rounds: Bytes8) -> CudaModel needs { Cudas } fails { GpuFailure } {
     if not_for_cuda(m, d) is .Some(why) { fail GpuFailure { what: why } }
     // Rounded vectors come in 128 at least.
     assert batch >= 128
@@ -80,7 +82,7 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     }
     let out = c.join(by, d, [m.out])?
     c.drop_splitter(by)?
-    let weighers = c.weighers(sizes_of(s), s.hidden, if fast { .Token } else { .Blocks(1) })?
+    let weighers = c.weighers(sizes_of(s), s.hidden, rounds)?
     let lookers = c.lookers(Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: true, asks: 0, branching: false })?
     let h = Heading { head: s.head, keep: false, scaled: true, turned: false, apart: false, eps: s.eps }
     let steady = Steady {
@@ -127,10 +129,21 @@ priv fn CudaModel.grow(mut g: CudaModel, need: u64) needs { Cudas } fails { GpuF
     g.room = room
 }
 
-/// Multiplies `n` vectors at `x`, `stride` floats apart, by a matrix.
-priv fn CudaModel.weigh(mut g: CudaModel, j: Joined, x: u64, stride: u64, y: u64, n: u64) needs { Cudas } fails { GpuFailure } {
-    g.c.weigh(g.weighers, j, x, stride, y, n, g.work.at + g.spots.packed * 4)?
+/// Multiplies `n` vectors at `x`, `stride` floats apart, by a matrix. `gated` is as for `Cuda.weigh`.
+priv fn CudaModel.weigh(mut g: CudaModel, j: Joined, x: u64, stride: u64, y: u64, n: u64, gated: bool = false) needs { Cudas } fails { GpuFailure } {
+    g.c.weigh(g.weighers, j, x, stride, y, n, g.work.at + g.spots.packed * 4, gated)?
+    if g.kept.len() == 0 { return }
+    let sizes = sizes_of(g.shape)
+    for i in 0..sizes.len() {
+        if sizes[i].0 != j.cols || sizes[i].1 != j.rows { continue }
+        for c in g.c.read_f32(g.work, g.weighers.columns_at(g.spots.packed * 4, j.cols, n), j.cols / 256)? {
+            if c.to_bits() < 256 { g.kept[i].0 += 1 }
+            g.kept[i].1 += 1
+        }
+    }
 }
+/// What the matrices of `sizes_of` are, for people.
+pub const MATRICES: [str; 5] = ["queries, keys, values and gate", "attention's output", "feed-forward, first part", "feed-forward, second part", "scores"]
 
 /// Like `Gpu.read`: reads the `n` tokens in `x`, which follow `start` earlier ones, and answers scores for all of
 /// them or the last one, or with `brief` the likeliest tokens. With `more`, others follow and nobody needs scores for these, so it answers
@@ -248,7 +261,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
             g.c.run(k.gate, [fed, fed + s.hidden * 4], [both.to_u32()], parts_of(s.hidden), many)?
             g.c.mark("feed-forward gate")?
         }
-        g.c.weigh(g.weighers, on.down, fed, both, o, many, g.work.at + p.packed * 4, !bent)?
+        g.weigh(on.down, fed, both, o, many, !bent)?
         g.c.mark("weights")?
         g.c.bend(g.benders, y, [(.Down, o)], fed, both, s.width, many)?
         g.c.run(k.join, [o, x, a, f.ffn_post, if last { g.out_norm } else { g.fixed[l + 1].attn }], [], many, 1)?

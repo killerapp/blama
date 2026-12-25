@@ -260,7 +260,7 @@ pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: Bytes8, with: Option
 /// Small weight steps, for the pretend card and to begin with on a real one.
 pub fn weigh_cases() -> Vec<CudaCase> {
     let all: Vec<CudaCase> = []
-    for rounds in [Bytes8.Blocks(1), .Token] {
+    for rounds in [Bytes8.Blocks(1), .Worth, .Token] {
         for count: u64 in [1u64, 16, 32, 40] { all.push(weigh_case(40, 768, count, rounds)) }
         for g in [SMALL, MIDDLE, LARGE] { all.push(weigh_case(g.rows() + 10, 768, g.vectors() + 3, rounds, .Some(.Read(g)))) }
     }
@@ -269,7 +269,7 @@ pub fn weigh_cases() -> Vec<CudaCase> {
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 19
+pub const WEIGH_TIMINGS: u64 = 21
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
@@ -287,6 +287,8 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         13 => weigh_case(rows, cols, 32, one), 14 => weigh_case(rows, cols, 32, .Token), 15 => weigh_case(rows, cols, 64, one), 16 => weigh_case(rows, cols, 128, one),
         // The last kinds run out of registers a little with a column apart. Groups of half as many tokens don't, but read
         // the weights twice as often.
-        17 => weigh_case(rows, cols, 32, one, .Some(.Few(Sheet { wide: 2, down: 1, parts: 8 }))), _ => weigh_case(rows, cols, 128, one, .Some(.Few(Sheet { wide: 2, down: 8, parts: 1 }))),
+        17 => weigh_case(rows, cols, 32, one, .Some(.Few(Sheet { wide: 2, down: 1, parts: 8 }))), 18 => weigh_case(rows, cols, 128, one, .Some(.Few(Sheet { wide: 2, down: 8, parts: 1 }))),
+        // A column apart only where that is worth it, which is every other block here.
+        19 => weigh_case(rows, cols, 2048, .Worth), _ => weigh_case(rows, cols, 512, .Worth),
     }
 }

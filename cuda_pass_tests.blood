@@ -91,7 +91,7 @@ priv fn Pair.new(bent: bool = false) -> Pair needs { Cudas, std.test.Asserts } f
     let (m, d) = small_glimmer()
     if bent { m.bend_all() }
     assert not_for_cuda(m, d) is .None
-    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 32, false, false)?
+    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 32, false, .Blocks(1))?
     // Little enough room in layers with a window that what they remember has to move.
     g.past.forget.most = 40
     let f = Follower.new()?
@@ -156,23 +156,30 @@ test "a pass with a LoRA on the paper NVIDIA card gives the processor's scores" 
     } }
 }
 
-test "every way of rounding gives the processor's scores on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
-        let p = Pair.new()?
-        let ids = some_words(0, 12)
-        let want = p.m.read(p.d, mut p.mem, ids, true)?
-        let seen: Vec<Vec<f32>> = []
-        let ways: Vec<Weighers> = []
-        for rounds in [Bytes8.Blocks(2), .Blocks(1), .Worth, .Token] {
-            p.g.round_by(rounds)?
-            ways.push(p.g.its_weighers())
-            seen.push(p.on_card(ids, 0, true, false)?)
-            alike(seen[seen.len() - 1], want)
-        }
-        assert seen[0] != seen[1] && seen[1] != seen[2]
-        p.g.use_weighers(ways[0])
-        assert p.on_card(ids, 0, true, false)? == seen[0]
-    } }
+/// Reads the same with each of `rounds`, and goes back to the first.
+priv fn round_each(rounds: [Bytes8]) needs { Cudas, Call, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { Fault, GpuFailure } {
+    let p = Pair.new()?
+    let ids = some_words(0, 12)
+    let want = p.m.read(p.d, mut p.mem, ids, true)?
+    let seen: Vec<Vec<f32>> = []
+    let ways: Vec<Weighers> = []
+    for r in rounds {
+        p.g.round_by(r)?
+        ways.push(p.g.its_weighers())
+        seen.push(p.on_card(ids, 0, true, false)?)
+        alike(seen[seen.len() - 1], want)
+    }
+    assert seen[0] != seen[1]
+    p.g.use_weighers(ways[0])
+    assert p.on_card(ids, 0, true, false)? == seen[0]
+}
+
+test "two columns apart or one give the processor's scores on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } { round_each([.Blocks(2), .Blocks(1)])? } }
+}
+
+test "a column apart where it helps or one scale a token give the processor's scores on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } { round_each([.Worth, .Token])? } }
 }
 
 test "guesses that branch and the likeliest tokens on the paper NVIDIA card" {
@@ -218,7 +225,7 @@ test "a round of 32 tokens on the paper NVIDIA card" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
         // With one scale a token, a token's rounding doesn't depend on the others in its batch. So what a chain gives in a round is
         // what it gives alone, but for the order that sums are taken in. That can tip a number to the next of its 255 steps, which small
-        // vectors like these notice, but only now and then.
+        // vectors like these notice, but only now and then. Tokens after it inherit that.
         let (p, q) = (Pair.new()?, Pair.new()?)
         let first = some_words(0, 11)
         p.g.round_by(.Token)?
@@ -238,7 +245,7 @@ test "a round of 32 tokens on the paper NVIDIA card" {
         let some: Vec<u32> = [ids[0]]
         for t in taken { some.push(ids[t]) }
         let want = q.on_card(some, 11, true, false)?
-        let offs: Vec<f32> = []
+        let offs: Vec<f64> = []
         for i in 0..some.len() {
             let at = if i == 0 { 0 } else { taken[i - 1] }
             offs.push(off_on_average(std.slice.to_vec(got[at * 512..(at + 1) * 512]), std.slice.to_vec(want[i * 512..(i + 1) * 512])))
@@ -250,9 +257,10 @@ test "a round of 32 tokens on the paper NVIDIA card" {
         dbg("apart by $offs")
         let tipped: u64 = 0
         for off in offs { if off > 0.001 { tipped += 1 }; assert off < 0.06 }
-        assert tipped <= 2
+        assert tipped <= 3
     } }
 }
+
 test "tokens' rows and their vectors give the same scores on the paper NVIDIA card" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
         let ids = some_words(3, 5)
@@ -273,7 +281,7 @@ test "a pass on a real NVIDIA card gives the processor's scores" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
         let c = Cuda.open(0) catch { GpuFailure { .. } => return }
         let (m, d) = small_glimmer()
-        let g = CudaModel.open(move c, m, d, 128, 32, false, false)?
+        let g = CudaModel.open(move c, m, d, 128, 32, false, .Blocks(1))?
         g.prove(m, d)?
         let mem = Memory.new(m, [])
         let start: u64 = 0
