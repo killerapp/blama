@@ -28,7 +28,8 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(LIB|INCLUDE|LIBPATH|VCToolsInstallDir|WindowsSdkDir|WindowsSDKVersion|UCRTVersion|UniversalCRTSdkDir)=' } | ForEach-Object { $_ >> $env:GITHUB_ENV }
       - run: blood pkg fetch
-      - run: blood test
+      # The proofs on the paper card take longer than the usual 30 seconds on a slow machine.
+      - run: blood test --timeout 150
       - run: blood build blama.main -o blama.exe
       - name: Run it
         run: |

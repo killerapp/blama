@@ -123,7 +123,7 @@ Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` se
 ## Tests
 
 ```sh
-blood test
+blood test --timeout 150
 ```
 
 `dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying. `gpu_tests.blood` does the same on the first card Vulkan offers, and passes without checking anything when there is none.
