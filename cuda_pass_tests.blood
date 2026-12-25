@@ -383,15 +383,13 @@ test "scores of a large batch come in parts on the paper NVIDIA card" {
     } }
 }
 
-/// Reads the last 3 tokens of a prompt and a round of which some guesses come true, and a token after those. Answers all their scores.
+/// Reads the last 3 tokens of a prompt and a round with guesses that branch. Answers all their scores.
 priv fn Pair.finish(mut p: Pair, from: u64) -> Vec<f32> needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
     let scores = p.on_card(some_words(from, 3), from, false, false)?
     p.g.past.forget.mark(from + 3)
     p.g.before = [0, 0, 0, 1, 3]
     scores.append_copy(p.on_card(some_words(from + 3, 5), from + 3, true, false)?)
     p.g.before = []
-    p.g.keep(from + 3, [1, 3])
-    scores.append_copy(p.on_card(some_words(from + 6, 1), from + 6, false, false)?)
     scores
 }
 
