@@ -180,7 +180,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         let started = std.sys.Clock.now()
         try { cudas.push(open_cuda(m, d, card ?? 0, room, whole, rounds, if gpu_layers is .Some(_) { "only some layers" } else { "" }, drafter)?) }
         catch { GpuFailure { what } => std.sys.Stdio.eprintln("blama: no CUDA, so Vulkan: $what"), _ => ? }
-        if cudas.len() > 0 { std.sys.Stdio.eprintln("blama: CUDA on ${cudas[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s") }
+        if cudas.len() > 0 { std.sys.Stdio.eprintln("blama: CUDA on ${cudas[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s, reading ${cudas[0].batch} tokens at a time") }
     }
     if drafter != "" && !gpu { fail BadUse { why: "--drafter needs --gpu or --cuda" } }
     // What it takes to look at pictures on the card. Through CUDA, blama can't yet, so the processor does.
@@ -340,16 +340,14 @@ priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: B
 priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: Bytes8, beside: [u64; 2]) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
     let c = Cuda.open(nth)?
     if c.kind < 80 { c.close()?; fail GpuFailure { what: "it takes an RTX 30 or newer" } }
-    // Leave a tenth of the card for the screen and other programs.
-    let (batch, size): (u64, u64) = (0, 0)
-    for i in 0..CUDA_BATCHES.len() {
-        batch = CUDA_BATCHES[i]
-        size = cuda_size(m, batch, room, if whole { std.u64.MAX } else { 2 * m.shape.window + 2 * batch }) + beside[i]
-        if size <= c.memory / 10 * 9 { break }
+    let sizes: [u64; 2] = [0, 0]
+    for i in 0..sizes.len() {
+        sizes[i] = cuda_size(m, CUDA_BATCHES[i], room, if whole { std.u64.MAX } else { 2 * m.shape.window + 2 * CUDA_BATCHES[i] }) + beside[i]
     }
-    if size > c.memory / 10 * 9 {
+    let batch = batch_that_fits(sizes, c.memory, c.spare) ?? 0
+    if batch == 0 {
         c.close()?
-        fail GpuFailure { what: "it takes ${size / 1048576} MB, too much for the card" }
+        fail GpuFailure { what: "it takes ${sizes[1] / 1048576} MB, too much for the card" }
     }
     let g = CudaModel.open(move c, m, d, batch, room, whole, rounds)?
     // A driver may take a program and still run it wrong.

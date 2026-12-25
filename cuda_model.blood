@@ -63,6 +63,19 @@ pub struct Spots { pub x: u64, pub a: u64, pub looked: u64, pub mixed: u64, pub 
 /// smaller groups do the rest. By its count, larger batches than that keep the cores no busier.
 pub const CUDA_BATCHES: [u64; 2] = [1024, 512]
 
+/// What the driver takes beside what blama asks for, such as for programs. A guess, on the safe side.
+priv const DRIVERS: u64 = 512 << 20
+
+/// Which of `CUDA_BATCHES` to use on a card with `memory` bytes, `spare` of them free, where they take `sizes`. None if even
+/// the last is too much. More tokens at once are only worth it in memory that is really free: Windows moves what
+/// doesn't fit to the computer's own memory and tells nobody, and then everything is slow.
+pub fn batch_that_fits(sizes: [u64; 2], memory: u64, spare: u64) -> Option<u64> {
+    // Leave a tenth of the card for the screen and other programs.
+    let most = memory / 10 * 9
+    if sizes[0] <= most && sizes[0] + DRIVERS <= spare { return .Some(CUDA_BATCHES[0]) }
+    if sizes[1] <= most { .Some(CUDA_BATCHES[1]) } else { .None }
+}
+
 /// Room for `batch` tokens at once after up to `room` remembered ones, and how many floats that takes.
 pub fn spots(s: Shape, batch: u64, room: u64) -> (Spots, u64) {
     let all = s.heads * s.head

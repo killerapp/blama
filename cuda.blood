@@ -44,6 +44,8 @@ pub struct Cuda {
     pub version: u64
     /// All of its memory in bytes, how many cores it has, and how much a group can share.
     pub memory: u64, pub cores: u64, pub shared: u64
+    /// Bytes that were free when it was opened. Other programs have the rest.
+    pub spare: u64
     /// Its generation, such as 89 for a 4090.
     pub kind: u64
     /// Moments noted by `mark`, with what each is the end of. The events are used again after `add_up`.
@@ -72,7 +74,7 @@ pub fn Cuda.on_paper() -> Cuda {
         unload: 0, pin: 0, unpin: 0, put_later: 0, take_later: 0, wait: 0, let_go: 0,
     }
     Cuda {
-        nest: Nest { base: 0, used: 0 }, call: none, context: 0, dev: 0, name: "paper", version: 0, memory: 24 << 30, cores: 128, shared: 101376, kind: 89,
+        nest: Nest { base: 0, used: 0 }, call: none, context: 0, dev: 0, name: "paper", version: 0, memory: 24 << 30, spare: 24 << 30, cores: 128, shared: 101376, kind: 89,
         events: [], names: [], timing: false, spent: [], paper: [Jotter { programs: [], did: [], next: 1 << 20 }],
     }
 }
@@ -157,10 +159,13 @@ pub fn Cuda.open(nth: u64) -> Cuda needs { Cudas } fails { GpuFailure } {
     }
     cuda_check(CudaCall.of_device(cuda_fun(lib, c"cuDevicePrimaryCtxRetain")?, out, dev), "opening the card")?
     let c = Cuda {
-        nest, call, context: peek<u64>(out), dev, name: std.text.from_utf8_lossy(name), version, memory, cores: facts[0], shared: facts[1], kind: facts[2] * 10 + facts[3],
+        nest, call, context: peek<u64>(out), dev, name: std.text.from_utf8_lossy(name), version, memory, spare: 0, cores: facts[0], shared: facts[1], kind: facts[2] * 10 + facts[3],
         events: [], names: [], timing: false, spent: [], paper: [],
     }
     c.use_here()?
+    let two = c.nest.room(16)
+    cuda_check(CudaCall.c2(cuda_fun(lib, c"cuMemGetInfo_v2")?, two, two + 8), "asking for the card's free memory")?
+    c.spare = peek<u64>(two)
     c
 }
 

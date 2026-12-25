@@ -33,6 +33,15 @@ test "the larger batch leaves less of an RTX 4090 idle" {
     assert large * 100 < small * 92
 }
 
+test "more tokens at once only where the card has free memory for that" {
+    let (gb, sizes): (u64, [u64; 2]) = (1 << 30, [17 << 30, 16 << 30])
+    assert batch_that_fits(sizes, 24 * gb, 22 * gb) == .Some(CUDA_BATCHES[0])
+    // Just enough, but the driver needs some too.
+    assert batch_that_fits(sizes, 24 * gb, 17 * gb) == .Some(CUDA_BATCHES[1])
+    assert batch_that_fits(sizes, 18 * gb, 18 * gb) == .Some(CUDA_BATCHES[1])
+    assert batch_that_fits(sizes, 16 * gb, 16 * gb) is .None
+}
+
 test "matrices become one on the card, in order" {
     provide { std.Unsafe } { provide { Sys, CudaCall } {
         let c = Cuda.open(0) catch { GpuFailure { .. } => return }
