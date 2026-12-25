@@ -14,7 +14,7 @@ log = open(out, 'w', encoding='utf-8')
 def say(s): print(s, flush=True); log.write(s + '\n'); log.flush()
 def text(name, size): return open(os.path.join(here, '..', name), encoding='utf-8', errors='replace').read()[:size]
 
-def chat(port, turns, most=60):
+def chat(port, turns, most=400):
     if time.time() > end or os.path.exists(os.path.join(here, 'stop')): raise SystemExit('stopped')
     body = json.dumps({'messages': turns, 'max_tokens': most, 'temperature': 0}).encode()
     r = urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions', body, {'Content-Type': 'application/json'})

@@ -268,3 +268,84 @@ test "more people than places on the card take turns through the attic" {
         }
     } }
 }
+
+/// What a model on the paper card remembers of its conversation's first `n` tokens, as far as anything may look at it: both kinds of
+/// layers, and the drafter's.
+priv fn remembered(g: CudaModel, f: Follower, n: u64) -> Vec<Vec<u32>> needs { std.test.Asserts } fails { Fault } {
+    let out: Vec<Vec<u32>> = []
+    let t = g.talks.get_view(0)
+    let .Some(t) = t else { return out }
+    let (each, kept, drafted) = (g.shape.each(), t.past.forget.kept, t.draft[0].kept)
+    for l in 0..t.layers.len() {
+        let (first, seen) = if g.sliding[l] { (kept.from, std.num.min(n, g.shape.window)) } else { (0u64, n) }
+        assert n - seen >= first && n - first <= kept.held + (if g.sliding[l] { 0 } else { n })
+        for s in [t.layers[l].0, t.layers[l].1] { out.push(f.memory.words(s.at + (n - seen - first) * each, seen * each / 4)?) }
+    }
+    let seen = std.num.min(n, t.draft[0].window)
+    assert drafted.place(n) is .Some(_) && n - seen >= drafted.from
+    for (keys, values) in t.draft[0].layers { for s in [keys, values] { out.push(f.memory.words(s.at + (n - seen - drafted.from) * t.draft[0].each, seen * t.draft[0].each / 4)?) } }
+    out
+}
+
+/// A prompt of 22 tokens, during which layers with a window run out of room, and a round of guesses of which the first and third come true.
+/// With `away`, another chat uses the card then, and the first comes back from the attic. It is taken up with `n` tokens left.
+/// Answers what is remembered then and a batch later, and that batch's scores. (What the drafter guesses only depends on what it
+/// remembers, and takes the paper card a minute.)
+priv fn interrupted(away: bool, n: u64) -> (Vec<Vec<u32>>, Vec<Vec<f32>>) needs { Cudas, std.test.Asserts } fails { GpuFailure, Fault } {
+    let (m, r, d) = draft_pair()
+    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 8, false, .Blocks(1))?
+    g.attach(move r, d, m, d)?
+    g.talks[0].past.forget.most = 20
+    g.c.fill(g.work, g.spots.packed * 4, 0x5a5a5a5a, g.spots.tops - g.spots.packed)?
+    g.attic = Attic.new(1 << 26, 8)
+    let f = Follower.new()?
+    let ids: Vec<u32> = [(i * 37 % 300).to_u32() for i in 0..22u64]
+    for (from, to) in [(0u64, 12u64), (12, 22)] { let _ = g.read_tokens(m, d, ids[from..to], from, false, true)? }
+    assert g.talks[0].past.forget.kept.from > 0
+    g.talks[0].past.forget.mark(22)
+    // Four tokens, the last three of them guesses: 1 and 2 follow the first, and 3 follows 1.
+    g.before = [0, 0, 0, 1]
+    let _ = g.read_tokens(m, d, [11, 22, 33, 44], 22, true, true)?
+    g.before = []
+    g.keep(22, [1, 3])
+    ids.append_copy([11, 22, 44])
+    if away {
+        g.tidy_up(0)?
+        assert g.stow(ids, 22, .None)?
+        assert g.talks[0].past.forget.rewind(0) == 0
+        let other: Vec<u32> = [(i * 53 % 299 + 1).to_u32() for i in 0..24u64]
+        for (from, to) in [(0u64, 14u64), (14, 24)] { let _ = g.read_tokens(m, d, other[from..to], from, false, true)? }
+        let prompt = std.slice.to_vec(ids[0..n])
+        prompt.push(299)
+        let .Some((id, left)) = g.attic.best(prompt, m.shape.window) else { fail GpuFailure { what: "not in the attic" } }
+        assert left == n
+        g.recall_talk(id, n)?
+    } else {
+        g.tidy_up(0)?
+        assert g.talks[0].past.forget.rewind(n) == n
+    }
+    f.follow(mut g.c)?
+    let kept = remembered(g, f, n)?
+    let found: Vec<Vec<f32>> = []
+    let _ = g.read_tokens(m, d, [70, 71, 72], n, false, false)?
+    f.follow(mut g.c)?
+    found.push(f.memory.floats(g.work.at + g.spots.scores * 4, 300)?)
+    for r in remembered(g, f, n + 3)? { kept.push(r.clone()) }
+    (kept, found)
+}
+
+test "with a drafter, a conversation comes back bit for bit where it stopped, on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, CudaCall } {
+        let ((kept, found), (was, right)) = (interrupted(true, 25)?, interrupted(false, 25)?)
+        assert kept.len() == 20 && kept == was
+        assert found == right
+    } }
+}
+
+test "with a drafter, a conversation comes back bit for bit where its prompt ended, on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, CudaCall } {
+        let ((kept, found), (was, right)) = (interrupted(true, 22)?, interrupted(false, 22)?)
+        assert kept.len() == 20 && kept == was
+        assert found == right
+    } }
+}
