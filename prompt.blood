@@ -23,6 +23,8 @@ pub struct Prompt {
     pub cores: u64 = CORES
     /// The feed-forward gate that also rounds, or 0.
     swish: u64 = 0
+    /// The same, but it also leaves the full numbers.
+    swish_keep: u64 = 0
     /// What mend.comp has to add before the results can be used, and how much room that takes so far.
     mends: Vec<Mend> = [], spare: u64 = 0
     /// Tokens that will be read next, and what `Gpu.read` has made of them in the meantime.
@@ -164,7 +166,8 @@ pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) 
             if g.pack == 0 { g.pack = g.d.pipeline(PACK_SPV, [0])? }
             let fine: u32 = if g.prompt.fine { 1 } else { 0 }
             if g.prompt.fine { g.prompt.pack = g.d.pipeline(PACK_SPV, [fine])? }
-            g.prompt.swish = g.d.pipeline(SWISH_SPV, [fine])?
+            g.prompt.swish = g.d.pipeline(SWISH_SPV, [fine, 0])?
+            g.prompt.swish_keep = g.d.pipeline(SWISH_SPV, [fine, 1])?
             g.find_flat(m, d)?
         }
     } else if bulk.len() == 3 {
@@ -260,12 +263,13 @@ pub fn Gpu.mend(mut g: Gpu) needs { Native } {
 }
 
 /// The feed-forward gate for `n` vectors, straight to the 8 bits that `down` is multiplied with. Answers
-/// false, and does nothing, if `down` won't be, or if a LoRA needs the full numbers too.
+/// false, and does nothing, if `down` won't be. The full numbers stay only where a LoRA needs them.
 pub fn Gpu.gate_and_round(mut g: Gpu, y: Layer, down: u64, n: u64) -> bool needs { Native } {
     if g.prompt.swish == 0 || n <= FEW || !g.bulks(y.down, down, g.at.up) || g.at.gate % 4 != 0 { return false }
-    for b in y.bends { if b.part == .Down { return false } }
+    let pipe = g.prompt.swish
+    for b in y.bends { if b.part == .Down { pipe = g.prompt.swish_keep } }
     let padded = (n + 15) / 16 * 16
-    g.d.run(g.prompt.swish, g.base, 0, [y.down.cols.to_u32(), g.at.up.to_u32(), g.packed.to_u32(), n.to_u32(), padded.to_u32(), g.at.gate.to_u32()], y.down.cols / 256, padded)
+    g.d.run(pipe, g.base, 0, [y.down.cols.to_u32(), g.at.up.to_u32(), g.packed.to_u32(), n.to_u32(), padded.to_u32(), g.at.gate.to_u32()], y.down.cols / 256, padded)
     true
 }
 

@@ -20,6 +20,60 @@ test "GPU kernels agree with plain arithmetic" {
     }
 }
 
+/// Both halves of a LoRA, one after the other, against the same sums done here.
+test "a LoRA's two steps agree with plain arithmetic" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let v = Vulkan.open() catch { GpuFailure { .. } => return }
+        let cards = v.cards()?
+        let card = cards.get_view(0)
+        let .Some(card) = card else { return }
+        let d = v.device(card, 4)?
+        let lift = d.lift()?
+        let seed: u64 = 21
+        // Columns, rows, numbers in between, vectors and parts.
+        for (cols, rows, rank, n, parts) in [(660u64, 108u64, 16u64, 1u64, 4u64), (660, 107, 32, 3, 8), (512, 108, 48, 16, 3), (132, 130, 16, 37, 1), (660, 108, 4, 1, 8), (660, 108, 4, 21, 1)] {
+            let all: Vec<f32> = []
+            let (a, b, x) = (0u64, rank * cols, rank * cols + rows * rank)
+            let y = x + n * cols
+            for _i in 0..y + n * rows { all.push((pick(mut seed, 2001).to_i64() - 1000).to_f32() / 1000.0) }
+            let small = (all.len() + 3) / 4 * 4
+            let y_at = small + parts * n * rank
+            let stage = d.buffer(1048576, true)?
+            let (first, second, work) = (d.buffer(b * 4, false)?, d.buffer(rows * rank * 4, false)?, d.buffer(1048576, false)?)
+            stage.write_f32(0, all)
+            d.carry(stage, a * 4, first, 0, b * 4)
+            d.carry(stage, b * 4, second, 0, rows * rank * 4)
+            d.carry(stage, x * 4, work, 0, n * cols * 4)
+            d.carry(stage, y * 4, work, y_at * 4, n * rows * 4)
+            d.hand_over()
+            let base = d.pair(work, work)?
+            let (one, two) = (d.pair(first, first)?, d.pair(second, second)?)
+            let (lower, wide, tall) = lift.of(Tensor { kind: .F32, at: 0, cols, rows: rank }, n)
+            d.run(lower, base, one, [cols.to_u32(), rank.to_u32(), 0, small.to_u32(), n.to_u32(), parts.to_u32()], rank / tall * parts, (n + wide - 1) / wide)
+            d.settle()
+            d.run(if rows % 4 == 0 { lift.raise.1 } else { lift.raise.0 }, base, two, [rank.to_u32(), rows.to_u32(), small.to_u32(), y_at.to_u32(), n.to_u32(), parts.to_u32()], (rows + 63) / 64, (n + 15) / 16)
+            d.hand_over()
+            d.carry(work, y_at * 4, stage, 0, n * rows * 4)
+            d.finish()?
+            let got: Vec<f32> = Vec.filled(n * rows, 0.0)
+            stage.read_f32(0, mut got.items.slice_mut(0, n * rows))
+            for t in 0..n {
+                let between: Vec<f64> = []
+                for k in 0..rank {
+                    let sum: f64 = 0.0
+                    for c in 0..cols { sum += all[a + k * cols + c].to_f64() * all[x + t * cols + c].to_f64() }
+                    between.push(sum)
+                }
+                for r in 0..rows {
+                    let want = all[y + t * rows + r].to_f64()
+                    for k in 0..rank { want += all[b + r * rank + k].to_f64() * between[k] }
+                    assert std.f64.abs(want - got[t * rows + r].to_f64()) < 0.001
+                }
+            }
+        }
+    } }
+}
+
 /// Does nothing on a card without matrix hardware.
 test "matrix hardware agrees with plain arithmetic" {
     let seed: u64 = 8
