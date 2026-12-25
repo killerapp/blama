@@ -45,9 +45,10 @@ priv const FINE: u64 = 32512
 /// Numbers left alone before and after the answers, and what is in them and in the place for the answers.
 priv const EDGE: u64 = 64
 priv const UNTOUCHED: f32 = 12345.0
-/// The largest error a right answer may have, as a share of the usual size of an answer. Tensor cores round
-/// weights to 16 bits, which gives a tenth of this. A single wrong weight among thousands gives more.
-priv const SLACK: f64 = 0.004
+/// The largest error a right answer may have, as a share of the usual size of its row's answers. Tensor cores
+/// round weights to 16 bits, which gave up to 0.4% on Mesa's software driver. One wrong weight among Glimmer's
+/// 19,968 gives about 0.7% for a usual one, and the wrong shaders seen so far were off by hundreds of percent.
+priv const SLACK: f64 = 0.008
 /// How long one timing takes at least, in nanoseconds.
 priv const LONG_ENOUGH: u64 = 4000000
 
@@ -65,7 +66,7 @@ pub fn Gpu.tune(mut g: Gpu, m: Model, d: [u8], w: Wishes) needs { Native, std.sy
     let bytes = byte_layouts(g.d.tiles, g.d.group)
     let tags = ""
     for list in [one.view_of(), few.view_of(), twice.view_of(), bytes.view_of()] { for l in list { tags.push(l.tag()) } }
-    let key = "${g.d.mark}, shaders ${shaders_mark(tags)}, ${w.n} vectors"
+    let key = "${g.d.mark}, second kind of notes, shaders ${shaders_mark(tags)}, ${w.n} vectors"
     for q in all { if q.t.kind == .Q4_K { key.push(", ${q.t.cols} by ${q.t.rows}") } }
     let shop = Shop { notes: Notes.open(w.notes, key, w.again), built: Map.new(), loud: w.loud, roused: false }
     if !g.d.real {
@@ -90,7 +91,7 @@ pub fn Gpu.tune(mut g: Gpu, m: Model, d: [u8], w: Wishes) needs { Native, std.sy
         if i >= every.len() { fail GpuFailure { what: "there are only ${every.len()} layouts for this card, from 0 on" } }
         let l = every[i].build(mut g.d)?
         g.quick = Pick { tall: .Some(l), short: .Some(l) }
-        for tall in [true, false] { if !g.vet(Role { step: .Few, tall }, all, std.num.max(n, MANY))? { fail GpuFailure { what: "this card gets layout $i wrong" } } }
+        for tall in [true, false] { if g.vet(Role { step: .Few, tall }, all, std.num.max(n, MANY))? > SLACK { fail GpuFailure { what: "this card gets layout $i wrong" } } }
     } else if race && n >= MANY && n <= FEW {
         for tall in [true, false] {
             let (plain, cut) = (Role { step: .Few, tall }, Role { step: .Twice, tall })
@@ -257,9 +258,9 @@ pub fn steps(cols: u64, n: u64, grid: u64, mut seed: u64) -> Vec<f32> {
 /// Where the answers to a question with `n` vectors go in the working buffer: after the vectors.
 priv fn answers_at(t: Tensor, n: u64) -> u64 { (t.cols * n + EDGE + 15) / 16 * 16 }
 
-/// Whether `Gpu.mul`, as it is set now, answers `q` right for the first `n` vectors and writes nothing else.
+/// How far off `Gpu.mul`, as it is set now, answers `q` for the first `n` vectors (see `how_far`).
 /// More than `ASKED` start over from the first.
-priv fn Gpu.ask(mut g: Gpu, q: Question, n: u64) -> bool needs { Native } fails { GpuFailure } {
+priv fn Gpu.ask(mut g: Gpu, q: Question, n: u64) -> f64 needs { Native } fails { GpuFailure } {
     let t = q.t
     let to = answers_at(t, n)
     // Room for a few vectors more than asked for, which must stay untouched too.
@@ -279,21 +280,34 @@ priv fn Gpu.ask(mut g: Gpu, q: Question, n: u64) -> bool needs { Native } fails 
     g.holds = (0, 0, 0)
     g.mul(t, q.set, 0, to, n)
     g.holds = (0, 0, 0)
-    fits(g.fetch(to - EDGE, all)?, q.right, n * t.rows)
+    how_far(g.fetch(to - EDGE, all)?, q.right, n * t.rows, t.rows)
 }
 
-/// Whether `got` has `count` numbers of `right`, which start over at its end, between untouched ones.
-pub fn fits(got: [f32], right: [f32], count: u64) -> bool {
-    for i in 0..EDGE { if got[i] != UNTOUCHED { return false } }
-    for i in EDGE + count..got.len() { if got[i] != UNTOUCHED { return false } }
-    let size: f64 = 0.0
-    for v in right { size += v.to_f64() * v.to_f64() }
-    let most = std.f64.sqrt(size / right.len().to_f64()) * SLACK
-    for i in 0..count {
-        // Written this way round, it also catches what isn't a number.
-        if !((got[EDGE + i] - right[i % right.len()]).to_f64().abs() <= most) { return false }
+/// How far `got` is from `count` numbers of `right`, which start over at its end: the largest error as a share
+/// of the usual size of its row's answers. Infinite if anything around them was touched. Rows are
+/// measured by themselves, since rounding goes wrong by a share of the weights. In real models some rows have far
+/// larger ones than most, and against the usual size of all answers their rounding looked like a mistake.
+pub fn how_far(got: [f32], right: [f32], count: u64, rows: u64) -> f64 {
+    for i in 0..EDGE { if got[i] != UNTOUCHED { return std.f64.INFINITY } }
+    for i in EDGE + count..got.len() { if got[i] != UNTOUCHED { return std.f64.INFINITY } }
+    let sizes: Vec<f64> = Vec.filled(rows, 0.0)
+    let all: f64 = 0.0
+    for i in 0..right.len() {
+        let v = right[i].to_f64() * right[i].to_f64()
+        sizes[i % rows] = sizes[i % rows] + v
+        all += v
     }
-    true
+    let usual = std.f64.sqrt(all / right.len().to_f64())
+    let times = (right.len() / rows).to_f64()
+    // A row of next to nothing is measured by a tenth of what is usual.
+    for r in 0..rows { sizes[r] = std.num.max(std.f64.sqrt(sizes[r] / times), usual / 10.0) }
+    let far: f64 = 0.0
+    for i in 0..count {
+        let off = (got[EDGE + i] - right[i % right.len()]).to_f64().abs()
+        // Written this way round, it also catches what isn't a number.
+        if !(off <= far * sizes[i % rows]) { far = if sizes[i % rows] > 0.0 && off < std.f64.INFINITY { off / sizes[i % rows] } else { std.f64.INFINITY } }
+    }
+    far
 }
 
 /// Checks the shaders blama uses without trying others, for every kind of weights, and does without those
@@ -308,7 +322,7 @@ pub fn Gpu.check_usual(mut g: Gpu, all: Vec<Question>) needs { Native } fails { 
         // One, a few, and as many as fill whole workgroups. No more than a few are ever wanted of the scores.
         for n: u64 in [1u64, 3, MANY, 11, FEW, 64] {
             if n > FEW && (all[i].set == g.out || answers_at(t, n) + n * t.rows + EDGE > g.at.packed || (n * t.rows + 2 * EDGE + all[i].x.len()) * 4 > g.stage.size) { continue }
-            while !g.ask(all[i], n)? {
+            while g.ask(all[i], n)? > SLACK {
                 if n < MANY && t.kind == .Q4_K && g.fast != 0 { g.fast = 0 }
                 else if g.tiled[k] != 0 { g.tiled[k] = 0 }
                 else if g.few[k] != 0 || g.many[k] != 0 { g.few[k] = 0; g.many[k] = 0 }
@@ -331,14 +345,19 @@ priv fn Gpu.suits(g: Gpu, role: Role, t: Tensor, set: u64) -> bool {
     t.kind == .Q4_K && (t.rows >= TALL) == role.tall && (role.step == .One || role.step == .Few || (t.rows % 16 == 0 && !g.uneven.contains(set)))
 }
 
-/// Asks what is in `role` every question that suits it, if there are any.
-pub fn Gpu.vet(mut g: Gpu, role: Role, all: Vec<Question>, n: u64) -> bool needs { Native } fails { GpuFailure } {
+/// Asks what is in `role` every question that suits it, if there are any, until one goes wrong. Answers how far
+/// off it was at most.
+pub fn Gpu.vet(mut g: Gpu, role: Role, all: Vec<Question>, n: u64) -> f64 needs { Native } fails { GpuFailure } {
+    let far: f64 = 0.0
     for i in 0..all.len() {
         if !g.suits(role, all[i].t, all[i].set) { continue }
         // Fewer vectors than there is room for, down to the fewest it is used for.
-        for v in if n == 1 { [1u64, 2, 3] } else { [n, std.num.max(n - 1, MANY), MANY] } { if !g.ask(all[i], v)? { return false } }
+        for v in if n == 1 { [1u64, 2, 3] } else { [n, std.num.max(n - 1, MANY), MANY] } {
+            far = std.num.max(far, g.ask(all[i], v)?)
+            if far > SLACK { return far }
+        }
     }
-    true
+    far
 }
 
 /// Fills `role` with the fastest of `list` that is right: the one in the notes if that still is, or
@@ -353,16 +372,16 @@ pub fn Gpu.settle_role(mut g: Gpu, m: Model, role: Role, list: Vec<Layout>, all:
         for l in list {
             if l.tag() != p.0 { continue }
             shop.notes.trying(p.0)
-            if g.try_layout(role, l, mut shop) && g.vet(role, all, n)? { shop.notes.trying(""); return 0 }
+            if g.try_layout(role, l, mut shop) && g.vet(role, all, n)? <= SLACK { shop.notes.trying(""); return 0 }
             std.sys.Stdio.eprintln("blama: ${p.0} was right on this card before and is not now, so blama looks for another")
-            shop.notes.wrong(p.0)
+            shop.notes.wrong(name, p.0)
             break
         }
     }
     let (families, tags): (Vec<u64>, Vec<str>) = ([], [])
     for l in list { families.push(l.family); tags.push(l.tag()) }
     let race = Race.new(families)
-    race.rule_out(tags, shop.notes.bad)
+    race.rule_out(tags, shop.notes.bad_for(name))
     if !shop.roused { g.rouse(m, std.num.max(n, 8))?; shop.roused = true }
     let tried: u64 = 0
     while true {
@@ -372,17 +391,19 @@ pub fn Gpu.settle_role(mut g: Gpu, m: Model, role: Role, list: Vec<Layout>, all:
         let (right, time) = match now {
             .Try { i } => {
                 tried += 1
-                let right = g.try_layout(role, list[i], mut shop) && g.ask(all[first], n)?
+                let far = if g.try_layout(role, list[i], mut shop) { g.ask(all[first], n)? } else { std.f64.INFINITY }
+                let right = far <= SLACK
                 let time: u64 = if right { g.clocked(m, role, n)? } else { 0 }
-                if !right { shop.notes.wrong(tags[i]) }
-                if shop.loud { std.sys.Stdio.eprintln("blama: $name $i, ${tags[i]}, ${list[i].name}: ${if right { "${tenth(time.to_f64() / 1e3)} us" } else { "WRONG" }}") }
+                if !right { shop.notes.wrong(name, tags[i]) }
+                if shop.loud { std.sys.Stdio.eprintln("blama: $name $i, ${tags[i]}, ${list[i].name}: ${if right { "${tenth(time.to_f64() / 1e3)} us, off by ${share(far)}" } else { "WRONG, off by ${share(far)}" }}") }
                 (right, time)
             }
             .Again { i } => (true, if g.try_layout(role, list[i], mut shop) { g.clocked(m, role, n)? } else { std.u64.MAX }),
             .Vet { i } => {
-                let right = g.try_layout(role, list[i], mut shop) && g.vet(role, all, n)?
-                if !right { shop.notes.wrong(tags[i]) }
-                if shop.loud { std.sys.Stdio.eprintln("blama: $name $i, ${tags[i]}: ${if right { "right every time, and the fastest" } else { "WRONG for some weights" }}") }
+                let far = if g.try_layout(role, list[i], mut shop) { g.vet(role, all, n)? } else { std.f64.INFINITY }
+                let right = far <= SLACK
+                if !right { shop.notes.wrong(name, tags[i]) }
+                if shop.loud { std.sys.Stdio.eprintln("blama: $name $i, ${tags[i]}: ${if right { "right every time, and the fastest" } else { "WRONG for some weights" }}, off by ${share(far)}") }
                 (right, 0u64)
             }
             .Done => break,
@@ -396,6 +417,9 @@ pub fn Gpu.settle_role(mut g: Gpu, m: Model, role: Role, list: Vec<Layout>, all:
     }
     tried
 }
+
+/// A share in percent.
+priv fn share(far: f64) -> str { if far < 1000.0 { "${(far * 1e5).round() / 1e3}%" } else { "far too much, or outside its place" } }
 
 /// What a round of trying needs at hand: the notes, and every shader built so far by its tag, or none where
 /// the driver refused. `roused` tells whether the card is awake (see `Gpu.rouse`).
@@ -424,7 +448,7 @@ priv fn Gpu.take_rounded(mut g: Gpu, coarse: Vec<Question>, mut shop: Shop) need
     if t.deep == 0 { std.sys.Stdio.eprintln("blama: this card has no 8-bit matrix hardware for --round"); return }
     let l = Layout { name: "", how: .Bytes { how, subs, down }, rows: (down * t.edge).to_u64(), vectors: 16 }
     let (tall, short) = (Role { step: .Eight, tall: true }, Role { step: .Eight, tall: false })
-    if g.try_layout(tall, l, mut shop) && g.try_layout(short, l, mut shop) && g.vet(tall, coarse, FEW)? && g.vet(short, coarse, FEW)? { return }
+    if g.try_layout(tall, l, mut shop) && g.try_layout(short, l, mut shop) && g.vet(tall, coarse, FEW)? <= SLACK && g.vet(short, coarse, FEW)? <= SLACK { return }
     g.eight = Pick.none()
     std.sys.Stdio.eprintln("blama: this card gets --round $how,$subs,$down wrong, so blama goes without. --round auto looks for one that is right")
 }

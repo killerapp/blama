@@ -80,11 +80,16 @@ pub fn Race.winner(r: Race) -> Option<u64> {
 /// shader is tried, so if that brings down the driver or the computer, the next start leaves it out.
 pub struct Notes {
     path: str, key: str
-    pub bad: Vec<str>
+    /// Wrong shaders, each with the kind of step it was wrong for. One may be right for others. Those that were
+    /// being tried when blama ended are bad for `ANY`.
+    pub bad: Vec<(str, str)>
     /// For each kind of step: the shader's tag, and nanoseconds.
     pub picks: Vec<(str, str, u64)>
     trying: str
 }
+
+/// Stands for every kind of step.
+priv const ANY: str = "any"
 
 /// Notes in the folder `dir`, or none that last if that is empty. Anything unreadable counts as no notes.
 /// `again` forgets what is there.
@@ -107,7 +112,8 @@ pub fn Notes.take(mut n: Notes, text: str) {
         // A line that was cut short, by a full disk for one, has no full stop.
         if parts.len() < 3 || parts[parts.len() - 1] != "." { continue }
         // What was being tried when blama last ended without finishing.
-        if parts[0] == "bad" || parts[0] == "trying" { n.bad.push(parts[1].clone()) }
+        if parts[0] == "bad" && parts.len() == 4 { n.bad.push((parts[1].clone(), parts[2].clone())) }
+        if parts[0] == "trying" { n.bad.push((ANY.clone(), parts[1].clone())) }
         if parts[0] == "pick" && parts.len() == 5 {
             let time = std.num.parse_u64(parts[3]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
             n.picks.push((parts[1].clone(), parts[2].clone(), time))
@@ -117,7 +123,7 @@ pub fn Notes.take(mut n: Notes, text: str) {
 
 pub fn Notes.text(n: Notes) -> str {
     let out = "blama's notes on which shaders are right and fast here. Safe to delete.\n${n.key}\n"
-    for b in n.bad { out.push("bad $b .\n") }
+    for (slot, tag) in n.bad { out.push("bad $slot $tag .\n") }
     if n.trying != "" { out.push("trying ${n.trying} .\n") }
     for (slot, tag, time) in n.picks { out.push("pick $slot $tag $time .\n") }
     out
@@ -135,8 +141,15 @@ priv fn Notes.save(n: Notes) needs { std.sys.Fs } {
 /// Notes that `tag` is about to be tried, or, if it is empty, that this went well.
 pub fn Notes.trying(mut n: Notes, tag: str) needs { std.sys.Fs } { n.trying = tag.clone(); n.save() }
 
-pub fn Notes.wrong(mut n: Notes, tag: str) needs { std.sys.Fs } {
-    if !n.bad.contains(tag) { n.bad.push(tag.clone()) }
+/// The shaders not to try for `slot`.
+pub fn Notes.bad_for(n: Notes, slot: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in n.bad { if b.0 == slot || b.0 == ANY { out.push(b.1.clone()) } }
+    out
+}
+
+pub fn Notes.wrong(mut n: Notes, slot: str, tag: str) needs { std.sys.Fs } {
+    if !n.bad_for(slot).contains(tag) { n.bad.push((slot.clone(), tag.clone())) }
     n.trying = ""
     n.save()
 }
@@ -152,7 +165,8 @@ pub fn Notes.pick(mut n: Notes, slot: str, tag: str, time: u64) needs { std.sys.
 
 /// What was picked for `slot`, unless it turned out bad since.
 pub fn Notes.picked(n: Notes, slot: str) -> Option<(str, u64)> {
-    for p in n.picks { if p.0 == slot && !n.bad.contains(p.1) { return .Some((p.1.clone(), p.2)) } }
+    let bad = n.bad_for(slot)
+    for p in n.picks { if p.0 == slot && !bad.contains(p.1) { return .Some((p.1.clone(), p.2)) } }
     .None
 }
 

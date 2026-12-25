@@ -49,9 +49,9 @@ test "a wrong shader is never used on the card, however fast it is" {
                 let shop = Shop { notes: Notes.open("", "a card", true), built: Map.new(), loud: false, roused: false }
                 let _ = g.settle_role(m, role, list, asked[k], n, mut shop)?
                 assert shop.notes.picks.len() == 1 && shop.notes.picks[0].1 == want
-                assert shop.notes.bad.contains(a.tag())
+                assert shop.notes.bad_for(role.name()).contains(a.tag())
                 // Whatever is used now is right.
-                assert g.vet(role, asked[k], n)?
+                assert g.vet(role, asked[k], n)? <= SLACK
                 g.put(role, .None)
             }
             // It was right once, and is not any more: another driver, or a card that is failing.
