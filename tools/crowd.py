@@ -2,7 +2,11 @@
 Everyone gets a prompt of their own and the likeliest reply. Prints how fast all of them together and each one alone are answered,
 how long the first word takes, and whether a reply has the same words as when nobody else asks.
 
-usage: python tools/crowd.py PORT [--model NAME] [--tokens 300] [--words 600] [--people 1,2,4]
+usage: python tools/crowd.py PORT [--model NAME] [--tokens 300] [--words 600] [--people 1,2,4] [--save FILE]
+
+Replies may part from those written alone, because blama rounds a batch's vectors together. How far they are the same is told in
+letters. --save writes all of them to a file, to see whether they make sense. With blama's `--round token`, rounding doesn't depend on the batch, so
+there nearly all should be the same.
 """
 import argparse, json, threading, time, urllib.request
 
@@ -31,12 +35,14 @@ def ask(a, i, out):
         timings = e.get('timings') or timings
     out[i] = {'start': start, 'first': first or time.time(), 'end': time.time(), 'text': text, 'made': timings.get('predicted_n', 0), 'rate': timings.get('predicted_per_second', 0)}
 
+def alike(a, b): return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('port', type=int); p.add_argument('--model', default='blama'); p.add_argument('--tokens', type=int, default=300)
-    p.add_argument('--words', type=int, default=600); p.add_argument('--people', default='1,2,4')
+    p.add_argument('--words', type=int, default=600); p.add_argument('--people', default='1,2,4'); p.add_argument('--save')
     a = p.parse_args()
-    alone = {}
+    alone, saved = {}, []
     for people in map(int, a.people.split(',')):
         out = {}
         if people == 1:
@@ -45,6 +51,9 @@ if __name__ == '__main__':
             for i in range(max(map(int, a.people.split(',')))): ask(a, i, alone)
             made, took = sum(o['made'] for o in alone.values()), sum(o['end'] - o['first'] for o in alone.values())
             out = alone
+            # Whether one person's reply is even the same twice.
+            again = {}; ask(a, 0, again)
+            print(f"the first reply again, alone: {'the same' if again[0]['text'] == alone[0]['text'] else 'different after %d letters' % alike(again[0]['text'], alone[0]['text'])}")
         else:
             crowd = [threading.Thread(target=ask, args=(a, i, out)) for i in range(people)]
             for t in crowd: t.start()
@@ -53,5 +62,7 @@ if __name__ == '__main__':
             made, took = sum(o['made'] for o in out.values()), max(o['end'] for o in out.values()) - min(o['first'] for o in out.values())
         each = sum(o['rate'] for o in out.values()) / len(out)
         wait = max(o['first'] - o['start'] for o in out.values())
-        same = f", {sum(out[i]['text'] == alone[i]['text'] for i in out)} of {people} replies as when alone" if people > 1 and alone else ''
+        same = f", {sum(out[i]['text'] == alone[i]['text'] for i in out)} of {people} replies as when alone, the same for {[alike(out[i]['text'], alone[i]['text']) for i in sorted(out)]} of {[len(alone[i]['text']) for i in sorted(out)]} letters" if people > 1 and alone else ''
         print(f'{people} at once: {made / max(took, 1e-9):.1f} tok/s together, {each:.1f} each, first word after {wait:.2f} s at most{same}')
+        saved += [f'===== {people} at once, person {i}: {ASKS[i % len(ASKS)]}\n{out[i]["text"]}\n' for i in sorted(out)]
+        if a.save: open(a.save, 'w', encoding='utf-8').write('\n'.join(saved))

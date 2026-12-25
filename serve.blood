@@ -105,10 +105,14 @@ priv fn Seat.place_for(mut s: Seat, ids: Vec<u32>, key: u64) -> Option<u64> need
     if s.places.len() >= s.most || s.mem.cuda.len() == 0 || s.refused == key { return .None }
     // The card's room may change, so the next reply that has to wait asks again.
     s.refused = key
-    if !s.mem.cuda[0].has_room(s.room)? { return .None }
+    if s.mem.cuda[0].no_room(s.room)? is .Some(why) {
+        std.sys.Stdio.eprintln("blama: a request waits, since the card has no room for conversation ${s.places.len() + 1}: $why")
+        return .None
+    }
     let made = s.mem.cuda[0].open_talk(s.room) catch { GpuFailure { what } => { std.sys.Stdio.eprintln("blama: no room for another conversation: $what"); return .None } }
     assert made == s.places.len()
     s.places.push(Place {})
+    std.sys.Stdio.eprintln("blama: ${s.places.len()} conversations have memory on the card now")
     .Some(made)
 }
 
