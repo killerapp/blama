@@ -279,7 +279,7 @@ priv fn whole(b: [u8]) -> u64 {
 }
 
 /// Reads some tokens, or writes one. New text is appended to `out`. An answer ends at a stop text.
-pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
+pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     if r.stops.is_empty() { return r.advance(mut s, d, mut out)? }
     let bit = ""
     let made = r.made
@@ -296,7 +296,7 @@ pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part need
     part
 }
 
-priv fn Reply.advance(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
+priv fn Reply.advance(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     // Another reply has used the memory since, so find out what is left of this one.
     if s.owner != r.key { s.owner = r.key; r.at = 0; r.ahead = Ahead.new(s.guess, s.guesses) }
     if r.at < r.ids.len() {
@@ -372,7 +372,7 @@ pub struct Open { pub id: http.ConnId, pub reply: Reply, pub greeted: bool }
 
 /// The part of the OpenAI chat API that local chat apps need, and llama-server's health check.
 /// Streamed replies are written between requests, by `serve_chat`; others are written at once.
-pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native } {
+pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native, CudaCall } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
         b.add(.Get, "/v1/models", 1)?
@@ -448,7 +448,7 @@ priv fn model_name(path: str) -> str {
     parts[parts.len() - 1].replace(".gguf", "")
 }
 
-priv fn whole_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>, move r: Reply, path: str) -> Answer needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, Native } fails { GpuFailure, std.sys.IoError } {
+priv fn whole_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>, move r: Reply, path: str) -> Answer needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, Native, CudaCall } fails { GpuFailure, std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer unmap(move map)
     let answer = ""
@@ -482,7 +482,7 @@ priv fn event(stamp: u64, model: str, choices: str, rest: str) -> str {
 
 /// Moves the oldest streamed reply, if there is one, on by one step. Answers its connection, the
 /// events to send, and whether they are its last.
-priv fn Desk.work(mut k: Desk, d: [u8], model: str) -> Option<(http.ConnId, str, bool)> needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
+priv fn Desk.work(mut k: Desk, d: [u8], model: str) -> Option<(http.ConnId, str, bool)> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     if k.open.len() == 0 { return .None }
     let id = k.open[0].id
     let first = !k.open[0].greeted
@@ -514,7 +514,7 @@ priv fn Desk.work(mut k: Desk, d: [u8], model: str) -> Option<(http.ConnId, str,
 
 /// Serves the chat API on this machine only. One thread answers requests, and moves one streamed
 /// reply on between them, so a client that hangs up stops its reply.
-pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, port: u16) needs { http.StreamApp, std.tasks.Tasks, std.sys.Host, Native } fails { http.RouteConflict, std.sys.IoError } {
+pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, port: u16) needs { http.StreamApp, std.tasks.Tasks, std.sys.Host, Native, CudaCall } fails { http.RouteConflict, std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer unmap(move map)
     let model = model_name(path)

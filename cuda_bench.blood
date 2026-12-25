@@ -75,8 +75,9 @@ priv fn cuda_cases() -> Vec<CudaCase> {
     all
 }
 
-/// Runs a case `times` times and answers the quickest run in nanoseconds, or what went wrong.
-priv fn Cuda.try_case(mut c: Cuda, t: CudaCase, times: u64) -> u64 needs { std.sys.Stdio, Cudas } fails { GpuFailure } {
+/// Runs a case `times` times and answers the quickest run in nanoseconds and how many registers a thread has. Fails if
+/// an answer is wrong.
+pub fn Cuda.try_case(mut c: Cuda, t: CudaCase, times: u64) -> (u64, u64) needs { Cudas } fails { GpuFailure } {
     let kernel = c.load(t.program)?
     let spans: Vec<Span_> = []
     let at: Vec<u64> = []
@@ -116,8 +117,13 @@ priv fn Cuda.try_case(mut c: Cuda, t: CudaCase, times: u64) -> u64 needs { std.s
     let used = kernel.registers
     c.unload(kernel)?
     if t.wrong(got) is .Some(why) { fail GpuFailure { what: "${t.program.name}: $why" } }
+    (best, used)
+}
+
+/// The same, and says so.
+priv fn Cuda.time_case(mut c: Cuda, t: CudaCase) needs { std.sys.Stdio, Cudas } fails { GpuFailure } {
+    let (best, used) = c.try_case(t, 5)?
     std.sys.Stdio.eprintln("${t.program.name}, ${t.x} by ${t.y} groups: right, ${best / 1000} us${if t.weights > 0.0 { ", ${(t.weights * 1000000000.0 / std.num.max(best, 1).to_f64()).round()} billion weights/s" } else { "" }}, $used registers")
-    best
 }
 
 pub fn bench_cuda(card: u64) needs { std.sys.Host, Cudas } fails { GpuFailure } {
@@ -129,7 +135,7 @@ pub fn bench_cuda(card: u64) needs { std.sys.Host, Cudas } fails { GpuFailure } 
     for i in 0..all {
         let why = try {
             // The large weight steps are only made when it's their turn, since each takes a few hundred megabytes.
-            if cases.get_view(i) is .Some(t) { let _ = c.try_case(t, 5)? } else { let _ = c.try_case(weigh_timing(i - cases.len()), 5)? }
+            if cases.get_view(i) is .Some(t) { c.time_case(t)? } else { c.time_case(weigh_timing(i - cases.len()))? }
             ""
         } catch { GpuFailure { what } => what }
         if why == "" { continue }

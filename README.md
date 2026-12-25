@@ -38,7 +38,10 @@ On a CPU with AVX-512 VNNI (Intel Ice Lake, AMD Zen 4, or newer), build with `BL
 ./blama --gpus                              # what Vulkan offers
 ./blama model.gguf -p "Hello" --gpu         # as many layers as should fit
 ./blama model.gguf -p "Hello" --gpu-layers 20
+./blama model.gguf -p "Hello" --cuda        # through CUDA, on NVIDIA cards
 ```
+
+`--cuda` is new and hasn't run on a real card yet. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. LoRAs, `--drafter` and `--judge` don't work through it yet. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan.
 
 `--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory; see "Long conversations" below.
 
@@ -206,8 +209,8 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `draft.blood`: Glimmer's drafter, on the GPU
 - `judge.blood`: comparing 8-bit readings of a text with 16-bit ones
 - `layout.blood`: the variants of the matrix steps for one vector and for a few
-- `ptx.blood`, `cuda.blood`: writing programs for NVIDIA cards, and calling CUDA's driver (being built, not in use yet)
-- `cuda_model.blood`: a Glimmer's weights and working numbers on such a card
+- `ptx.blood`, `cuda.blood`: writing programs for NVIDIA cards, and calling CUDA's driver (only used with `--cuda`)
+- `cuda_model.blood`, `cuda_pass.blood`: a Glimmer's weights and working numbers on such a card, and a whole pass through it
 - `cuda_read.blood`, `cuda_few.blood`, `cuda_round.blood`, `cuda_plan.blood`, `cuda_weigh.blood`: multiplying by its weights there, for many tokens and for a few, rounding vectors to 8 bits for that, and choosing between them. The first two follow ninfer's `fq4_gemm.cu` ([JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows), Apache License 2.0, in `LICENSE-ninfer`), rewritten as PTX and changed
 - `origin.blood`: recognising Meta's INT4 Glimmer by its weights
 - `trial.blood`: asking the card questions with known answers, and timing the variants

@@ -43,7 +43,7 @@ priv fn note(scores: [f32], next: Option<u32>, ids: [f32], mut out: [f32]) {
 
 /// Reads `ids` from the start, `batch` at a time, and answers notes on each. `like` holds an earlier
 /// reading's, to keep the same tokens, or nothing.
-pub fn Model.sit(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, batch: u64, like: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
+pub fn Model.sit(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, batch: u64, like: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     let _ = mem.rewind(m, 0)
     let notes: Vec<f32> = Vec.filled(ids.len() * NOTE, 0.0)
     let words = m.shape.words
@@ -111,7 +111,7 @@ pub fn Verdict.line(v: Verdict) -> str {
 
 /// Reads each text in 16 bits, then with every kind of 8-bit step this `Gpu` was given, and prints how the
 /// readings compare. Takes at most `most` tokens of a text.
-pub fn judge(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native } fails { GpuFailure } {
+pub fn judge(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
     let (eight, prompt) = (mem.gpu[0].eight, mem.gpu[0].prompt.clone())
     for (name, text) in texts {
         let ids = m.vocab.encode(text, true)

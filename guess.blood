@@ -35,11 +35,11 @@ pub fn Ahead.new(on: bool, count: u64) -> Ahead { Ahead { on, count, guess: [], 
 
 /// What follows `ids`. All but the last of them must have been read. `want` is how many of the
 /// likeliest tokens the choice is made from, or 0 if it takes every score.
-pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, want: u64) -> After needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
+pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, want: u64) -> After needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     let next = ids[ids.len() - 1]
     if a.hit(next) {
         // Guesses of other branches may lie between those that came true.
-        mem.gpu[0].keep(ids.len() - 1 - a.taken.len(), a.taken)
+        mem.keep(ids.len() - 1 - a.taken.len(), a.taken)
         a.right += 1
         return a.after(m, mut mem, want)?
     }
@@ -49,8 +49,8 @@ pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32
     assert left + 1 == ids.len()
     a.taken = []
     a.before = []
-    a.guess = if !a.on || mem.gpu.len() == 0 { [] }
-        else if mem.gpu[0].draft.len() == 0 { repeat_of(ids) }
+    a.guess = if !a.on || !mem.on_card() { [] }
+        else if mem.cuda.len() > 0 || mem.gpu[0].draft.len() == 0 { repeat_of(ids) }
         else {
             let count = std.num.min(a.count, GUESSES)
             if mem.gpu[0].draft[0].noting {
@@ -64,17 +64,15 @@ pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32
                 guess
             } else { mem.gpu[0].guess(m, d, next, ids.len() - 1, count)? }
         }
-    if mem.gpu.len() == 0 { return After { tops: Tops { ids: [], scores: [] }, all: m.read(d, mut mem, [next], false)? } }
+    if !mem.on_card() { return After { tops: Tops { ids: [], scores: [] }, all: m.read(d, mut mem, [next], false)? } }
     let batch: Vec<u32> = [next]
     batch.append_copy(a.guess)
     a.tried += a.guess.len()
     // Copying every score back and looking through them takes longer than the card needs to choose.
     a.each = std.num.min(if want == 1 { 1 } else { TOPS }, m.shape.words)
-    mem.gpu[0].brief = a.each
-    mem.gpu[0].before = a.before.clone()
+    mem.ask(a.each, a.before)
     let rows = try m.read(d, mut mem, batch, true)
-    mem.gpu[0].brief = 0
-    mem.gpu[0].before = []
+    mem.ask(0, [])
     a.rows = rows?
     a.after(m, mut mem, want)?
 }
@@ -94,9 +92,9 @@ priv fn Ahead.hit(mut a: Ahead, next: u32) -> bool {
 priv fn Ahead.last(a: Ahead) -> u64 { if a.taken.len() > 0 { a.taken[a.taken.len() - 1] } else { 0 } }
 
 /// What follows the last guess that came true. The card still has every score of that batch.
-priv fn Ahead.after(a: Ahead, m: Model, mut mem: Memory, want: u64) -> After needs { Native } fails { GpuFailure } {
+priv fn Ahead.after(a: Ahead, m: Model, mut mem: Memory, want: u64) -> After needs { Native, CudaCall } fails { GpuFailure } {
     let tops = Tops { ids: [], scores: [] }
-    if want == 0 || (want > a.each && a.each < m.shape.words) { return After { tops, all: mem.gpu[0].row(m, a.last())? } }
+    if want == 0 || (want > a.each && a.each < m.shape.words) { return After { tops, all: mem.row(m, a.last())? } }
     let size = a.rows.len() / (a.guess.len() + 1)
     let from = a.last() * size
     for i in 0..a.each { tops.ids.push(a.rows[from + i].to_bits()); tops.scores.push(a.rows[from + size / 2 + i]) }

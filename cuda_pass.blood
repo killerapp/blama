@@ -24,6 +24,8 @@ pub struct CudaModel {
     lookers: Lookers, weighers: Weighers, steady: Steady
     /// Two places to put numbers for the card, used in turns, and when it is done with each.
     stages: Vec<(Near_, Moment_)>, turn: u64
+    /// What moves remembered tokens next to each other, and the batch that needs it: its first token, and which of it came true.
+    tidy: Kernel, untidy: Option<(u64, Vec<u64>)>
 }
 
 /// Puts `m` on the card, with room for `room` remembered tokens at first. It reads up to `batch` tokens at once. With `whole`,
@@ -83,7 +85,7 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     }
     let stages: Vec<(Near_, Moment_)> = []
     for _i: u64 in 0..2 { stages.push((c.near(batch * (s.width + s.head) * 4)?, c.moment()?)) }
-    CudaModel { c: Cuda.on_paper(), shape: s, past, room, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0 }
+    CudaModel { c: Cuda.on_paper(), shape: s, past, room, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, untidy: .None }
 }
 
 /// Makes room for `need` remembered tokens, twice as much each time so that it is seldom needed.
@@ -114,6 +116,9 @@ priv fn CudaModel.weigh(mut g: CudaModel, j: Joined, x: u64, stride: u64, y: u64
 pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
     let s = g.shape
     assert n > 0 && n <= g.batch && x.len() == n * s.width
+    // A server's threads take turns.
+    g.c.use_here()?
+    g.tidy_up()?
     g.grow(start + n)?
     let p = g.spots
     let at = g.work.at
@@ -201,9 +206,79 @@ pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u6
     g.c.read_f32(g.work, p.tops * 4, count * asked * 2)?
 }
 
+/// Notes that of the batch read at `start`, the tokens at `taken` came true, one after the other. The first
+/// token of the batch isn't among them.
+pub fn CudaModel.keep(mut g: CudaModel, start: u64, taken: Vec<u64>) {
+    g.untidy = .None
+    for i in 0..taken.len() { if taken[i] != i + 1 { g.untidy = .Some((start, taken.clone())) } }
+}
+/// Moves what is remembered of them side by side, before anything else is read.
+priv fn CudaModel.tidy_up(mut g: CudaModel) needs { Cudas } fails { GpuFailure } {
+    let .Some((start, taken)) = g.untidy.clone() else { return }
+    g.untidy = .None
+    let each = g.shape.kv_heads * g.shape.head * 2
+    let all: Vec<(Span_, Span_)> = []
+    for i in 0..g.layers.len() { if !g.sliding[i] { all.push((g.layers[i].keys, g.layers[i].values)) } }
+    g.c.tidy(g.tidy, all, each, start, taken)?
+    if g.past.forget.kept.place(start) is .Some(at) { g.c.tidy(g.tidy, g.past.layers, each, at, taken)? }
+}
+
+/// Every score after the `i`th token the last `read` answered for. They stay on the card until the next.
+pub fn CudaModel.row(mut g: CudaModel, i: u64) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+    assert i < SCORED
+    g.c.use_here()?
+    g.c.read_f32(g.work, (g.spots.scores + i * g.shape.words) * 4, g.shape.words)?
+}
+
 /// Gives the card back.
 pub fn CudaModel.close(move g: CudaModel) needs { Cudas } fails { GpuFailure } {
     let c = Cuda.on_paper()
     std.mem.swap(mut c, mut g.c)
     c.close()?
+}
+
+/// How far the card's weight steps may be from the processor's on average. Both round vectors to 8 bits, each in its
+/// own way, which makes 1 to 2 percent.
+priv const OFF: f64 = 0.06
+
+/// Tries the programs on this card before anything depends on them: the small steps and attention with numbers whose answers are
+/// known, and the first layer's own weights, and the scores', against the processor. Fails if one is wrong.
+pub fn CudaModel.prove(mut g: CudaModel, m: Model, d: [u8]) needs { Cudas, std.tasks.Tasks } fails { GpuFailure } {
+    for list in [step_cases(), look_cases()] { for t in list { let _ = g.c.try_case(t, 1)? } }
+    g.c.stop_timing()
+    let (s, p) = (g.shape, g.spots)
+    let y = m.layers.get_view(0)
+    let .Some(y) = y else { return }
+    let on = g.layers[0].clone()
+    let seed: u64 = 17
+    for n in [1u64, 16, 40, g.batch] {
+        g.check_weights(d, on.looks, [y.q, y.k, y.v, y.attn_gate ?? y.q], p.a, s.width, p.looked, n, mut seed)?
+        g.check_weights(d, on.o, [y.o], p.mixed, s.heads * s.head, p.o, n, mut seed)?
+        g.check_weights(d, on.feeds, [y.up, y.gate], p.a, s.width, p.fed, n, mut seed)?
+        g.check_weights(d, on.down, [y.down], p.fed, s.hidden * 2, p.o, n, mut seed)?
+        if n <= SCORED { g.check_weights(d, g.out.clone(), [m.out], p.a, s.width, p.scores, n, mut seed)? }
+    }
+}
+
+/// Multiplies `j`, which is made of `parts`, by `n` made-up vectors, and compares the first and last rows of each part
+/// for the first and last vector.
+priv fn CudaModel.check_weights(mut g: CudaModel, d: [u8], j: Joined, parts: [Tensor], x: u64, stride: u64, y: u64, n: u64, mut seed: u64) needs { Cudas, std.tasks.Tasks } fails { GpuFailure } {
+    let some = mixed_up(mut seed, j.cols * std.num.min(n, 8), 2.0)
+    for v in 0..n { g.c.write_f32(g.work, (x + v * stride) * 4, some[v % 8 * j.cols..(v % 8 + 1) * j.cols])? }
+    g.weigh(j, g.work.at + x * 4, stride, g.work.at + y * 4, n)?
+    let rows: u64 = 16
+    let ends: Vec<u64> = if n == 1 { [0] } else { [0, n - 1] }
+    for v in ends {
+        for i in 0..parts.len() {
+            for from in [0u64, parts[i].rows - rows] {
+                let t = Tensor { kind: .Q4_K, at: parts[i].at + from * (parts[i].cols / 256 * 144), cols: parts[i].cols, rows }
+                let want = mul(d, t, some[v % 8 * j.cols..(v % 8 + 1) * j.cols], 1)
+                let got = g.c.read_f32(g.work, (y + v * j.rows + j.first[i] + from) * 4, rows)?
+                let (off, all): (f64, f64) = (0.0, 0.0)
+                for r in 0..rows { let e = (got[r] - want[r]).to_f64(); off += e * e; all += want[r].to_f64() * want[r].to_f64() }
+                // Written so that what is no number counts as wrong.
+                if !(off <= OFF * OFF * all) { fail GpuFailure { what: "the weight step for $n vectors of ${j.cols} numbers is wrong on this card (row ${j.first[i] + from})" } }
+            }
+        }
+    }
 }

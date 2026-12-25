@@ -165,7 +165,7 @@ pub fn Cuda.open(nth: u64) -> Cuda needs { Cudas } fails { GpuFailure } {
 }
 
 /// Makes the calling thread the one that uses the card.
-pub fn Cuda.use_here(c: Cuda) needs { Cudas } fails { GpuFailure } { cuda_check(CudaCall.c1(c.call.current, c.context), "switching to the card")? }
+pub fn Cuda.use_here(c: Cuda) needs { Cudas } fails { GpuFailure } { if c.paper.len() == 0 { cuda_check(CudaCall.c1(c.call.current, c.context), "switching to the card")? } }
 
 /// Gives back the card with everything on it. Nothing else may be asked of `c` after that.
 pub fn Cuda.close(move c: Cuda) needs { Cudas } fails { GpuFailure } {
@@ -368,6 +368,7 @@ pub fn Cuda.time_steps(mut c: Cuda) needs { Cudas } fails { GpuFailure } {
     c.names.clear()
     c.mark("")?
 }
+pub fn Cuda.stop_timing(mut c: Cuda) { c.timing = false; c.names.clear(); c.spent.clear() }
 pub fn Cuda.mark(mut c: Cuda, what: str) needs { Cudas } fails { GpuFailure } {
     if !c.timing { return }
     if c.names.len() == c.events.len() {
