@@ -2,7 +2,7 @@ namespace blama
 
 test "a pass's numbers don't overlap" {
     let s = Shape { family: .MuseGlimmer, layers: 1, width: 6656, hidden: 19968, heads: 32, kv_heads: 2, head: 128, words: 202048, train_ctx: 0, eps: 0.0, window: 2048, logit_scale: 1.0, logit_cap: 0.0 }
-    for batch: u64 in [512u64, 2048] {
+    for batch: u64 in [512u64, 1024, 2048] {
         let (p, all) = spots(s, batch, 131072)
         let next: u64 = 0
         for (at, size) in [
@@ -14,6 +14,32 @@ test "a pass's numbers don't overlap" {
         }
         assert p.packed == next && p.tops >= next + batch * (19968 / 4 + 78 * 3) && p.lists > p.tops && p.look > p.lists && all >= p.look + batch * 32 * 132 && all >= p.look + 256 * 32 * 132
     }
+}
+
+/// How much work all cores of an RTX 4090 could do, busy or not, while it multiplies the weights for 3,072 tokens in batches of `batch`.
+priv fn time_taken(batch: u64) -> u64 {
+    let sum: u64 = 0
+    for (cols, rows) in [(6656u64, 8704u64), (4096, 6656), (6656, 39936), (19968, 6656)] {
+        for p in weigh_plan(rows, batch, 128, 101376, .Blocks(1)) {
+            let .Read(g) = p.weigh else { continue }
+            sum += (p.x * p.y + 127) / 128 * g.rows() * g.vectors() * cols * (3072 / batch)
+        }
+    }
+    sum
+}
+
+test "the larger batch leaves less of an RTX 4090 idle" {
+    let (large, small) = (time_taken(CUDA_BATCHES[0]), time_taken(CUDA_BATCHES[1]))
+    assert large * 100 < small * 92
+}
+
+test "more tokens at once only where the card has free memory for that" {
+    let (gb, sizes): (u64, [u64; 2]) = (1 << 30, [17 << 30, 16 << 30])
+    assert batch_that_fits(sizes, 24 * gb, 22 * gb) == .Some(CUDA_BATCHES[0])
+    // Just enough, but the driver needs some too.
+    assert batch_that_fits(sizes, 24 * gb, 17 * gb) == .Some(CUDA_BATCHES[1])
+    assert batch_that_fits(sizes, 18 * gb, 18 * gb) == .Some(CUDA_BATCHES[1])
+    assert batch_that_fits(sizes, 16 * gb, 16 * gb) is .None
 }
 
 test "matrices become one on the card, in order" {

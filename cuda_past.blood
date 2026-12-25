@@ -62,25 +62,25 @@ pub fn Cuda.widen(mut c: Cuda, old: Span_, size: u64) -> Span_ needs { Cudas } f
     new
 }
 
-/// Most guesses of a round.
+/// Most guesses of a round that can come true where guesses branch: a drafter guesses no more places.
 priv const MOVED: u64 = 15
 
 /// tidy.comp: moves what was remembered of guesses that came true next to what they follow. There is one group, with a
 /// thread for every 8 bytes of a token's keys, which are `each` bytes. Takes the places of the first guess that came true in
 /// keys and in values, where it will be. Then how many there are, and where each comes from: how many places after that,
-/// 4 bits for each, in two words.
+/// a byte for each, in four words.
 pub fn tidy_program(each: u64) -> Program {
     assert each % 8 == 0 && each / 8 <= 1024
     let k = Ptx.new()
     let (keys, values) = (k.address(0), k.address(1))
-    let (count, early, late) = (k.count(2), k.count(3), k.count(4))
+    let (count, places) = (k.count(2), [k.count(3), k.count(4), k.count(5), k.count(6)])
     let me = k.given("%tid.x")
     // A thread reads all of its part before it writes any, and nobody else touches that.
     let found: Vec<(Val, Val, Val)> = []
     for base in [keys, values] {
         let at = k.reach(base, me, 8)
         for t in 0..MOVED {
-            let from = k.words("and.b32", [k.words("shr.u32", [if t < 8 { early } else { late }, .Num((t % 8 * 4).to_i64())]), .Num(15)])
+            let from = k.words("and.b32", [k.words("shr.u32", [places[t / 4], .Num((t % 4 * 8).to_i64())]), .Num(255)])
             let there = k.asks("setp.gt.s32", [count, .Num(t.to_i64())])
             let x = k.long()
             let place = k.reach(at, from, each.to_i64())
@@ -89,12 +89,13 @@ pub fn tidy_program(each: u64) -> Program {
         }
     }
     for (x, to, there) in found { k.only(there, "st.global.b64 ${spot_text(to, 0)}, ${x.text()}") }
-    k.done("tidying up", each / 8, 0, 2, 3)
+    k.done("tidying up", each / 8, 0, 2, 5)
 }
 
 /// Runs it for memories where the batch with those guesses begins at place `at`. `taken` has their places in the batch.
 pub fn Cuda.tidy(mut c: Cuda, tidy: Kernel, layers: Vec<(Span_, Span_)>, each: u64, at: u64, taken: Vec<u64>) needs { Cudas } fails { GpuFailure } {
-    let from: [u32; 2] = [0, 0]
-    for i in 0..taken.len() { from[i / 8] |= (taken[i] - 1).to_u32() << (i % 8 * 4).to_u32() }
-    for (keys, values) in layers { c.run(tidy, [keys.at + (at + 1) * each, values.at + (at + 1) * each], [taken.len().to_u32(), from[0], from[1]], 1, 1)? }
+    assert taken.len() <= MOVED
+    let from: [u32; 4] = [0, 0, 0, 0]
+    for i in 0..taken.len() { from[i / 4] |= (taken[i] - 1).to_u32() << (i % 4 * 8).to_u32() }
+    for (keys, values) in layers { c.run(tidy, [keys.at + (at + 1) * each, values.at + (at + 1) * each], [taken.len().to_u32(), from[0], from[1], from[2], from[3]], 1, 1)? }
 }

@@ -6,22 +6,22 @@ priv fn token_word(t: u64, i: u64, side: u64) -> u32 { (side * 100000 + t * 100 
 test "guesses that came true move side by side on the paper NVIDIA card" {
     let each: u64 = 64
     let p = tidy_program(each)
-    let rounds: Vec<Vec<u64>> = [[2, 5, 6], [1, 2, 3], [3], [2, 4, 5, 7, 8, 9, 10, 12, 13, 15]]
+    let rounds: Vec<Vec<u64>> = [[2, 5, 6], [1, 2, 3], [3], [2, 4, 5, 7, 8, 9, 10, 12, 13, 15], [3, 9, 17, 18, 31]]
     for taken in rounds {
         let card = PtxCard.new(p.text)?
         let at: Vec<u64> = []
         for side: u64 in 0..2 {
             let words: Vec<u32> = []
-            for t: u64 in 0..20 { for i in 0..each / 4 { words.push(token_word(t, i, side)) } }
+            for t: u64 in 0..36 { for i in 0..each / 4 { words.push(token_word(t, i, side)) } }
             at.push(card.give_words(words))
         }
-        let from: [u64; 2] = [0, 0]
-        for i in 0..taken.len() { from[i / 8] |= (taken[i] - 1) << (i % 8 * 4) }
+        let from: [u64; 4] = [0, 0, 0, 0]
+        for i in 0..taken.len() { from[i / 4] |= (taken[i] - 1) << (i % 4 * 8) }
         // The batch begins at place 3.
-        card.launch((1, 1, 1), (p.threads, 1, 1), p.shared, [at[0] + 4 * each, at[1] + 4 * each, taken.len(), from[0], from[1]])?
+        card.launch((1, 1, 1), (p.threads, 1, 1), p.shared, [at[0] + 4 * each, at[1] + 4 * each, taken.len(), from[0], from[1], from[2], from[3]])?
         for side: u64 in 0..2 {
-            let got = card.words(at[side], 20 * each / 4)?
-            for t: u64 in 0..20 { for i in 0..each / 4 {
+            let got = card.words(at[side], 36 * each / 4)?
+            for t: u64 in 0..36 { for i in 0..each / 4 {
                 let was = if t >= 4 && t < 4 + taken.len() { 3 + taken[t - 4] } else { t }
                 assert got[t * each / 4 + i] == token_word(was, i, side)
             } }

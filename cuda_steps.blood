@@ -75,6 +75,67 @@ pub fn norm_program(width: u64, eps: f32) -> Program {
     k.done("norms", threads, 32, 3, 0)
 }
 
+/// Turns rows of a Q4_K matrix, as they are in a model file, into vectors of unit root-mean-square: what Glimmer begins with for
+/// a batch of tokens. They cross over from this computer in an eighth of the size that they have as floats, and the
+/// processor needn't unpack them while the card waits. x is the row. Takes the rows and where the vectors go.
+pub fn rows_program(width: u64, eps: f32) -> Program {
+    assert width % 256 == 0
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (src, dst) = (k.address(0), k.address(1))
+    let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    let stage = k.stage()
+    let from = k.reach(src, t, (width / 256 * 144).to_i64())
+    // Four numbers in a row at a time. Everything is asked for before any of it is used.
+    let asked: Vec<([Val; 4], Val, Val)> = []
+    for i in 0..width / 4 / threads {
+        let c = k.times(me, 4, .Num((i * threads * 4).to_i64()))
+        let at = k.reach(from, k.words("shr.u32", [c, .Num(8)]), 144)
+        let head = four(mut k)
+        k.line("ld.global.v4.b32 ${braced(head)}, ${spot_text(at, 0)}")
+        // Every byte has numbers of two parts of 32: the first in its low half, the second in its high one.
+        let pair = k.words("and.b32", [k.words("shr.u32", [c, .Num(6)]), .Num(3)])
+        let two = k.word()
+        k.load("ld.global.b32", two, k.reach(at, k.times(pair, 32, k.words("and.b32", [c, .Num(31)])), 1), 16)
+        asked.push((head, two, c))
+    }
+    let all: Vec<[Val; 4]> = []
+    let sum = k.reals("mov.f32", [.Float(0.0)])
+    for (head, two, c) in asked {
+        // A block has two 16-bit scales, and for each of its eight parts 6 bits to multiply each of them by. Of parts 4 to 7,
+        // the upper 2 of the 6 are left over from the first four's bytes.
+        let part = k.words("and.b32", [k.words("shr.u32", [c, .Num(5)]), .Num(7)])
+        let by = k.words("shl.b32", [k.words("and.b32", [part, .Num(3)]), .Num(3)])
+        let late = k.asks("setp.gt.u32", [part, .Num(3)])
+        let ends = k.words("shr.u32", [head[3], by])
+        let scales: Vec<Val> = []
+        for i: u64 in 0..2 {
+            let byte = k.words("shr.u32", [head[i + 1], by])
+            let low = k.words("and.b32", [if i == 0 { ends } else { k.words("shr.u32", [ends, .Num(4)]) }, .Num(15)])
+            let high = k.words("and.b32", [k.words("shr.u32", [byte, .Num(2)]), .Num(48)])
+            let six = k.words("selp.b32", [k.words("add.s32", [low, high]), k.words("and.b32", [byte, .Num(63)]), late])
+            let h = k.half()
+            k.op("cvt.u16.u32", h, [if i == 0 { head[0] } else { k.words("shr.u32", [head[0], .Num(16)]) }])
+            scales.push(k.reals("mul.rn.f32", [k.reals("cvt.f32.f16", [h]), k.reals("cvt.rn.f32.u32", [six])]))
+        }
+        let nibbles = k.words("shr.u32", [two, k.words("shl.b32", [k.words("and.b32", [part, .Num(1)]), .Num(2)])])
+        let v: [Val; 4] = [.Num(0), .Num(0), .Num(0), .Num(0)]
+        for e: u64 in 0..4 {
+            let n = k.words("and.b32", [k.words("shr.u32", [nibbles, .Num((e * 8).to_i64())]), .Num(15)])
+            v[e] = k.reals("sub.rn.f32", [k.reals("mul.rn.f32", [scales[0], k.reals("cvt.rn.f32.u32", [n])]), scales[1]])
+        }
+        k.squares(sum, v)
+        all.push(v)
+    }
+    let scale = k.unit(k.total(sum, me, stage, threads, 0), width, eps)
+    let to = k.reach(dst, k.times(t, width.to_i64(), k.times(me, 4, .Num(0))), 4)
+    for i in 0..all.len() {
+        for e in 0..4 { all[i][e] = k.reals("mul.rn.f32", [all[i][e], scale]) }
+        k.store4(to, (i * threads * 16).to_i64(), all[i])
+    }
+    k.done("tokens to vectors", threads, 32, 2, 0)
+}
+
 /// join.comp: adds what a step made to the running vectors, `scaled` first if so, and writes the new ones, scaled for the
 /// next step. x is the vector. Takes what was made, the running vectors, where the scaled ones go, the fixed numbers
 /// for what is added (not used unless `scaled`) and those for the next step.

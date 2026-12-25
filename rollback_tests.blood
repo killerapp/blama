@@ -223,6 +223,24 @@ priv fn after_branches(batch: Vec<u32>, before: Vec<u64>, taken: Vec<u64>) -> (V
     (out, guesses)
 }
 
+test "more guesses than places are taken only where they are worth it" {
+    let (_, r, _) = small_pair()
+    // At every place, 4 tokens are as good as each other, or the first is as good as certain.
+    for (good, count) in [(4u64, 31u64), (1, 15)] {
+        let found: Vec<f32> = Vec.filled(PLACES * (r.top * 2 + r.gate.rows), 0.0)
+        for i in 0..PLACES { for c in 0..r.top {
+            found[i * r.top * 2 + c] = f32.from_bits((i * r.top + c).to_u32())
+            found[i * r.top * 2 + r.top + c] = if c < good { 0.0 } else { -20.0 }
+        } }
+        let (ids, before) = r.choose_branches(found, 4, 15, 31)
+        assert ids.len() == count && before.len() == count + 1
+        for d in depths_of(before, count + 1) { assert d <= 15 }
+        for i in 1..count + 1 { assert before[i] < i }
+        // No two are the same token after the same one.
+        for i in 0..count { for j in 0..i { assert ids[i] != ids[j] || before[i + 1] != before[j + 1] } }
+    }
+}
+
 test "branches are the likeliest guesses, each after the one it follows" {
     let (_, r, _) = small_pair()
     let seed: u64 = 17
@@ -235,7 +253,7 @@ test "branches are the likeliest guesses, each after the one it follows" {
             found[i * r.top * 2 + r.top + c] = -(c.to_f32()) * ((seed >> 20) % 100).to_f32() / 50.0
         } }
         for j in 0..PLACES * r.gate.rows { seed = random_step(seed); found[PLACES * r.top * 2 + j] = (seed >> 40).to_f32() / 8388608.0 - 1.0 }
-        let (ids, before) = r.choose_branches(found, 4, 15)
+        let (ids, before) = r.choose_branches(found, 4, 15, 15)
         assert ids.len() == 15 && before.len() == 16
         for i in 1..16 { assert before[i] < i }
         // The likeliest chain comes first, and is as `choose` has it for as long as it goes.
