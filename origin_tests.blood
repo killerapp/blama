@@ -1,0 +1,50 @@
+namespace blama
+
+/// `t` moved to `end`, and what comes next 64 bytes after it.
+priv fn placed_next(t: Tensor, mut end: u64, mut spots: Vec<(u64, u64)>) -> Tensor {
+    let at = end
+    end += t.size() + 64
+    spots.push((at, t.size()))
+    Tensor { kind: t.kind, at, cols: t.cols, rows: t.rows }
+}
+
+test "a file's mark covers every matrix, in its order, and nothing else" {
+    let s = Shape { family: .MuseGlimmer, layers: 3, width: 512, hidden: 1024, heads: 4, kv_heads: 2, head: 64, words: 300, train_ctx: 8192, eps: 1e-5, window: 5, logit_scale: 0.5, logit_cap: 30.0 }
+    let m = hollow(s, false)
+    // The matrices one after another, with 64 bytes between them that belong to none.
+    let end: u64 = 64
+    let spots: Vec<(u64, u64)> = []
+    m.embed = placed_next(m.embed, mut end, mut spots)
+    for i in 0..m.layers.len() {
+        let y = m.layers[i].clone()
+        y.q = placed_next(y.q, mut end, mut spots); y.k = placed_next(y.k, mut end, mut spots); y.v = placed_next(y.v, mut end, mut spots); y.o = placed_next(y.o, mut end, mut spots)
+        y.up = placed_next(y.up, mut end, mut spots); y.gate = placed_next(y.gate, mut end, mut spots); y.down = placed_next(y.down, mut end, mut spots)
+        if y.attn_gate is .Some(t) { y.attn_gate = .Some(placed_next(t, mut end, mut spots)) }
+        m.layers[i] = y
+    }
+    m.out = placed_next(m.out, mut end, mut spots)
+    assert spots.len() == 2 + 3 * 8
+    let d: Vec<u8> = []
+    let seed: u64 = 3
+    for _i in 0..end { seed = random_step(seed); d.push((seed >> 40 & 255).to_u8()) }
+
+    // FNV-1a over 1,024 bytes at the start, the middle and the end of each, written out.
+    let want: u64 = 0xcbf29ce484222325
+    for (at, size) in spots {
+        for from in [at, at + size / 2, at + size - 1024] { for i in from..from + 1024 { want = (want ^ d[i].to_u64()).wrapping_mul(0x100000001b3) } }
+    }
+    assert m.mark(d) == want
+    // Another model with Glimmer's shape isn't Meta's.
+    assert !m.trained_for_bytes(d)
+
+    // A change to any matrix shows, one between them doesn't.
+    for (at, size) in spots {
+        for i in [at, at + size / 2, at + size - 1] {
+            d[i] = d[i] ^ 1
+            assert m.mark(d) != want
+            d[i] = d[i] ^ 1
+        }
+        d[at - 1] = d[at - 1] ^ 1
+        assert m.mark(d) == want
+    }
+}
