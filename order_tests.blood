@@ -393,6 +393,7 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false, even: bool = false) -
             prompt.vote = VOTE
             prompt.swish = FINE_SWISH
             prompt.swish_keep = KEEP_SWISH
+            prompt.lookers = [Looker { pipe: TOGETHER, asks: 64, beside: 1, each: 1.0 }]
             prompt.shapes = [Shaped { pipe: FINE_STREAM, mend: MEND, tall: 128, wide: 64, beside: 1, rate: 1.0, joint: FINE_STREAM }]
         }
     }
@@ -808,7 +809,9 @@ test "shaders touch only what the proofs say" {
                 tried(MEND, MEND_SPV, [128, 64], [2, 44, 1024, 21, 2, 16384], 1, 1, head)?
             }
             for window: u32 in [0u32, 9] {
-                if together_settings(shape, 256, 64, true) is .Some(s) { tried(TOGETHER, TOGETHER_SPV, s, [64, 4, 2, 128, 10, window, 512, 12288, 0, 0, 0, 20992, 33], 4, 2, head)? }
+                for (group, asks, _each) in LOOKERS {
+                    if together_settings(shape, group, 64, true, asks) is .Some(s) { tried(TOGETHER, TOGETHER_SPV, s, [64, 4, 2, 128, 10, window, 512, 12288, 0, 0, 0, 20992, 33], 4, if asks == 32 { 2 } else { 1 }, head)? }
+                }
             }
         }
         // Halves of ones, so that no weight is infinite.

@@ -7,8 +7,8 @@ namespace blama
 
 /// `heads` is 4, with 2 for keys and values. Runs workgroup (`h`, `y`) and says what is wrong with it.
 /// `without` leaves out one of the shader's barriers, counted from 0.
-priv fn together_wrong(t: TileShape, deal: u64, n: u64, start: u64, window: u64, head: u64, gated: bool, h: u64, y: u64, without: Option<u64>) -> str {
-    let .Some(settings) = together_settings(t, 256, head.to_u32(), gated) else { return "no settings" }
+priv fn together_wrong(t: TileShape, deal: u64, n: u64, start: u64, window: u64, head: u64, gated: bool, h: u64, y: u64, without: Option<u64>, group: u32 = 256, asks: u64 = 32) -> str {
+    let .Some(settings) = together_settings(t, group, head.to_u32(), gated, asks.to_u32()) else { return "no settings" }
     let (heads, share): (u64, u64) = (4, 2)
     let (kw, all, seen, seed) = (heads / share * head, heads * head, start + n, 5u64)
     let (q, open) = (spread(mut seed, n * all, 9.0), spread(mut seed, n * all, 4.0))
@@ -29,12 +29,12 @@ priv fn together_wrong(t: TileShape, deal: u64, n: u64, start: u64, window: u64,
     for x in values { p.second.push(bits_(x)) }
     p.length = seen * kw
     p.push = [head.to_u32(), heads.to_u32(), share.to_u32(), kw.to_u32(), start.to_u32(), window.to_u32(), 0, (n * all * 2).to_u32(), 0, 0, 0, (n * all).to_u32(), n.to_u32()]
-    p.all = (heads, (n + ASKING - 1) / ASKING)
+    p.all = (heads, (n + asks - 1) / asks)
     let why = try { p.run(h, y)?; "" } catch { Fault { what } => what }
     if why.len() > 0 { return why }
-    let to = std.num.min(y * ASKING + ASKING, n)
-    if p.written.len() != (to - y * ASKING) * head { return "results are missing" }
-    for t in y * ASKING..to {
+    let to = std.num.min(y * asks + asks, n)
+    if p.written.len() != (to - y * asks) * head { return "results are missing" }
+    for t in y * asks..to {
         for i in 0..head {
             let v = p.work[n * all * 2 + t * all + h * head + i]
             if !is_known(v) { return "a result is missing" }
@@ -64,4 +64,37 @@ test "together.comp keeps to the window on paper" {
 
 test "together.comp needs every one of its barriers" {
     for i: u64 in 0..8 { assert together_wrong(RTX, 0, 40, 90, 0, 64, true, 0, 0, .Some(i)) != "" }
+}
+
+test "together.comp is right on paper for 64 tokens at a time, and in half as many invocations" {
+    assert together_wrong(RTX, 2, 65, 95, 0, 128, true, 1, 0, .None, 256, 64) == ""
+    assert together_wrong(RTX, 3, 65, 95, 0, 128, true, 2, 1, .None, 256, 64) == ""
+    assert together_wrong(RTX, 1, 70, 150, 70, 128, true, 3, 0, .None, 256, 64) == ""
+    assert together_wrong(RTX, 0, 40, 150, 70, 128, true, 1, 0, .None, 128, 32) == ""
+    assert together_wrong(RTX, 3, 40, 90, 0, 128, false, 2, 1, .None, 128, 32) == ""
+    for i: u64 in 0..8 { assert together_wrong(RTX, 0, 64, 90, 0, 64, true, 0, 0, .Some(i), 256, 64) != "" }
+}
+
+test "together.comp's blocks of tiles cover everything" {
+    for t in [RTX, TileShape { edge: 8, sub: 8, shared: 49152, deep: 32 }, TileShape { edge: 16, sub: 64, shared: 49152, deep: 0 }] {
+        for (group, asks) in [(256u32, 32u32), (256, 64), (128, 32), (128, 64)] {
+            for head in [64u32, 128, 192, 320] {
+                let .Some(s) = together_settings(t, group, head, true, asks) else { continue }
+                let (downs, deeps, subs) = (asks / t.edge, head / t.edge, group / t.sub)
+                assert downs % s[6] == 0 && downs % s[7] == 0 && deeps % s[8] == 0
+                assert downs / s[6] * (64 / t.edge) <= subs && downs / s[7] * (deeps / s[8]) <= subs
+            }
+        }
+    }
+    // What an RTX 4090 makes of Glimmer: tiles in blocks of two and of four.
+    let .Some(s) = together_settings(RTX, 256, 128, true, 64) else { assert false; return }
+    assert (s[6], s[7], s[8]) == (2, 2, 2)
+}
+
+test "small batches go to small workgroups" {
+    let (narrow, wide) = (Looker { pipe: 1, asks: 32, beside: 1, each: 1.0 }, Looker { pipe: 2, asks: 64, beside: 1, each: 1.3 })
+    // 256 workgroups fill 128 cores twice, and 512 four times.
+    assert pick_looker([narrow, wide], 128, 32, 512).pipe == 2
+    // 64 leave half of them idle, as 128 don't.
+    assert pick_looker([narrow, wide], 128, 32, 128).pipe == 1
 }

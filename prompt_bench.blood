@@ -74,8 +74,7 @@ pub fn bench_prompts(card: u64) needs { std.sys.Host, Native } fails { GpuFailur
     let (heads, share, head): (u64, u64, u64) = (32, 16, 128)
     let (kw, all) = (heads / share * head, heads * head)
     let spans: Vec<(u64, u64)> = if quick { [(128, 64)] } else { [(278, 512), (3448, 512)] }
-    let .Some(settings) = together_settings(tiles, 256, head.to_u32(), true) else { return }
-    let (focus, together) = (dev.pipeline(FOCUS_SPV, [4, 1])?, dev.pipeline(TOGETHER_SPV, settings)?)
+    let focus = dev.pipeline(FOCUS_SPV, [4, 1])?
     for (start, n) in spans {
         let seen = start + n
         // As many new tokens at a time as Gpu.read would take.
@@ -105,9 +104,15 @@ pub fn bench_prompts(card: u64) needs { std.sys.Host, Native } fails { GpuFailur
         push[7] = (n * all * 3).to_u32()
         push[9] = 0
         push.push(n.to_u32())
-        let two = dev.again([Shot { pipe: together, base, sets: [past, past], push, x: heads, y: (n + ASKING - 1) / ASKING }])?
-        let got = dev.results(work, stage, n * all * 3, n * all)?
-        std.sys.Stdio.eprintln("attention for $n tokens after $start: ${tenth(one / 1e3)} us, with --together ${tenth(two / 1e3)} us, ${verdict(got, right, 0.02)}")
+        std.sys.Stdio.eprintln("attention for $n tokens after $start: ${tenth(one / 1e3)} us")
+        for (group, asks, _each) in LOOKERS {
+            if group > c.group { continue }
+            let .Some(settings) = together_settings(tiles, group, head.to_u32(), true, asks) else { continue }
+            let pipe = dev.pipeline(TOGETHER_SPV, settings)?
+            let two = dev.again([Shot { pipe, base, sets: [past, past], push: push.clone(), x: heads, y: (n + asks.to_u64() - 1) / asks.to_u64() }])?
+            let got = dev.results(work, stage, n * all * 3, n * all)?
+            std.sys.Stdio.eprintln("  with --together, $asks tokens for $group invocations: ${tenth(two / 1e3)} us, ${verdict(got, right, 0.02)}")
+        }
     }
 }
 
