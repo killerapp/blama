@@ -84,7 +84,7 @@ What rounding costs was also measured without a card, by rounding the same way i
 
 So none is clearly worse than 16 bits on these texts, but `--bulk fine` moves the model's choices about a sixth as far as `--bulk auto`, for one more multiplication in 256. The file was Unsloth's, not Meta's.
 
-With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens are guessed at once, up to 15: that many with a drafter, and 7 without, unless you say otherwise. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models).
+With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens are guessed at once, up to 15: that many with a drafter, and 7 without, unless you say otherwise. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models). Where the last 32 tokens have come up before in the same order, blama copies what followed then instead of asking the drafter, which saves the drafter's share of the round.
 
 When it starts, blama reads a batch of made-up tokens, so that the card is awake and its shaders ready before the first prompt. While the card reads one batch of a long prompt, the processor prepares the next, and only the last batch gets scores.
 
@@ -97,6 +97,8 @@ When it starts, blama reads a batch of made-up tokens, so that the card is awake
 ```
 
 `--lora-scale X` applies more or less of it. The LoRA is added while running, so the model file stays as it is. It must be a GGUF LoRA for the model's own family, and may adjust the attention and feed-forward matrices only; anything else is refused.
+
+On a card, `lower.comp` does the first half of an adjustment, a few long rows whose columns are shared out, and `raise.comp` adds the second half right to the result. General matrix shaders share out rows, so with a LoRA of 2 rows most of the card had nothing to do: an RTX 4090 read a prompt of 195 tokens at 720 a second with such a LoRA and 2,014 without. The new steps aren't timed there yet.
 
 ### Behind llama-swap
 

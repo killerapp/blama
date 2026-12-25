@@ -386,7 +386,11 @@ pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u6
     let p = g.draft[0].at
     let x: Vec<f32> = Vec.with_capacity(n * r.width)
     // As they are in the file: only Glimmer itself scales them.
-    for i in 0..n { read_row(d, m.embed, (if i == 0 { last } else { r.mask }).to_u64(), mut x) }
+    // The card waits for these, so the one that all but the first share is unpacked only once.
+    read_row(d, m.embed, last.to_u64(), mut x)
+    let blank: Vec<f32> = Vec.with_capacity(r.width)
+    read_row(d, m.embed, r.mask.to_u64(), mut blank)
+    for _i in 1..n { x.append_copy(blank) }
     let angles = angles_of(g.draft[0].r.turn, start, n)
     g.stage.write_f32(0, x)
     g.stage.write_f32(x.len() * 4, angles)
@@ -482,15 +486,16 @@ priv fn Drafter.choose(r: Drafter, found: Vec<f32>, last: u32, many: u64) -> Vec
     let rank = r.gate.rows
     let out: Vec<u32> = []
     let before = last
+    let (way, to): (Vec<f32>, Vec<f32>) = ([], [])
     for i in 0..many {
-        let way: Vec<f32> = []
+        way.clear()
         read_row(r.pairs, r.before, before.to_u64(), mut way)
         for j in 0..rank { way[j] = way[j] * found[PLACES * r.top * 2 + i * rank + j] }
         let best: u32 = 0
         let high = std.f32.NEG_INFINITY
         for c in 0..r.top {
             let id = found[i * r.top * 2 + c].to_bits()
-            let to: Vec<f32> = []
+            to.clear()
             read_row(r.pairs, r.after, id.to_u64(), mut to)
             let score = found[i * r.top * 2 + r.top + c] + dot_f32(way, to)
             if score > high { high = score; best = id }
