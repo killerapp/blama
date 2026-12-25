@@ -58,6 +58,8 @@ pub struct Model {
     pub calls_tools: bool
     /// The LoRA's numbers, if one is loaded.
     pub extra: Vec<u8>
+    /// The pictures it was shown.
+    pub pictures: Album = Album {}
 }
 
 pub struct Reader { pub info: gguf.Info }
@@ -305,7 +307,7 @@ priv fn rotate(mut x: Vec<f32>, heads: u64, head: u64, start: u64, turn: Vec<f32
     }
 }
 
-priv fn softmax(mut x: Vec<f32>) {
+pub fn softmax(mut x: Vec<f32>) {
     let top = std.f32.NEG_INFINITY
     for v in x { if v > top { top = v } }
     let sum: f64 = 0.0
@@ -336,11 +338,11 @@ priv fn attend(a: Look, q: [f32], keys: [f32], values: [f32], c: u64, mut out: [
     }
 }
 
-/// Adds the vectors that `tokens` begin as to `x`.
+/// Adds the vectors that `tokens` begin as to `x`. Those of pictures must be in the album.
 pub fn Model.embed_all(m: Model, d: [u8], tokens: [u32], mut x: Vec<f32>) {
     let from = x.len()
     x.reserve(tokens.len() * m.shape.width)
-    for t in tokens { read_row(d, m.embed, t.to_u64(), mut x) }
+    for t in tokens { if t >= PICTURED { m.pictures.piece(t, m.shape.width, mut x) } else { read_row(d, m.embed, t.to_u64(), mut x) } }
     if m.shape.family != .MuseGlimmer { return }
     for i in 0..tokens.len() { rms_norm(mut x.items.slice_mut(from + i * m.shape.width, from + (i + 1) * m.shape.width), [], m.shape.eps) }
 }

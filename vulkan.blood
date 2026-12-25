@@ -591,14 +591,23 @@ pub fn Device.pair(mut d: Device, a: Buffer, b: Buffer) -> u64 needs { Native } 
     set
 }
 
+/// A pair of the same piece of a buffer twice: bytes `from` to `to`. `from` is a multiple of 256.
+pub fn Device.pair_from(mut d: Device, a: Buffer, from: u64, to: u64) -> u64 needs { Native } fails { GpuFailure } {
+    let set = d.pair(a, a)?
+    if !d.dry { d.point(set, 0, a, from, to - from); d.point(set, 1, a, from, to - from) }
+    set
+}
+
 /// Points an existing pair at other buffers. No recorded work may still be using it.
 pub fn Device.repair(mut d: Device, set: u64, a: Buffer, b: Buffer) needs { Native } {
     if d.dry { d.pairs.insert(set, (a.buf, b.buf)); return }
-    for i: u32 in 0..2 {
-        let buffer = d.nest.put(BufferPart { buf: if i == 0 { a.buf } else { b.buf }, at: 0, size: std.u64.MAX })
-        let write = d.nest.put(SetWrite { kind: 35, next: 0, set, binding: i, item: 0, n: 1, what: 7, image: 0, buffer, texel: 0 })
-        Call.update_sets(d.call.update, d.dev, 1, write, 0, 0)
-    }
+    d.point(set, 0, a, 0, std.u64.MAX)
+    d.point(set, 1, b, 0, std.u64.MAX)
+}
+priv fn Device.point(mut d: Device, set: u64, binding: u32, b: Buffer, at: u64, size: u64) needs { Native } {
+    let buffer = d.nest.put(BufferPart { buf: b.buf, at, size })
+    let write = d.nest.put(SetWrite { kind: 35, next: 0, set, binding, item: 0, n: 1, what: 7, image: 0, buffer, texel: 0 })
+    Call.update_sets(d.call.update, d.dev, 1, write, 0, 0)
 }
 
 priv fn Device.start(mut d: Device) needs { Native } fails { GpuFailure } {

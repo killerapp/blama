@@ -52,6 +52,17 @@ float run(uint row, uint c, uint xs) {
         }
         return sum * half_at(b);
     }
+    if (KIND == 3) { // Q4_1
+        uint b = row + c * 10;
+        float all = 0.0;
+        for (uint i = 0; i < 8; i++) {
+            uint t = uint(d[b + 2 + i]);
+            uint q = xs + i * 2;
+            sum += float(t & 15) * w[q] + float((t >> 8) & 15) * w[q + 1] + float((t >> 4) & 15) * w[q + 16] + float(t >> 12) * w[q + 17];
+            all += w[q] + w[q + 1] + w[q + 16] + w[q + 17];
+        }
+        return sum * half_at(b) + all * half_at(b + 1);
+    }
     if (KIND == 6) { // Q5_0
         uint b = row + c * 11;
         uint top = uint(d[b + 1]) | (uint(d[b + 2]) << 16);

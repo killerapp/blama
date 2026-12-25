@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --cuda to have an NVIDIA one do it through CUDA where it can (new, and not timed yet), or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, which it does by itself for the INT4 Glimmer that Meta trained for that, --round off not to, or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both, --bench-cuda N checks and times what blama has for CUDA so far), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text (with --cuda, its ways to round to 8 bits; --judge-save FILE keeps the 16-bit reading of a start without --cuda, and --judge-with FILE compares those of --cuda with it), --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without), --one-chain to never let it guess several tokens for one place, --log-guesses FILE to note what the drafter weighed for every token (slow, see tools/guesses.py), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, --ctx N to set aside room for a conversation of N tokens, and --remember-all to keep the whole conversation in every layer, which takes up to four times the memory with Glimmer but lets it go back to any earlier point without rereading.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo show it pictures, use --mmproj FILE.gguf, the picture file that goes with the model. The API then takes them, and --image FILE adds one to the prompt. --image-max-tokens N sets how finely it looks (1024, at most 4096).\nTo use a graphics card, add --gpu, or --cuda to have an NVIDIA one do it through CUDA where it can (new, and not timed yet), or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, which it does by itself for the INT4 Glimmer that Meta trained for that, --round off not to, or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both, --bench-cuda N checks and times what blama has for CUDA so far), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text (with --cuda, its ways to round to 8 bits; --judge-save FILE keeps the 16-bit reading of a start without --cuda, and --judge-with FILE compares those of --cuda with it), --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without), --one-chain to never let it guess several tokens for one place, --log-guesses FILE to note what the drafter weighed for every token (slow, see tools/guesses.py), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, --ctx N to set aside room for a conversation of N tokens, and --remember-all to keep the whole conversation in every layer, which takes up to four times the memory with Glimmer but lets it go back to any earlier point without rereading.\n"
 
 struct BadUse { why: str }
 
@@ -10,10 +10,10 @@ pub fn main() -> u8 {
         provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
             try {
                 if run()? is .Some(job) {
-                    let Job { seat, path, port } = move job
+                    let Job { seat, path, sight, port } = move job
                     let desk = std.sync.Shared.new_mutex(Desk { seat: move seat, open: [] })
                     defer std.sync.Shared.release_mutex(move desk)
-                    provide { ChatApp(desk, path) } { serve_chat(desk, path, port)? }
+                    provide { ChatApp(desk, path, sight) } { serve_chat(desk, path, sight, port)? }
                 }
                 0
             } catch {
@@ -29,8 +29,8 @@ pub fn main() -> u8 {
     }
 }
 
-/// What `--serve` asks for.
-struct Job { seat: Seat, path: str, port: u16 }
+/// What `--serve` asks for. `sight` is the picture file, or empty.
+struct Job { seat: Seat, path: str, sight: str, port: u16 }
 
 /// Does what the command line says, except serving, which it hands back.
 fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall } fails { BadUse, BadChat, GpuFailure, Unsupported, std.sys.IoError, std.Malformed, std.Overflow } {
@@ -39,6 +39,9 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     let prompt = ""
     let dump = ""
     let lora = ""
+    let sight = ""
+    let images: Vec<str> = []
+    let most_seen = SEEN
     let effort: Effort = .Low
     let lora_scale: f32 = 1.0
     let limit: u64 = 200
@@ -136,6 +139,9 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         else if a == "--layout" { layout = v }
         else if a == "--guesses" { guesses = .Some(std.num.parse_u64(v)?) }
         else if a == "--log-guesses" { notes = v }
+        else if a == "--mmproj" { sight = v }
+        else if a == "--image" { images.push(v) }
+        else if a == "--image-max-tokens" { most_seen = std.num.clamp(std.num.parse_u64(v)?, 1, MOST_SEEN) }
         else if a == "--lora" { lora = v }
         else if a == "--lora-scale" { lora_scale = std.num.parse_f64(v)?.to_f32() }
         else if a == "--bench" { bench_card(std.num.parse_u64(v)?)?; return .None }
@@ -144,7 +150,9 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         else if a == "--serve" { port = std.num.parse_u64(v)? }
         else { fail BadUse { why: "unknown option $a" } }
     }
-    if path == "" || (prompt == "" && port == 0 && judged.len() == 0) { fail BadUse { why: "a model and a prompt are needed" } }
+    // With only a picture, `--dump` tells what the model sees of it.
+    let looking = images.len() == 1 && prompt == "" && dump != ""
+    if path == "" || (prompt == "" && port == 0 && judged.len() == 0 && !looking) { fail BadUse { why: "a model and a prompt are needed" } }
     if (save != "" || with != "") && judged.len() == 0 { fail BadUse { why: "--judge-save and --judge-with need --judge" } }
     if save != "" && cuda { fail BadUse { why: "--judge-save keeps readings in 16 bits, which --cuda doesn't have" } }
     if with != "" && !cuda { fail BadUse { why: "--judge-with needs --cuda" } }
@@ -156,6 +164,10 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     let d = map.view_of()
     let m = Model.load(d)?
     if lora != "" { m.adapt(std.sys.Fs.read(lora)?, lora_scale)? }
+    if images.len() > 0 && sight == "" { fail BadUse { why: "--image needs --mmproj" } }
+    let seen = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(if sight == "" { path } else { sight }))?
+    defer unmap(move seen)
+    let eyes: Option<Eyes> = if sight == "" { .None } else { .Some(Eyes.load(seen.view_of(), m, most_seen)?) }
     let gpus: Vec<Gpu> = []
     let cudas: Vec<CudaModel> = []
     if cuda {
@@ -166,17 +178,21 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         if cudas.len() > 0 { std.sys.Stdio.eprintln("blama: CUDA on ${cudas[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s") }
     }
     if drafter != "" && !gpu { fail BadUse { why: "--drafter needs --gpu or --cuda" } }
+    // What it takes to look at pictures on the card. Through CUDA, blama can't yet, so the processor does.
+    let on_card = gpu && cudas.len() == 0 && (if eyes is .Some(e) { e.even() } else { false })
+    let (least, beside): (u64, u64) = if eyes is .Some(e) && on_card { e.room() } else { (0, 0) }
     if drafter != "" && cudas.len() == 0 {
         let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
         defer unmap(move more)
         let r = Drafter.load(more.view_of(), m)?
-        let g = Gpu.open(m, d, gpu_layers, card, room, r.size(), rounded, whole)?
+        let g = Gpu.open(m, d, gpu_layers, card, room, r.size() + beside, rounded, whole, least)?
         g.attach(move r, more.view_of())?
         gpus.push(move g)
     } else if gpu && cudas.len() == 0 {
-        let g = Gpu.open(m, d, gpu_layers, card, room, 0, rounded, whole)?
+        let g = Gpu.open(m, d, gpu_layers, card, room, beside, rounded, whole, least)?
         gpus.push(move g)
     }
+    if eyes is .Some(e) && on_card { gpus[0].watch_pictures(e, seen.view_of())? }
     if gpus.len() > 0 {
         let before = std.sys.Clock.now()
         // Rounding is part of how these weights were trained, so nobody has to ask for it either.
@@ -216,10 +232,13 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     }
     if port > 0 {
         if port > 65535 { fail BadUse { why: "--serve needs a port below 65536" } }
-        return .Some(Job { seat: Seat { model: move m, mem: move mem, seen: [], effort, guess, guesses }, path: move path, port: port.to_u16() })
+        return .Some(Job { seat: Seat { model: move m, mem: move mem, seen: [], effort, guess, guesses, eyes: move eyes }, path: move path, sight: move sight, port: port.to_u16() })
     }
-    let text = if raw { prompt } else { chat_prompt(m, [Turn { role: "user", content: prompt }], [], effort, today())? }
-    let ids = m.vocab.encode(text, true)
+    let shown: Vec<Shown> = []
+    let marks = ""
+    if eyes is .Some(e) { for f in images { marks.push(picture_mark(shown.len())); shown.push(e.show(std.sys.Fs.read(f)?)?) } }
+    let text = if raw { "$marks$prompt" } else { chat_prompt(m, [Turn { role: "user", content: "$marks$prompt" }], [], effort, today())? }
+    let (ids, looks) = m.encode(text, shown)?
     if ids.len() == 0 { fail BadUse { why: "the prompt is empty" } }
     if ids_only {
         let line = "tokens"
@@ -228,6 +247,15 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     }
     if profile { mem.watch()? }
     let t0 = std.sys.Clock.now()
+    if eyes is .Some(e) {
+        for g in looks { if !m.pictures.has(g.page) { m.pictures.keep(g.page, mem.see(e, seen.view_of(), shown[g.shown])?) } }
+        if looking {
+            std.sys.Fs.write(dump, bytes_of(m.pictures.pages[0].vectors))?
+            return .None
+        }
+        if looks.len() > 0 { std.sys.Stdio.eprintln("blama: looked at ${looks.len()} pictures in ${tenth((std.sys.Clock.now() - t0).to_f64() / 1e9)} s") }
+        t0 = std.sys.Clock.now()
+    }
     let scores: Vec<f32> = []
     let read: u64 = 0
     let every: Vec<u8> = []
@@ -235,10 +263,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         let to = std.num.min(read + (if dump != "" { SCORED } else { mem.stride() }), ids.len())
         scores = m.read(d, mut mem, ids[read..to], dump != "", if dump != "" { [] } else { std.slice.to_vec(ids[to..std.num.min(to + mem.stride(), ids.len())]) })?
         if dump != "" {
-            for v in scores {
-                let w = v.to_bits()
-                for k: u32 in 0..4 { every.push(((w >> (k * 8)) & 255).to_u8()) }
-            }
+            every.append_copy(bytes_of(scores))
         }
         read = to
     }
@@ -328,6 +353,12 @@ pub fn today() -> str needs { std.sys.Clock } {
     let now = std.sys.Clock.wall()
     let t = std.time.local(now) catch { std.sys.IoError { .. } => std.time.utc(now) }
     std.time.format_civil(t, "%Y-%m-%d")
+}
+
+priv fn bytes_of(x: Vec<f32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(x.len() * 4)
+    for v in x { put_word(mut out, v.to_bits()) }
+    out
 }
 
 /// Prints where the GPU's time went out of `whole` nanoseconds, and starts over.

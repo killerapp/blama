@@ -116,12 +116,14 @@ priv fn Ahead.after(a: Ahead, m: Model, mut mem: Memory, want: u64) -> After nee
 }
 
 /// What followed the last time the text went like it does now: the longest match wins, and the latest
-/// of equals. A longer match gives more guesses.
+/// of equals. A longer match gives more guesses. The model never writes a picture, so guesses end before one.
 pub fn repeat_of(ids: Vec<u32>) -> Vec<u32> {
     let (best, from) = match_of(ids)
     if best < ALIKE { return [] }
     let count: u64 = if best < 8 { 7 } else { GUESSES }
-    std.slice.to_vec(ids[from..std.num.min(from + count, ids.len())])
+    let out = std.slice.to_vec(ids[from..std.num.min(from + count, ids.len())])
+    for i in 0..out.len() { if out[i] >= PICTURED { out.truncate(i); break } }
+    out
 }
 
 /// The `count` tokens that followed then, if the text has gone the same way for so long that it is likely to
@@ -129,6 +131,7 @@ pub fn repeat_of(ids: Vec<u32>) -> Vec<u32> {
 pub fn copy_of(ids: Vec<u32>, count: u64) -> Option<Vec<u32>> {
     let (best, from) = match_of(ids)
     if best < SURE || from + count > ids.len() { return .None }
+    for t in ids[from..from + count] { if t >= PICTURED { return .None } }
     .Some(std.slice.to_vec(ids[from..from + count]))
 }
 

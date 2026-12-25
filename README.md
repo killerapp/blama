@@ -8,8 +8,9 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 
 | | |
 |---|---|
-| Model families | `llama` (Llama-style models such as SmolLM2), `muse-glimmer` (Muse Glimmer 1.0 and 1.5, text only) |
-| Number formats | F32, F16, Q8_0, Q4_0, Q5_0, Q4_K, Q5_K, Q6_K |
+| Model families | `llama` (Llama-style models such as SmolLM2), `muse-glimmer` (Muse Glimmer 1.0 and 1.5) |
+| Pictures | with Muse Glimmer and its picture file (`--mmproj`), over the API and with `--image`: PNG, JPEG, GIF, WebP and BMP |
+| Number formats | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q4_K, Q5_K, Q6_K |
 | Tokenizers | SentencePiece, GPT-2, SmolLM, and the o200k-style splitter Glimmer uses |
 | Graphics cards | any with Vulkan 1.1 and 16-bit storage, for every number format above. Layers that don't fit stay on the CPU |
 | LoRA | one GGUF LoRA on top of the model, on the CPU or a card |
@@ -19,7 +20,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 
 ## What doesn't
 
-Images and video, JSON-only replies (`response_format`), mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
+Video, pictures that a request only links to, JSON-only replies (`response_format`), mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
 
 ## Use
 
@@ -31,6 +32,34 @@ blood build blama.main -o blama
 ```
 
 On a CPU with AVX-512 VNNI (Intel Ice Lake, AMD Zen 4, or newer), build with `BLOOD_CPU=icelake-server` for more speed. That build won't run on older CPUs.
+
+### Pictures
+
+```sh
+./blama model.gguf --mmproj mmproj.gguf --image photo.jpg -p "What is this?" --gpu
+./blama model.gguf --mmproj mmproj.gguf --serve 8000 --gpu
+```
+
+The part of Glimmer that sees comes in a file of its own, the one llama.cpp takes with `--mmproj`. For Meta's INT4 Glimmer 1.5 that is `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`. Chat requests then may hold `image_url` parts with the picture itself inside, as `data:image/png;base64,...`, which is how chat apps send them. blama doesn't fetch pictures from other addresses.
+
+A picture is stretched to whole squares of 28 by 28 pixels, each of which becomes a token, and shrunk if there would be more than 1,024 of them. `--image-max-tokens N` changes that, up to 4,096: finer detail for more time. The sizes and the way of shrinking are llama.cpp's.
+
+With `--gpu`, the card looks at pictures too. Their weights, 1.6 GB, stay in the computer's memory and cross to the card layer by layer for each picture, so that they take about 65 MB there instead of room for the conversation. Working on a picture takes the memory that is there for reading prompts; only with more than about 1,500 tokens for a picture does blama set aside more. On matrix hardware, blama compares its answers to a few questions with those of ordinary shaders at the start, and uses those if they differ. Without `--gpu` the processor does it, which is slow for Glimmer.
+
+Measured once on an RTX 4090 with Meta's INT4 Glimmer, from asking about a new picture to the first token, in seconds:
+
+| Picture | blama, on the card | llama.cpp, on the card | llama.cpp, picture part on the processor |
+|---|---|---|---|
+| Shapes, up to 1,024 tokens | 2.03 (the first since the start) | 0.88 | 22.6 |
+| Chart, up to 1,024 | 0.98 | 0.65 | 23.3 |
+| Stock list, up to 1,024 | 0.98 | 0.67 | 22.9 |
+| Shapes, up to 4,096 | 1.35 | 1.06 | |
+| Chart, up to 4,096 | 1.14 | 0.85 | |
+| Stock list, up to 4,096 (4,190 tokens in all) | 3.40 | 3.67 | |
+
+The card's memory peaked at 19.4 GB for blama with its drafter and 19.3 for llama.cpp without one at 1,024 tokens, and at 19.8 and 20.3 at 4,096, about 1.9 of it other programs. blama answered all six questions right. llama.cpp's answers can't be compared: it was still thinking when it reached the 300 tokens it was given.
+
+A picture that comes back in the next request, as in any longer chat, isn't looked at again. blama knows it by its contents and keeps the last 512 MB of what it saw.
 
 ### On a graphics card
 
@@ -68,7 +97,7 @@ Meta trained the INT4 version of Glimmer 1.5 for 8-bit vectors. The table of qua
 
 Two more steps read prompts faster on cards with 8-bit matrix hardware. blama uses both by itself where the card can and the model has Q4_K weights; `--bulk off` turns them off. An RTX 4090 with Glimmer read prompts of 790 and 3,959 tokens at about 3,000 a second with them, against 730 and 590 for an earlier build without.
 
-- `--bulk` multiplies Q4_K weights by batches of 17 tokens or more. It needs the same kind of weights as `--round`. It picks a shape of workgroup by the size of each matrix and batch, out of sixteen that the card checks and times at the start, and shares the work evenly over all cores, so that none waits for the last few workgroups (`stream.comp` and `mend.comp`, known as Stream-K, which llama.cpp uses too). It also puts the feed-forward gate and the rounding after it in one step. Half of those shapes are new and not yet timed on a real card. They keep each row of a tile a few words longer in the card's shared memory, so that the eight rows a tile load reads at once don't wait for the same memory banks (llama.cpp pads its rows for the same reason), and some of them part the two weights of a byte before loading a tile, with a few word operations, where the others do it afterwards on every number of the tile. `--together` got the same longer rows. `--bench-prompts` times every shape and prints how the card deals a tile's numbers out to its invocations (`probe.comp`), which no driver tells and which decides how long the rows should be.
+- `--bulk` multiplies Q4_K weights by batches of 17 tokens or more. It needs the same kind of weights as `--round`. It picks a shape of workgroup by the size of each matrix and batch, out of nine that the card checks and times at the start, and shares the work evenly over all cores, so that none waits for the last few workgroups (`stream.comp` and `mend.comp`, known as Stream-K, which llama.cpp uses too). It also puts the feed-forward gate and the rounding after it in one step. Those shapes keep each row of a tile four words longer in the card's shared memory than it needs, so that the eight rows a tile load reads at once don't wait for the same memory banks (llama.cpp pads its rows for the same reason). `--together` does the same. On an RTX 4090 with Glimmer and its drafter that took a quarter off the weight steps and off attention: 3,959 tokens were read at 3,711 a second (2,807 to 2,904 before, llama.cpp 3,416) and 11,694 at 3,570 (2,698 to 2,772 before, llama.cpp 3,469). The best shape multiplied 118 to 124 thousand billion weights a second with longer rows and 82 to 86 without. Shapes with plain rows are only tried where the longer ones don't fit. `stream.comp` can also part the two weights of a byte before loading a tile; on that card it paid in one shape, the fastest for batches of 128 tokens, and the others of that kind are left to `--bench-prompts`. That times every shape, and prints how the card deals a tile's numbers out to its invocations (`probe.comp`), which no driver tells.
 - `--together` lets 32 or 64 tokens of a prompt look back at earlier ones in one go, on 16-bit matrix hardware, and does the same for rounds of guesses (`glimpse.comp`). With 64, half as much of what earlier tokens left has to be fetched, and fewer pieces are loaded for each multiplication, but small batches leave more of the card idle. blama checks and times three shapes at the start and picks one for each batch (`--profile` lists them). On that card, 512 tokens after 1,536 took 0.30 ms a layer with 64 and 0.37 to 0.39 with 32.
 
 Vectors are rounded to 8 bits in one of two ways. With `--bulk fine`, the one blama uses by itself, the number that stands far out in most blocks of 256 is left out of the scale they share, and what it then lacks is multiplied by its weight separately. That takes a look-up for every result. So for what goes into attention and into the feed-forward step, two thirds of the weights, the same column is left out for all tokens of a batch, the one where most have their largest number (`vote.comp`), and one look-up serves a row, which made that card read 7 to 9% faster. All this stays closest to the 16-bit text (see below). `--bulk auto` leaves that out: it read 12 to 14% faster on that card, but its text strays a little more. `--bulk GROUP,ROWS,VECTORS` uses one fixed shape, such as `256,128,128`, with `auto`'s rounding. Asking for `--bulk` or `--together` by name turns on only what is asked for.
@@ -203,6 +232,8 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 
 `tools/compare.py` writes small random models in every format, then compares whole-model scores with the same weights unpacked, and a LoRA with the same LoRA already added to the weights: `pip install gguf numpy`, then `python tools/compare.py ./blama --card 0`.
 
+`tools/pictures.py` writes small random models with Glimmer's picture part, and compares what the processor and a card make of pictures: `python tools/pictures.py ./blama --card 0`. With `--llama FOLDER`, it also compares both that and whole replies with a build of llama.cpp. It needs `pillow` too.
+
 `tools/forget.py` holds a long conversation with a small random model through the server, changes earlier parts of it, and wants the replies of a server that has just started.
 
 `tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming and refusals. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
@@ -212,6 +243,8 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `quant.blood`: number formats and matrix multiplication
 - `tokenizer.blood`, `unicode_table.blood`: text to tokens and back
 - `model.blood`: loading, the transformer itself, choosing tokens
+- `eyes.blood`: loading Glimmer's picture part, preparing pictures, and looking at them on the processor
+- `gaze.blood`: looking at them on a graphics card
 - `gpu.blood`: the transformer on a graphics card
 - `forget.blood`: what layers that only look back so far may forget, and going back to earlier text
 - `guess.blood`: guessing tokens ahead

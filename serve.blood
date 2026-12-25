@@ -71,13 +71,15 @@ pub struct Cards { pub object: str, pub data: Vec<Card> }
 
 /// The model, what it remembers, and the tokens behind that memory. A new request that starts like
 /// the last one only reads what differs.
-pub struct Seat { pub model: Model, pub mem: Memory, pub seen: Vec<u32>, pub owner: u64 = 0, pub effort: Effort, pub guess: bool, pub guesses: u64 }
+pub struct Seat { pub model: Model, pub mem: Memory, pub seen: Vec<u32>, pub owner: u64 = 0, pub effort: Effort, pub guess: bool, pub guesses: u64, pub eyes: Option<Eyes> = .None }
 
 /// One reply being written.
 pub struct Reply {
     /// The prompt's `asked` tokens, then the `made` ones written so far. The model has read `at` of
     /// them.
     priv ids: Vec<u32>, priv at: u64, priv asked: u64, priv made: u64, priv limit: u64, priv reused: u64
+    /// Its pictures, and where they are in the prompt.
+    priv shown: Vec<Shown>, priv looks: Vec<Framed>
     /// Tells replies apart, because they share one memory.
     priv key: u64
     priv taste: Taste, priv ear: Listener, priv next: After, priv ahead: Ahead
@@ -98,8 +100,9 @@ pub struct Reply {
     priv usage: bool
 }
 
-/// The text of a message, or nothing when it holds something other than text.
-priv fn words(v: std.json.Value) -> Option<str> {
+/// The text of a message, with marks for its pictures, whose addresses go to `urls`. Nothing when it holds
+/// something else.
+priv fn words(v: std.json.Value, mut urls: Vec<str>) -> Option<str> {
     match v {
         .Null => .Some(""),
         .Str { value } => .Some(value.clone()),
@@ -109,7 +112,11 @@ priv fn words(v: std.json.Value) -> Option<str> {
                 let i = items.get(n)
                 let kind = i.get("type") ?? std.json.Value.Null
                 let text = i.get("text") ?? std.json.Value.Null
-                if kind is .Str { value: k } && k == "text" && text is .Str { value: t } { all.push(t) } else { return .None }
+                let place = i.get("image_url") ?? std.json.Value.Null
+                let url = if place is .Str { .. } { place } else { place.get("url") ?? std.json.Value.Null }
+                if kind is .Str { value: k } && k == "text" && text is .Str { value: t } { all.push(t) }
+                else if kind is .Str { value: k } && k == "image_url" && url is .Str { value: u } { all.push(picture_mark(urls.len())); urls.push(u.clone()) }
+                else { return .None }
             }
             .Some(all)
         }
@@ -117,14 +124,15 @@ priv fn words(v: std.json.Value) -> Option<str> {
     }
 }
 
-/// A conversation ready for a model.
-priv struct Request { priv prompt: str, priv tools: Vec<Tool>, priv must: bool }
+/// A conversation ready for a model. `urls` are the addresses of its pictures, which have marks in the prompt.
+priv struct Request { priv prompt: str, priv tools: Vec<Tool>, priv must: bool, priv urls: Vec<str> }
 
 priv fn read_request(m: Model, ask: Ask, usual: Effort, today: str) -> Request fails { BadChat } {
     let turns: Vec<Turn> = []
     let names: Map<str, str> = Map.new()
+    let urls: Vec<str> = []
     for h in ask.messages {
-        let .Some(content) = words(h.content) else { fail BadChat { why: "messages can hold text only" } }
+        let .Some(content) = words(h.content, mut urls) else { fail BadChat { why: "messages can hold text and pictures only" } }
         let calls: Vec<ToolCall> = []
         if h.tool_calls is .Some(list) {
             for c in list {
@@ -183,7 +191,7 @@ priv fn read_request(m: Model, ask: Ask, usual: Effort, today: str) -> Request f
         let .Some(e) = Effort.named(word) else { fail BadChat { why: "reasoning_effort can be low, medium, high or xhigh, not $word" } }
         effort = e
     }
-    Request { prompt: chat_prompt(m, turns, tools, effort, today)?, tools, must }
+    Request { prompt: chat_prompt(m, turns, tools, effort, today)?, tools, must, urls }
 }
 
 /// Tokens a reply may have when the request doesn't say.
@@ -226,22 +234,27 @@ pub fn cut(stops: Vec<str>, mut tail: str, mut out: str) -> bool {
 priv fn room(n: i64) -> u64 { if n < 0 { LONGEST } else { n.to_u64() } }
 
 /// `now` counts nanoseconds from any start, `stamp` seconds from 1970.
-pub fn Reply.new(m: Model, ask: Ask, usual: Effort, now: u64, stamp: u64, today: str) -> Reply fails { BadChat } {
-    let q = read_request(m, ask, usual, today)?
-    let ids = m.vocab.encode(q.prompt, true)
+pub fn Reply.new(mut s: Seat, ask: Ask, now: u64, stamp: u64, today: str) -> Reply fails { BadChat } {
+    let q = read_request(s.model, ask, s.effort, today)?
+    let shown: Vec<Shown> = []
+    if q.urls.len() > 0 {
+        let .Some(e) = s.eyes else { fail BadChat { why: "this server can't see pictures: start it with --mmproj and the model's picture file" } }
+        for u in q.urls { shown.push(e.fetch(u)?) }
+    }
+    let (ids, looks) = s.model.encode(q.prompt, shown)?
     if ids.len() == 0 { fail BadChat { why: "the messages are empty" } }
     // The card hands back the likeliest `TOPS` tokens, so that is the most to choose from.
     let k = ask.top_k ?? 0
     let top_k = if k <= 0 { TOPS } else { std.num.min(k.to_u64(), TOPS) }
-    let s = ask.seed ?? 1
-    let seed = if s < 0 { random_step(now) } else { s.to_u64() }
+    let start = ask.seed ?? 1
+    let seed = if start < 0 { random_step(now) } else { start.to_u64() }
     let taste = Taste { heat: (ask.temperature ?? 0.0).to_f32(), top_p: (ask.top_p ?? 0.95).to_f32(), top_k, seed }
     let usage = if ask.stream_options is .Some(o) { o.include_usage ?? false } else { false }
     let names: Vec<str> = []
     for t in q.tools { names.push(t.name.clone()) }
     Reply {
-        asked: ids.len(), ids, at: 0, reused: 0, limit: room(ask.max_completion_tokens ?? ask.max_tokens ?? -1), made: 0, key: std.sync.next_unique_id(),
-        taste, ear: Listener.new(m, true, names, q.must), next: After { tops: Tops { ids: [], scores: [] }, all: [] }, ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, begun: false, stops: stops_of(ask.stop)?, tail: "", stamp, why: "", usage,
+        asked: ids.len(), ids, shown, looks, at: 0, reused: 0, limit: room(ask.max_completion_tokens ?? ask.max_tokens ?? -1), made: 0, key: std.sync.next_unique_id(),
+        taste, ear: Listener.new(s.model, true, names, q.must), next: After { tops: Tops { ids: [], scores: [] }, all: [] }, ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, begun: false, stops: stops_of(ask.stop)?, tail: "", stamp, why: "", usage,
         tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true, call: "", calls: [], told: 0,
     }
 }
@@ -278,12 +291,12 @@ priv fn whole(b: [u8]) -> u64 {
     n
 }
 
-/// Reads some tokens, or writes one. New text is appended to `out`. An answer ends at a stop text.
-pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
-    if r.stops.is_empty() { return r.advance(mut s, d, mut out)? }
+/// Reads some tokens, looks at a picture, or writes a token. `sight` is the picture file, if there is one. New text is appended to `out`. An answer ends at a stop text.
+pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+    if r.stops.is_empty() { return r.advance(mut s, d, sight, mut out)? }
     let bit = ""
     let made = r.made
-    let part = r.advance(mut s, d, mut bit)?
+    let part = r.advance(mut s, d, sight, mut bit)?
     // It was only reading, maybe again because another reply came between.
     if r.made == made && r.why == "" { return part }
     if part == .Answer {
@@ -296,7 +309,7 @@ pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part need
     part
 }
 
-priv fn Reply.advance(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+priv fn Reply.advance(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     // Waiting behind another reply isn't reading.
     if !r.begun { r.begun = true; r.began = std.sys.Clock.now() }
     // Another reply has used the memory since, so find out what is left of this one.
@@ -312,6 +325,13 @@ priv fn Reply.advance(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part 
             if r.made == 0 { r.reused = same }
         }
         let to = std.num.min(r.at + s.mem.stride(), r.ids.len())
+        // Tokens that come right after these must have their vectors too.
+        for g in r.looks {
+            if g.at >= to + s.mem.stride() || g.at + r.shown[g.shown].tokens() <= r.at || s.model.pictures.has(g.page) { continue }
+            let .Some(e) = s.eyes else { break }
+            s.model.pictures.keep(g.page, s.mem.see(e, sight, r.shown[g.shown])?)
+            return .Nothing
+        }
         r.next = if to == r.ids.len() && to - r.at == 1 { r.ahead.read(s.model, d, mut s.mem, r.ids, if r.ear.guides() { 0 } else { r.taste.needs_top() })? }
             else { After { tops: Tops { ids: [], scores: [] }, all: s.model.read(d, mut s.mem, r.ids[r.at..to], false, std.slice.to_vec(r.ids[to..std.num.min(to + s.mem.stride(), r.ids.len())]))? } }
         for i in r.at..to { s.seen.push(r.ids[i]) }
@@ -374,7 +394,7 @@ pub struct Open { pub id: http.ConnId, pub reply: Reply, pub greeted: bool }
 
 /// The part of the OpenAI chat API that local chat apps need, and llama-server's health check.
 /// Streamed replies are written between requests, by `serve_chat`; others are written at once.
-pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native, CudaCall } {
+pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight: str): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native, CudaCall } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
         b.add(.Get, "/v1/models", 1)?
@@ -394,7 +414,7 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.
                     .Err(_) => refusal(400, "invalid_request", UNREADABLE),
                     .Ok(ask) => {
                         let live = ask.stream ?? false
-                        let reply = std.sync.Shared.with_mutex(desk, { mut k => try Reply.new(k.seat.model, ask, k.seat.effort, std.sys.Clock.now(), seconds(), today()) })
+                        let reply = std.sync.Shared.with_mutex(desk, { mut k => try Reply.new(mut k.seat, ask, std.sys.Clock.now(), seconds(), today()) })
                         if reply is .Err(BadChat { why }) {
                             refusal(400, "invalid_request", why)
                         } else if live {
@@ -403,7 +423,7 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.
                             return .StartSse { config: http.SseConfig {} }
                         } else {
                             let .Ok(reply) = move reply else { return .Respond }
-                            try { http.Response.json(200, whole_reply(desk, move reply, path)?) } catch {
+                            try { http.Response.json(200, whole_reply(desk, move reply, path, sight)?) } catch {
                                 GpuFailure { what } => { std.sys.Stdio.eprintln("blama: GPU: $what"); refusal(500, "gpu", what) }
                                 std.sys.IoError { path: p, .. } => refusal(500, "model_file", "can't read $p")
                             }
@@ -450,15 +470,17 @@ priv fn model_name(path: str) -> str {
     parts[parts.len() - 1].replace(".gguf", "")
 }
 
-priv fn whole_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>, move r: Reply, path: str) -> Answer needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, Native, CudaCall } fails { GpuFailure, std.sys.IoError } {
+priv fn whole_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>, move r: Reply, path: str, sight: str) -> Answer needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, Native, CudaCall } fails { GpuFailure, std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer unmap(move map)
+    let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(if sight == "" { path } else { sight }))?
+    defer unmap(move more)
     let answer = ""
     let thought = ""
     std.sync.Shared.with_mutex(desk, { mut k =>
         while r.why == "" {
             let bit = ""
-            match r.step(mut k.seat, map.view_of(), mut bit)? { .Answer => answer.push(bit), .Thought => thought.push(bit), .Nothing | .Call => () }
+            match r.step(mut k.seat, map.view_of(), more.view_of(), mut bit)? { .Answer => answer.push(bit), .Thought => thought.push(bit), .Nothing | .Call => () }
         }
     })
     Answer {
@@ -490,14 +512,14 @@ priv fn failure(what: str) -> str {
 
 /// Moves the oldest streamed reply, if there is one, on by one step. Answers its connection, the
 /// events to send, and whether they are its last.
-priv fn Desk.work(mut k: Desk, d: [u8], model: str) -> Option<(http.ConnId, str, bool)> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+priv fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Option<(http.ConnId, str, bool)> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     if k.open.len() == 0 { return .None }
     let id = k.open[0].id
     let first = !k.open[0].greeted
     k.open[0].greeted = true
     let stamp = k.open[0].reply.stamp
     let bit = ""
-    let part = k.open[0].reply.step(mut k.seat, d, mut bit)?
+    let part = k.open[0].reply.step(mut k.seat, d, sight, mut bit)?
     let out = ""
     if first { out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]", "")) }
     if bit != "" {
@@ -522,17 +544,20 @@ priv fn Desk.work(mut k: Desk, d: [u8], model: str) -> Option<(http.ConnId, str,
 
 /// Serves the chat API on this machine only. One thread answers requests, and moves one streamed
 /// reply on between them, so a client that hangs up stops its reply.
-pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, port: u16) needs { http.StreamApp, std.tasks.Tasks, std.sys.Host, Native, CudaCall } fails { http.RouteConflict, std.sys.IoError } {
+pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight: str, port: u16) needs { http.StreamApp, std.tasks.Tasks, std.sys.Host, Native, CudaCall } fails { http.RouteConflict, std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer unmap(move map)
+    // Without a picture file, the model's stands in for it, and nothing reads it.
+    let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(if sight == "" { path } else { sight }))?
+    defer unmap(move more)
     let model = model_name(path)
     let router = http.compile_stream_app()?
     let listener = http.listen(port)?
     defer { std.sys.Net.close(move listener) ?? () }
     std.sys.Net.set_nonblocking(listener, true)?
     let t = http.SocketTransport { listener: listener.borrow().raw_fd() }
-    // Long conversations make long requests.
-    let r = http.Reactor.open(http.Config { max_body: 67108864 }, t.listener, 256)?
+    // Long conversations make long requests, and pictures come inside them.
+    let r = http.Reactor.open(http.Config { max_body: 268435456 }, t.listener, 256)?
     defer r.close_sockets(t)
     std.sys.Stdio.eprintln("blama: chat API at http://127.0.0.1:$port/v1 (Ctrl-C to stop)")
     let dates = http.DateCache.new()
@@ -547,7 +572,7 @@ pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, port: 
             if (r.stream_queued(id) ?? 0) > 0 { left.push(id) } else { let _ = r.close_stream_sockets(t, id) }
         }
         done = move left
-        let step: Option<(http.ConnId, str, bool)> = try { std.sync.Shared.with_mutex(desk, { mut k => k.work(map.view_of(), model)? }) } catch {
+        let step: Option<(http.ConnId, str, bool)> = try { std.sync.Shared.with_mutex(desk, { mut k => k.work(map.view_of(), more.view_of(), model)? }) } catch {
             GpuFailure { what } => {
                 std.sys.Stdio.eprintln("blama: GPU: $what")
                 let id = std.sync.Shared.with_mutex(desk, { mut k => k.open[0].id })
