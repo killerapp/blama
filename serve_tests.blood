@@ -36,7 +36,7 @@ priv fn answered(most: u64, asks: Vec<Vec<u32>>, late: u64) -> (Vec<Vec<u32>>, u
     while over < asks.len() {
         if steps == 0 || steps == late {
             for i in (if steps == 0 { 0u64 } else { 1 })..(if steps == 0 { 1u64 } else { asks.len() }) {
-                k.open.push(Open { id: http.ConnId { slot: i.to_u32(), gen: 1 }, reply: Reply.plain(k.seat.model, asks[i], 7, 0), live: i % 2 == 0 })
+                k.open.push(Open { id: http.ConnId { slot: i.to_u32(), gen: 1 }, reply: Reply.plain(k.seat.model, asks[i], 5, 0), live: i % 2 == 0 })
             }
         }
         let before: Vec<Option<Due>> = []
@@ -67,7 +67,7 @@ priv fn answered(most: u64, asks: Vec<Vec<u32>>, late: u64) -> (Vec<Vec<u32>>, u
             if !s.last { continue }
             let i = s.id.slot.to_u64()
             for o in k.open { if o.id == s.id { made[i] = std.slice.to_vec(o.reply.ids[o.reply.asked..]) } }
-            assert if i % 2 == 0 { s.bytes.ends_with("data: [DONE]\n\n") } else { s.bytes.starts_with("200 ") && s.bytes.contains("\"completion_tokens\":7") }
+            assert if i % 2 == 0 { s.bytes.ends_with("data: [DONE]\n\n") } else { s.bytes.starts_with("200 ") && s.bytes.contains("\"completion_tokens\":5") }
             k.drop_reply(s.id)
             over += 1
         }
@@ -89,7 +89,7 @@ test "a server on the paper NVIDIA card gives several people what each would get
         let ((alone, one_by_one, single), (both, at_once, crowd)) = (answered(1, three_asks(), 3)?, answered(4, three_asks(), 3)?)
         dbg("$one_by_one batches one after the other, $at_once together, $crowd conversations at most")
         assert both == alone && single <= 1 && crowd == 3 && at_once < one_by_one
-        for m in both { assert m.len() == 7 }
+        for m in both { assert m.len() == 5 }
     } }
 }
 
