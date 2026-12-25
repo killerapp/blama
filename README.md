@@ -83,7 +83,7 @@ It has been timed once on an RTX 4090, on 25 December 2026, with Glimmer 1.5 and
 
 \* from an earlier build on the same day. Without the drafter, `--cuda` read these at 3,451, 4,741, 5,455 and 5,227 tokens a second. The card's memory peaked at 18.4 GB with the drafter, against 19.0 with `--gpu`, about 1.8 of it other programs.
 
-The 622 was the first prompt ever read that way, and nearly every step in it was slow, not just one. Why isn't known. That build began with only the first layer's weights tried, so blama now also reads a batch of made-up tokens before the first prompt, as it does with `--gpu`. Whether that cures it hasn't been measured.
+The 622 was the first prompt ever read that way, and nearly every step in it was slow, not just one. Why isn't known. That build began with only the first layer's weights tried, so blama now also reads a batch of made-up tokens before the first prompt, as it does with `--gpu`. Whether that cures it hasn't been measured. It also reads prompts 1,024 tokens at a time since then instead of 512, where the card has room, because that leaves fewer of an RTX 4090's cores without work. That hasn't been timed either.
 
 `--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory; see "Long conversations" below.
 

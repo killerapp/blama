@@ -321,30 +321,35 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
 /// `drafter` is a drafter's file, or nothing.
 priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, fast: bool, odd: str, drafter: str) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks, std.sys.Fs } fails { GpuFailure, std.sys.IoError, Unsupported } {
     if odd != "" { fail GpuFailure { what: "$odd doesn't work through it yet" } }
-    if drafter == "" { return start_cuda(m, d, nth, room, whole, fast, 0)? }
+    if drafter == "" { return start_cuda(m, d, nth, room, whole, fast, [0, 0])? }
     let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
     defer unmap(move file)
     let r = Drafter.load(file.view_of(), m)?
     if draft_not_for_cuda(r) is .Some(why) { fail GpuFailure { what: "the drafter can't: $why" } }
-    let g = start_cuda(m, d, nth, room, whole, fast, r.cuda_size(m, BATCH))?
+    let g = start_cuda(m, d, nth, room, whole, fast, [r.cuda_size(m, CUDA_BATCHES[0]), r.cuda_size(m, CUDA_BATCHES[1])])?
     let why = try { g.attach(move r, file.view_of(), m, d)?; g.prove_drafter()?; g.warm(m)?; "" } catch { GpuFailure { what } => what }
     if why != "" { g.close()?; fail GpuFailure { what: why } }
     move g
 }
-/// The same without a drafter, but with `beside` bytes left for one.
-priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, fast: bool, beside: u64) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
+/// The same without a drafter, but with `beside` bytes left for one, for each of `CUDA_BATCHES`.
+priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, fast: bool, beside: [u64; 2]) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
     let c = Cuda.open(nth)?
     if c.kind < 80 { c.close()?; fail GpuFailure { what: "it takes an RTX 30 or newer" } }
     // Leave a tenth of the card for the screen and other programs.
-    let size = cuda_size(m, BATCH, room, if whole { std.u64.MAX } else { 2 * m.shape.window + 2 * BATCH }) + beside
+    let (batch, size): (u64, u64) = (0, 0)
+    for i in 0..CUDA_BATCHES.len() {
+        batch = CUDA_BATCHES[i]
+        size = cuda_size(m, batch, room, if whole { std.u64.MAX } else { 2 * m.shape.window + 2 * batch }) + beside[i]
+        if size <= c.memory / 10 * 9 { break }
+    }
     if size > c.memory / 10 * 9 {
         c.close()?
         fail GpuFailure { what: "it takes ${size / 1048576} MB, too much for the card" }
     }
-    let g = CudaModel.open(move c, m, d, BATCH, room, whole, fast)?
+    let g = CudaModel.open(move c, m, d, batch, room, whole, fast)?
     // A driver may take a program and still run it wrong.
     // With a drafter, warming up waits for it.
-    let why = try { g.prove(m, d)?; if beside == 0 { g.warm(m)? }; "" } catch { GpuFailure { what } => what }
+    let why = try { g.prove(m, d)?; if beside[0] == 0 { g.warm(m)? }; "" } catch { GpuFailure { what } => what }
     if why != "" { g.close()?; fail GpuFailure { what: why } }
     move g
 }

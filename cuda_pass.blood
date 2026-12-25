@@ -18,9 +18,11 @@ pub struct CudaModel {
     pub past: CudaPast
     /// How many tokens there is room for in layers that remember everything.
     pub room: u64
+    /// How many it reads at once at most.
+    pub batch: u64
     /// How many of the likeliest tokens to answer instead of all scores, and which new token each new one follows, as in `Gpu`.
     pub brief: u64, pub before: Vec<u64>
-    spots: Spots, batch: u64, work: Span_, layers: Vec<Stored>, sliding: Vec<bool>, fixed: Vec<Fixed>, out: Joined, out_norm: u64
+    spots: Spots, work: Span_, layers: Vec<Stored>, sliding: Vec<bool>, fixed: Vec<Fixed>, out: Joined, out_norm: u64
     lookers: Lookers, weighers: Weighers, steady: Steady
     /// Two places to put numbers for the card, used in turns, and when it is done with each.
     stages: Vec<(Near_, Moment_)>, turn: u64
