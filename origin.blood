@@ -1,0 +1,39 @@
+namespace blama
+
+// Which weights a file holds. Meta trained the INT4 version of Glimmer 1.5 with every linear layer's
+// vectors rounded to 8 bits, so rounding them is part of that model and not a shortcut. The same can't be
+// said of anyone else's file, even one with Meta's name in it.
+
+/// `Model.mark` of Meta's Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf, from
+/// huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF. That page's table of quantized versions gives
+/// INT4's activations as "Dynamic per-token symmetric INT8 across all linear layers". SHA-256 of the file:
+/// ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91.
+priv const META_INT4: u64 = 0xb23e350c6ad1ca1c
+
+/// How many bytes `Model.mark` reads at the start, the middle and the end of each matrix.
+priv const PEEK: u64 = 1024
+
+/// A number that depends on a little of every matrix in the file `d`. Reading all 16 GB would take many
+/// seconds at every start. A file that was trained further, or had something taken out of it, differs in
+/// most matrices. Names and chat templates don't count.
+pub fn Model.mark(m: Model, d: [u8]) -> u64 {
+    let all: Vec<Tensor> = [m.embed]
+    for y in m.layers {
+        for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down] { all.push(t) }
+        if y.attn_gate is .Some(t) { all.push(t) }
+    }
+    all.push(m.out)
+    let sum = std.hash.fnv1a([])
+    for t in all {
+        let size = t.size()
+        let piece = std.num.min(PEEK, size)
+        for at in [0u64, std.num.min(size / 2, size - piece), size - piece] { sum = std.hash.fnv1a_from(sum, d[t.at + at..t.at + at + piece]) }
+    }
+    sum
+}
+
+/// Whether Meta trained these weights to have their vectors rounded to 8 bits. A LoRA changes the model, and
+/// had no part in that training.
+pub fn Model.trained_for_bytes(m: Model, d: [u8]) -> bool {
+    m.shape.family == .MuseGlimmer && m.extra.len() == 0 && m.mark(d) == META_INT4
+}
