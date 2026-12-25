@@ -235,3 +235,6 @@ pub fn step_cases() -> Vec<CudaCase> {
         lower_case(1664, 16, 5, 2), lower_case(1664, 4, 3, 3), lower_case(256, 32, 1, 1), raise_case(16, 128, 5, 2), raise_case(4, 96, 18, 1), raise_case(32, 64, 1, 1),
     ]
 }
+
+/// Choosing among as many tokens as Glimmer knows, for a real card.
+pub fn long_step_cases() -> Vec<CudaCase> { [lists_case(202048, 40), choose_case(202048, 40), lists_case(202048, 16), choose_case(202048, 16)] }

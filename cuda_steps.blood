@@ -312,37 +312,49 @@ pub fn best_program(width: u64, best: u64, lists: bool) -> Program {
     k.again(round, k.asks("setp.lt.s32", [i, end]))
     k.land(done)
     k.meet()
-    // Everyone counts how many of all lists are above each of its own. Its own come highest first, so once one is too
-    // low, so are the rest.
+    // The lists are merged in pairs until one is left. Those of every second round lie behind the first ones.
+    let size = most * 8
+    let (left, behind) = (threads, false)
+    while left > 1 {
+        let (here, there) = if behind { (threads.to_i64() * size, 0i64) } else { (0i64, threads.to_i64() * size) }
+        let idle = k.leap(k.asks("setp.lt.s32", [me, .Num((left / 2).to_i64())]), true)
+        let a = k.times(me, size * 2, k.add(stage, .Num(here)))
+        let b = k.add(a, .Num(size))
+        let to = k.times(me, size, k.add(stage, .Num(there)))
+        let stop = k.add(to, .Num(size))
+        let round = k.label()
+        let (x, q, y, r) = (k.real(), k.word(), k.real(), k.word())
+        k.load("ld.shared.f32", x, a, 0)
+        k.load("ld.shared.b32", q, a, 4)
+        k.load("ld.shared.f32", y, b, 0)
+        k.load("ld.shared.b32", r, b, 4)
+        let first = k.beats(x, q, y, r)
+        k.store("st.shared.f32", to, 0, k.reals("selp.f32", [x, y, first]))
+        k.store("st.shared.b32", to, 4, k.words("selp.b32", [q, r, first]))
+        k.only(first, "add.s32 ${a.text()}, ${a.text()}, 8")
+        k.line("@!${first.text()} add.s32 ${b.text()}, ${b.text()}, 8")
+        k.op("add.s32", to, [to, .Num(8)])
+        k.again(round, k.asks("setp.lt.s32", [to, stop]))
+        k.land(idle)
+        k.meet()
+        left /= 2
+        behind = !behind
+    }
+    assert !behind && best <= threads
+    // One answer for each thread. Places nothing was found for aren't answers.
     let list = if lists { v } else { k.times(v, parts.to_i64(), part) }
-    let out = k.reach(dst, list, most * 8)
-    let whole = k.words("add.s32", [stage, .Num((threads * best * 8).to_i64())])
-    k.op("mov.b32", at, [mine])
-    let each = k.label()
+    let to = k.reach(k.reach(dst, list, size), me, 4)
     let (x, q) = (k.real(), k.word())
-    k.load("ld.shared.f32", x, at, 0)
-    k.load("ld.shared.b32", q, at, 4)
-    // Places nothing was found for aren't answers.
+    let over = k.leap(k.asks("setp.lt.s32", [me, .Num(most)]), true)
+    let from = k.times(me, 8, stage)
+    k.load("ld.shared.f32", x, from, 0)
+    k.load("ld.shared.b32", q, from, 4)
     let blank = k.leap(k.asks("setp.eq.s32", [q, .Num(-1)]), false)
-    let rank = k.words("mov.b32", [.Num(0)])
-    let other = k.words("mov.b32", [stage])
-    let round = k.label()
-    let (y, r) = (k.real(), k.word())
-    k.load("ld.shared.f32", y, other, 0)
-    k.load("ld.shared.b32", r, other, 4)
-    k.only(k.beats(y, r, x, q), "add.s32 ${rank.text()}, ${rank.text()}, 1")
-    k.op("add.s32", other, [other, .Num(8)])
-    let more = k.asks("setp.lt.s32", [other, whole])
-    k.again(round, k.asks("and.pred", [more, k.asks("setp.lt.s32", [rank, .Num(most)])]))
-    let over = k.leap(k.asks("setp.lt.s32", [rank, .Num(most)]), true)
-    let to = k.reach(out, rank, 4)
     k.store("st.global.b32", to, 0, q)
     k.store("st.global.f32", to, most * 4, x)
-    k.op("add.s32", at, [at, .Num(8)])
-    k.again(each, k.asks("setp.le.s32", [at, last]))
     k.land(blank)
     k.land(over)
-    k.done("choosing", threads, threads * best * 8, 2, 0)
+    k.done("choosing", threads, threads * best * 12, 2, 0)
 }
 /// Numbers of a vector that one group of `best_program` looks through. gpu.blood's CHUNK.
 pub const BEST_PART: u64 = 4096
