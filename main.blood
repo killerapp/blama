@@ -178,12 +178,12 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     if cuda {
         // Whatever keeps it from working, Vulkan may still do.
         let started = std.sys.Clock.now()
-        try { cudas.push(open_cuda(m, d, card ?? 0, room, whole, rounds, if gpu_layers is .Some(_) { "only some layers" } else { "" }, drafter)?) }
+        try { cudas.push(open_cuda(m, d, card ?? 0, room, whole, rounds, if gpu_layers is .Some(_) { "only some layers" } else { "" }, drafter, if eyes is .Some(e) { let (floats, more) = e.room(); floats * 4 + more } else { 0 })?) }
         catch { GpuFailure { what } => std.sys.Stdio.eprintln("blama: no CUDA, so Vulkan: $what"), _ => ? }
         if cudas.len() > 0 { std.sys.Stdio.eprintln("blama: CUDA on ${cudas[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s, reading ${cudas[0].batch} tokens at a time") }
     }
     if drafter != "" && !gpu { fail BadUse { why: "--drafter needs --gpu or --cuda" } }
-    // What it takes to look at pictures on the card. Through CUDA, blama can't yet, so the processor does.
+    // What it takes to look at pictures on the card. Next to CUDA, see `beside_cuda`.
     let on_card = gpu && cudas.len() == 0 && (if eyes is .Some(e) { e.even() } else { false })
     let (least, beside): (u64, u64) = if eyes is .Some(e) && on_card { e.room() } else { (0, 0) }
     if drafter != "" && cudas.len() == 0 {
@@ -222,6 +222,10 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     }
     let mem = Memory.new(m, move gpus)
     std.mem.swap(mut mem.cuda, mut cudas)
+    if eyes is .Some(e) && mem.cuda.len() > 0 {
+        try { mem.looker.push(beside_cuda(mem.cuda[0].c, e, seen.view_of())?); std.sys.Stdio.eprintln("blama: the card looks at pictures through Vulkan") }
+        catch { GpuFailure { what } => std.sys.Stdio.eprintln("blama: the processor looks at pictures, which is slow, since Vulkan can't: $what") }
+    }
     if judged.len() > 0 {
         let texts: Vec<(str, str)> = []
         for f in judged { texts.push((f.clone(), std.sys.Fs.read_text(f)?)) }
@@ -323,27 +327,29 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
 }
 
 /// Puts `m` on NVIDIA card `nth` through CUDA. `odd` is something asked for that can't be done there yet, or nothing.
-/// `drafter` is a drafter's file, or nothing.
-priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: Bytes8, odd: str, drafter: str) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks, std.sys.Fs } fails { GpuFailure, std.sys.IoError, Unsupported } {
+/// `drafter` is a drafter's file, or nothing, and `sight` how many bytes looking at pictures would like.
+priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: Bytes8, odd: str, drafter: str, sight: u64) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks, std.sys.Fs } fails { GpuFailure, std.sys.IoError, Unsupported } {
     if odd != "" { fail GpuFailure { what: "$odd doesn't work through it yet" } }
-    if drafter == "" { return start_cuda(m, d, nth, room, whole, rounds, [0, 0])? }
+    if drafter == "" { return start_cuda(m, d, nth, room, whole, rounds, [0, 0], sight)? }
     let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
     defer unmap(move file)
     let r = Drafter.load(file.view_of(), m)?
     if draft_not_for_cuda(r) is .Some(why) { fail GpuFailure { what: "the drafter can't: $why" } }
-    let g = start_cuda(m, d, nth, room, whole, rounds, [r.cuda_size(m, CUDA_BATCHES[0]), r.cuda_size(m, CUDA_BATCHES[1])])?
+    let g = start_cuda(m, d, nth, room, whole, rounds, [r.cuda_size(m, CUDA_BATCHES[0]), r.cuda_size(m, CUDA_BATCHES[1])], sight)?
     let why = try { g.attach(move r, file.view_of(), m, d)?; g.prove_drafter()?; g.warm(m)?; "" } catch { GpuFailure { what } => what }
     if why != "" { g.close()?; fail GpuFailure { what: why } }
     move g
 }
 /// The same without a drafter, but with `beside` bytes left for one, for each of `CUDA_BATCHES`.
-priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: Bytes8, beside: [u64; 2]) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
+priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: Bytes8, beside: [u64; 2], sight: u64) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
     let c = Cuda.open(nth)?
     if c.kind < 80 { c.close()?; fail GpuFailure { what: "it takes an RTX 30 or newer" } }
     let sizes: [u64; 2] = [0, 0]
     for i in 0..sizes.len() {
         sizes[i] = cuda_size(m, CUDA_BATCHES[i], room, if whole { std.u64.MAX } else { 2 * m.shape.window + 2 * CUDA_BATCHES[i] }) + beside[i]
     }
+    // Pictures win over larger batches, but not over CUDA.
+    sizes[0] += sight
     let batch = batch_that_fits(sizes, c.memory, c.spare) ?? 0
     if batch == 0 {
         c.close()?
@@ -355,6 +361,15 @@ priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: 
     let why = try { g.prove(m, d)?; if beside[0] == 0 { g.warm(m)? }; "" } catch { GpuFailure { what } => what }
     if why != "" { g.close()?; fail GpuFailure { what: why } }
     move g
+}
+
+/// Vulkan on the card that `c` is, only to look at pictures. `d` is the picture file.
+priv fn beside_cuda(c: Cuda, e: Eyes, d: [u8]) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
+    let (floats, more) = e.room()
+    let size = floats * 4 + more
+    // On Windows, a card that is too full doesn't refuse, but gets very slow.
+    if c.held + size > c.memory / 10 * 9 { fail GpuFailure { what: "it takes ${size / 1048576} MB, more than CUDA leaves of the card" } }
+    Gpu.only_pictures(e, d, c.name)?
 }
 
 /// Today's date here, or in Greenwich when the computer doesn't know where it is.
