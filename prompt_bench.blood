@@ -18,8 +18,10 @@ pub fn bench_prompts(card: u64) needs { std.sys.Host, Native } fails { GpuFailur
     let tall = Tensor { kind: .Q4_K, at: 0, cols: 19968 / small, rows: 6656 / small }
     let batch: u64 = if quick { 128 } else { 512 }
     // Vectors, results, and rounded vectors.
+    // After them, room for what workgroups of stream.comp leave that stop inside a tile.
     let floats = std.num.max((wide.cols * 2 + wide.rows) * batch, (tall.cols * 2 + tall.rows) * batch)
-    let (work, stage) = (dev.buffer(floats * 4, false)?, dev.buffer(std.num.max(wide.size(), 64 * (wide.cols + wide.rows)), true)?)
+    let spare: u64 = if quick { 1048576 } else { 8388608 }
+    let (work, stage) = (dev.buffer((floats + spare) * 4, false)?, dev.buffer(std.num.max(wide.size(), 64 * (wide.cols + wide.rows)), true)?)
     // Twice, so that the card's own quick memory can't hold them all.
     let weights = [dev.buffer(wide.size(), false)?, dev.buffer(wide.size(), false)?]
     let seed: u64 = 7
@@ -29,6 +31,26 @@ pub fn bench_prompts(card: u64) needs { std.sys.Host, Native } fails { GpuFailur
     let base = dev.pair(work, work)?
     let sets = [dev.pair(weights[0], weights[0])?, dev.pair(weights[1], weights[1])?]
     let plain = dev.pipeline(TENSOR_SPV, tile_settings(.Q4_K, tiles))?
+    if tiles.deep != 0 {
+        // Which numbers of a tile each invocation holds, and what that means for rows of different lengths.
+        let (sub, small) = (tiles.sub.to_u64(), (tiles.edge * tiles.deep / tiles.sub).to_u64())
+        dev.run(dev.pipeline(PROBE_SPV, [tiles.edge, tiles.deep, tiles.sub])?, base, 0, [0], 1, 1)
+        let held = dev.results(work, stage, 0, 2 * sub * small)?
+        for (name, from) in [("weights", 0u64), ("vectors", sub * small)] {
+            let places: Vec<u64> = []
+            for i in 0..sub * small { places.push(held[from + i].to_bits().to_u64()) }
+            let shown = ""
+            for lane in [0u64, 1, 4, 8] {
+                if lane >= sub { continue }
+                shown = "$shown; invocation $lane:"
+                for e in 0..small { shown = "$shown ${places[lane * small + e] / tiles.deep.to_u64()}.${places[lane * small + e] % tiles.deep.to_u64()}" }
+            }
+            std.sys.Stdio.eprintln("a tile of $name, as ${if from == 0 { "row" } else { "vector" }}.byte$shown")
+            let turns = ""
+            for pitch: u64 in [32u64, 33, 34, 36, 40, 44, 48] { turns = "$turns $pitch: ${bank_turns(places, sub, small, tiles.deep.to_u64(), pitch)}" }
+            std.sys.Stdio.eprintln("  turns to load it by words a row, ${least_turns(places, sub, small)} at best:$turns")
+        }
+    }
     let pack = dev.pipeline(PACK_SPV, [0])?
     for t in [wide, tall] {
         std.sys.Stdio.eprintln("${t.cols} columns, ${t.rows} rows")
@@ -64,6 +86,28 @@ pub fn bench_prompts(card: u64) needs { std.sys.Host, Native } fails { GpuFailur
                 let took = dev.again([Shot { pipe, base, sets, push, x: (t.rows + shape.1.to_u64() - 1) / shape.1.to_u64(), y: (n + shape.2.to_u64() - 1) / shape.2.to_u64() }])?
                 let got = dev.results(work, stage, out + (n - 16) * t.rows, t.rows * 16)?
                 std.sys.Stdio.eprintln("$n vectors, 8-bit, --bulk ${shape.0},${shape.1},${shape.2}: ${pace(t, n, took)}, ${verdict(got, right, 0.1)}")
+            }
+        }
+        // stream.comp in every shape there is, shared out among the card's cores as for a prompt. Those with
+        // the same rows and vectors differ only in how they keep and load their tiles.
+        let cores: u64 = if tiles.cores > 0 { tiles.cores.to_u64() } else { CORES }
+        for shape in SHAPES {
+            let .Some(s) = dev.shaped(tiles, shape, false)? else { continue }
+            for n in sizes {
+                if n < s.wide { continue }
+                let .Some(way) = share_out([s], cores, t.rows, t.cols / 256, n, spare) else { continue }
+                dev.run(pack, base, 0, [t.cols.to_u32(), 0, packed.to_u32(), n.to_u32(), n.to_u32()], t.cols / 256, n)
+                dev.hand_over()
+                let zeros: Vec<f32> = Vec.filled(t.rows * 16, 0.0)
+                stage.write_f32(0, zeros)
+                dev.carry(stage, 0, work, (out + (n - 16) * t.rows) * 4, t.rows * 64)
+                dev.hand_over()
+                let shots: Vec<Shot> = [Shot { pipe: s.pipe, base, sets, push: [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), packed.to_u32(), out.to_u32(), n.to_u32(), n.to_u32(), way.groups.to_u32(), floats.to_u32()], x: way.groups, y: 1 }]
+                let tiles_ = (t.rows + s.tall - 1) / s.tall * ((n + s.wide - 1) / s.wide)
+                if !way.whole { shots.push(Shot { pipe: s.mend, base, sets: [0, 0], push: [(t.cols / 256).to_u32(), t.rows.to_u32(), out.to_u32(), n.to_u32(), way.groups.to_u32(), floats.to_u32()], x: tiles_, y: 1 }) }
+                let took = dev.again(shots)?
+                let got = dev.results(work, stage, out + (n - 16) * t.rows, t.rows * 16)?
+                std.sys.Stdio.eprintln("$n vectors, 8-bit, shared out, ${shape.group} invocations, ${shape.name()}: ${pace(t, n, took)}, ${verdict(got, right, 0.1)}")
             }
         }
         let took = dev.again([Shot { pipe: pack, base, sets: [0, 0], push: [t.cols.to_u32(), 0, packed.to_u32(), batch.to_u32(), batch.to_u32()], x: t.cols / 256, y: batch }])?
@@ -105,15 +149,64 @@ pub fn bench_prompts(card: u64) needs { std.sys.Host, Native } fails { GpuFailur
         push[9] = 0
         push.push(n.to_u32())
         std.sys.Stdio.eprintln("attention for $n tokens after $start: ${tenth(one / 1e3)} us")
-        for (group, asks, _each) in LOOKERS {
+        for (group, asks, _each, padded) in LOOKERS {
             if group > c.group { continue }
-            let .Some(settings) = together_settings(tiles, group, head.to_u32(), true, asks) else { continue }
+            let .Some(settings) = together_settings(tiles, group, head.to_u32(), true, asks, padded) else { continue }
             let pipe = dev.pipeline(TOGETHER_SPV, settings)?
             let two = dev.again([Shot { pipe, base, sets: [past, past], push: push.clone(), x: heads, y: (n + asks.to_u64() - 1) / asks.to_u64() }])?
             let got = dev.results(work, stage, n * all * 3, n * all)?
-            std.sys.Stdio.eprintln("  with --together, $asks tokens for $group invocations: ${tenth(two / 1e3)} us, ${verdict(got, right, 0.02)}")
+            std.sys.Stdio.eprintln("  with --together, $asks tokens for $group invocations${if padded { ", spare words after each row" } else { "" }}: ${tenth(two / 1e3)} us, ${verdict(got, right, 0.02)}")
         }
     }
+}
+
+/// The words of shared memory each of `lanes` invocations reads for the `each` numbers it holds of an 8-bit
+/// tile, in the order it holds them. `places` has every number's byte, in rows of `deep` bytes, and a row
+/// takes `pitch` words.
+priv fn words_read(places: Vec<u64>, lanes: u64, each: u64, deep: u64, pitch: u64) -> Vec<Vec<u64>> {
+    let all: Vec<Vec<u64>> = []
+    for lane in 0..lanes {
+        let words: Vec<u64> = []
+        for e in 0..each {
+            let p = places[lane * each + e]
+            let word = p / deep * pitch + p % deep / 4
+            if !words.contains(word) { words.push(word) }
+        }
+        all.push(words)
+    }
+    all
+}
+
+/// How many turns a card with 32 banks of one word needs to load such a tile, if every invocation reads its
+/// words in the order it holds them and all read their nth word together. Reads of different words in one
+/// bank take a turn each. That is how NVIDIA's cards are said to work; no driver tells.
+pub fn bank_turns(places: Vec<u64>, lanes: u64, each: u64, deep: u64, pitch: u64) -> u64 {
+    let all = words_read(places, lanes, each, deep, pitch)
+    let (turns, nth): (u64, u64) = (0, 0)
+    while true {
+        let banks: Vec<Vec<u64>> = []
+        for _i in 0..32 { banks.push([]) }
+        let any = false
+        for words in all {
+            if nth >= words.len() { continue }
+            any = true
+            let w = words[nth]
+            if !banks[w % 32].contains(w) { banks[w % 32].push(w) }
+        }
+        if !any { break }
+        let most: u64 = 0
+        for b in banks { most = std.num.max(most, b.len()) }
+        turns += most
+        nth += 1
+    }
+    turns
+}
+
+/// The fewest turns that can take: one for each word an invocation reads.
+pub fn least_turns(places: Vec<u64>, lanes: u64, each: u64) -> u64 {
+    let most: u64 = 0
+    for words in words_read(places, lanes, each, 1 << 20, 1 << 20) { most = std.num.max(most, words.len()) }
+    most
 }
 
 /// Q4_K weights with one scale and one offset for each block, as in Meta's Glimmer files.

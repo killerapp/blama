@@ -11,10 +11,10 @@ namespace blama
 /// One workgroup size, one size of weights, and how many workgroups share them.
 /// With `fine`, the largest number of every block of a vector is kept apart, and with `joint` too, the same column
 /// of all vectors.
-priv struct Runs { shape: (u32, u32, u32), cols: u64, rows: u64, count: u64, groups: u64, deal: u64, fine: bool = false, joint: bool = false }
+priv struct Runs { shape: StreamShape, cols: u64, rows: u64, count: u64, groups: u64, deal: u64, fine: bool = false, joint: bool = false }
 
-priv fn Runs.across(b: Runs) -> u64 { (b.count + b.shape.2.to_u64() - 1) / b.shape.2.to_u64() }
-priv fn Runs.tiles(b: Runs) -> u64 { (b.rows + b.shape.1.to_u64() - 1) / b.shape.1.to_u64() * b.across() }
+priv fn Runs.across(b: Runs) -> u64 { (b.count + b.shape.wide.to_u64() - 1) / b.shape.wide.to_u64() }
+priv fn Runs.tiles(b: Runs) -> u64 { (b.rows + b.shape.tall.to_u64() - 1) / b.shape.tall.to_u64() * b.across() }
 
 /// The units of workgroup `g`, as the shaders work them out.
 priv fn units_of(g: u64, units: u64, groups: u64) -> (u64, u64) { (g * units / groups, (g + 1) * units / groups) }
@@ -33,7 +33,7 @@ test "runs cover every unit once" {
 
 /// Runs workgroup `g` of stream.comp and checks all it wrote. `barrier` leaves out one barrier.
 priv fn Runs.prove(b: Runs, g: u64, barrier: Option<u64>) fails { Fault } {
-    let (tall, wide) = (b.shape.1.to_u64(), b.shape.2.to_u64())
+    let (tall, wide) = (b.shape.tall.to_u64(), b.shape.wide.to_u64())
     let (words, blocks, stride, padded) = (b.cols / 4, b.cols / 256, b.cols / 256 * 72, (b.count + 15) / 16 * 16)
     let gap: u64 = 16
     let about = gap + padded * words
@@ -41,7 +41,7 @@ priv fn Runs.prove(b: Runs, g: u64, barrier: Option<u64>) fails { Fault } {
     let out = apart + (if b.fine { padded * blocks } else { 0 }) + gap
     let carry = out + b.rows * b.count
     let settings: Vec<u32> = []
-    if stream_settings(RTX, b.shape.0, b.shape.1, b.shape.2, b.fine, b.joint) is .Some(s) { settings = s.to_vec() }
+    if stream_settings(RTX, b.shape, b.fine, b.joint) is .Some(s) { settings = s.to_vec() }
     let code = words_of(STREAM_SPV)
     if barrier is .Some(nth) {
         let left = nth
@@ -135,9 +135,9 @@ priv fn Paper.without(mut p: Paper, value: u64, row: u64, apart: u64, from: u64,
 
 /// Runs mend.comp for tile `tile`, with known numbers this time.
 priv fn Runs.mended(b: Runs, tile: u64) fails { Fault } {
-    let (tall, wide, blocks) = (b.shape.1.to_u64(), b.shape.2.to_u64(), b.cols / 256)
+    let (tall, wide, blocks) = (b.shape.tall.to_u64(), b.shape.wide.to_u64(), b.cols / 256)
     let size = b.rows * b.count
-    let p = Paper.new(words_of(MEND_SPV), [b.shape.1, b.shape.2], PaperCard { sub: RTX.sub.to_u64(), deal: 0, mixed: false })?
+    let p = Paper.new(words_of(MEND_SPV), [b.shape.tall, b.shape.wide], PaperCard { sub: RTX.sub.to_u64(), deal: 0, mixed: false })?
     p.push = [blocks.to_u32(), b.rows.to_u32(), 0, b.count.to_u32(), b.groups.to_u32(), size.to_u32()]
     // Small whole numbers, so that floats add them exactly.
     let seed: u64 = 5
@@ -186,8 +186,8 @@ priv fn all_right(move all: Vec<Runs>) needs { std.test.Asserts } {
 }
 
 /// Runs that end inside tiles, a run of several tiles, one tile each, and more workgroups than units.
-priv fn stream_way(shape: (u32, u32, u32), fine: bool = false, joint: bool = false) needs { std.test.Asserts } {
-    let (tall, wide) = (shape.1.to_u64(), shape.2.to_u64())
+priv fn stream_way(shape: StreamShape, fine: bool = false, joint: bool = false) needs { std.test.Asserts } {
+    let (tall, wide) = (shape.tall.to_u64(), shape.wide.to_u64())
     all_right([
         Runs { shape, cols: 768, rows: tall + 13, count: wide + 5, groups: 5, deal: 0, fine, joint },
         Runs { shape, cols: 512, rows: tall - 3, count: wide - 9, groups: 1, deal: 1, fine, joint },
@@ -195,35 +195,81 @@ priv fn stream_way(shape: (u32, u32, u32), fine: bool = false, joint: bool = fal
     ])
 }
 
+// One test for each shape and each way of keeping numbers apart, so that they run side by side.
 test "stream.comp, 128 rows by 32 vectors" { stream_way(SHAPES[0]) }
-test "stream.comp, 256 rows by 32 vectors" { stream_way(SHAPES[1]) }
-test "stream.comp, 64 rows by 64 vectors" { stream_way(SHAPES[2]) }
-test "stream.comp, 256 rows by 64 vectors" { stream_way(SHAPES[3]) }
-test "stream.comp, 192 rows by 96 vectors" { stream_way(SHAPES[4]) }
-test "stream.comp, 256 rows by 96 vectors" { stream_way(SHAPES[5]) }
-test "stream.comp, 128 rows by 128 vectors" { stream_way(SHAPES[6]) }
-test "stream.comp, 192 rows by 128 vectors" { stream_way(SHAPES[7]) }
-
 test "stream.comp with one number apart, 128 rows by 32 vectors" { stream_way(SHAPES[0], true) }
-test "stream.comp with one number apart, 256 rows by 32 vectors" { stream_way(SHAPES[1], true) }
-test "stream.comp with one number apart, 64 rows by 64 vectors" { stream_way(SHAPES[2], true) }
-test "stream.comp with one number apart, 256 rows by 64 vectors" { stream_way(SHAPES[3], true) }
-test "stream.comp with one number apart, 192 rows by 96 vectors" { stream_way(SHAPES[4], true) }
-test "stream.comp with one number apart, 256 rows by 96 vectors" { stream_way(SHAPES[5], true) }
-test "stream.comp with one number apart, 128 rows by 128 vectors" { stream_way(SHAPES[6], true) }
-test "stream.comp with one number apart, 192 rows by 128 vectors" { stream_way(SHAPES[7], true) }
-
 test "stream.comp with one column apart, 128 rows by 32 vectors" { stream_way(SHAPES[0], true, true) }
+test "stream.comp, 256 rows by 32 vectors" { stream_way(SHAPES[1]) }
+test "stream.comp with one number apart, 256 rows by 32 vectors" { stream_way(SHAPES[1], true) }
 test "stream.comp with one column apart, 256 rows by 32 vectors" { stream_way(SHAPES[1], true, true) }
+test "stream.comp, 64 rows by 64 vectors" { stream_way(SHAPES[2]) }
+test "stream.comp with one number apart, 64 rows by 64 vectors" { stream_way(SHAPES[2], true) }
 test "stream.comp with one column apart, 64 rows by 64 vectors" { stream_way(SHAPES[2], true, true) }
+test "stream.comp, 256 rows by 64 vectors" { stream_way(SHAPES[3]) }
+test "stream.comp with one number apart, 256 rows by 64 vectors" { stream_way(SHAPES[3], true) }
 test "stream.comp with one column apart, 256 rows by 64 vectors" { stream_way(SHAPES[3], true, true) }
+test "stream.comp, 192 rows by 96 vectors" { stream_way(SHAPES[4]) }
+test "stream.comp with one number apart, 192 rows by 96 vectors" { stream_way(SHAPES[4], true) }
 test "stream.comp with one column apart, 192 rows by 96 vectors" { stream_way(SHAPES[4], true, true) }
+test "stream.comp, 256 rows by 96 vectors" { stream_way(SHAPES[5]) }
+test "stream.comp with one number apart, 256 rows by 96 vectors" { stream_way(SHAPES[5], true) }
 test "stream.comp with one column apart, 256 rows by 96 vectors" { stream_way(SHAPES[5], true, true) }
+test "stream.comp, 128 rows by 128 vectors" { stream_way(SHAPES[6]) }
+test "stream.comp with one number apart, 128 rows by 128 vectors" { stream_way(SHAPES[6], true) }
 test "stream.comp with one column apart, 128 rows by 128 vectors" { stream_way(SHAPES[6], true, true) }
+test "stream.comp, 192 rows by 128 vectors" { stream_way(SHAPES[7]) }
+test "stream.comp with one number apart, 192 rows by 128 vectors" { stream_way(SHAPES[7], true) }
 test "stream.comp with one column apart, 192 rows by 128 vectors" { stream_way(SHAPES[7], true, true) }
+test "stream.comp, 128 rows by 32 vectors, 36 words a row" { stream_way(SHAPES[8]) }
+test "stream.comp with one number apart, 128 rows by 32 vectors, 36 words a row" { stream_way(SHAPES[8], true) }
+test "stream.comp with one column apart, 128 rows by 32 vectors, 36 words a row" { stream_way(SHAPES[8], true, true) }
+test "stream.comp, 64 rows by 64 vectors, 36 words a row" { stream_way(SHAPES[9]) }
+test "stream.comp with one number apart, 64 rows by 64 vectors, 36 words a row" { stream_way(SHAPES[9], true) }
+test "stream.comp with one column apart, 64 rows by 64 vectors, 36 words a row" { stream_way(SHAPES[9], true, true) }
+test "stream.comp, 256 rows by 64 vectors, 36 words a row" { stream_way(SHAPES[10]) }
+test "stream.comp with one number apart, 256 rows by 64 vectors, 36 words a row" { stream_way(SHAPES[10], true) }
+test "stream.comp with one column apart, 256 rows by 64 vectors, 36 words a row" { stream_way(SHAPES[10], true, true) }
+test "stream.comp, 192 rows by 96 vectors, 36 words a row" { stream_way(SHAPES[11]) }
+test "stream.comp with one number apart, 192 rows by 96 vectors, 36 words a row" { stream_way(SHAPES[11], true) }
+test "stream.comp with one column apart, 192 rows by 96 vectors, 36 words a row" { stream_way(SHAPES[11], true, true) }
+test "stream.comp, 128 rows by 128 vectors, 36 words a row" { stream_way(SHAPES[12]) }
+test "stream.comp with one number apart, 128 rows by 128 vectors, 36 words a row" { stream_way(SHAPES[12], true) }
+test "stream.comp with one column apart, 128 rows by 128 vectors, 36 words a row" { stream_way(SHAPES[12], true, true) }
+test "stream.comp, 192 rows by 128 vectors, 36 words a row" { stream_way(SHAPES[13]) }
+test "stream.comp with one number apart, 192 rows by 128 vectors, 36 words a row" { stream_way(SHAPES[13], true) }
+test "stream.comp with one column apart, 192 rows by 128 vectors, 36 words a row" { stream_way(SHAPES[13], true, true) }
+test "stream.comp, 128 rows by 32 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[14]) }
+test "stream.comp with one number apart, 128 rows by 32 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[14], true) }
+test "stream.comp with one column apart, 128 rows by 32 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[14], true, true) }
+test "stream.comp, 64 rows by 64 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[15]) }
+test "stream.comp with one number apart, 64 rows by 64 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[15], true) }
+test "stream.comp with one column apart, 64 rows by 64 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[15], true, true) }
+test "stream.comp, 128 rows by 64 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[16]) }
+test "stream.comp with one number apart, 128 rows by 64 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[16], true) }
+test "stream.comp with one column apart, 128 rows by 64 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[16], true, true) }
+test "stream.comp, 96 rows by 96 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[17]) }
+test "stream.comp with one number apart, 96 rows by 96 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[17], true) }
+test "stream.comp with one column apart, 96 rows by 96 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[17], true, true) }
+test "stream.comp, 64 rows by 128 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[18]) }
+test "stream.comp with one number apart, 64 rows by 128 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[18], true) }
+test "stream.comp with one column apart, 64 rows by 128 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[18], true, true) }
+test "stream.comp, 96 rows by 128 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[19]) }
+test "stream.comp with one number apart, 96 rows by 128 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[19], true) }
+test "stream.comp with one column apart, 96 rows by 128 vectors, 36 words a row, weights parted first" { stream_way(SHAPES[19], true, true) }
+test "stream.comp, 128 rows by 128 vectors, 40 words a row" { stream_way(SHAPES[20]) }
+test "stream.comp with one number apart, 128 rows by 128 vectors, 40 words a row" { stream_way(SHAPES[20], true) }
+test "stream.comp with one column apart, 128 rows by 128 vectors, 40 words a row" { stream_way(SHAPES[20], true, true) }
+test "stream.comp, 64 rows by 128 vectors, 40 words a row, weights parted first" { stream_way(SHAPES[21]) }
+test "stream.comp with one number apart, 64 rows by 128 vectors, 40 words a row, weights parted first" { stream_way(SHAPES[21], true) }
+test "stream.comp with one column apart, 64 rows by 128 vectors, 40 words a row, weights parted first" { stream_way(SHAPES[21], true, true) }
+
+test "the shapes' names say what they are" {
+    assert SHAPES[0].name() == "128 rows by 32 vectors"
+    assert SHAPES[21].name() == "64 rows by 128 vectors, 40 words a row, weights parted first"
+}
 
 test "every shape has room on an RTX 4090 for the numbers apart" {
-    for (group, tall, wide) in SHAPES { for fine in [false, true] { assert stream_settings(RTX, group, tall, wide, fine) is .Some(_) } }
+    for s in SHAPES { for fine in [false, true] { assert stream_settings(RTX, s, fine) is .Some(_) } }
 }
 
 test "the proof of stream.comp notices a missing barrier" {
@@ -299,8 +345,9 @@ test "stream.comp agrees with bulk.comp on a card" {
 /// The way the work is shared out for Glimmer's weights on 128 cores.
 test "no core is left waiting for long" {
     let shapes: Vec<Shaped> = []
-    for (group, tall, wide) in SHAPES {
-        let .Some(s) = stream_settings(RTX, group, tall, wide, false) else { continue }
+    for shape in SHAPES {
+        let (group, tall, wide) = (shape.group, shape.tall, shape.wide)
+        let .Some(s) = stream_settings(RTX, shape, false) else { continue }
         shapes.push(Shaped { pipe: 1, mend: 1, tall: tall.to_u64(), wide: wide.to_u64(), beside: if group == 128 { 2 } else { 1 }, rate: rate_of(s) })
     }
     assert shapes.len() == SHAPES.len()

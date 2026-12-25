@@ -40,7 +40,7 @@ pub struct Prompt {
 /// it multiplies, in no particular unit, and `beside` how many workgroups fit on a core together. `joint` is
 /// stream.comp for vectors that all have the same column kept apart, or 0.
 @derive(Copy)
-pub struct Shaped { pub pipe: u64, pub mend: u64, pub tall: u64, pub wide: u64, pub beside: u64, pub rate: f64, pub joint: u64 = 0 }
+pub struct Shaped { pub pipe: u64, pub mend: u64, pub tall: u64, pub wide: u64, pub beside: u64, pub rate: f64, pub joint: u64 = 0, pub shape: StreamShape = .{ group: 0, tall: 0, wide: 0 } }
 
 /// Workgroups are shared out by `groups`; `whole` says that each makes one tile, so nothing needs mending.
 @derive(Copy)
@@ -50,22 +50,43 @@ pub struct Share { pub shape: u64, pub groups: u64, pub whole: bool, pub cost: f
 priv struct Mend { pipe: u64, push: [u32; 6], tiles: u64 }
 
 /// together.comp for workgroups that take `asks` new tokens each. `each` is how long a core takes for a
-/// workgroup, in no particular unit, and `beside` how many fit on a core together.
+/// workgroup, in no particular unit, and `beside` how many fit on a core together. `padded` ones leave spare
+/// words after each row in shared memory.
 @derive(Copy)
-pub struct Looker { pub pipe: u64, pub asks: u64, pub beside: u64, pub each: f64 }
+pub struct Looker { pub pipe: u64, pub asks: u64, pub beside: u64, pub each: f64, pub padded: bool = false }
 
 /// Shapes of together.comp, as invocations and new tokens, and how long a core should take for one. That is a
 /// guess, for cards that aren't timed. More tokens share what is read, but leave more of the card idle when
-/// a batch is small.
-priv const LOOKERS: [(u32, u32, f64); 3] = [(256, 32, 1.0), (256, 64, 1.3), (128, 32, 1.6)]
+/// a batch is small. The last says whether rows in shared memory get spare words, which keeps tile loads out
+/// of each other's way; untimed so far, so those are guessed to be as fast as the others.
+priv const LOOKERS: [(u32, u32, f64, bool); 6] = [(256, 32, 1.0, false), (256, 64, 1.3, false), (128, 32, 1.6, false), (256, 32, 1.0, true), (256, 64, 1.3, true), (128, 32, 1.6, true)]
 
 /// As many cores as an RTX 4090 has, for cards that don't say.
 pub const CORES: u64 = 128
 
-/// Shapes to choose from, as invocations, rows and vectors. For each number of vectors there is one that
-/// loads few tiles and one that needs fewer registers. Which is faster is up to the card.
-pub const SHAPES: [(u32, u32, u32); 8] = [
-    (128, 128, 32), (256, 256, 32), (128, 64, 64), (256, 256, 64), (256, 192, 96), (256, 256, 96), (256, 128, 128), (256, 192, 128),
+/// A shape of stream.comp: invocations, rows and vectors of a workgroup, how many words a row takes in shared
+/// memory (32, or more to keep tile loads out of each other's way), and whether the two weights of a byte are
+/// parted before tiles are loaded. `spare` ones are only timed by `--bench-prompts`: every shape that is tried
+/// at the start makes the start longer.
+@derive(Copy)
+pub struct StreamShape { pub group: u32, pub tall: u32, pub wide: u32, pub pitch: u32 = 32, pub halved: bool = false, pub spare: bool = false }
+
+pub fn StreamShape.name(s: StreamShape) -> str {
+    "${s.tall} rows by ${s.wide} vectors${if s.pitch != 32 { ", ${s.pitch} words a row" } else { "" }}${if s.halved { ", weights parted first" } else { "" }}"
+}
+
+/// Shapes to choose from. For each number of vectors there is one that loads few tiles and one that needs
+/// fewer registers. After the eight with plain rows come ones with longer rows, and ones that part the weights
+/// first, as far as an RTX 4090's shared memory has room. Which is fastest is up to the card.
+pub const SHAPES: [StreamShape; 22] = [
+    .{ group: 128, tall: 128, wide: 32 }, .{ group: 256, tall: 256, wide: 32 }, .{ group: 128, tall: 64, wide: 64 }, .{ group: 256, tall: 256, wide: 64 },
+    .{ group: 256, tall: 192, wide: 96 }, .{ group: 256, tall: 256, wide: 96 }, .{ group: 256, tall: 128, wide: 128 }, .{ group: 256, tall: 192, wide: 128 },
+    .{ group: 128, tall: 128, wide: 32, pitch: 36 }, .{ group: 128, tall: 64, wide: 64, pitch: 36 }, .{ group: 256, tall: 256, wide: 64, pitch: 36, spare: true },
+    .{ group: 256, tall: 192, wide: 96, pitch: 36 }, .{ group: 256, tall: 128, wide: 128, pitch: 36 }, .{ group: 256, tall: 192, wide: 128, pitch: 36 },
+    .{ group: 128, tall: 128, wide: 32, pitch: 36, halved: true, spare: true }, .{ group: 128, tall: 64, wide: 64, pitch: 36, halved: true },
+    .{ group: 256, tall: 128, wide: 64, pitch: 36, halved: true, spare: true }, .{ group: 192, tall: 96, wide: 96, pitch: 36, halved: true, spare: true },
+    .{ group: 128, tall: 64, wide: 128, pitch: 36, halved: true }, .{ group: 256, tall: 96, wide: 128, pitch: 36, halved: true },
+    .{ group: 256, tall: 128, wide: 128, pitch: 40, spare: true }, .{ group: 128, tall: 64, wide: 128, pitch: 40, halved: true, spare: true },
 ]
 
 pub fn Prompt.none() -> Prompt { Prompt { bulk: 0, tall: 1, wide: 1, tail: 0, flat: [], together: 0 } }
@@ -86,25 +107,32 @@ pub fn bulk_settings(t: TileShape, group: u32, tall: u32, wide: u32) -> Option<[
     let (high, long, subs) = (tall / t.edge, wide / t.edge, group / t.sub)
     if high * long % subs != 0 { return .None }
     let share = high * long / subs
-    // Loading a tile takes longer than multiplying two, so what counts is how few a subgroup has to load.
-    // That is one for its rows, which hold two weights a byte, and two for its vectors.
-    let best: u32 = 0
-    for down in 1..share + 1 {
-        if high % down != 0 || share % down != 0 || long % (share / down) != 0 { continue }
-        if best == 0 || tiles_loaded(share, down) < tiles_loaded(share, best) { best = down }
-    }
+    let best = best_down(high, long, share, false)
     if best == 0 { return .None }
     .Some([group, tall, wide, t.edge, t.deep, t.sub, best])
 }
 
-/// How many tiles a subgroup loads to make `share` tiles of results, `down` of them below each other.
-priv fn tiles_loaded(share: u32, down: u32) -> u32 { down + 2 * (share / down) }
+/// How many of a subgroup's `share` tiles should lie below each other, or 0 if they can't be laid out.
+/// Loading a tile takes longer than multiplying two, so what counts is how few a subgroup has to load.
+priv fn best_down(high: u32, long: u32, share: u32, halved: bool) -> u32 {
+    let best: u32 = 0
+    for down in 1..share + 1 {
+        if high % down != 0 || share % down != 0 || long % (share / down) != 0 { continue }
+        if best == 0 || tiles_loaded(share, down, halved) < tiles_loaded(share, best, halved) { best = down }
+    }
+    best
+}
+
+/// How many tiles a subgroup loads to make `share` tiles of results, `down` of them below each other: two
+/// for its vectors, and for its rows one, which holds two weights a byte, or two if those are `halved`.
+priv fn tiles_loaded(share: u32, down: u32, halved: bool = false) -> u32 { down * (if halved { 2 } else { 1 }) + 2 * (share / down) }
 
 /// How fast a shape should be. Five shapes that were timed on an RTX 4090 differ from this by 3% at most: a
-/// multiplication costs 0.226, and a load 1.257.
-priv fn rate_of(s: [u32; 8]) -> f64 {
+/// multiplication costs 0.226, and a load 1.257. With longer rows or parted weights that is only a first
+/// guess: nothing of the kind has been timed.
+priv fn rate_of(s: [u32; 10]) -> f64 {
     let share = s[1] / s[3] * (s[2] / s[3]) / (s[0] / s[5])
-    1.0 / (0.226 + 1.257 * tiles_loaded(share, s[6]).to_f64() / (2 * share).to_f64())
+    1.0 / (0.226 + 1.257 * tiles_loaded(share, s[6], s[9] != 0).to_f64() / (2 * share).to_f64())
 }
 
 /// How to share out `rows` rows of `blocks` times 256 columns for `n` vectors: the shape that should be done
@@ -136,11 +164,11 @@ pub fn share_out(shapes: Vec<Shaped>, cores: u64, rows: u64, blocks: u64, n: u64
 }
 
 /// together.comp's settings for heads of `head` numbers and `asks` new tokens, or none if the card can't.
-pub fn together_settings(t: TileShape, group: u32, head: u32, gated: bool, asks: u32 = 32) -> Option<[u32; 9]> {
+pub fn together_settings(t: TileShape, group: u32, head: u32, gated: bool, asks: u32 = 32, padded: bool = false) -> Option<[u32; 10]> {
     if head == 0 || head % 64 != 0 || group < 128 || group > 256 || group % t.sub != 0 || head * 16 % group != 0 { return .None }
     if asks != 32 && asks != 64 || 32 % t.edge != 0 || t.edge * t.edge < t.sub { return .None }
     // Vectors, scores, their shares, the best of them, and what's left.
-    if looks_take(t, group, head, asks) > t.shared { return .None }
+    if looks_take(t, group, head, asks, padded) > t.shared { return .None }
     let (downs, deeps, subs) = (asks / t.edge, head / t.edge, group / t.sub)
     // A subgroup makes a column of scores, and a block of the blend.
     let looks = smallest(downs, (downs * (64 / t.edge) + subs - 1) / subs)
@@ -148,11 +176,14 @@ pub fn together_settings(t: TileShape, group: u32, head: u32, gated: bool, asks:
     let tall: u32 = if blends >= 4 && downs % 2 == 0 { 2 } else { 1 }
     let wide = smallest(deeps, (blends + tall - 1) / tall)
     if looks == 0 || wide == 0 { return .None }
-    .Some([group, head, t.edge, t.sub, if gated { 1 } else { 0 }, asks, looks, tall, wide])
+    .Some([group, head, t.edge, t.sub, if gated { 1 } else { 0 }, asks, looks, tall, wide, if padded { 1 } else { 0 }])
 }
 
-/// The shared memory that takes, in bytes.
-priv fn looks_take(t: TileShape, group: u32, head: u32, asks: u32) -> u32 { head * 128 + asks * (256 + 128 + 8) + group * 4 + t.edge * t.edge * 4 }
+/// The shared memory that takes, in bytes. With `padded`, 16 more for each of the 64 rows of vectors and of
+/// the `asks` rows of scores and of their shares.
+priv fn looks_take(t: TileShape, group: u32, head: u32, asks: u32, padded: bool = false) -> u32 {
+    head * 128 + asks * (256 + 128 + 8) + group * 4 + t.edge * t.edge * 4 + (if padded { (64 + asks * 2) * 16 } else { 0 })
+}
 
 /// The smallest number from `least` on that `n` can be divided by, or 0.
 priv fn smallest(n: u32, least: u32) -> u32 {
@@ -185,14 +216,23 @@ pub const BULK_AUTO: [u32; 1] = [0]
 pub const BULK_FINE: [u32; 1] = [1]
 
 /// stream.comp's settings, or none if the card can't. What is kept apart has to fit too if `fine`.
-pub fn stream_settings(t: TileShape, group: u32, tall: u32, wide: u32, fine: bool, joint: bool = false) -> Option<[u32; 8]> {
-    let .Some(s) = bulk_settings(t, group, tall, wide) else { return .None }
-    if fine && taken(t, tall, wide, fine) > t.shared { return .None }
-    .Some([s[0], s[1], s[2], s[3], s[4], s[5], s[6], if joint { 2 } else if fine { 1 } else { 0 }])
+pub fn stream_settings(t: TileShape, s: StreamShape, fine: bool, joint: bool = false) -> Option<[u32; 10]> {
+    let (group, tall, wide) = (s.group, s.tall, s.wide)
+    if t.deep == 0 || group == 0 || tall == 0 || wide == 0 || group % t.sub != 0 || tall % t.edge != 0 || wide % t.edge != 0 { return .None }
+    if s.pitch != 32 && s.pitch < 36 || taken(t, s, fine) > t.shared { return .None }
+    let (high, long, subs) = (tall / t.edge, wide / t.edge, group / t.sub)
+    if high * long % subs != 0 { return .None }
+    let down = best_down(high, long, high * long / subs, s.halved)
+    if down == 0 { return .None }
+    .Some([group, tall, wide, t.edge, t.deep, t.sub, down, if joint { 2 } else if fine { 1 } else { 0 }, s.pitch, if s.halved { 1 } else { 0 }])
 }
 
-/// The shared memory that takes, in bytes.
-priv fn taken(t: TileShape, tall: u32, wide: u32, fine: bool) -> u32 { (tall + wide) * 136 + std.num.max(t.edge * t.edge, if fine { wide } else { 0 }) * 4 }
+/// The shared memory that takes, in bytes. Rows of 36 words and more keep the scales in their spare words.
+priv fn taken(t: TileShape, s: StreamShape, fine: bool) -> u32 {
+    let rows = (s.tall * (if s.halved { 2 } else { 1 }) + s.wide) * s.pitch * 4
+    if s.pitch >= 36 { return rows + t.edge * t.edge * 4 }
+    rows + (s.tall + s.wide) * 8 + std.num.max(t.edge * t.edge, if fine { s.wide } else { 0 }) * 4
+}
 
 /// Whether `BULK_FINE` and `together` are worth turning on unasked: on a real card that has the hardware for both,
 /// for a model with weights they can do.
@@ -201,9 +241,24 @@ pub fn Gpu.can_hurry(g: Gpu, m: Model) -> bool {
     if !g.d.real || tiles.deep == 0 || g.layers.len() == 0 { return false }
     if together_settings(tiles, 256, m.shape.head.to_u32(), m.shape.family == .MuseGlimmer) is .None { return false }
     let fits = false
-    for (group, tall, wide) in SHAPES { if stream_settings(tiles, group, tall, wide, true) is .Some(_) { fits = true } }
+    for s in SHAPES { if stream_settings(tiles, s, true) is .Some(_) { fits = true } }
     let t = m.layers[g.first].down
     fits && t.kind == .Q4_K && t.cols % 256 == 0
+}
+
+/// stream.comp and mend.comp in one shape, or none if the card can't. With `fine`, also for vectors that all
+/// have the same column kept apart.
+pub fn Device.shaped(mut d: Device, tiles: TileShape, shape: StreamShape, fine: bool) -> Option<Shaped> needs { Native } fails { GpuFailure } {
+    if shape.group > d.group { return .None }
+    let .Some(settings) = stream_settings(tiles, shape, fine) else { return .None }
+    // A core runs up to 256 invocations of these well.
+    let beside: u64 = if shape.group <= 128 && taken(tiles, shape, fine) * 2 <= tiles.shared { 2 } else { 1 }
+    .Some(Shaped {
+        pipe: d.pipeline(STREAM_SPV, settings)?, mend: d.pipeline(MEND_SPV, [shape.tall, shape.wide])?,
+        tall: shape.tall.to_u64(), wide: shape.wide.to_u64(), beside, rate: rate_of(settings),
+        joint: match stream_settings(tiles, shape, true, true) { .Some(s) if fine => d.pipeline(STREAM_SPV, s)?, _ => 0 },
+        shape,
+    })
 }
 
 /// Turns on what was asked for and the card can do. `bulk` has bulk.comp's invocations, rows and vectors, or is
@@ -215,16 +270,7 @@ pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) 
     }
     if bulk.len() == 1 {
         g.prompt.fine = bulk[0] == BULK_FINE[0]
-        for (group, tall, wide) in SHAPES {
-            let .Some(settings) = stream_settings(tiles, group, tall, wide, g.prompt.fine) else { continue }
-            // A core runs up to 256 invocations of these well.
-            let beside: u64 = if group <= 128 && taken(tiles, tall, wide, g.prompt.fine) * 2 <= tiles.shared { 2 } else { 1 }
-            g.prompt.shapes.push(Shaped {
-                pipe: g.d.pipeline(STREAM_SPV, settings)?, mend: g.d.pipeline(MEND_SPV, [tall, wide])?,
-                tall: tall.to_u64(), wide: wide.to_u64(), beside, rate: rate_of(settings),
-                joint: match stream_settings(tiles, group, tall, wide, true, true) { .Some(s) if g.prompt.fine => g.d.pipeline(STREAM_SPV, s)?, _ => 0 },
-            })
-        }
+        for shape in SHAPES { if !shape.spare { if g.d.shaped(tiles, shape, g.prompt.fine)? is .Some(s) { g.prompt.shapes.push(s) } } }
         if g.prompt.shapes.len() == 0 { std.sys.Stdio.eprintln("blama: this card can't do --bulk") } else {
             if tiles.cores > 0 { g.prompt.cores = tiles.cores.to_u64() }
             if g.pack == 0 { g.pack = g.d.pipeline(PACK_SPV, [0])? }
@@ -253,11 +299,11 @@ pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) 
         if together_settings(tiles, 256, m.shape.head.to_u32(), m.shape.family == .MuseGlimmer) is .Some(settings) {
             g.prompt.together = g.d.pipeline(TOGETHER_SPV, settings)?
             if tiles.cores > 0 { g.prompt.cores = tiles.cores.to_u64() }
-            for (group, asks, each) in LOOKERS {
+            for (group, asks, each, padded) in LOOKERS {
                 let (head, gated) = (m.shape.head.to_u32(), m.shape.family == .MuseGlimmer)
-                let .Some(s) = together_settings(tiles, group, head, gated, asks) else { continue }
-                let beside: u64 = if group <= 128 && looks_take(tiles, group, head, asks) * 2 <= tiles.shared { 2 } else { 1 }
-                g.prompt.lookers.push(Looker { pipe: g.d.pipeline(TOGETHER_SPV, s)?, asks: asks.to_u64(), beside, each })
+                let .Some(s) = together_settings(tiles, group, head, gated, asks, padded) else { continue }
+                let beside: u64 = if group <= 128 && looks_take(tiles, group, head, asks, padded) * 2 <= tiles.shared { 2 } else { 1 }
+                g.prompt.lookers.push(Looker { pipe: g.d.pipeline(TOGETHER_SPV, s)?, asks: asks.to_u64(), beside, each, padded })
             }
             // Rounds of guesses can do theirs that way too, and so can a drafter.
             g.glimpse = g.d.glimpse(m.shape.head, m.shape.family == .MuseGlimmer)?
@@ -443,11 +489,11 @@ pub fn Gpu.size_up(mut g: Gpu, m: Model, loud: bool) needs { Native, std.sys.Std
                 if all > 10000000 || times >= 512 { took = std.num.max(all, 1).to_f64() / times.to_f64() }
                 times *= 2
             }
-            if loud { std.sys.Stdio.eprintln("blama: prompts, ${s.tall} rows by ${s.wide} vectors: ${tenth((t.cols * t.rows * n).to_f64() / took)} billion weights/s for $n vectors, right") }
+            if loud { std.sys.Stdio.eprintln("blama: prompts, ${s.shape.name()}: ${tenth((t.cols * t.rows * n).to_f64() / took)} billion weights/s for $n vectors, right") }
             // `share_out` divides by the rate, so this makes it answer what was measured.
             s.rate *= way.cost / took
         }
-        if !fine { std.sys.Stdio.eprintln("blama: this card gets --bulk wrong with ${s.tall} rows by ${s.wide} vectors (off by ${tenth(off * 100.0)}%), so it isn't used") } else { kept.push(s) }
+        if !fine { std.sys.Stdio.eprintln("blama: this card gets --bulk wrong with ${s.shape.name()} (off by ${tenth(off * 100.0)}%), so it isn't used") } else { kept.push(s) }
     }
     g.prompt.shapes = move kept
     g.holds = (0, 0, 0)
@@ -506,7 +552,7 @@ pub fn Gpu.size_up_looks(mut g: Gpu, m: Model, loud: bool) needs { Native, std.s
         let each = l.each
         // 16-bit floats are off by half a percent at most on such numbers.
         if !(off < 0.05) {
-            std.sys.Stdio.eprintln("blama: this card gets --together wrong for ${l.asks} tokens at a time (off by ${tenth(off * 100.0)}%), so it isn't used that way")
+            std.sys.Stdio.eprintln("blama: this card gets --together wrong for ${l.asks} tokens at a time${if l.padded { " with spare words" } else { "" }} (off by ${tenth(off * 100.0)}%), so it isn't used that way")
             continue
         }
         if g.d.real {
@@ -524,7 +570,7 @@ pub fn Gpu.size_up_looks(mut g: Gpu, m: Model, loud: bool) needs { Native, std.s
                 if all > 10000000 || times >= 512 { took = std.num.max(all, 1).to_f64() / times.to_f64() }
                 times *= 2
             }
-            if loud { std.sys.Stdio.eprintln("blama: prompts, attention for ${l.asks} tokens at a time, ${l.beside} beside each other: ${tenth(took / 1e3)} us for $n tokens after $start, right") }
+            if loud { std.sys.Stdio.eprintln("blama: prompts, attention for ${l.asks} tokens at a time, ${l.beside} beside each other${if l.padded { ", spare words after each row" } else { "" }}: ${tenth(took / 1e3)} us for $n tokens after $start, right") }
             each *= took / l.takes(g.prompt.cores, s.heads, n)
         }
         kept.push(Looker { each, ..l })

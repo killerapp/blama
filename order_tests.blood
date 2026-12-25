@@ -809,8 +809,8 @@ test "shaders touch only what the proofs say" {
                 tried(MEND, MEND_SPV, [128, 64], [2, 44, 1024, 21, 2, 16384], 1, 1, head)?
             }
             for window: u32 in [0u32, 9] {
-                for (group, asks, _each) in LOOKERS {
-                    if together_settings(shape, group, 64, true, asks) is .Some(s) { tried(TOGETHER, TOGETHER_SPV, s, [64, 4, 2, 128, 10, window, 512, 12288, 0, 0, 0, 20992, 33], 4, if asks == 32 { 2 } else { 1 }, head)? }
+                for (group, asks, _each, padded) in LOOKERS {
+                    if together_settings(shape, group, 64, true, asks, padded) is .Some(s) { tried(TOGETHER, TOGETHER_SPV, s, [64, 4, 2, 128, 10, window, 512, 12288, 0, 0, 0, 20992, 33], 4, if asks == 32 { 2 } else { 1 }, head)? }
                 }
             }
         }
@@ -893,7 +893,7 @@ test "shaders that keep a number apart touch only what the proofs say" {
         tried(VOTE, VOTE_SPV, [], [512, 64, 24576, 11, 16], 2, 1, head)?
         tried(KEEP_SWISH, SWISH_SPV, [1, 1], [512, 64, 24576, 11, 16, 6400], 2, 16, head)?
         let .Some(shape) = cards[0].tiles else { return }
-        let .Some(s) = stream_settings(shape, 128, 128, 64, true) else { return }
+        let .Some(s) = stream_settings(shape, StreamShape { group: 128, tall: 128, wide: 64 }, true) else { return }
         for groups: u32 in [1u32, 2] { tried(FINE_STREAM, STREAM_SPV, s, [512, 44, 144, 4096, 1024, 21, 32, groups, 16384], groups.to_u64(), 1, head)? }
     } }
 }
