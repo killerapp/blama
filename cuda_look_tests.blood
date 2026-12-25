@@ -60,20 +60,30 @@ pub fn halves_of(x: Vec<f32>) -> Vec<u8> {
     out
 }
 
-test "attention on the paper NVIDIA card is that of the plain sums" {
-    let one = Case { heads: 4, kv_heads: 2, head: 128, start: 70, window: 0, n: 1, block: false, gated: true, room: 100000, way: .Tiles }
-    for c in [
-        Case { start: 70, ..one },
-        // The very first token, a window that begins inside a piece, and one where new tokens drop out of sight.
-        Case { start: 0, ..one }, Case { start: 200, window: 100, ..one },
-        Case { heads: 8, n: 5, start: 90, window: 64, ..one }, Case { heads: 32, n: 3, ..one },
-        // Guesses that branch, a drafter's block, and a prompt.
-        Case { heads: 8, n: 9, branches: true, ..one }, Case { heads: 8, n: 9, start: 150, window: 70, branches: true, ..one },
-        Case { heads: 8, n: 6, block: true, gated: false, window: 40, ..one },
-        Case { heads: 4, n: 40, start: 30, window: 50, room: 25344, ..one }, Case { heads: 4, n: 40, start: 0, room: 25344, ..one },
-    ] {
+priv fn cuda_case() -> Case { Case { heads: 4, kv_heads: 2, head: 128, start: 70, window: 0, n: 1, block: false, gated: true, room: 100000, way: .Tiles } }
+priv fn looks_right(cases: [Case]) -> bool {
+    let right = true
+    for c in cases {
         let far = cuda_off_by(c) catch { Fault { what } => { dbg(what); 9.0 } }
-        if far > 0.01 { dbg("${c.heads} heads, ${c.n} after ${c.start}, window ${c.window}: off by $far") }
-        assert far <= 0.01
+        if !(far <= 0.01) { dbg("${c.heads} heads, ${c.n} after ${c.start}, window ${c.window}: off by $far"); right = false }
     }
+    right
+}
+
+test "one token's attention on the paper NVIDIA card is that of the plain sums" {
+    let one = cuda_case()
+    // The very first token, a window that begins inside a piece, and all in one piece or two, which take several rounds.
+    assert looks_right([Case { start: 0, ..one }, Case { start: 70, ..one }, Case { start: 200, window: 100, ..one }, Case { start: 250, room: 4224, ..one }, Case { start: 250, room: 8448, ..one }])
+}
+
+test "a round's attention on the paper NVIDIA card is that of the plain sums" {
+    let one = cuda_case()
+    // The window hides some of the new tokens' oldest.
+    assert looks_right([Case { heads: 8, n: 5, start: 90, window: 64, ..one }, Case { heads: 32, n: 3, ..one }, Case { heads: 8, n: 9, start: 150, room: 16896, branches: true, ..one }, Case { heads: 8, n: 9, start: 150, window: 70, branches: true, ..one }])
+}
+
+test "attention without a gate, and a prompt's, on the paper NVIDIA card are those of the plain sums" {
+    let one = cuda_case()
+    // A drafter's tokens see each other. A prompt's may start anywhere.
+    assert looks_right([Case { heads: 8, n: 6, block: true, gated: false, window: 40, ..one }, Case { n: 40, start: 150, window: 90, room: 25344, ..one }, Case { n: 40, start: 0, room: 25344, ..one }, Case { n: 17, start: 130, room: 16896, ..one }])
 }
