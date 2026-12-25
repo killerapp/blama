@@ -12,9 +12,45 @@ priv const CROWD_: u64 = 256
 priv const PAD: u64 = 16
 priv const LEAST_: f32 = -1e38
 
+/// The most tokens of a round of guesses, with the sure one before them. They cost hardly more than 16 to check, since
+/// the weights have to be fetched once either way.
+pub const CUDA_ROUND: u64 = 32
+
+/// What each token of such a round sees, as `look_program` takes it: how far it is from the first one, 4 bits for each, and then for each which of the
+/// new ones it sees, a bit for each. `Sight` is the same for up to 16.
+pub struct Outlook { pub deep: Vec<u32>, pub sees: Vec<u32> }
+
+/// See `sight_of`. No token may be more than 15 from the first.
+pub fn sights_of(before: Vec<u64>, n: u64, block: bool, window: u64) -> Outlook {
+    assert n <= CUDA_ROUND && (before.len() == 0 || before.len() == n)
+    let s = Outlook { deep: Vec.filled(CUDA_ROUND / 8, 0), sees: Vec.filled(CUDA_ROUND, 0) }
+    let deep = depths_of(before, n)
+    for t in 0..n {
+        assert deep[t] < 16
+        s.deep[t / 8] |= deep[t].to_u32() << (t % 8 * 4).to_u32()
+        for j in 0..n {
+            let near = window == 0 || deep[j] + window > deep[t]
+            if near && (block || follows(before, t, j)) { s.sees[t] |= 1u32 << j.to_u32() }
+        }
+    }
+    s
+}
+/// The one of `all`, which are a power of 2, that has number `i`.
+priv fn Ptx.pick(mut k: Ptx, all: Vec<Val>, i: Val) -> Val {
+    let (left, bit) = (all.clone(), 0i64)
+    while left.len() > 1 {
+        let odd = k.asks("setp.ne.s32", [k.words("and.b32", [i, .Num(1i64 << bit)]), .Num(0)])
+        let next: Vec<Val> = []
+        for j in 0..left.len() / 2 { next.push(k.words("selp.b32", [left[j * 2 + 1], left[j * 2], odd])) }
+        left = next
+        bit += 1
+    }
+    left[0]
+}
+
 /// What is fixed about attention for a model: numbers in a head, heads of keys and how many heads of queries share
-/// each. A group takes `asks` queries, 16 or 32: more need more registers than there are. With `branching`, up to 16 new tokens say which others they
-/// see (see `Sight`). Without, each sees those before it. `gated` multiplies answers by the sigmoid of a gate.
+/// each. A group takes `asks` queries, 16 or 32: more need more registers than there are. With `branching`, up to `CUDA_ROUND` new tokens say which others they
+/// see (see `Outlook`). Without, each sees those before it. `gated` multiplies answers by the sigmoid of a gate.
 @derive(Copy, Eq)
 pub struct Looks { pub head: u64, pub kv_heads: u64, pub share: u64, pub asks: u64, pub branching: bool, pub gated: bool }
 
@@ -72,7 +108,7 @@ priv fn Ptx.low(mut k: Ptx, at: Val, window: Val) -> Val {
 /// The first step. x is the piece, y a lot of queries of one head of keys. Takes the queries, the layer's keys and
 /// values, both in 16 bits, and where its findings go. Then the number of new tokens, how many are remembered before them, the
 /// window, tokens in a piece, pieces, floats from one token's queries to the next one's, and lots for each head of
-/// keys. With `branching`, the ten words of a `Sight` follow.
+/// keys. With `branching`, the words of `Outlook` follow.
 pub fn look_program(s: Looks) -> Program {
     assert (s.head == 128 || s.head == 256) && (s.asks == 16 || s.asks == 32)
     let k = Ptx.new()
@@ -116,8 +152,11 @@ pub fn look_program(s: Looks) -> Program {
 
     // What this thread's queries see: tokens from `low` on, and up to `high` or, of the new ones, those in `news`. Past the
     // last query, some are done again that see nothing.
-    let sight: Vec<Val> = []
-    if s.branching { for i: u64 in 0..10 { sight.push(k.count(11 + i)) } }
+    let (depths, seen_by): (Vec<Val>, Vec<Val>) = ([], [])
+    if s.branching {
+        for i in 0..CUDA_ROUND / 8 { depths.push(k.count(11 + i)) }
+        for i in 0..CUDA_ROUND { seen_by.push(k.count(11 + CUDA_ROUND / 8 + i)) }
+    }
     let (low, high): (Vec<Val>, Vec<Val>) = ([], [])
     let rows = s.asks / 8
     for r in 0..rows {
@@ -125,15 +164,9 @@ pub fn look_program(s: Looks) -> Program {
         let t = k.words("min.s32", [k.words("div.u32", [i, .Num(s.share.to_i64())]), end])
         let real = k.asks("setp.lt.s32", [i, asked_all])
         if s.branching {
-            let early = k.asks("setp.lt.s32", [t, .Num(8)])
-            let deep = k.words("selp.b32", [sight[0], sight[1], early])
-            deep = k.words("shr.u32", [deep, k.words("shl.b32", [k.words("and.b32", [t, .Num(7)]), .Num(2)])])
+            let deep = k.words("shr.u32", [k.pick(depths, k.words("shr.u32", [t, .Num(3)])), k.words("shl.b32", [k.words("and.b32", [t, .Num(7)]), .Num(2)])])
             deep = k.words("and.b32", [deep, .Num(15)])
-            let half = k.words("shr.u32", [t, .Num(1)])
-            let news = sight[2]
-            for j in 1..8 { news = k.words("selp.b32", [sight[2 + j], news, k.asks("setp.eq.s32", [half, .Num(j.to_i64())])]) }
-            news = k.words("shr.u32", [news, k.words("shl.b32", [k.words("and.b32", [t, .Num(1)]), .Num(4)])])
-            news = k.words("and.b32", [news, .Num(65535)])
+            let news = k.pick(seen_by, t)
             high.push(k.words("selp.b32", [news, .Num(0), real]))
             low.push(k.words("selp.b32", [k.low(k.add(start, deep), window), .Num(2147483647), real]))
         } else {
@@ -215,7 +248,8 @@ pub fn look_program(s: Looks) -> Program {
     if s.branching {
         for x in spots {
             let d = k.words("sub.s32", [x, start])
-            since.push(k.words("min.u32", [d, .Num(31)]))
+            // Cards shift by 32 where they are told to by more, so nobody sees what lies past the last new token.
+            since.push(d)
             old.push(k.asks("setp.lt.s32", [d, .Num(0)]))
         }
     }
@@ -315,7 +349,7 @@ pub fn look_program(s: Looks) -> Program {
             k.line("st.global.v2.f32 ${spot_text(spot, (r * 8).to_i64() * one + 16 + (c * 32).to_i64())}, ${braced([mix_[m], mix_[m + 1]])}")
         }
     }
-    k.done("attention", CROWD_, shared, 4, if s.branching { 17 } else { 7 })
+    k.done("attention", CROWD_, shared, 4, if s.branching { 7 + CUDA_ROUND / 8 + CUDA_ROUND } else { 7 })
 }
 
 /// A thread's part of fetching `KEPT_` tokens of one head: 16 bytes of every `abreast`th token from `token` on.
@@ -420,10 +454,10 @@ pub fn gather_program(s: Looks, lanes: u64) -> Program {
 /// the groups of the first step, and what both are told. `start` is where the new ones are in the layer's memory.
 pub struct Looking { pub asks: u64, pub branching: bool, pub lanes: u64, pub groups: (u64, u64), pub look: Vec<u32>, pub gather: Vec<u32>, pub room: u64 }
 
-/// Plans it. `sight` is for up to 16 tokens that don't just follow each other (see `sight_of`). `stride` is floats from
+/// Plans it. `sight` is for up to `CUDA_ROUND` tokens that don't just follow each other (see `sights_of`). `stride` is floats from
 /// one token's queries and gates to the next one's, and `out` the same for the answers. `room` is the floats there are for
 /// the findings.
-pub fn looking(s: Looks, start: u64, window: u64, n: u64, sight: Option<Sight>, stride: u64, out: u64, room: u64) -> Looking {
+pub fn looking(s: Looks, start: u64, window: u64, n: u64, sight: Option<Outlook>, stride: u64, out: u64, room: u64) -> Looking {
     let asks: u64 = if n * s.share <= 16 { 16 } else { 32 }
     let lots = (n * s.share + asks - 1) / asks
     let rows = lots * s.kv_heads
@@ -453,7 +487,7 @@ pub fn Cuda.lookers(mut c: Cuda, s: Looks) -> Lookers needs { Cudas } fails { Gp
 
 /// Attention for `n` new tokens, from `queries` and `gates` to `answers`, all of them addresses. See `looking` for the rest.
 /// `parts` is `room` floats of working room.
-pub fn Cuda.look(mut c: Cuda, all: Lookers, queries: u64, gates: u64, answers: u64, keys: Span_, values: Span_, parts: u64, room: u64, start: u64, window: u64, n: u64, sight: Option<Sight>, stride: u64, out: u64) needs { Cudas } fails { GpuFailure } {
+pub fn Cuda.look(mut c: Cuda, all: Lookers, queries: u64, gates: u64, answers: u64, keys: Span_, values: Span_, parts: u64, room: u64, start: u64, window: u64, n: u64, sight: Option<Outlook>, stride: u64, out: u64) needs { Cudas } fails { GpuFailure } {
     let how = looking(all.s, start, window, n, sight, stride, out, room)
     for (asks, branching, kernel) in all.kernels {
         if asks == how.asks && branching == how.branching { c.run(kernel, [queries, keys.at, values.at, parts], how.look, how.groups.0, how.groups.1)? }

@@ -22,10 +22,10 @@ pub struct Case { heads: u64, kv_heads: u64, head: u64, start: u64, window: u64,
 @derive(Copy)
 pub enum Way { Plain, Mixed, Tiles }
 
-/// Which new token each one follows: with `branches`, two chains that part twice, and otherwise the one before.
+/// Which new token each one follows: with `branches`, two chains that part twice, or three times if they are long, and otherwise the one before.
 pub fn Case.before(c: Case) -> Vec<u64> {
     let all: Vec<u64> = []
-    if c.branches { for t in 0..c.n { all.push(if t < 2 { 0 } else if t == c.n / 2 { 1 } else if t == c.n - 1 { 0 } else { t - 1 }) } }
+    if c.branches { for t in 0..c.n { all.push(if t < 2 { 0 } else if t == c.n / 2 { 1 } else if c.n > 16 && t == c.n * 3 / 4 { 2 } else if t == c.n - 1 { 0 } else { t - 1 }) } }
     all
 }
 

@@ -231,7 +231,7 @@ priv fn Cuda.draft_keep(mut c: Cuda, a: CudaDraft, l: u64, keys: u64, stride: u6
 }
 
 /// Lets the drafter remember the `n` tokens from `start` on that the model has just read. `before` says which of
-/// them each one follows, as in `sight_of`. Doesn't wait for the card.
+/// them each one follows, as in `sights_of`. Doesn't wait for the card.
 pub fn Cuda.inform(mut c: Cuda, mut a: CudaDraft, start: u64, n: u64, before: Vec<u64>) needs { Cudas } fails { GpuFailure } {
     let (width, kv) = (a.r.width, a.r.kv_heads * a.r.head)
     let Berth { at, moved } = a.kept.take(start, n, a.r.window, a.room)
@@ -269,11 +269,12 @@ pub fn Cuda.guess(mut c: Cuda, mut a: CudaDraft, m: Model, whole: [u8], weighers
     chosen
 }
 
-/// The same, but where the drafter isn't sure, some of the guesses are other choices for the same place. See `Gpu.branch`.
+/// The same, but where the drafter isn't sure, some of the guesses are other choices for the same place. See `Gpu.branch`. With a
+/// `count` above 15 it takes that many where they are worth it (see `DEARER`).
 pub fn Cuda.branch(mut c: Cuda, mut a: CudaDraft, m: Model, whole: [u8], weighers: Weighers, out: Joined, packed: u64, last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Cudas } fails { GpuFailure } {
     let many = c.consider(mut a, m, whole, weighers, out, packed, last, start, count)?
     if many == 0 { return ([], []) }
-    a.r.choose_branches(c.considered(a)?, last, many)
+    a.r.choose_branches(c.considered(a)?, last, many, if count >= PLACES { count } else { many })
 }
 
 /// Waits for what `consider` found, as `Drafter.choose` takes it.
@@ -298,7 +299,7 @@ pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, m: Model, whole: [u8], weigh
     c.draft_begin(mut a, x, start, depths_of([], n))?
     c.carry(a.blank, 0, a.work, p.x - a.work.at + width * 4, (n - 1) * width * 4)?
     // They all see each other.
-    let sight = sight_of([], n, true, a.r.window)
+    let sight = sights_of([], n, true, a.r.window)
     c.run(a.norm, [p.x, p.a, a.layers[0].attn_norm], [], n, 1)?
     c.mark("drafter: adding and norms")?
     for l in 0..a.layers.len() {
@@ -312,7 +313,7 @@ pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, m: Model, whole: [u8], weigh
         // Written after what is remembered, where the next tokens to remember will replace them.
         c.draft_keep(a, l, p.looked + all * 4, beside, at, n)?
         let (keys, values) = a.past[l]
-        c.look(a.lookers, p.looked, p.looked, p.mixed, keys, values, p.look, a.look_room, at, a.r.window, n, .Some(sight), beside, all)?
+        c.look(a.lookers, p.looked, p.looked, p.mixed, keys, values, p.look, a.look_room, at, a.r.window, n, .Some(sight.clone()), beside, all)?
         c.mark("drafter: attention")?
         c.draft_mul(a, on.o, p.mixed, p.a, width, n)?
         c.mark("drafter: weights")?

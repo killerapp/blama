@@ -17,7 +17,11 @@ pub fn look_case(s: Looks, start: u64, window: u64, n: u64, room: u64, few: u64)
     let seed: u64 = 15
     let (heads, kw, seen) = (s.kv_heads * s.share, s.kv_heads * s.head, start + n)
     let stride = heads * s.head
-    let sight: Option<Sight> = if s.branching { .Some(sight_of([], n, false, window)) } else { .None }
+    // More than 16 tokens branch, since none may be too far from the first.
+    let before: Vec<u64> = []
+    if s.branching && n > 16 { for t in 0..n { before.push(if t % 12 == 0 { 0 } else { t - 1 }) } }
+    let deep = depths_of(before, n)
+    let sight: Option<Outlook> = if s.branching { .Some(sights_of(before, n, false, window)) } else { .None }
     let how = looking(s, start, window, n, sight, stride, stride, room)
     let q = mixed_up(mut seed, stride * n, 4.0)
     let (keys, values) = (rough(mut seed, seen * kw, 2.0), rough(mut seed, seen * kw, 3.0))
@@ -33,10 +37,11 @@ pub fn look_case(s: Looks, start: u64, window: u64, n: u64, room: u64, few: u64)
         // A lot's pieces begin where the first of its tokens sees something, or with branches where the first of all does.
         let lead = start + (if s.branching { 0 } else { lot * how.asks / s.share })
         let from = (if window != 0 && lead >= window { lead + 1 - window } else { 0 }) + piece * size
-        let low = if window != 0 && start + t >= window { start + t + 1 - window } else { 0 }
+        let low = if window != 0 && start + deep[t] >= window { start + deep[t] + 1 - window } else { 0 }
         let at = (t * heads + kh * s.share + i % s.share) * s.head
         let (top, scores): (f64, Vec<(u64, f64)>) = (-1e38, [])
         for p in std.num.max(from, low)..std.num.min(from + size, start + t + 1) {
+            if p >= start && !follows(before, t, p - start) { continue }
             let sum: f64 = 0.0
             for j in 0..s.head { sum += (q[at + j].to_f64() / std.f64.sqrt(s.head.to_f64())).to_f32().to_f16().to_f32().to_f64() * keys[p * kw + kh * s.head + j].to_f64() }
             scores.push((p, sum))
@@ -89,17 +94,18 @@ priv fn glimmers(asks: u64, branching: bool) -> Looks { Looks { head: 128, kv_he
 pub fn look_cases() -> Vec<CudaCase> {
     let small = Looks { share: 2, ..glimmers(16, true) }
     [
-        look_case(small, 200, 0, 1, 4224, 4), look_case(small, 200, 150, 9, 100000, 24), look_case(Looks { branching: false, ..small }, 100, 80, 20, 16896, 24),
+        look_case(small, 200, 0, 1, 4224, 4), look_case(small, 200, 150, 9, 100000, 24), look_case(Looks { asks: 32, ..small }, 100, 80, CUDA_ROUND, 100000, 48), look_case(Looks { branching: false, ..small }, 100, 80, 20, 16896, 24),
         gather_case(small, 1, 3), gather_case(small, 40, 3), gather_case(Looks { asks: 32, gated: false, ..small }, 5, 9),
     ]
 }
-/// Glimmer's own sizes, to time one layer's attention on a real card: one token and a round of 16 in a layer with a window and
+/// Glimmer's own sizes, to time one layer's attention on a real card: one token and rounds of 16 and 32 in a layer with a window and
 /// after 12,000 tokens, and a prompt's 512.
 pub fn long_look_cases() -> Vec<CudaCase> {
     let room: u64 = 16777216
     [
         look_case(glimmers(16, true), 4000, 2048, 1, room, 6), look_case(glimmers(16, true), 12000, 0, 1, room, 6),
         look_case(glimmers(32, true), 4000, 2048, 16, room, 6), look_case(glimmers(32, true), 12000, 0, 16, room, 6),
+        look_case(glimmers(32, true), 4000, 2048, CUDA_ROUND, room, 6), look_case(glimmers(32, true), 12000, 0, CUDA_ROUND, room, 6),
         look_case(glimmers(32, false), 4000, 2048, 512, room, 6), look_case(glimmers(32, false), 12000, 0, 512, room, 6),
         gather_case(glimmers(16, true), 32, 1), gather_case(glimmers(32, true), 16, 16), gather_case(glimmers(32, false), 1, 512),
     ]

@@ -3,7 +3,7 @@ namespace blama
 // The weight steps for NVIDIA cards, run as PTX text on the pretend card of ptx_run_tests.blood. That shows that their
 // answers are right and that no thread uses what another may still be writing. It says nothing about speed.
 
-priv const ALL_ROUNDS: [Bytes8; 4] = [.Blocks(0), .Blocks(1), .Blocks(2), .Token]
+priv const ALL_ROUNDS: [Bytes8; 5] = [.Blocks(0), .Blocks(1), .Blocks(2), .Worth, .Token]
 
 test "bytes of a vector each have their own place" {
     let seen: Vec<bool> = Vec.filled(256, false)
@@ -69,6 +69,8 @@ test "a few vectors are multiplied right in every shape, with every rounding" {
     }
 }
 
+test "getting vectors ready for --bench-cuda is right" { for i: u64 in 0..4 { assert cases_right(round_cases(), i) } }
+
 test "the weight steps of --bench-cuda are right" { for t in weigh_cases() { t.on_paper()? } }
 
 test "a plan does every row once" {
@@ -86,6 +88,24 @@ test "a plan does every row once" {
     } } }
 }
 
+test "a column is kept apart only where enough vectors agree" {
+    // The first block has a column that stands out in a quarter of 100 vectors, though of those only 64 are looked at. In the second it stands out in
+    // too few, and the third has nothing at all.
+    let x: Vec<f32> = Vec.filled(100 * 768, 0.0)
+    for v: u64 in 0..100 {
+        for c: u64 in 0..512 { x[v * 768 + c] = if c % 256 == v { 1.0 } else { 0.5 } }
+        if v % 4 < 2 { x[v * 768 + 200] = 9.0 }
+        if v % 16 == 0 { x[v * 768 + 256 + 201] = 9.0 }
+    }
+    assert round_vectors(x, 768, .Worth).columns == [200, 256, 256]
+    assert round_vectors(x, 768, .Blocks(1)).columns == [200, 201, 0]
+    let program = vote_program(768, .Worth, false)
+    let c = PtxCard.new(program.text.clone())?
+    let (from, to) = (c.give_floats(x), c.room(12))
+    c.launch((3, 1, 1), (program.threads, 1, 1), program.shared, [from, to, 100, 768])?
+    assert c.words(to, 3)? == [200, 256, 256]
+}
+
 test "a plan in two parts makes the whole" {
     // On a card of 2 cores, the last of three rounds would leave one idle.
     let s = weigh_sample(5 * 128, 256, 200, .Blocks(1), 3)
@@ -93,39 +113,68 @@ test "a plan in two parts makes the whole" {
     assert parts.len() == 2 && s.tried(parts, .Blocks(1))? < 0.000001
 }
 
-/// `x` with `gap` numbers nobody may read after each vector.
-priv fn gapped(x: [f32], cols: u64, gap: u64) -> Vec<f32> {
-    let all: Vec<f32> = []
-    for v in 0..x.len() / cols { all.append_copy(std.slice.to_vec(x[v * cols..(v + 1) * cols])); for _i in 0..gap { all.push(1000000.0) } }
-    all
-}
+/// What `x` becomes once it has gone through the gates `z`.
+priv fn let_through(x: [f32], z: [f32]) -> Vec<f32> { [x[i] * (z[i] * (1.0 / ((-z[i]).exp() + 1.0))) for i in 0..x.len()] }
 
-test "vectors are rounded as the processor does it" {
-    for rounds in ALL_ROUNDS { for (count, gap) in [(3u64, 0u64), (70, 256)] {
+test "vectors are rounded as the processor does it, alone and with the gate before it" {
+    for rounds in ALL_ROUNDS { for (count, gated) in [(1u64, false), (3, false), (16, true), (16, false), (37, true), (64, false), (70, false), (70, true)] {
         let blocks: u64 = 10
-        let s = weigh_sample(1, blocks * 256, count, rounds, count)
+        let cols = blocks * 256
+        let s = weigh_sample(1, cols, count, rounds, count)
         // A block of nothing, and one with a single number.
         let x = s.x.clone()
         for c: u64 in 256..768 { x[c] = 0.0 }
         x[600] = -3.0
-        let right = round_vectors(x, s.cols, rounds)
-        let far = gapped(x, s.cols, gap)
-        let program = round_program(s.cols, rounds)
-        let c = PtxCard.new(program.text.clone())?
-        let (from, columns) = (c.give_floats(far), c.give_words(some(right.columns)))
-        let (vectors, about, apart) = (c.room(count * s.cols), c.room(right.about.len() * 4), c.room(std.num.max(right.apart.len(), 1) * 4))
-        c.launch((count, 1, 1), (program.threads, 1, 1), program.shared, [from, vectors, about, apart, columns, s.cols + gap])?
-        let words = c.words(vectors, count * s.cols / 4)?
-        for i in 0..words.len() { assert words[i] == word(right.vectors, i * 4) }
-        assert c.words(apart, right.apart.len())? == right.apart
-        let got = c.floats(about, right.about.len())?
-        for i in 0..got.len() { assert got[i] == right.about[i] }
-        if rounds.kept() == 0 { continue }
-        let program = vote_program(s.cols, rounds.kept())
-        let c = PtxCard.new(program.text.clone())?
-        let (from, to) = (c.give_floats(far), c.room(right.columns.len() * 4))
-        c.launch((blocks, 1, 1), (program.threads, 1, 1), program.shared, [from, to, count, s.cols + gap])?
-        assert c.words(to, right.columns.len())? == right.columns
+        // After each vector come its gates, or numbers nobody may read.
+        let far: Vec<f32> = []
+        for v in 0..count {
+            far.append_copy(std.slice.to_vec(x[v * cols..(v + 1) * cols]))
+            for c in 0..cols { far.push(if gated { ((v * 31 + c * 17) % 101).to_f32() / 25.0 - 1.5 } else { 1000000.0 }) }
+        }
+        if gated { for v in 0..count { for c in 0..cols {
+            let one = let_through([x[v * cols + c]], [far[(v * 2 + 1) * cols + c]])
+            x[v * cols + c] = one[0]
+        } } }
+        let right = round_vectors(x, cols, rounds)
+        // The two steps one after the other, and the one that does both.
+        for joint in [false, true] {
+            if joint && (rounds == .Token || count > READIED) { continue }
+            let columns: Vec<u32> = []
+            if rounds.kept() > 0 && !joint {
+                let program = vote_program(cols, rounds, gated)
+                let c = PtxCard.new(program.text.clone())?
+                let (from, to) = (c.give_floats(far), c.room(right.columns.len() * 4))
+                c.launch((blocks, 1, 1), (program.threads, 1, 1), program.shared, [from, to, count, cols * 2])?
+                columns = c.words(to, right.columns.len())?
+                assert columns == right.columns
+            }
+            for most: u64 in [16u64, READIED] {
+                if (most == 16 && !joint) || count > most && joint { continue }
+                let program = if joint { ready_program(cols, rounds, gated, most) } else { round_program(cols, rounds, gated) }
+                let c = PtxCard.new(program.text.clone())?
+                let (from, to_columns) = (c.give_floats(far), if joint { c.room(std.num.max(right.columns.len(), 1) * 4) } else { c.give_words(some(columns)) })
+                let (vectors, about, apart) = (c.room(count * cols), c.room(right.about.len() * 4), c.room(std.num.max(right.apart.len(), 1) * 4))
+                let given: Vec<u64> = [from, vectors, about, apart, to_columns]
+                if joint { given.push(count) }
+                given.push(cols * 2)
+                c.launch((if joint { blocks } else { count }, 1, 1), (program.threads, 1, 1), program.shared, given)?
+                let (near, words) = (!gated, c.words(vectors, count * cols / 4)?)
+                if joint { assert c.words(to_columns, right.columns.len())? == right.columns }
+                // The gate's powers of e differ in the last digits, which may tip a number that is halfway to the next.
+                for i in 0..words.len() * 4 {
+                    let (got, want) = ((words[i / 4] >> (i % 4 * 8).to_u32() & 255).to_i64(), right.vectors[i].to_i64())
+                    let apart = (got - want + 384) % 256 - 128
+                    assert if near { apart == 0 } else { apart.abs() <= 1 }
+                }
+                let got = c.floats(about, right.about.len())?
+                for i in 0..got.len() {
+                    // Pairs of a scale and a sum of 256 numbers, some of which may be a step off.
+                    let step = if rounds == .Token { 1.0f32 } else { right.about[i / 2 * 2] }
+                    assert if near { got[i] == right.about[i] } else { (got[i] - right.about[i]).abs() <= step * 3.0 + right.about[i].abs() * 1e-5 }
+                }
+                if near { assert c.words(apart, right.apart.len())? == right.apart }
+            }
+        }
     } }
 }
 
@@ -167,7 +216,7 @@ test "weights are taken apart as the processor does it" {
 
 test "write the programs down for NVIDIA's assembler" {
     provide { std.sys.Host } { if std.sys.Env.var("BLAMA_PTX") is .Some(to) {
-        for (name, rounds) in [("0", Bytes8.Blocks(0)), ("1", .Blocks(1)), ("2", .Blocks(2)), ("token", .Token)] {
+        for (name, rounds) in [("0", Bytes8.Blocks(0)), ("1", .Blocks(1)), ("2", .Blocks(2)), ("worth", .Worth), ("token", .Token)] {
             for (size, g) in [("large", LARGE), ("middle", MIDDLE), ("small", SMALL)] { for cols: u64 in [4096u64, 6656, 19968] {
                 std.sys.write_text("$to/$size-$name-$cols.ptx", read_program(cols, rounds, g).text)?
             } }
@@ -175,8 +224,11 @@ test "write the programs down for NVIDIA's assembler" {
                 let part = weigh_plan(6656, count, 128, 101376, rounds)[0]
                 std.sys.write_text("$to/few$count-$name.ptx", part.weigh.program(6656, rounds).text)?
             }
-            std.sys.write_text("$to/round-$name.ptx", round_program(6656, rounds).text)?
-            if rounds.kept() > 0 { std.sys.write_text("$to/vote-$name.ptx", vote_program(6656, rounds.kept()).text)? }
+            for (kind, gated) in [("", false), ("gated-", true)] {
+                std.sys.write_text("$to/round-$kind$name.ptx", round_program(6656, rounds, gated).text)?
+                if rounds.kept() > 0 { std.sys.write_text("$to/vote-$kind$name.ptx", vote_program(6656, rounds, gated).text)? }
+                if rounds != .Token { for most: u64 in [16u64, READIED] { std.sys.write_text("$to/ready$most-$kind$name.ptx", ready_program(6656, rounds, gated, most).text)? } }
+            }
         }
         std.sys.write_text("$to/split.ptx", split_program().text)?
     } }
