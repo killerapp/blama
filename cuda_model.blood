@@ -4,29 +4,47 @@ namespace blama
 // where a pass keeps its numbers.
 
 /// Matrices that are multiplied by the same vectors, one below the other, as one. A result has the rows of the
-/// first, then those of the second and so on, so the card starts one step instead of up to four. The numbers are
-/// as they are in the model file: rows of 144 bytes for every 256 columns.
+/// first, then those of the second and so on, so the card starts one step instead of up to four. The weights are in two
+/// planes, one after the other in `span`; see cuda_read.blood.
 pub struct Joined { pub span: Span_, pub cols: u64, pub rows: u64, pub first: Vec<u64> }
 
-pub fn Joined.stride(j: Joined) -> u64 { j.cols / 256 * 144 }
+/// The addresses of the two planes.
+pub fn Joined.weights(j: Joined) -> u64 { j.span.at }
+pub fn Joined.scales(j: Joined) -> u64 { j.span.at + j.rows * (j.cols / 2) }
+/// Bytes that both take for `t`.
+pub fn planes(t: Tensor) -> u64 { t.rows * (t.cols / 256) * 136 }
+
+/// What takes weights apart into those planes: a program, and room on the card for `WEIGHTS_AT_ONCE` blocks.
+@derive(Copy)
+pub struct Splitter { pub kernel: Kernel, pub room: Span_ }
+priv const WEIGHTS_AT_ONCE: u64 = 262144
+pub fn Cuda.splitter(mut c: Cuda) -> Splitter needs { Cudas } fails { GpuFailure } { Splitter { kernel: c.load(split_program())?, room: c.span(WEIGHTS_AT_ONCE * 144)? } }
+/// Gives the room back once all weights are there.
+pub fn Cuda.drop_splitter(mut c: Cuda, s: Splitter) needs { Cudas } fails { GpuFailure } { c.unload(s.kernel)?; c.drop_span(s.room)? }
 
 /// Whether a matrix can be used there: Q4_K, with a scale and an offset for whole blocks.
 pub fn joins(d: [u8], t: Tensor) -> bool { t.kind == .Q4_K && t.cols % 256 == 0 && flat(d, t) }
 
 /// Copies `parts` to the card as one matrix.
-pub fn Cuda.join(mut c: Cuda, d: [u8], parts: [Tensor]) -> Joined needs { Cudas } fails { GpuFailure } {
+pub fn Cuda.join(mut c: Cuda, s: Splitter, d: [u8], parts: [Tensor]) -> Joined needs { Cudas } fails { GpuFailure } {
     let (cols, rows, first): (u64, u64, Vec<u64>) = (parts[0].cols, 0, [])
     for t in parts {
         assert t.kind == .Q4_K && t.cols == cols
         first.push(rows)
         rows += t.rows
     }
-    let span = c.span(rows * parts[0].stride())?
+    let blocks = cols / 256
+    let j = Joined { span: c.span(rows * blocks * 136)?, cols, rows, first }
     for i in 0..parts.len() {
-        let t = parts[i]
-        c.write(span, first[i] * t.stride(), d[t.at..t.at + t.size()])?
+        let (t, done) = (parts[i], 0u64)
+        while done < t.rows * blocks {
+            let n = std.num.min(t.rows * blocks - done, WEIGHTS_AT_ONCE)
+            c.write(s.room, 0, d[t.at + done * 144..t.at + (done + n) * 144])?
+            c.run(s.kernel, [s.room.at, j.weights(), j.scales()], [(j.first[i] * blocks + done).to_u32(), n.to_u32()], (n + 255) / 256, 1)?
+            done += n
+        }
     }
-    Joined { span, cols, rows, first }
+    move j
 }
 
 /// One layer's weights by the vectors they are multiplied by: the queries, keys, values and attention gate; what puts the
@@ -83,19 +101,19 @@ pub fn not_for_cuda(m: Model, d: [u8]) -> Option<str> {
 /// Bytes of the card a model takes with room for `room` remembered tokens, `most` of them in layers with a window.
 pub fn cuda_size(m: Model, batch: u64, room: u64, most: u64) -> u64 {
     let s = m.shape
-    let sum = spots(s, batch, room).1 * 4 + m.out.size()
+    let sum = spots(s, batch, room).1 * 4 + planes(m.out)
     for i in 0..m.layers.len() {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }
-        for t in [y.q, y.k, y.v, y.attn_gate ?? y.q, y.o, y.up, y.gate, y.down] { sum += t.size() }
+        for t in [y.q, y.k, y.v, y.attn_gate ?? y.q, y.o, y.up, y.gate, y.down] { sum += planes(t) }
         sum += (if y.sliding { std.num.min(room, most) } else { room }) * s.kv_heads * s.head * 4
     }
     sum
 }
 
 /// Puts layer `y` on the card, with room for `room` remembered tokens.
-pub fn Cuda.store(mut c: Cuda, s: Shape, d: [u8], y: Layer, room: u64) -> Stored needs { Cudas } fails { GpuFailure } {
+pub fn Cuda.store(mut c: Cuda, by: Splitter, s: Shape, d: [u8], y: Layer, room: u64) -> Stored needs { Cudas } fails { GpuFailure } {
     let .Some(gate) = y.attn_gate else { fail GpuFailure { what: "a layer without an attention gate" } }
     let kv = s.kv_heads * s.head * 2
-    Stored { looks: c.join(d, [y.q, y.k, y.v, gate])?, o: c.join(d, [y.o])?, feeds: c.join(d, [y.up, y.gate])?, down: c.join(d, [y.down])?, keys: c.span(room * kv)?, values: c.span(room * kv)? }
+    Stored { looks: c.join(by, d, [y.q, y.k, y.v, gate])?, o: c.join(by, d, [y.o])?, feeds: c.join(by, d, [y.up, y.gate])?, down: c.join(by, d, [y.down])?, keys: c.span(room * kv)?, values: c.span(room * kv)? }
 }

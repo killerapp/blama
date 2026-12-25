@@ -208,6 +208,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `layout.blood`: the variants of the matrix steps for one vector and for a few
 - `ptx.blood`, `cuda.blood`: writing programs for NVIDIA cards, and calling CUDA's driver (being built, not in use yet)
 - `cuda_model.blood`: a Glimmer's weights and working numbers on such a card
+- `cuda_read.blood`, `cuda_few.blood`, `cuda_round.blood`, `cuda_plan.blood`, `cuda_weigh.blood`: multiplying by its weights there, for many tokens and for a few, rounding vectors to 8 bits for that, and choosing between them. The first two follow ninfer's `fq4_gemm.cu` ([JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows), Apache License 2.0, in `LICENSE-ninfer`), rewritten as PTX and changed
 - `origin.blood`: recognising Meta's INT4 Glimmer by its weights
 - `trial.blood`: asking the card questions with known answers, and timing the variants
 - `race.blood`: choosing between them, and the notes that later starts read
