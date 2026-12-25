@@ -14,9 +14,20 @@ pub const GAZE_SETS: u64 = 9
 /// Pieces of a buffer that shaders use on their own start at multiples of this, the most Vulkan lets a card ask for.
 priv const ALIGNED: u64 = 256
 
-/// Where numbers are in the working buffer while a picture is looked at, counted in floats.
+/// How many patches go to the card in one list of commands.
+priv const ERRAND: u64 = 16384
+/// Room is made for at least this many pairs of frames at once, since the weights cross once for all of them.
+priv const REELED: u64 = 8
+
+/// Where numbers are in the working buffer while pictures are looked at, counted in floats. `x`, `angles` and
+/// `fours` hold those of all pictures, the others of one at a time.
 @derive(Copy)
 priv struct Sights { x: u64, a: u64, q: u64, k: u64, v: u64, mixed: u64, up: u64, angles: u64, fours: u64 }
+
+/// Pictures that are looked at in one go: patches of all of them and of the largest, and the tokens they become.
+@derive(Copy)
+pub struct Sheaf { priv all: u64 = 0, priv one: u64 = 0, priv tokens: u64 = 0 }
+pub fn Sheaf.with(s: Sheaf, p: Shown) -> Sheaf { let n = p.wide * p.high; Sheaf { all: s.all + n, one: std.num.max(s.one, n), tokens: s.tokens + p.tokens() } }
 
 /// What a card needs to look at pictures.
 pub struct Gaze {
@@ -38,17 +49,35 @@ pub struct Gaze {
 @derive(Copy)
 priv struct EyeNorms { attn: u64, ffn: u64, q: u64, k: u64, v: u64, o: u64, up: u64, down: u64 }
 
-priv fn Eyes.sights(e: Eyes) -> (Sights, u64) {
+/// The largest side of the last three matrices.
+priv fn Eyes.joint(e: Eyes) -> u64 { std.num.max(e.width * 4, std.num.max(e.joins[0].rows, std.num.max(e.joins[1].rows, e.joins[2].rows))) }
+
+/// Where numbers go for such pictures, and how many floats that takes.
+priv fn Eyes.sights(e: Eyes, s: Sheaf) -> (Sights, u64) {
     // Enough for the questions that `ask_pictures` puts to the card, too.
-    let n = std.num.max(e.patches(), 256)
+    let (all, n) = (std.num.max(s.all, 256), std.num.max(s.one, 256))
     let one = n * e.width
-    // The last three matrices write one after the other from `q` on.
-    let ends = n / 4 * (e.joins[0].rows + e.joins[1].rows + e.joins[2].rows)
-    let up = one * 2 + std.num.max(one * 4, std.num.max(ends, n * e.cell))
+    let a = all * e.width
+    let q = a + one
+    let up = q + std.num.max(one * 4, n * e.cell)
     let angles = up + PORTION * e.hidden
-    let fours = angles + n * e.head
-    (Sights { x: 0, a: one, q: one * 2, k: one * 3, v: one * 4, mixed: one * 5, up, angles, fours }, fours + n * 2)
+    let fours = angles + all * e.head
+    // The last three matrices write to one half of the buffer what they read from the other, for all pictures.
+    let end = std.num.max(fours + all * 2, s.tokens * e.joint() * 2)
+    (Sights { x: 0, a, q, k: q + one, v: q + one * 2, mixed: q + one * 3, up, angles, fours }, end)
 }
+
+/// The largest picture, by itself.
+priv fn Eyes.alone(e: Eyes) -> Sheaf { let n = e.patches(); Sheaf { all: n, one: n, tokens: n / 4 } }
+
+/// How many floats the working buffer has for pictures.
+priv fn Eyes.desk(e: Eyes) -> u64 {
+    let n = e.film.tokens * (if e.film.pooled { 16 } else { 4 })
+    std.num.max(e.sights(e.alone()).1, e.sights(Sheaf { all: n * REELED, one: n, tokens: e.film.tokens * REELED }).1)
+}
+
+/// Whether these pictures can be looked at in one go.
+pub fn Eyes.holds(e: Eyes, s: Sheaf) -> bool { s.one <= std.num.max(e.patches(), 256) && e.sights(s).1 <= e.desk() }
 
 priv fn EyeLayer.parts(y: EyeLayer) -> [Tensor; 6] { [y.q, y.k, y.v, y.o, y.up, y.down] }
 
@@ -69,8 +98,8 @@ pub fn Eyes.even(e: Eyes) -> bool {
     e.hidden <= e.width * 8 && e.width % 32 == 0 && e.hidden % 32 == 0 && e.head % 4 == 0
 }
 
-/// How many floats of the working buffer it takes to look at a picture, and how many bytes of the card besides.
-pub fn Eyes.room(e: Eyes) -> (u64, u64) { (e.sights().1, e.slots().1 + e.fixed_size() * 4 + e.cells.len() * 4) }
+/// How many floats of the working buffer it takes to look at pictures, and how many bytes of the card besides.
+pub fn Eyes.room(e: Eyes) -> (u64, u64) { (e.desk(), e.slots().1 + e.fixed_size() * 4 + e.cells.len() * 4) }
 priv fn Eyes.fixed_size(e: Eyes) -> u64 { e.layers.len() * (e.width * 9 + e.hidden) + e.width * 4 }
 
 /// gaze.comp's settings, for as many patches at once as its shared memory allows.
@@ -88,8 +117,7 @@ pub fn gaze_settings(t: TileShape, head: u64) -> Option<[u32; 5]> {
 /// picture file.
 pub fn Gpu.watch_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.Stdio } fails { GpuFailure } {
     let (places, size) = e.slots()
-    let (_, floats) = e.sights()
-    assert e.even() && g.work.size >= floats * 4
+    assert e.even() && g.work.size >= e.desk() * 4
     let n = std.num.max(e.patches(), 256)
     let stage = g.d.buffer(std.num.max(std.num.max(size * 2, n * (e.width + e.cell + e.head + 2) * 4), n / 4 * e.joins[2].rows * 4), true)?
     let fixed = g.d.buffer(e.fixed_size() * 4, false)?
@@ -142,7 +170,7 @@ pub fn Gpu.watch_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.
 /// A shader can keep to every rule and still come out wrong on some driver. So what runs on matrix hardware has to
 /// agree with an ordinary shader on random numbers and the file's own weights, or that one takes its place.
 priv fn Gpu.ask_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.Stdio } fails { GpuFailure } {
-    let (s, _) = e.sights()
+    let (s, _) = e.sights(e.alone())
     let n: u64 = 64
     let stage = g.gaze[0].stage
     let y = e.layers.get_view(0)
@@ -252,10 +280,15 @@ priv fn Gpu.bring(mut g: Gpu, d: [u8], turn: u64, weights: [(Tensor, u64)]) need
 }
 
 /// How many of `many`, from the first on, are looked at in one go. The weights cross to the card once for all of
-/// them, so that small ones cost less together.
+/// them, so that they cost less together.
 pub fn Eyes.together(e: Eyes, many: Vec<Shown>) -> u64 {
-    let (n, all): (u64, u64) = (0, 0)
-    while n < many.len() && (n == 0 || all + many[n].wide * many[n].high <= e.patches()) { all += many[n].wide * many[n].high; n += 1 }
+    let n: u64 = 0
+    let s = Sheaf {}
+    while n < many.len() {
+        s = s.with(many[n])
+        if n > 0 && !e.holds(s) { break }
+        n += 1
+    }
     n
 }
 
@@ -269,156 +302,192 @@ pub fn Gpu.see(mut g: Gpu, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> 
     out
 }
 
+/// One of the pictures that are looked at together: where its patches, its places among `fours` and its tokens start.
+priv struct Gazed { walk: Walk, from: u64, n: u64, fours: u64, plain: u64, tokens: u64 }
+
+/// What a picture of a certain size starts from, but for its pixels: the vectors of its places, how far its
+/// queries and keys turn, and which patches are joined.
+priv struct Ground { wide: u64, high: u64, pooled: bool, places: Vec<f32>, angles: Vec<f32>, fours: Vec<f32> }
+
+priv fn Eyes.ground(e: Eyes, p: Shown, o: Walk) -> Ground needs { std.tasks.Tasks } {
+    let w = e.width
+    let n = o.at.len()
+    let blends = e.blends(p, o)
+    let places: Vec<f32> = Vec.filled(n * w, 0.0)
+    std.tasks.par_for_chunks_mut(mut places.items.slice_mut(0, n * w), w) { t, mut out => for (spot, k) in blends[t] { axpy(mut out, k, e.spots[spot * w..(spot + 1) * w]) } }
+    let angles: Vec<f32> = Vec.with_capacity(n * e.head)
+    let turns = e.turns()
+    for (a, b) in o.at { for at in [a + 1, b + 1] { for by in turns { let (sin, cos) = std.f32.sin_cos(at.to_f32() * by); angles.push(sin); angles.push(cos) } } }
+    // Which patches are averaged, and which are joined.
+    let fours: Vec<f32> = [k.to_f32() for k in o.fours(p.wide, p.high)]
+    if p.pooled { for k in plain_fours(p.wide / 2, p.high / 2) { fours.push(k.to_f32()) } }
+    Ground { wide: p.wide, high: p.high, pooled: p.pooled, places, angles, fours }
+}
+
 priv fn Gpu.see_some(mut g: Gpu, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Native } fails { GpuFailure } {
     let w = e.width
-    let walks: Vec<Walk> = [Walk.of(p.wide, p.high, e.side) for p in many]
-    // Where the patches of each picture begin, and where the windows of all of them end.
-    let starts: Vec<u64> = []
-    let ends: Vec<u64> = []
+    let looks: Vec<Gazed> = []
+    let sheaf = Sheaf {}
     let (n, tokens): (u64, u64) = (0, 0)
-    for i in 0..many.len() {
-        starts.push(n)
-        for end in walks[i].ends { ends.push(n + end) }
-        n += walks[i].at.len()
-        tokens += many[i].tokens()
+    for p in many {
+        let size = p.wide * p.high
+        looks.push(Gazed { walk: Walk.of(p.wide, p.high, e.side), from: n, n: size, fours: n * 2, plain: n * 2 + size, tokens })
+        n += size
+        tokens += p.tokens()
+        sheaf = sheaf.with(p)
     }
-    assert n <= std.num.max(e.patches(), 256)
-    let (s, _) = e.sights()
+    assert e.holds(sheaf)
+    let (s, _) = e.sights(sheaf)
     // An earlier read may have left the card at work, and `grow` may have replaced the working buffer.
     g.d.finish()?
     g.holds = (0, 0, 0)
     g.d.repair(g.gaze[0].base, g.work, g.gaze[0].fixed)
     let stage = g.gaze[0].stage
 
-    let blends: Vec<[(u64, f32); 4]> = []
-    let pixels: Vec<f32> = Vec.with_capacity(n * e.cell)
-    let angles: Vec<f32> = Vec.with_capacity(n * e.head)
-    let turns = e.turns()
-    for i in 0..many.len() {
-        blends.append_copy(e.blends(many[i], walks[i]))
-        pixels.append_copy(e.pixels(many[i], walks[i]))
-        for (a, b) in walks[i].at { for at in [a + 1, b + 1] { for by in turns { let (sin, cos) = std.f32.sin_cos(at.to_f32() * by); angles.push(sin); angles.push(cos) } } }
-    }
-    let places: Vec<f32> = Vec.filled(n * w, 0.0)
-    std.tasks.par_for_chunks_mut(mut places.items.slice_mut(0, n * w), w) { t, mut out => for (spot, k) in blends[t] { axpy(mut out, k, e.spots[spot * w..(spot + 1) * w]) } }
-    // Which patches are averaged, and which are joined. Averaged ones lie at `s.q` by then.
-    let fours: Vec<f32> = []
-    let spread: Vec<(u64, u64)> = []
+    // Frames of a video are all of one size, so most of what they start from is the same.
+    let grounds: Vec<Ground> = []
+    let turn: u64 = 0
     for i in 0..many.len() {
         let p = many[i]
-        let first = fours.len()
-        for k in walks[i].fours(p.wide, p.high) { fours.push((starts[i] + k).to_f32()) }
-        spread.push((first, fours.len()))
-        if p.pooled { for k in plain_fours(p.wide / 2, p.high / 2) { fours.push(k.to_f32()) } }
+        let l = looks[i]
+        if grounds.len() == 0 || grounds[0].wide != p.wide || grounds[0].high != p.high || grounds[0].pooled != p.pooled { grounds = [e.ground(p, l.walk)] }
+        let pixels = e.pixels(p, l.walk)
+        // As with `bring`, two halves of the stage take turns, if a picture fits into one.
+        let half = stage.size / 2 / ALIGNED * ALIGNED
+        let small = l.n * (w + e.cell + e.head + 2) * 4 <= half
+        let done = if small { turn % 2 * half } else { 0 }
+        for (numbers, to) in [(grounds[0].places.view_of(), s.x + l.from * w), (pixels.view_of(), s.q), (grounds[0].angles.view_of(), s.angles + l.from * e.head), (grounds[0].fours.view_of(), s.fours + l.fours)] {
+            stage.write_f32(done, numbers)
+            g.d.carry(stage, done, g.work, to * 4, numbers.len() * 4)
+            done += numbers.len() * 4
+        }
+        g.d.mark("picture pixels")
+        g.d.hand_over()
+        g.gaze_mul(Tensor { kind: .F32, at: 0, cols: e.cell, rows: w }, g.gaze[0].cells, s.q, s.a, l.n)
+        g.d.settle()
+        g.nudge(g.gaze[0].add, l.n * w, w, s.x + l.from * w, s.a, .None)
+        g.d.settle()
+        g.level(e, s.x + l.from * w, s.x + l.from * w, g.gaze[0].first, l.n)
+        g.d.mark("picture pixels")
+        g.d.hand_over()
+        if small { g.d.send()? } else { g.d.finish()? }
+        turn += 1
     }
-    let done: u64 = 0
-    for (numbers, to) in [(places.view_of(), s.x), (pixels.view_of(), s.q), (angles.view_of(), s.angles), (fours.view_of(), s.fours)] {
-        stage.write_f32(done, numbers)
-        g.d.carry(stage, done, g.work, to * 4, numbers.len() * 4)
-        done += numbers.len() * 4
-    }
-    g.d.hand_over()
-    g.gaze_mul(Tensor { kind: .F32, at: 0, cols: e.cell, rows: w }, g.gaze[0].cells, s.q, s.a, n)
-    g.d.settle()
-    g.nudge(g.gaze[0].add, n * w, w, s.x, s.a, .None)
-    g.d.settle()
-    g.level(e, s.x, s.x, g.gaze[0].first, n)
     // The stage is written anew from here on.
     g.d.finish()?
 
     let at = g.gaze[0].places
-    let sets = g.gaze[0].parts
     for l in 0..e.layers.len() {
         let y = e.layers.get_view(l)
         let .Some(y) = y else { break }
-        let on = g.gaze[0].norms[l]
         g.bring(d, l, [(y.q, at[0]), (y.k, at[1]), (y.v, at[2]), (y.o, at[3]), (y.up, at[4]), (y.down, at[5])])
-        g.level(e, s.x, s.a, on.attn, n)
-        g.d.mark("picture norms")
-        g.d.settle()
-        g.gaze_mul(y.q, sets[0], s.a, s.q, n)
-        g.gaze_mul(y.k, sets[1], s.a, s.k, n)
-        g.gaze_mul(y.v, sets[2], s.a, s.v, n)
-        g.d.mark("picture weights")
-        g.d.settle()
-        g.nudge(g.gaze[0].turn, n * w / 2, w, s.q, 0, .Some(on.q), e.head, s.angles)
-        g.nudge(g.gaze[0].turn, n * w / 2, w, s.k, 0, .Some(on.k), e.head, s.angles)
-        g.nudge(g.gaze[0].more, n * w, w, s.v, 0, .Some(on.v))
-        g.d.mark("picture queries and keys")
-        g.d.settle()
-        let from: u64 = 0
-        let own: Vec<u64> = if e.sees_all(l) { [if i + 1 < starts.len() { starts[i + 1] } else { n } for i in 0..starts.len()] } else { ends.clone() }
-        for end in own {
-            g.d.run(g.gaze[0].look, g.gaze[0].base, 0, [w.to_u32(), s.q.to_u32(), s.k.to_u32(), s.v.to_u32(), s.mixed.to_u32(), from.to_u32(), (end - from).to_u32()], (end - from + g.gaze[0].asks - 1) / g.gaze[0].asks, e.heads)
-            from = end
+        let sent: u64 = 0
+        for i in 0..looks.len() {
+            // A card that draws the screen, too, shouldn't be busy with one list for long.
+            if sent > 0 && sent + looks[i].n > ERRAND { g.d.send()?; sent = 0 }
+            g.d.settle()
+            g.see_layer(e, y, l, s, looks[i])
+            sent += looks[i].n
         }
-        g.d.mark("picture attention")
-        g.d.settle()
-        g.gaze_mul(y.o, sets[3], s.mixed, s.a, n)
-        g.d.mark("picture weights")
-        g.d.settle()
-        g.nudge(g.gaze[0].add, n * w, w, s.x, s.a, .Some(on.o))
-        g.d.settle()
-        g.level(e, s.x, s.a, on.ffn, n)
-        g.d.mark("picture norms")
-        g.d.settle()
-        let t: u64 = 0
-        while t < n {
-            let some = std.num.min(n - t, PORTION)
-            g.gaze_mul(y.up, sets[4], s.a + t * w, s.up, some)
-            g.d.mark("picture weights")
-            g.d.settle()
-            g.nudge(g.gaze[0].gelu, some * e.hidden, e.hidden, s.up, 0, .Some(on.up))
-            g.d.mark("picture feed-forward")
-            g.d.settle()
-            g.gaze_mul(y.down, sets[5], s.up, s.mixed + t * w, some)
-            g.d.mark("picture weights")
-            g.d.settle()
-            t += some
-        }
-        g.nudge(g.gaze[0].add, n * w, w, s.x, s.mixed, .Some(on.down))
-        g.d.mark("picture norms")
         g.d.send()?
     }
-    g.d.settle()
-    g.level(e, s.x, s.x, g.gaze[0].last, n)
-    g.d.settle()
-    let at: u64 = 0
+
+    // Patches become tokens, which end up one after the other at the start of the working buffer. Those of a
+    // picture never reach the patches of a later one.
     for i in 0..many.len() {
+        let l = looks[i]
+        let x = s.x + l.from * w
         let size = many[i].tokens() * 4 * w
+        g.d.hand_over()
+        g.level(e, x, x, g.gaze[0].last, l.n)
+        g.d.settle()
         if many[i].pooled {
-            g.nudge(g.gaze[0].pool, size, w, s.q + at, s.x, .None, 0, s.fours + spread[i].0)
+            g.nudge(g.gaze[0].pool, size, w, s.q, x, .None, 0, s.fours + l.fours)
             g.d.settle()
-            g.nudge(g.gaze[0].join, size, w, s.a + at, s.q + at, .None, 0, s.fours + spread[i].1)
-        } else { g.nudge(g.gaze[0].join, size, w, s.a + at, s.x, .None, 0, s.fours + spread[i].0) }
-        at += size
+            g.nudge(g.gaze[0].join, size, w, s.a, s.q, .None, 0, s.fours + l.plain)
+        } else { g.nudge(g.gaze[0].join, size, w, s.a, x, .None, 0, s.fours + l.fours) }
+        g.d.hand_over()
+        g.d.carry(g.work, s.a * 4, g.work, l.tokens * 4 * w * 4, size * 4)
+        g.d.mark("picture norms")
     }
-    let (from, to) = (s.a, s.q)
+    let (from, to) = (0u64, tokens * e.joint())
     for i: u64 in 0..3 {
         let t = e.joins[i]
         g.bring(d, e.layers.len() + i, [(t, 0)])
         g.gaze_mul(t, g.gaze[0].whole, from, to, tokens)
         g.d.mark("picture weights")
         g.d.settle()
-        if i == 2 { break }
-        g.nudge(g.gaze[0].gelu, tokens * t.rows, t.rows, to, 0, .None)
+        if i < 2 { g.nudge(g.gaze[0].gelu, tokens * t.rows, t.rows, to, 0, .None); g.d.mark("picture feed-forward"); g.d.settle() }
         g.d.send()?
-        from = to
-        to += tokens * t.rows
+        std.mem.swap(mut from, mut to)
     }
-    let size = tokens * e.joins[2].rows
     // The stage may still hold what the last two steps copy from.
     g.d.finish()?
-    g.d.carry(g.work, to * 4, stage, 0, size * 4)
-    g.d.finish()?
-    let out: Vec<Vec<f32>> = []
-    let from: u64 = 0
-    for p in many {
-        let size = p.tokens() * e.joins[2].rows
-        let one: Vec<f32> = Vec.filled(size, 0.0)
-        stage.read_f32(from * 4, mut one.items.slice_mut(0, size))
-        out.push(one)
-        from += size
+    let size = tokens * e.joins[2].rows
+    let all: Vec<f32> = Vec.filled(size, 0.0)
+    let done: u64 = 0
+    while done < size {
+        let part = std.num.min(size - done, stage.size / 4)
+        g.d.hand_over()
+        g.d.carry(g.work, (from + done) * 4, stage, 0, part * 4)
+        g.d.finish()?
+        stage.read_f32(0, mut all.items.slice_mut(done, done + part))
+        done += part
     }
-    out
+    let row = e.joins[2].rows
+    [std.slice.to_vec(all[looks[i].tokens * row..(looks[i].tokens + many[i].tokens()) * row]) for i in 0..many.len()]
+}
+
+/// Takes the patches of one picture through layer `l`, whose weights are there.
+priv fn Gpu.see_layer(mut g: Gpu, e: Eyes, y: EyeLayer, l: u64, s: Sights, p: Gazed) needs { Native } {
+    let (w, n) = (e.width, p.n)
+    let x = s.x + p.from * w
+    let angles = s.angles + p.from * e.head
+    let sets = g.gaze[0].parts
+    let on = g.gaze[0].norms[l]
+    g.level(e, x, s.a, on.attn, n)
+    g.d.mark("picture norms")
+    g.d.settle()
+    g.gaze_mul(y.q, sets[0], s.a, s.q, n)
+    g.gaze_mul(y.k, sets[1], s.a, s.k, n)
+    g.gaze_mul(y.v, sets[2], s.a, s.v, n)
+    g.d.mark("picture weights")
+    g.d.settle()
+    g.nudge(g.gaze[0].turn, n * w / 2, w, s.q, 0, .Some(on.q), e.head, angles)
+    g.nudge(g.gaze[0].turn, n * w / 2, w, s.k, 0, .Some(on.k), e.head, angles)
+    g.nudge(g.gaze[0].more, n * w, w, s.v, 0, .Some(on.v))
+    g.d.mark("picture queries and keys")
+    g.d.settle()
+    let from: u64 = 0
+    let ends: Vec<u64> = if e.sees_all(l) { [n] } else { p.walk.ends.clone() }
+    for end in ends {
+        g.d.run(g.gaze[0].look, g.gaze[0].base, 0, [w.to_u32(), s.q.to_u32(), s.k.to_u32(), s.v.to_u32(), s.mixed.to_u32(), from.to_u32(), (end - from).to_u32()], (end - from + g.gaze[0].asks - 1) / g.gaze[0].asks, e.heads)
+        from = end
+    }
+    g.d.mark(if e.sees_all(l) { "picture attention, all" } else { "picture attention, windows" })
+    g.d.settle()
+    g.gaze_mul(y.o, sets[3], s.mixed, s.a, n)
+    g.d.mark("picture weights")
+    g.d.settle()
+    g.nudge(g.gaze[0].add, n * w, w, x, s.a, .Some(on.o))
+    g.d.settle()
+    g.level(e, x, s.a, on.ffn, n)
+    g.d.mark("picture norms")
+    g.d.settle()
+    let t: u64 = 0
+    while t < n {
+        let some = std.num.min(n - t, PORTION)
+        g.gaze_mul(y.up, sets[4], s.a + t * w, s.up, some)
+        g.d.mark("picture weights")
+        g.d.settle()
+        g.nudge(g.gaze[0].gelu, some * e.hidden, e.hidden, s.up, 0, .Some(on.up))
+        g.d.mark("picture feed-forward")
+        g.d.settle()
+        g.gaze_mul(y.down, sets[5], s.up, s.mixed + t * w, some)
+        g.d.mark("picture weights")
+        g.d.settle()
+        t += some
+    }
+    g.nudge(g.gaze[0].add, n * w, w, x, s.mixed, .Some(on.down))
+    g.d.mark("picture norms")
 }
