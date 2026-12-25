@@ -1,0 +1,67 @@
+namespace blama
+
+// Runs together.comp, as compiled into spirv.blood, on the paper card with the matrix sizes of an RTX 4090, on
+// random numbers. Whatever they are, a run shows that no result is missing or made twice, that nothing
+// depends on what the specifications leave open, and that shared memory is only used across barriers.
+// The numbers themselves are compared with the plain sums.
+
+/// `heads` is 4, with 2 for keys and values. Runs workgroup (`h`, `y`) and says what is wrong with it.
+/// `without` leaves out one of the shader's barriers, counted from 0.
+priv fn together_wrong(t: TileShape, deal: u64, n: u64, start: u64, window: u64, head: u64, gated: bool, h: u64, y: u64, without: Option<u64>) -> str {
+    let .Some(settings) = together_settings(t, 256, head.to_u32(), gated) else { return "no settings" }
+    let (heads, share): (u64, u64) = (4, 2)
+    let (kw, all, seen, seed) = (heads / share * head, heads * head, start + n, 5u64)
+    let (q, open) = (spread(mut seed, n * all, 9.0), spread(mut seed, n * all, 4.0))
+    let (keys, values) = (spread(mut seed, seen * kw, 2.0), spread(mut seed, seen * kw, 3.0))
+    let code = words_of(TOGETHER_SPV)
+    let found: u64 = 0
+    for i in 5..code.len() {
+        if code[i] != 4 << 16 | 224 { continue }
+        if without == .Some(found) { for j in 0..4 { code[i + j] = 1 << 16 } }
+        found += 1
+    }
+    if without is .Some(k) { if k >= found { return "" } }
+    let p = try { Paper.new(code, settings, PaperCard { sub: t.sub.to_u64(), deal, mixed: deal == 3 })? } catch { Fault { what } => return what }
+    for x in q { p.work.push(bits_(x)) }
+    for x in open { p.work.push(bits_(x)) }
+    for _i in 0..n * all { p.work.push(BLANK) }
+    for x in keys { p.weights.push(bits_(x)) }
+    for x in values { p.second.push(bits_(x)) }
+    p.length = seen * kw
+    p.push = [head.to_u32(), heads.to_u32(), share.to_u32(), kw.to_u32(), start.to_u32(), window.to_u32(), 0, (n * all * 2).to_u32(), 0, 0, 0, (n * all).to_u32(), n.to_u32()]
+    p.all = (heads, (n + ASKING - 1) / ASKING)
+    let why = try { p.run(h, y)?; "" } catch { Fault { what } => what }
+    if why.len() > 0 { return why }
+    let to = std.num.min(y * ASKING + ASKING, n)
+    if p.written.len() != (to - y * ASKING) * head { return "results are missing" }
+    for t in y * ASKING..to {
+        for i in 0..head {
+            let v = p.work[n * all * 2 + t * all + h * head + i]
+            if !is_known(v) { return "a result is missing" }
+            let want = plain_look(q, open, keys, values, t, h, i, start, window, head, heads, share, gated)
+            if !((real_(v).to_f64() - want).abs() <= 0.0001) { return "token $t, number $i is ${real_(v)}, not $want" }
+        }
+    }
+    ""
+}
+
+test "together.comp is right on paper with an RTX 4090's tiles" {
+    // Every head's first workgroup, and the last, which is part-filled.
+    for (h, y, deal) in [(0u64, 0u64, 0u64), (3, 1, 1)] {
+        assert together_wrong(RTX, deal, 40, 90, 0, 64, true, h, y, .None) == ""
+    }
+}
+
+test "together.comp is right on paper for heads of 128, as in Glimmer" {
+    assert together_wrong(RTX, 2, 33, 95, 0, 128, true, 1, 0, .None) == ""
+    assert together_wrong(RTX, 3, 33, 95, 0, 128, true, 2, 1, .None) == ""
+}
+
+test "together.comp keeps to the window on paper" {
+    assert together_wrong(RTX, 0, 40, 150, 70, 128, true, 1, 0, .None) == ""
+    assert together_wrong(RTX, 1, 64, 0, 9, 64, false, 2, 1, .None) == ""
+}
+
+test "together.comp needs every one of its barriers" {
+    for i: u64 in 0..8 { assert together_wrong(RTX, 0, 40, 90, 0, 64, true, 0, 0, .Some(i)) != "" }
+}

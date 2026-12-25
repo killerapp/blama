@@ -1,0 +1,18 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Number-by-number steps.
+layout(constant_id = 0) const uint OP = 0;
+layout(push_constant) uniform P { uint count, a, b; float scale, cap; };
+void main() {
+    uint i = nth();
+    if (i >= count) return;
+    if (OP == 2) {                          // final scores
+        float s = w[a + i] * scale;
+        w[a + i] = cap > 0.0 ? tanh(clamp(s / cap, -20.0, 20.0)) * cap : s;
+        return;
+    }
+    float z = w[b + i];
+    if (OP == 0) w[a + i] += z;             // add
+    if (OP == 1) w[a + i] *= z * (1.0 / (1.0 + exp(min(-z, 80.0)))); // feed-forward gate (SiLU)
+}

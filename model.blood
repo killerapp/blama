@@ -24,7 +24,17 @@ pub struct Shape {
     pub logit_cap: f32
 }
 
+/// The matrices of a layer that a LoRA can adjust.
+@derive(Copy, Eq)
+pub enum Spot { Q, K, V, O, Up, Gate, Down, AttnGate }
+
+/// A LoRA's adjustment to one matrix: `b` times `a` times the input is added to its result.
+/// Both live in `Model.extra`.
+@derive(Copy)
+pub struct Bend { pub part: Spot, pub a: Tensor, pub b: Tensor }
+
 pub struct Layer {
+    pub bends: Vec<Bend>
     pub q: Tensor, pub k: Tensor, pub v: Tensor, pub o: Tensor
     pub up: Tensor, pub gate: Tensor, pub down: Tensor
     pub attn_gate: Option<Tensor>
@@ -44,11 +54,15 @@ pub struct Model {
     pub layers: Vec<Layer>
     /// How far each pair of values turns per position.
     pub turn: Vec<f32>
+    /// Whether the file's chat template is the one of Glimmer 1.5, the only one with tools here.
+    pub calls_tools: bool
+    /// The LoRA's numbers, if one is loaded.
+    pub extra: Vec<u8>
 }
 
-priv struct Reader { priv info: gguf.Info }
+pub struct Reader { pub info: gguf.Info }
 
-priv fn Reader.find(f: Reader, d: [u8], name: str) -> Option<Tensor> fails { Unsupported } {
+pub fn Reader.find(f: Reader, d: [u8], name: str) -> Option<Tensor> fails { Unsupported } {
     let .Some(t) = gguf.find_tensor(d, f.info, name) else { return .None }
     let .Some(kind) = Kind.from_ggml(t.elem_type) else { fail Unsupported { what: "number format ${t.elem_type} (tensor $name)" } }
     let .Some(span) = gguf.tensor_data_span(f.info, t) else { fail Unsupported { what: "position of tensor $name" } }
@@ -56,11 +70,11 @@ priv fn Reader.find(f: Reader, d: [u8], name: str) -> Option<Tensor> fails { Uns
     .Some(Tensor { kind, at: span.offset, cols: t.dims[0], rows: t.dims[1] })
 }
 
-priv fn Reader.need(f: Reader, d: [u8], name: str) -> Tensor fails { Unsupported } {
+pub fn Reader.need(f: Reader, d: [u8], name: str) -> Tensor fails { Unsupported } {
     match f.find(d, name)? { .Some(t) => t, .None => fail Unsupported { what: "file without $name" } }
 }
 
-priv fn Reader.numbers(f: Reader, d: [u8], name: str) -> Vec<f32> fails { Unsupported } {
+pub fn Reader.numbers(f: Reader, d: [u8], name: str) -> Vec<f32> fails { Unsupported } {
     let out: Vec<f32> = []
     read_row(d, f.need(d, name)?, 0, mut out)
     out
@@ -115,6 +129,7 @@ pub fn Model.load(d: [u8]) -> Model fails { Unsupported } {
     for i in 0..shape.layers {
         let p = "blk.$i"
         layers.push(Layer {
+            bends: [],
             q: f.need(d, "$p.attn_q.weight")?, k: f.need(d, "$p.attn_k.weight")?, v: f.need(d, "$p.attn_v.weight")?, o: f.need(d, "$p.attn_output.weight")?,
             up: f.need(d, "$p.ffn_up.weight")?, gate: f.need(d, "$p.ffn_gate.weight")?, down: f.need(d, "$p.ffn_down.weight")?,
             attn_gate: if glimmer { .Some(f.need(d, "$p.attn_gate.weight")?) } else { .None },
@@ -129,26 +144,103 @@ pub fn Model.load(d: [u8]) -> Model fails { Unsupported } {
     let out: Tensor = match f.find(d, "output.weight")? { .Some(t) => t, .None => embed }
     Model {
         shape, embed, out, layers, turn,
+        extra: [],
+        calls_tools: glimmer && (gguf.get_str(d, "tokenizer.chat_template") ?? "").contains("reasoning_effort_map"),
         out_norm: f.numbers(d, "output_norm.weight")?,
         vocab: Vocab.load(d)?,
     }
 }
 
-/// Everything the model remembers of the conversation so far.
-pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>> }
+/// How many tokens to read at once. A processor gains nothing from more, and answers sooner to a
+/// client that hangs up.
+pub fn Memory.stride(mem: Memory) -> u64 { if mem.gpu.len() > 0 { BATCH } else { 32 } }
 
-pub fn Memory.new(m: Model) -> Memory {
+priv const PARTS: [(str, Spot); 8] = [
+    ("attn_q", .Q), ("attn_k", .K), ("attn_v", .V), ("attn_output", .O),
+    ("ffn_up", .Up), ("ffn_gate", .Gate), ("ffn_down", .Down), ("attn_gate", .AttnGate),
+]
+
+pub fn Layer.part(y: Layer, p: Spot) -> Option<Tensor> {
+    match p {
+        .Q => .Some(y.q), .K => .Some(y.k), .V => .Some(y.v), .O => .Some(y.o),
+        .Up => .Some(y.up), .Gate => .Some(y.gate), .Down => .Some(y.down), .AttnGate => y.attn_gate,
+    }
+}
+
+/// Adds a LoRA from the GGUF file `d`, at `strength` times its own scale. Fails rather than leave
+/// out a part of it.
+pub fn Model.adapt(mut m: Model, d: [u8], strength: f32) fails { Unsupported } {
+    let info = gguf.inspect(d, d.len())
+    if !info.is_ok() { fail Unsupported { what: "damaged or incomplete LoRA file" } }
+    if (gguf.get_str(d, "adapter.type") ?? "") != "lora" { fail Unsupported { what: "the LoRA file, which isn't a GGUF LoRA" } }
+    let arch = gguf.get_str(d, "general.architecture") ?? ""
+    let ours = if m.shape.family == .MuseGlimmer { "muse-glimmer" } else { "llama" }
+    if arch != ours { fail Unsupported { what: "a LoRA for $arch with a $ours model" } }
+    let alpha = gguf.get_f32(d, "adapter.lora.alpha") ?? 0.0
+    let f = Reader { info }
+    let used: u64 = 0
+    for i in 0..m.layers.len() {
+        for (name, part) in PARTS {
+            let .Some(a) = f.find(d, "blk.$i.$name.weight.lora_a")? else { continue }
+            let b = f.need(d, "blk.$i.$name.weight.lora_b")?
+            let .Some(whole) = m.layers[i].part(part) else { fail Unsupported { what: "a LoRA for $name" } }
+            if a.cols != whole.cols || b.rows != whole.rows || a.rows != b.cols || a.rows == 0 { fail Unsupported { what: "the LoRA's shape for blk.$i.$name" } }
+            // As in llama.cpp, an alpha of 0 means no scale of its own.
+            let k = if alpha == 0.0 { strength } else { strength * alpha / a.rows.to_f32() }
+            let a = unpack(mut m.extra, d, a, 1.0)
+            let b = unpack(mut m.extra, d, b, k)
+            m.layers[i].bends.push(Bend { part, a, b })
+            used += 2
+        }
+    }
+    if used == 0 || used != f.info.tensor_count { fail Unsupported { what: "the LoRA, which changes parts blama can't adjust" } }
+}
+
+/// Appends `t`, times `k`, as 32-bit floats.
+priv fn unpack(mut all: Vec<u8>, d: [u8], t: Tensor, k: f32) -> Tensor {
+    let at = all.len()
+    for r in 0..t.rows {
+        let row: Vec<f32> = []
+        read_row(d, t, r, mut row)
+        for v in row {
+            let w = (v * k).to_bits()
+            for i: u32 in 0..4 { all.push(((w >> (i * 8)) & 255).to_u8()) }
+        }
+    }
+    Tensor { kind: .F32, at, cols: t.cols, rows: t.rows }
+}
+
+/// One of a layer's matrices times `n` vectors, with the LoRA's adjustment if there is one.
+priv fn Model.times(m: Model, d: [u8], y: Layer, part: Spot, t: Tensor, x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = mul(d, t, x, n)
+    for b in y.bends {
+        if b.part == part {
+            let small = mul(m.extra, b.a, x, n)
+            let more = mul(m.extra, b.b, small, n)
+            axpy(mut out.items.slice_mut(0, n * t.rows), 1.0, more)
+        }
+    }
+    out
+}
+
+/// Everything the model remembers of the conversation so far.
+///
+/// Layers that run on a GPU keep their part there. Room on a GPU is for one conversation, so a
+/// `Memory` that has a GPU is rewound and used again, not replaced. `gpu` holds one GPU or none.
+pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>>, pub gpu: Vec<Gpu> }
+
+pub fn Memory.new(m: Model, move gpu: Vec<Gpu>) -> Memory {
     let keys: Vec<Vec<f32>> = []
     let values: Vec<Vec<f32>> = []
     for _i in 0..m.shape.layers { keys.push([]); values.push([]) }
-    Memory { len: 0, keys, values }
+    Memory { len: 0, keys, values, gpu: move gpu }
 }
 
-/// Forgets everything after the first `n` tokens.
+/// Forgets everything after the first `n` tokens. A GPU just writes over what it forgot.
 pub fn Memory.rewind(mut mem: Memory, m: Model, n: u64) {
     if n >= mem.len { return }
     let w = m.shape.kv_heads * m.shape.head
-    for l in 0..m.shape.layers { mem.keys[l].truncate(n * w); mem.values[l].truncate(n * w) }
+    for l in 0..mem.keys.len() { mem.keys[l].truncate(n * w); mem.values[l].truncate(n * w) }
     mem.len = n
 }
 
@@ -213,25 +305,42 @@ priv fn attend(a: Look, q: [f32], keys: [f32], values: [f32], c: u64, mut out: [
     }
 }
 
+/// Adds the vectors that `tokens` begin as to `x`.
+pub fn Model.embed_all(m: Model, d: [u8], tokens: [u32], mut x: Vec<f32>) {
+    let from = x.len()
+    x.reserve(tokens.len() * m.shape.width)
+    for t in tokens { read_row(d, m.embed, t.to_u64(), mut x) }
+    if m.shape.family != .MuseGlimmer { return }
+    for i in 0..tokens.len() { rms_norm(mut x.items.slice_mut(from + i * m.shape.width, from + (i + 1) * m.shape.width), [], m.shape.eps) }
+}
+
 /// Reads `tokens` after what `mem` holds. Answers next-token scores for every token read, or for
-/// the last one only.
-pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+/// the last one only. Takes at most `BATCH` tokens, or
+/// `SCORED` for all their scores.
+/// `coming` are tokens that will be read right after these. If there are any, these get no scores on a GPU, and
+/// it goes on to the next ones without a break.
+pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, coming: Vec<u32> = []) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
     let s = m.shape
     let n = tokens.len()
     let glimmer = s.family == .MuseGlimmer
     let kw = s.kv_heads * s.head
     let start = mem.len
-    let x: Vec<f32> = Vec.with_capacity(n * s.width)
-    for t in tokens { read_row(d, m.embed, t.to_u64(), mut x) }
-    if glimmer { norm_all(mut x, s.width, [], s.eps) }
-    for l in 0..s.layers {
+    let x: Vec<f32> = []
+    if mem.gpu.len() > 0 {
+        if n > 0 && std.slice.to_vec(tokens) == mem.gpu[0].prompt.coming && mem.gpu[0].prompt.ready.len() == n * s.width { std.mem.swap(mut x, mut mem.gpu[0].prompt.ready) }
+        mem.gpu[0].prompt.ready = []
+        mem.gpu[0].prompt.coming = coming.clone()
+    }
+    if x.len() == 0 { m.embed_all(d, tokens, mut x) }
+    let here: u64 = if mem.gpu.len() > 0 { mem.gpu[0].first } else { s.layers }
+    for l in 0..here {
         let y = m.layers.get_view(l)
         let .Some(y) = y else { break }
         let a = x.clone()
         norm_all(mut a, s.width, y.attn_norm, s.eps)
-        let q = mul(d, y.q, a, n)
-        let k = mul(d, y.k, a, n)
-        let v = mul(d, y.v, a, n)
+        let q = m.times(d, y, .Q, y.q, a, n)
+        let k = m.times(d, y, .K, y.k, a, n)
+        let v = m.times(d, y, .V, y.v, a, n)
         if glimmer {
             norm_all(mut q, s.head, y.q_norm, s.eps)
             norm_all(mut k, s.head, y.k_norm, s.eps)
@@ -258,27 +367,31 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) 
             }
         }
         if y.attn_gate is .Some(gate) {
-            let open = mul(d, gate, a, n)
+            let open = m.times(d, y, .AttnGate, gate, a, n)
             for i in 0..mixed.len() { mixed[i] = mixed[i] / (1.0 + (0.0 - open[i]).exp()) }
         }
-        let o = mul(d, y.o, mixed, n)
+        let o = m.times(d, y, .O, y.o, mixed, n)
         if glimmer { norm_all(mut o, s.width, y.attn_post, 1e-8) }
         axpy(mut x.items.slice_mut(0, n * s.width), 1.0, o)
         let b = x.clone()
         norm_all(mut b, s.width, y.ffn_norm, s.eps)
-        let up = mul(d, y.up, b, n)
-        let gate = mul(d, y.gate, b, n)
+        let up = m.times(d, y, .Up, y.up, b, n)
+        let gate = m.times(d, y, .Gate, y.gate, b, n)
         for i in 0..up.len() { let z = gate[i]; up[i] = up[i] * z / (1.0 + (0.0 - z).exp()) }
-        let down = mul(d, y.down, up, n)
+        let down = m.times(d, y, .Down, y.down, up, n)
         if glimmer { norm_all(mut down, s.width, y.ffn_post, 1e-8) }
         axpy(mut x.items.slice_mut(0, n * s.width), 1.0, down)
     }
     mem.len = start + n
-    let from: u64 = if all { 0 } else { n - 1 }
-    let tail = std.slice.to_vec(x[from * s.width..n * s.width])
-    norm_all(mut tail, s.width, m.out_norm, s.eps)
-    let scores = mul(d, m.out, tail, n - from)
-    if glimmer {
+    let scores: Vec<f32> = if mem.gpu.len() > 0 {
+        mem.gpu[0].read(m, x, start, n, all, d)?
+    } else {
+        let from: u64 = if all { 0 } else { n - 1 }
+        let tail = std.slice.to_vec(x[from * s.width..n * s.width])
+        norm_all(mut tail, s.width, m.out_norm, s.eps)
+        mul(d, m.out, tail, n - from)
+    }
+    if glimmer && mem.gpu.len() == 0 {
         for i in 0..scores.len() {
             let v = scores[i] * s.logit_scale
             scores[i] = if s.logit_cap > 0.0 { (v / s.logit_cap).tanh() * s.logit_cap } else { v }
@@ -288,12 +401,12 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool) 
 }
 
 /// Reads a whole prompt a few tokens at a time and answers the scores for what comes next.
-pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32> needs { std.tasks.Tasks } {
+pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
     let scores: Vec<f32> = []
     let at: u64 = 0
     while at < ids.len() {
-        let to = std.num.min(at + 32, ids.len())
-        scores = m.read(d, mut mem, ids[at..to], false)
+        let to = std.num.min(at + mem.stride(), ids.len())
+        scores = m.read(d, mut mem, ids[at..to], false, std.slice.to_vec(ids[to..std.num.min(to + mem.stride(), ids.len())]))?
         at = to
     }
     scores
@@ -302,15 +415,25 @@ pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32
 /// How to choose the next token. A `heat` of 0 always takes the likeliest.
 pub struct Taste { pub heat: f32 = 0.0, pub top_k: u64 = 40, pub top_p: f32 = 0.95, pub seed: u64 = 1 }
 
+/// The likeliest tokens and their scores, highest first and the earlier of equals.
+pub struct Tops { pub ids: Vec<u32>, pub scores: Vec<f32> }
+
+/// How many of the likeliest tokens a choice is made from.
+pub fn Taste.needs_top(t: Taste) -> u64 { if t.heat <= 0.0 { 1 } else { t.top_k } }
+
 pub fn Taste.pick(mut t: Taste, scores: [f32]) -> u32 {
+    if t.heat > 0.0 { return t.choose(tops_of(scores, t.top_k)) }
     let best: u64 = 0
     for i in 0..scores.len() { if scores[i] > scores[best] { best = i } }
-    if t.heat <= 0.0 { return best.to_u32() }
-    // The `top_k` best, kept sorted by insertion.
+    best.to_u32()
+}
+
+/// The `n` best, kept sorted by insertion.
+pub fn tops_of(scores: [f32], n: u64) -> Tops {
     let ids: Vec<u64> = []
     for i in 0..scores.len() {
-        if ids.len() == t.top_k && scores[i] <= scores[ids[ids.len() - 1]] { continue }
-        if ids.len() == t.top_k { ids.truncate(t.top_k - 1) }
+        if ids.len() == n && scores[i] <= scores[ids[ids.len() - 1]] { continue }
+        if ids.len() == n { ids.truncate(n - 1) }
         ids.push(i)
         let j = ids.len() - 1
         while j > 0 && scores[ids[j - 1]] < scores[ids[j]] {
@@ -320,20 +443,28 @@ pub fn Taste.pick(mut t: Taste, scores: [f32]) -> u32 {
             j -= 1
         }
     }
+    let out = Tops { ids: [], scores: [] }
+    for i in ids { out.ids.push(i.to_u32()); out.scores.push(scores[i]) }
+    out
+}
+
+/// Chooses among the likeliest tokens, at least `needs_top` of them if there are that many.
+pub fn Taste.choose(mut t: Taste, from: Tops) -> u32 {
+    if t.heat <= 0.0 { return from.ids[0] }
     let p: Vec<f32> = []
-    for i in ids { p.push(scores[i] / t.heat) }
+    for i in 0..std.num.min(t.top_k, from.ids.len()) { p.push(from.scores[i] / t.heat) }
     softmax(mut p)
     let kept: u64 = 0
     let sum: f32 = 0.0
     while kept < p.len() && sum < t.top_p { sum += p[kept]; kept += 1 }
     t.seed = random_step(t.seed)
     let aim = (t.seed >> 11).to_f64().to_f32() / 9007199254740992.0 * sum
-    for i in 0..kept { aim -= p[i]; if aim <= 0.0 { return ids[i].to_u32() } }
-    ids[kept - 1].to_u32()
+    for i in 0..kept { aim -= p[i]; if aim <= 0.0 { return from.ids[i] } }
+    from.ids[kept - 1]
 }
 
 @overflow(wrap)
-priv fn random_step(seed: u64) -> u64 {
+pub fn random_step(seed: u64) -> u64 {
     let z = seed + 0x9e3779b97f4a7c15
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
     z = (z ^ (z >> 27)) * 0x94d049bb133111eb

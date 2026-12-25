@@ -1,0 +1,723 @@
+namespace blama
+
+/// The GPU, or its driver, refused something.
+@derive(Show)
+pub struct GpuFailure { pub what: str }
+
+/// What GPU code needs: the C library, calls through addresses Vulkan hands out, and raw memory.
+pub bundle Native = { Sys, Call, std.Unsafe }
+
+pub shareable extern service Sys {
+    @target(os: "linux") priv fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    @target(os: "linux") priv fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "windows") priv fn load_library(path: std.ffi.CStr, reserved: u64, flags: u32) -> u64 = "LoadLibraryExA";
+    @target(os: "windows") priv fn get_address(lib: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    priv fn calloc(n: std.ffi.CSize, each: std.ffi.CSize) -> u64 = "calloc";
+    priv fn give(to: u64, @ptr bytes: [u8], n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn give_f32(to: u64, @ptr numbers: [f32], n: std.ffi.CSize) -> u64 = "memmove";
+    priv fn take_f32(@ptr mut numbers: [f32], at: u64, n: std.ffi.CSize) -> u64 = "memcpy";
+}
+
+/// Vulkan's functions by the shape of their arguments. `fp` is the function's address.
+pub shareable extern service Call {
+    @indirect priv fn look(fp: u64, owner: u64, name: std.ffi.CStr) -> u64;
+    @indirect priv fn r1(fp: u64, a: u64) -> i32;
+    @indirect priv fn r2(fp: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn r3(fp: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn r4(fp: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect priv fn v2(fp: u64, a: u64, b: u64);
+    @indirect priv fn v3(fp: u64, a: u64, b: u64, c: u64);
+    @indirect priv fn queue(fp: u64, dev: u64, family: u32, index: u32, out: u64);
+    @indirect priv fn map(fp: u64, dev: u64, mem: u64, at: u64, size: u64, flags: u32, out: u64) -> i32;
+    @indirect priv fn pipelines(fp: u64, dev: u64, cache: u64, n: u32, info: u64, alloc: u64, out: u64) -> i32;
+    @indirect priv fn update_sets(fp: u64, dev: u64, writes: u32, w: u64, copies: u32, c: u64);
+    @indirect priv fn submit(fp: u64, queue: u64, n: u32, info: u64, fence: u64) -> i32;
+    @indirect priv fn wait(fp: u64, dev: u64, n: u32, fences: u64, all: u32, nanos: u64) -> i32;
+    @indirect priv fn reset(fp: u64, dev: u64, n: u32, fences: u64) -> i32;
+    @indirect priv fn bind(fp: u64, cmd: u64, point: u32, pipe: u64);
+    @indirect priv fn bind_sets(fp: u64, cmd: u64, point: u32, layout: u64, first: u32, n: u32, sets: u64, moved: u32, by: u64);
+    @indirect priv fn push(fp: u64, cmd: u64, layout: u64, stages: u32, at: u32, size: u32, data: u64);
+    @indirect priv fn dispatch(fp: u64, cmd: u64, x: u32, y: u32, z: u32);
+    @indirect priv fn barrier(fp: u64, cmd: u64, before: u32, after: u32, flags: u32, n: u32, all: u64, bn: u32, b: u64, imgs: u32, im: u64);
+    @indirect priv fn stamps(fp: u64, cmd: u64, pool: u64, first: u32, n: u32);
+    @indirect priv fn stamp(fp: u64, cmd: u64, stage: u32, pool: u64, at: u32);
+    @indirect priv fn stamped(fp: u64, dev: u64, pool: u64, first: u32, n: u32, size: std.ffi.CSize, out: u64, step: u64, flags: u32) -> i32;
+    @indirect priv fn copy(fp: u64, cmd: u64, src: u64, dst: u64, n: u32, parts: u64);
+}
+
+// Vulkan's structures, with pointers and handles as plain 64-bit words.
+@repr(C) @derive(Copy) priv struct AppInfo { kind: u32, next: u64, name: u64, version: u32, engine: u64, engine_version: u32, api: u32 }
+@repr(C) @derive(Copy) priv struct InstanceInfo { kind: u32, next: u64, flags: u32, app: u64, layers: u32, layer_names: u64, exts: u32, ext_names: u64 }
+@repr(C) @derive(Copy) priv struct QueueInfo { kind: u32, next: u64, flags: u32, family: u32, n: u32, rank: u64 }
+@repr(C) @derive(Copy) priv struct Half16 { kind: u32, next: u64, storage: u32, uniform: u32, push: u32, inout: u32 }
+@repr(C) @derive(Copy) priv struct Small { kind: u32, next: u64, half: u32, byte: u32 }
+@repr(C) @derive(Copy) priv struct Order { kind: u32, next: u64, on: u32, all: u32, chains: u32 }
+@repr(C) @derive(Copy) priv struct Tiles { kind: u32, next: u64, on: u32, checked: u32 }
+@repr(C) @derive(Copy) priv struct Tile { kind: u32, next: u64, m: u32, n: u32, k: u32, a: u32, b: u32, c: u32, out: u32, capped: u32, scope: u32 }
+@repr(C) @derive(Copy) priv struct Cores { kind: u32, next: u64, count: u32, warps: u32 }
+@repr(C) @derive(Copy) priv struct Subgroup { kind: u32, next: u64, size: u32, stages: u32, can: u32, quads: u32 }
+@repr(C) @derive(Copy) priv struct DeviceInfo { kind: u32, next: u64, flags: u32, queues: u32, queue_info: u64, layers: u32, layer_names: u64, exts: u32, ext_names: u64, features: u64 }
+@repr(C) @derive(Copy) priv struct BufferInfo { kind: u32, next: u64, flags: u32, size: u64, usage: u32, sharing: u32, families: u32, family: u64 }
+@repr(C) @derive(Copy) priv struct Needs { size: u64, align: u64, types: u32 }
+@repr(C) @derive(Copy) priv struct AllocInfo { kind: u32, next: u64, size: u64, pick: u32 }
+@repr(C) @derive(Copy) priv struct ShaderInfo { kind: u32, next: u64, flags: u32, size: u64, code: u64 }
+@repr(C) @derive(Copy) priv struct Slot { binding: u32, kind: u32, n: u32, stages: u32, samplers: u64 }
+@repr(C) @derive(Copy) priv struct SetShape { kind: u32, next: u64, flags: u32, n: u32, slots: u64 }
+@repr(C) @derive(Copy) priv struct PushRange { stages: u32, at: u32, size: u32 }
+@repr(C) @derive(Copy) priv struct PipeShape { kind: u32, next: u64, flags: u32, sets: u32, set: u64, pushes: u32, push: u64 }
+@repr(C) @derive(Copy) priv struct Constant { id: u32, at: u32, size: u64 }
+@repr(C) @derive(Copy) priv struct Constants { n: u32, map: u64, size: u64, data: u64 }
+@repr(C) @derive(Copy) priv struct Stage { kind: u32, next: u64, flags: u32, stage: u32, module: u64, name: u64, constants: u64 }
+@repr(C) @derive(Copy) priv struct PipeInfo { kind: u32, next: u64, flags: u32, stage: Stage, layout: u64, base: u64, base_index: i32 }
+@repr(C) @derive(Copy) priv struct PoolSize { kind: u32, n: u32 }
+@repr(C) @derive(Copy) priv struct SetPool { kind: u32, next: u64, flags: u32, sets: u32, sizes: u32, size: u64 }
+@repr(C) @derive(Copy) priv struct SetInfo { kind: u32, next: u64, pool: u64, n: u32, shapes: u64 }
+@repr(C) @derive(Copy) priv struct BufferPart { buf: u64, at: u64, size: u64 }
+@repr(C) @derive(Copy) priv struct SetWrite { kind: u32, next: u64, set: u64, binding: u32, item: u32, n: u32, what: u32, image: u64, buffer: u64, texel: u64 }
+@repr(C) @derive(Copy) priv struct CmdPool { kind: u32, next: u64, flags: u32, family: u32 }
+@repr(C) @derive(Copy) priv struct CmdInfo { kind: u32, next: u64, pool: u64, level: u32, n: u32 }
+@repr(C) @derive(Copy) priv struct Begin { kind: u32, next: u64, flags: u32, parent: u64 }
+@repr(C) @derive(Copy) priv struct Submit { kind: u32, next: u64, waits: u32, wait: u64, wait_at: u64, cmds: u32, cmd: u64, signals: u32, signal: u64 }
+@repr(C) @derive(Copy) priv struct Plain { kind: u32, next: u64, flags: u32 }
+@repr(C) @derive(Copy) priv struct StampPool { kind: u32, next: u64, flags: u32, what: u32, n: u32, more: u32 }
+@repr(C) @derive(Copy) priv struct Barrier { kind: u32, next: u64, before: u32, after: u32 }
+@repr(C) @derive(Copy) priv struct Span { src: u64, dst: u64, size: u64 }
+
+/// A ring of C memory for the arguments of Vulkan calls.
+@derive(Copy)
+priv struct Nest { base: u64, used: u64 }
+priv const NEST: u64 = 262144
+
+/// Puts `v` where C can read it and answers its address.
+priv fn Nest.put<T: std.Copy>(mut n: Nest, move v: T) -> u64 needs { Native } {
+    let at = n.room(std.mem.size_of<T>())
+    std.ffi.MutPtr.from_raw<T>(at).write(move v)
+    at
+}
+/// Space for `size` bytes.
+priv fn Nest.room(mut n: Nest, size: u64) -> u64 {
+    // Long before the start is reached again, the calls that used it are over.
+    if n.used + size > NEST { n.used = 0 }
+    let at = n.base + n.used
+    n.used += (size + 15) / 16 * 16
+    at
+}
+priv fn peek<T: std.Copy>(at: u64) -> T needs { Native } { std.ffi.Ptr.from_raw<T>(at).read() }
+
+priv fn check(code: i32, what: str) fails { GpuFailure } {
+    if code == 0 { return }
+    let why = match code {
+        -1 | -2 => "out of memory", -4 => "the GPU stopped responding", -9 => "no usable driver", _ => "Vulkan error $code",
+    }
+    fail GpuFailure { what: "$what: $why" }
+}
+
+@derive(Copy)
+pub struct Buffer { priv buf: u64, priv mem: u64, pub size: u64, priv at: u64 }
+
+@derive(Copy)
+priv struct Calls {
+    alloc: u64, free: u64, new_buf: u64, end_buf: u64, buf_needs: u64, bind_mem: u64, map: u64
+    module: u64, set_shape: u64, pipe_shape: u64, pipes: u64, set_pool: u64, sets: u64, update: u64
+    begin: u64, end: u64, bind: u64, bind_sets: u64, push: u64, dispatch: u64, barrier: u64, copy: u64
+    submit: u64, wait: u64, reset: u64
+    stamp_pool: u64, stamps: u64, stamp: u64, stamped: u64
+}
+
+/// One graphics card the driver offers.
+pub struct Graphics {
+    priv phys: u64, pub name: str, pub kind: u32, pub memory: u64, priv largest: u64
+    /// Nanoseconds in one tick of its clock.
+    priv tick: f32
+    /// Most invocations in a workgroup.
+    pub group: u32
+    /// What its matrix hardware works on, if blama can use that.
+    pub tiles: Option<TileShape>
+    /// Whether a subgroup can add up its numbers in one go.
+    pub adds: bool
+    /// Every shape and mix of number types its matrix hardware offers, in words.
+    pub offers: Vec<str>
+    /// The card and the exact driver, in words that change when either does.
+    pub mark: str
+}
+
+/// Hardware that multiplies `edge` by `edge` matrices whole, each held by `sub` invocations. A
+/// workgroup has `shared` bytes in common. For 8-bit whole numbers it adds up `deep` products at a time,
+/// or can't do them if that is 0.
+@derive(Copy)
+/// `cores` is how many workgroups' worth of processors the card has, or 0 if it doesn't say.
+pub struct TileShape { pub edge: u32, pub sub: u32, pub shared: u32, pub deep: u32, pub cores: u32 = 0 }
+
+pub fn Graphics.what(c: Graphics) -> str {
+    match c.kind { 1 => "built-in graphics", 2 => "graphics card", 3 => "virtual GPU", 4 => "software, runs on the CPU", _ => "other" }
+}
+
+pub struct Vulkan { priv instance: u64, priv find: u64, priv nest: Nest }
+
+priv fn Vulkan.fun(v: Vulkan, name: std.ffi.CStr) -> u64 needs { Native } fails { GpuFailure } {
+    let fp = Call.look(v.find, v.instance, name)
+    if fp == 0 { fail GpuFailure { what: "the Vulkan driver is too old" } }
+    fp
+}
+
+/// The driver's front door, or 0 without Vulkan.
+priv fn entry() -> u64 needs { Native } {
+    if std.os.target() is .Windows {
+        // 0x800 looks in Windows' own folder only, where graphics drivers put it.
+        let lib = Sys.load_library(c"vulkan-1.dll", 0, 0x800)
+        return if lib == 0 { 0 } else { Sys.get_address(lib, c"vkGetInstanceProcAddr") }
+    }
+    if std.os.target() is .Linux {
+        let lib = Sys.dlopen(c"libvulkan.so.1", 2)
+        return if lib == 0 { 0 } else { Sys.dlsym(lib, c"vkGetInstanceProcAddr") }
+    }
+    0
+}
+
+pub fn Vulkan.open() -> Vulkan needs { Native } fails { GpuFailure } {
+    let find = entry()
+    if find == 0 { fail GpuFailure { what: "Vulkan isn't installed. It comes with the graphics driver." } }
+    let v = Vulkan { instance: 0, find, nest: Nest { base: Sys.calloc(std.ffi.CSize.from_u64(NEST), std.ffi.CSize.from_u64(1)), used: 0 } }
+    if v.nest.base == 0 { fail GpuFailure { what: "out of memory" } }
+    let make = v.fun(c"vkCreateInstance")?
+    let name = c"blama".as_ptr()
+    // Vulkan 1.1 is the first version where shaders can read 16-bit numbers.
+    let app = v.nest.put(AppInfo { kind: 0, next: 0, name, version: 1, engine: name, engine_version: 1, api: 0x401000 })
+    let info = v.nest.put(InstanceInfo { kind: 1, next: 0, flags: 0, app, layers: 0, layer_names: 0, exts: 0, ext_names: 0 })
+    let out = v.nest.put<u64>(0)
+    check(Call.r3(make, info, 0, out), "starting Vulkan")?
+    v.instance = peek<u64>(out)
+    v
+}
+
+/// What tensor.comp needs from the driver, beyond Vulkan 1.1.
+priv const TILE_EXTENSIONS: [std.ffi.CStr; 3] = [c"VK_KHR_cooperative_matrix", c"VK_KHR_vulkan_memory_model", c"VK_KHR_shader_float16_int8"]
+
+/// Whether the driver has every one of `TILE_EXTENSIONS`.
+priv fn Vulkan.extended(mut v: Vulkan, phys: u64) -> bool needs { Native } fails { GpuFailure } {
+    let list = v.fun(c"vkEnumerateDeviceExtensionProperties")?
+    let n = v.nest.put<u32>(0)
+    if Call.r4(list, phys, 0, n, 0) != 0 { return false }
+    // Each is a name of up to 256 bytes and a version.
+    let size = peek<u32>(n).to_u64() * 260
+    if size > NEST / 2 { return false }
+    let at = v.nest.room(size)
+    if Call.r4(list, phys, 0, n, at) != 0 { return false }
+    let found: u64 = 0
+    for i in 0..peek<u32>(n).to_u64() {
+        for want in TILE_EXTENSIONS {
+            let name = want.as_ptr()
+            let j: u64 = 0
+            while j < 256 && peek<u8>(at + i * 260 + j) == peek<u8>(name + j) && peek<u8>(name + j) != 0 { j += 1 }
+            if peek<u8>(at + i * 260 + j) == 0 && peek<u8>(name + j) == 0 { found += 1 }
+        }
+    }
+    found == TILE_EXTENSIONS.len()
+}
+
+/// The matrix hardware of a card, if tensor.comp can use it: square tiles of 16-bit floats, added up
+/// in 32 bits. `kind` and `maker` come from the card's description. All it offers is added to `offers`.
+priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32, mut offers: Vec<str>) -> Option<TileShape> needs { Native } fails { GpuFailure } {
+    // Only tried on NVIDIA cards and in software. Other makers' cards may change their subgroup size
+    // from one shader to the next, which tensor.comp doesn't expect.
+    if maker != 0x10de && kind != 4 { return .None }
+    if !v.extended(phys)? { return .None }
+    let small = v.nest.put(Small { kind: 1000082000, next: 0, half: 0, byte: 0 })
+    let order = v.nest.put(Order { kind: 1000211000, next: small, on: 0, all: 0, chains: 0 })
+    let tiles = v.nest.put(Tiles { kind: 1000506000, next: order, on: 0, checked: 0 })
+    let ask = v.nest.room(240)
+    std.ffi.MutPtr.from_raw<u32>(ask).write(1000059000)
+    std.ffi.MutPtr.from_raw<u64>(ask + 8).write(tiles)
+    Call.v2(v.fun(c"vkGetPhysicalDeviceFeatures2")?, phys, ask)
+    if peek<Small>(small).half == 0 || peek<Order>(order).on == 0 || peek<Tiles>(tiles).on == 0 { return .None }
+    let small_too = peek<Small>(small).byte != 0
+
+    // Only NVIDIA says how many cores a card has. Others leave this at 0.
+    let cores = v.nest.put(Cores { kind: 1000154001, next: 0, count: 0, warps: 0 })
+    let subgroup = v.nest.put(Subgroup { kind: 1000094000, next: if maker == 0x10de { cores } else { 0 }, size: 0, stages: 0, can: 0, quads: 0 })
+    let about = v.nest.room(1024)
+    std.ffi.MutPtr.from_raw<u32>(about).write(1000059001)
+    std.ffi.MutPtr.from_raw<u64>(about + 8).write(subgroup)
+    Call.v2(v.fun(c"vkGetPhysicalDeviceProperties2")?, phys, about)
+    let sub = peek<Subgroup>(subgroup).size
+    let shared = peek<u32>(about + 16 + 512)
+    // What `tile_settings` asks for.
+    if shared < 24576 { return .None }
+
+    let list = v.fun(c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR")?
+    let n = v.nest.put<u32>(0)
+    if Call.r3(list, phys, n, 0) != 0 { return .None }
+    let count = peek<u32>(n).to_u64()
+    if count > 256 { return .None }
+    let size = std.mem.size_of<Tile>()
+    let at = v.nest.room(count * size)
+    for i in 0..count { std.ffi.MutPtr.from_raw<Tile>(at + i * size).write(Tile { kind: 1000506001, next: 0, m: 0, n: 0, k: 0, a: 0, b: 0, c: 0, out: 0, capped: 0, scope: 0 }) }
+    if Call.r3(list, phys, n, at) != 0 { return .None }
+    for i in 0..count {
+        let t = peek<Tile>(at + i * size)
+        offers.push("${t.m}x${t.k} ${number(t.a)} by ${t.k}x${t.n} ${number(t.b)}, plus ${number(t.c)}, to ${number(t.out)}${if t.capped != 0 { ", capped" } else { "" }}, per ${if t.scope == 3 { "subgroup" } else if t.scope == 2 { "workgroup" } else { "scope ${t.scope}" }}")
+    }
+    for i in 0..count {
+        let t = peek<Tile>(at + i * size)
+        // Types: 0 is a 16-bit float, 1 a 32-bit one. Scope 3 is a subgroup.
+        let fits = t.a == 0 && t.b == 0 && t.c == 1 && t.out == 1 && t.capped == 0 && t.scope == 3
+        if fits && t.m == t.n && t.m == t.k && (t.m == 16 || t.m == 8) && (sub == 8 || sub == 16 || sub == 32) {
+            let deep: u32 = 0
+            let unsigned = false
+            for j in 0..count {
+                let u = peek<Tile>(at + j * size)
+                if u.scope != 3 || u.capped != 0 { continue }
+                // Types: 3 is an 8-bit whole number, 5 a 32-bit one and 7 an 8-bit one without a sign.
+                if u.a == 3 && u.b == 3 && u.c == 5 && u.out == 5 && u.m == t.m && u.n == t.m && (u.k == 8 || u.k == 16 || u.k == 32) { deep = std.num.max(deep, u.k) }
+                if u.a == 7 { unsigned = true }
+            }
+            return .Some(TileShape { edge: t.m, sub, shared, deep: if small_too && unsigned { deep } else { 0 }, cores: peek<Cores>(cores).count })
+        }
+    }
+    .None
+}
+
+/// The name of one of Vulkan's number types for matrices.
+priv fn number(t: u32) -> str {
+    let names = ["f16", "f32", "f64", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]
+    if t.to_u64() < names.len() { names[t.to_u64()].clone() } else { "type $t" }
+}
+
+/// Every graphics card, in the driver's order.
+pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { GpuFailure } {
+    let list = v.fun(c"vkEnumeratePhysicalDevices")?
+    let describe = v.fun(c"vkGetPhysicalDeviceProperties")?
+    let memories = v.fun(c"vkGetPhysicalDeviceMemoryProperties")?
+    let n = v.nest.put<u32>(16)
+    let some = v.nest.room(1024)
+    let got = Call.r3(list, v.instance, n, some)
+    if got != 5 { check(got, "looking for graphics cards")? }
+    let cards: Vec<Graphics> = []
+    for i in 0..peek<u32>(n).to_u64() {
+        let phys = peek<u64>(some + i * 8)
+        let at = v.nest.room(1024)
+        Call.v2(describe, phys, at)
+        if peek<u32>(at) < 0x401000 { continue }
+        let name: Vec<u8> = []
+        for j: u64 in 0..256 {
+            let b = peek<u8>(at + 20 + j)
+            if b == 0 { break }
+            name.push(b)
+        }
+        let mem = v.nest.room(1024)
+        Call.v2(memories, phys, mem)
+        // The biggest pool of the card's own memory.
+        let memory: u64 = 0
+        for h in 0..peek<u32>(mem + 260).to_u64() {
+            let size = peek<u64>(mem + 264 + h * 16)
+            if peek<u32>(mem + 272 + h * 16) & 1 != 0 && size > memory { memory = size }
+        }
+        let offers: Vec<str> = []
+        let tiles = v.tiles(phys, peek<u32>(at + 16), peek<u32>(at + 8), mut offers)?
+        let subgroup = v.nest.put(Subgroup { kind: 1000094000, next: 0, size: 0, stages: 0, can: 0, quads: 0 })
+        let about = v.nest.room(1024)
+        std.ffi.MutPtr.from_raw<u32>(about).write(1000059001)
+        std.ffi.MutPtr.from_raw<u64>(about + 8).write(subgroup)
+        Call.v2(v.fun(c"vkGetPhysicalDeviceProperties2")?, phys, about)
+        let sub = peek<Subgroup>(subgroup)
+        let mark = "${std.text.from_utf8_lossy(name.clone())}, vendor ${peek<u32>(at + 8)}, device ${peek<u32>(at + 12)}, driver ${peek<u32>(at + 4)}, Vulkan ${peek<u32>(at)}, build"
+        // Drivers change these 16 bytes with every build.
+        for j: u64 in 0..4 { mark.push(" ${peek<u32>(at + 276 + j * 4)}") }
+        cards.push(Graphics {
+            // fast.comp makes room for subgroups of 4 or more. 4 is also the bit for adding.
+            adds: sub.size >= 4 && sub.stages & COMPUTE != 0 && sub.can & 4 != 0,
+            mark, tiles, offers, phys, name: std.text.from_utf8_lossy(name), kind: peek<u32>(at + 16), memory,
+            largest: peek<u32>(at + 324).to_u64(), tick: peek<f32>(at + 720),
+            group: std.num.min(peek<u32>(at + 528), peek<u32>(at + 532)),
+        })
+    }
+    cards
+}
+
+/// A graphics card opened for work, recording one list of commands at a time.
+pub struct Device {
+    priv nest: Nest, priv call: Calls, priv dev: u64, priv queue: u64
+    /// Two lists of commands, so that one can be recorded while the card works on the other.
+    priv cmds: [u64; 2], priv fences: [u64; 2], priv sent: [bool; 2], priv now: u64, priv cmd: u64
+    priv shape: u64, priv layout: u64, priv pool: u64
+    priv types: Vec<u32>
+    pub largest: u64
+    /// Most invocations in a workgroup, and whether this is a real card.
+    pub group: u32, pub real: bool
+    pub tiles: Option<TileShape>
+    pub adds: bool
+    /// `Graphics.mark` of the card.
+    pub mark: str
+    /// For timing steps on the card's own clock: how long a tick is, how many bits it counts in, and,
+    /// once that is on, where times are noted down. Each list of commands has its own half, and
+    /// `names` says what each time in it is the end of.
+    priv tick: f32, priv bits: u32, priv stamps: u64, priv names: Vec<Vec<str>>
+    /// Nanoseconds spent on each kind of step.
+    pub spent: Vec<(str, u64)>
+    /// Without a card, everything goes into `acts` instead, so that a test can check the order of
+    /// steps. `made` counts the buffers and pairs, and `pairs` has each pair's buffers.
+    priv dry: bool, pub acts: Vec<Act>, priv made: u64, pub pairs: Map<u64, (u64, u64)>
+}
+
+/// A device without a card, which takes notes.
+pub fn Device.dry() -> Device needs { Native } {
+    let none = Calls {
+        alloc: 0, free: 0, new_buf: 0, end_buf: 0, buf_needs: 0, bind_mem: 0, map: 0,
+        module: 0, set_shape: 0, pipe_shape: 0, pipes: 0, set_pool: 0, sets: 0, update: 0,
+        begin: 0, end: 0, bind: 0, bind_sets: 0, push: 0, dispatch: 0, barrier: 0, copy: 0,
+        submit: 0, wait: 0, reset: 0, stamp_pool: 0, stamps: 0, stamp: 0, stamped: 0,
+    }
+    Device {
+        nest: Nest { base: 0, used: 0 }, call: none, dev: 0, queue: 0, cmds: [0, 0], fences: [0, 0], sent: [false, false], now: 0, cmd: 0,
+        shape: 0, layout: 0, pool: 0, types: [], largest: std.u64.MAX, group: 1024, real: true, tiles: .None, adds: true, mark: "", tick: 0.0, bits: 0, stamps: 0, names: [[], []], spent: [],
+        dry: true, acts: [], made: 0, pairs: Map.new(),
+    }
+}
+
+/// What a device that only takes notes was asked to do. Buffers and shaders have made-up numbers.
+pub enum Act {
+    Run { pipe: u64, first: u64, second: u64, push: Vec<u32>, x: u64, y: u64 }
+    Carry { from: u64, at: u64, into: u64, to: u64, size: u64 }
+    /// `Device.settle` and `Device.hand_over`.
+    Settle
+    HandOver
+    /// The CPU has waited for everything, and looks at the shared buffers.
+    Look
+    /// `Device.send`.
+    Send
+}
+
+/// Most steps timed in one list of commands.
+priv const STAMPS: u32 = 4096
+
+/// Buffer uses: shader storage, copy source, copy target.
+priv const USES: u32 = 0x23
+priv const COMPUTE: u32 = 0x20
+priv const PUSH_BYTES: u32 = 64
+
+/// Opens `card` with room for `sets` pairs of buffers.
+pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs { Native } fails { GpuFailure } {
+    let families = v.fun(c"vkGetPhysicalDeviceQueueFamilyProperties")?
+    let features = v.fun(c"vkGetPhysicalDeviceFeatures2")?
+    let memories = v.fun(c"vkGetPhysicalDeviceMemoryProperties")?
+    let n = v.nest.put<u32>(64)
+    let list = v.nest.room(64 * 24)
+    Call.v3(families, card.phys, n, list)
+    let family: Option<u32> = .None
+    for i in 0..peek<u32>(n) {
+        if family is .None && peek<u32>(list + i.to_u64() * 24) & 2 != 0 { family = .Some(i) }
+    }
+    let .Some(family) = family else { fail GpuFailure { what: "${card.name} can't run compute work" } }
+    let has = v.nest.put(Half16 { kind: 1000083000, next: 0, storage: 0, uniform: 0, push: 0, inout: 0 })
+    let ask = v.nest.room(240)
+    std.ffi.MutPtr.from_raw<u32>(ask).write(1000059000)
+    std.ffi.MutPtr.from_raw<u64>(ask + 8).write(has)
+    Call.v2(features, card.phys, ask)
+    if peek<Half16>(has).storage == 0 { fail GpuFailure { what: "${card.name} can't read 16-bit numbers" } }
+
+    let rank = v.nest.put<f32>(1.0)
+    let queue_info = v.nest.put(QueueInfo { kind: 2, next: 0, flags: 0, family, n: 1, rank })
+    // Matrix hardware needs 16-bit arithmetic and Vulkan's newer rules for the order of memory use.
+    let more: u64 = 0
+    let ext_names: u64 = 0
+    if card.tiles is .Some(_) {
+        let small = v.nest.put(Small { kind: 1000082000, next: 0, half: 1, byte: if card.tiles is .Some(t) { if t.deep > 0 { 1 } else { 0 } } else { 0 } })
+        let order = v.nest.put(Order { kind: 1000211000, next: small, on: 1, all: 0, chains: 0 })
+        more = v.nest.put(Tiles { kind: 1000506000, next: order, on: 1, checked: 0 })
+        ext_names = v.nest.room(TILE_EXTENSIONS.len() * 8)
+        for i in 0..TILE_EXTENSIONS.len() { std.ffi.MutPtr.from_raw<u64>(ext_names + i * 8).write(TILE_EXTENSIONS[i].as_ptr()) }
+    }
+    let exts: u32 = if more == 0 { 0 } else { TILE_EXTENSIONS.len().to_u32() }
+    let half = v.nest.put(Half16 { kind: 1000083000, next: more, storage: 1, uniform: 0, push: 0, inout: 0 })
+    let info = v.nest.put(DeviceInfo { kind: 3, next: half, flags: 0, queues: 1, queue_info, layers: 0, layer_names: 0, exts, ext_names, features: 0 })
+    let out = v.nest.put<u64>(0)
+    check(Call.r4(v.fun(c"vkCreateDevice")?, card.phys, info, 0, out), "opening ${card.name}")?
+    let dev = peek<u64>(out)
+    Call.queue(v.fun(c"vkGetDeviceQueue")?, dev, family, 0, out)
+    let queue = peek<u64>(out)
+
+    let mem = v.nest.room(520)
+    Call.v2(memories, card.phys, mem)
+    let types: Vec<u32> = []
+    for i in 0..peek<u32>(mem).to_u64() { types.push(peek<u32>(mem + 4 + i * 8)) }
+
+    let call = Calls {
+        alloc: v.fun(c"vkAllocateMemory")?, free: v.fun(c"vkFreeMemory")?,
+        new_buf: v.fun(c"vkCreateBuffer")?, end_buf: v.fun(c"vkDestroyBuffer")?,
+        buf_needs: v.fun(c"vkGetBufferMemoryRequirements")?, bind_mem: v.fun(c"vkBindBufferMemory")?, map: v.fun(c"vkMapMemory")?,
+        module: v.fun(c"vkCreateShaderModule")?, set_shape: v.fun(c"vkCreateDescriptorSetLayout")?,
+        pipe_shape: v.fun(c"vkCreatePipelineLayout")?, pipes: v.fun(c"vkCreateComputePipelines")?,
+        set_pool: v.fun(c"vkCreateDescriptorPool")?, sets: v.fun(c"vkAllocateDescriptorSets")?, update: v.fun(c"vkUpdateDescriptorSets")?,
+        begin: v.fun(c"vkBeginCommandBuffer")?, end: v.fun(c"vkEndCommandBuffer")?,
+        bind: v.fun(c"vkCmdBindPipeline")?, bind_sets: v.fun(c"vkCmdBindDescriptorSets")?, push: v.fun(c"vkCmdPushConstants")?,
+        dispatch: v.fun(c"vkCmdDispatch")?, barrier: v.fun(c"vkCmdPipelineBarrier")?, copy: v.fun(c"vkCmdCopyBuffer")?,
+        submit: v.fun(c"vkQueueSubmit")?, wait: v.fun(c"vkWaitForFences")?, reset: v.fun(c"vkResetFences")?,
+        stamp_pool: v.fun(c"vkCreateQueryPool")?, stamps: v.fun(c"vkCmdResetQueryPool")?, stamp: v.fun(c"vkCmdWriteTimestamp")?, stamped: v.fun(c"vkGetQueryPoolResults")?,
+    }
+    let what = "setting up ${card.name}"
+    let pool_info = v.nest.put(CmdPool { kind: 39, next: 0, flags: 2, family })
+    check(Call.r4(v.fun(c"vkCreateCommandPool")?, dev, pool_info, 0, out), what)?
+    let cmd_info = v.nest.put(CmdInfo { kind: 40, next: 0, pool: peek<u64>(out), level: 0, n: 2 })
+    let two = v.nest.room(16)
+    check(Call.r3(v.fun(c"vkAllocateCommandBuffers")?, dev, cmd_info, two), what)?
+    let cmds: [u64; 2] = [peek<u64>(two), peek<u64>(two + 8)]
+    let fence_info = v.nest.put(Plain { kind: 8, next: 0, flags: 0 })
+    check(Call.r4(v.fun(c"vkCreateFence")?, dev, fence_info, 0, out), what)?
+    let one = peek<u64>(out)
+    check(Call.r4(v.fun(c"vkCreateFence")?, dev, fence_info, 0, out), what)?
+    let fences: [u64; 2] = [one, peek<u64>(out)]
+
+    // Every set is a pair of storage buffers, and every shader takes the same two sets.
+    let pair: [Slot; 2] = [
+        Slot { binding: 0, kind: 7, n: 1, stages: COMPUTE, samplers: 0 },
+        Slot { binding: 1, kind: 7, n: 1, stages: COMPUTE, samplers: 0 },
+    ]
+    let slots = v.nest.put(pair)
+    let set_info = v.nest.put(SetShape { kind: 32, next: 0, flags: 0, n: 2, slots })
+    check(Call.r4(call.set_shape, dev, set_info, 0, out), what)?
+    let shape = peek<u64>(out)
+    let shapes: [u64; 2] = [shape, shape]
+    let set = v.nest.put(shapes)
+    let push = v.nest.put(PushRange { stages: COMPUTE, at: 0, size: PUSH_BYTES })
+    let pipe_info = v.nest.put(PipeShape { kind: 30, next: 0, flags: 0, sets: 2, set, pushes: 1, push })
+    check(Call.r4(call.pipe_shape, dev, pipe_info, 0, out), what)?
+    let layout = peek<u64>(out)
+    let size = v.nest.put(PoolSize { kind: 7, n: sets * 2 })
+    let sets_info = v.nest.put(SetPool { kind: 33, next: 0, flags: 0, sets, sizes: 1, size })
+    check(Call.r4(call.set_pool, dev, sets_info, 0, out), what)?
+    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest, group: card.group, real: card.kind != 4, tiles: card.tiles, adds: card.adds, mark: card.mark.clone(), tick: card.tick, bits: peek<u32>(list + family.to_u64() * 24 + 8), stamps: 0, names: [[], []], spent: [], dry: false, acts: [], made: 0, pairs: Map.new() }
+    d.start()?
+    d
+}
+
+/// The first memory type that `allowed` permits and that has every property in `want`.
+priv fn Device.memory_type(d: Device, allowed: u32, want: u32) -> Option<u32> {
+    for i in 0..d.types.len() {
+        if (allowed >> i.to_u32()) & 1 != 0 && d.types[i] & want == want { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// `shared` memory can be reached by the CPU; the rest is the card's own.
+pub fn Device.buffer(mut d: Device, size: u64, shared: bool) -> Buffer needs { Native } fails { GpuFailure } {
+    if d.dry {
+        d.made += 1
+        return Buffer { buf: d.made, mem: 0, size, at: if shared { Sys.calloc(std.ffi.CSize.from_u64(size), std.ffi.CSize.from_u64(1)) } else { 0 } }
+    }
+    if size > d.largest { fail GpuFailure { what: "this GPU can't hold ${size / 1048576} MB in one piece" } }
+    let what = "reserving ${size / 1048576} MB on the GPU"
+    let out = d.nest.put<u64>(0)
+    let info = d.nest.put(BufferInfo { kind: 12, next: 0, flags: 0, size, usage: USES, sharing: 0, families: 0, family: 0 })
+    check(Call.r4(d.call.new_buf, d.dev, info, 0, out), what)?
+    let buf = peek<u64>(out)
+    let need_at = d.nest.room(24)
+    Call.v3(d.call.buf_needs, d.dev, buf, need_at)
+    let need = peek<Needs>(need_at)
+    // Properties: 1 the card's own, 2 reachable, 4 always in step, 8 quick for the CPU to read.
+    let wants: [u32; 2] = if shared { [14, 6] } else { [1, 0] }
+    let pick = d.memory_type(need.types, wants[0])
+    if pick is .None { pick = d.memory_type(need.types, wants[1]) }
+    let .Some(pick) = pick else { fail GpuFailure { what: "this GPU has no suitable memory" } }
+    let ask = d.nest.put(AllocInfo { kind: 5, next: 0, size: need.size, pick })
+    let got = Call.r4(d.call.alloc, d.dev, ask, 0, out)
+    if got != 0 { Call.v3(d.call.end_buf, d.dev, buf, 0) }
+    check(got, what)?
+    let mem = peek<u64>(out)
+    check(Call.r4(d.call.bind_mem, d.dev, buf, mem, 0), what)?
+    let at: u64 = 0
+    if shared {
+        check(Call.map(d.call.map, d.dev, mem, 0, std.u64.MAX, 0, out), what)?
+        at = peek<u64>(out)
+    }
+    Buffer { buf, mem, size, at }
+}
+
+pub fn Device.drop_buffer(d: Device, b: Buffer) needs { Native } {
+    Call.v3(d.call.end_buf, d.dev, b.buf, 0)
+    Call.v3(d.call.free, d.dev, b.mem, 0)
+}
+
+/// Copies into a shared buffer, `at` bytes in.
+pub fn Buffer.write(b: Buffer, at: u64, bytes: [u8]) needs { Native } {
+    assert b.at != 0 && at + bytes.len() <= b.size
+    let _ = Sys.give(b.at + at, bytes, std.ffi.CSize.from_u64(bytes.len()))
+}
+pub fn Buffer.write_f32(b: Buffer, at: u64, numbers: [f32]) needs { Native } {
+    assert b.at != 0 && at + numbers.len() * 4 <= b.size
+    let _ = Sys.give_f32(b.at + at, numbers, std.ffi.CSize.from_u64(numbers.len() * 4))
+}
+pub fn Buffer.read_f32(b: Buffer, at: u64, mut numbers: [f32]) needs { Native } {
+    let size = numbers.len() * 4
+    assert b.at != 0 && at + size <= b.size
+    let _ = Sys.take_f32(mut numbers, b.at + at, std.ffi.CSize.from_u64(size))
+}
+
+/// Builds a shader, with `settings` as its build-time constants, in order.
+pub fn Device.pipeline(mut d: Device, code: [u32], settings: [u32]) -> u64 needs { Native } fails { GpuFailure } {
+    let at = d.nest.room(code.len() * 4)
+    for i in 0..code.len() { std.ffi.MutPtr.from_raw<u32>(at + i * 4).write(code[i]) }
+    let out = d.nest.put<u64>(0)
+    let info = d.nest.put(ShaderInfo { kind: 16, next: 0, flags: 0, size: code.len() * 4, code: at })
+    check(Call.r4(d.call.module, d.dev, info, 0, out), "loading a shader")?
+    let module = peek<u64>(out)
+    let data = d.nest.room(settings.len() * 4)
+    let map = d.nest.room(settings.len() * 16)
+    for i in 0..settings.len() {
+        std.ffi.MutPtr.from_raw<u32>(data + i * 4).write(settings[i])
+        std.ffi.MutPtr.from_raw<Constant>(map + i * 16).write(Constant { id: i.to_u32(), at: i.to_u32() * 4, size: 4 })
+    }
+    let constants = d.nest.put(Constants { n: settings.len().to_u32(), map, size: settings.len() * 4, data })
+    let stage = Stage { kind: 18, next: 0, flags: 0, stage: COMPUTE, module, name: c"main".as_ptr(), constants }
+    let pipe = d.nest.put(PipeInfo { kind: 29, next: 0, flags: 0, stage, layout: d.layout, base: 0, base_index: -1 })
+    check(Call.pipelines(d.call.pipes, d.dev, 0, 1, pipe, 0, out), "building a shader")?
+    peek<u64>(out)
+}
+
+/// A pair of buffers for shaders to use. Pass the same one twice when only one is needed.
+pub fn Device.pair(mut d: Device, a: Buffer, b: Buffer) -> u64 needs { Native } fails { GpuFailure } {
+    if d.dry {
+        d.made += 1
+        d.repair(d.made, a, b)
+        return d.made
+    }
+    let shapes = d.nest.put(d.shape)
+    let info = d.nest.put(SetInfo { kind: 34, next: 0, pool: d.pool, n: 1, shapes })
+    let out = d.nest.put<u64>(0)
+    check(Call.r3(d.call.sets, d.dev, info, out), "preparing GPU buffers")?
+    let set = peek<u64>(out)
+    d.repair(set, a, b)
+    set
+}
+
+/// Points an existing pair at other buffers. No recorded work may still be using it.
+pub fn Device.repair(mut d: Device, set: u64, a: Buffer, b: Buffer) needs { Native } {
+    if d.dry { d.pairs.insert(set, (a.buf, b.buf)); return }
+    for i: u32 in 0..2 {
+        let buffer = d.nest.put(BufferPart { buf: if i == 0 { a.buf } else { b.buf }, at: 0, size: std.u64.MAX })
+        let write = d.nest.put(SetWrite { kind: 35, next: 0, set, binding: i, item: 0, n: 1, what: 7, image: 0, buffer, texel: 0 })
+        Call.update_sets(d.call.update, d.dev, 1, write, 0, 0)
+    }
+}
+
+priv fn Device.start(mut d: Device) needs { Native } fails { GpuFailure } {
+    let info = d.nest.put(Begin { kind: 42, next: 0, flags: 1, parent: 0 })
+    check(Call.r2(d.call.begin, d.cmd, info), "recording GPU work")?
+    d.stamp_first()
+}
+
+/// Turns on timing. From now on every `mark` counts.
+pub fn Device.time_steps(mut d: Device) needs { Native } fails { GpuFailure } {
+    if d.bits == 0 { fail GpuFailure { what: "this GPU can't time its work" } }
+    let info = d.nest.put(StampPool { kind: 11, next: 0, flags: 0, what: 2, n: STAMPS * 2, more: 0 })
+    let out = d.nest.put<u64>(0)
+    check(Call.r4(d.call.stamp_pool, d.dev, info, 0, out), "timing GPU work")?
+    d.stamps = peek<u64>(out)
+    d.stamp_first()
+}
+
+/// Notes when this list of commands starts.
+priv fn Device.stamp_first(mut d: Device) needs { Native } {
+    if d.stamps == 0 { return }
+    let first = d.now.to_u32() * STAMPS
+    Call.stamps(d.call.stamps, d.cmd, d.stamps, first, STAMPS)
+    Call.stamp(d.call.stamp, d.cmd, 0x2000, d.stamps, first)
+    d.names[d.now] = []
+}
+
+/// Counts the time since the mark before as spent on `what`, if timing is on. Unlike waiting for every
+/// step, this hardly slows the card.
+pub fn Device.mark(mut d: Device, what: str) needs { Native } {
+    if d.stamps == 0 || d.names[d.now].len() + 1 >= STAMPS.to_u64() { return }
+    d.names[d.now].push(what.clone())
+    Call.stamp(d.call.stamp, d.cmd, 0x2000, d.stamps, d.now.to_u32() * STAMPS + d.names[d.now].len().to_u32())
+}
+
+/// Adds up the times of list `i`, which has finished.
+priv fn Device.add_up(mut d: Device, i: u64) needs { Native } fails { GpuFailure } {
+    let n = d.names[i].len()
+    if d.stamps == 0 || n == 0 { return }
+    let out = d.nest.room((n + 1) * 8)
+    check(Call.stamped(d.call.stamped, d.dev, d.stamps, i.to_u32() * STAMPS, n.to_u32() + 1, std.ffi.CSize.from_u64((n + 1) * 8), out, 8, 3), "timing GPU work")?
+    let mask = if d.bits >= 64 { std.u64.MAX } else { (1u64 << d.bits) - 1 }
+    for j in 0..n {
+        let ticks = peek<u64>(out + j * 8 + 8).wrapping_sub(peek<u64>(out + j * 8)) & mask
+        let took = (ticks.to_f64() * d.tick.to_f64()).to_u64()
+        let what = d.names[i][j].clone()
+        let k: u64 = 0
+        while k < d.spent.len() && d.spent[k].0 != what { k += 1 }
+        if k == d.spent.len() { d.spent.push((what, took)) } else { d.spent[k] = (what, d.spent[k].1 + took) }
+    }
+    d.names[i] = []
+}
+
+/// Records one shader run over `x` by `y` groups. `second` is 0 for a shader with one pair.
+pub fn Device.run(mut d: Device, pipe: u64, first: u64, second: u64, push: [u32], x: u64, y: u64) needs { Native } {
+    // 65,535 is the most groups every Vulkan driver takes.
+    assert x <= 65535 && y <= 65535 && push.len() * 4 <= PUSH_BYTES.to_u64()
+    if d.dry { d.acts.push(.Run { pipe, first, second, push: push.to_vec(), x, y }); return }
+    Call.bind(d.call.bind, d.cmd, 1, pipe)
+    let both: [u64; 2] = [first, second]
+    let sets = d.nest.put(both)
+    Call.bind_sets(d.call.bind_sets, d.cmd, 1, d.layout, 0, if second == 0 { 1 } else { 2 }, sets, 0, 0)
+    let at = d.nest.room(PUSH_BYTES.to_u64())
+    for i in 0..push.len() { std.ffi.MutPtr.from_raw<u32>(at + i * 4).write(push[i]) }
+    Call.push(d.call.push, d.cmd, d.layout, COMPUTE, 0, (push.len() * 4).to_u32(), at)
+    Call.dispatch(d.call.dispatch, d.cmd, x.to_u32(), y.to_u32(), 1)
+}
+
+/// Makes the shaders recorded so far finish before those recorded next.
+pub fn Device.settle(mut d: Device) needs { Native } {
+    if d.dry { d.acts.push(.Settle); return }
+    let all = d.nest.put(Barrier { kind: 46, next: 0, before: 0x40, after: 0x60 })
+    Call.barrier(d.call.barrier, d.cmd, 0x800, 0x800, 0, 1, all, 0, 0, 0, 0)
+}
+
+/// The same between shaders, copies and the CPU. A card may take longer over this one.
+pub fn Device.hand_over(mut d: Device) needs { Native } {
+    if d.dry { d.acts.push(.HandOver); return }
+    // Stages: compute, copy and the CPU. Access: shader and copy writes, then any read or write.
+    let all = d.nest.put(Barrier { kind: 46, next: 0, before: 0x1040, after: 0x3860 })
+    Call.barrier(d.call.barrier, d.cmd, 0x1800, 0x5800, 0, 1, all, 0, 0, 0, 0)
+}
+
+/// Records a copy. Positions and sizes are in bytes.
+pub fn Device.carry(mut d: Device, a: Buffer, at: u64, b: Buffer, to: u64, size: u64) needs { Native } {
+    assert at + size <= a.size && to + size <= b.size
+    if d.dry { d.acts.push(.Carry { from: a.buf, at, into: b.buf, to, size }); return }
+    let part = d.nest.put(Span { src: at, dst: to, size })
+    Call.copy(d.call.copy, d.cmd, a.buf, b.buf, 1, part)
+}
+
+/// Starts on what was recorded, and records on in the other list. What comes next still needs a
+/// `settle` before it.
+pub fn Device.send(mut d: Device) needs { Native } fails { GpuFailure } {
+    if d.dry { d.acts.push(.Send); return }
+    let what = "running GPU work"
+    check(Call.r1(d.call.end, d.cmd), what)?
+    let cmd = d.nest.put(d.cmd)
+    let info = d.nest.put(Submit { kind: 4, next: 0, waits: 0, wait: 0, wait_at: 0, cmds: 1, cmd, signals: 0, signal: 0 })
+    check(Call.submit(d.call.submit, d.queue, 1, info, d.fences[d.now]), what)?
+    d.sent[d.now] = true
+    d.now = 1 - d.now
+    d.wait(d.now)?
+    d.cmd = d.cmds[d.now]
+    d.start()?
+}
+
+priv fn Device.wait(mut d: Device, i: u64) needs { Native } fails { GpuFailure } {
+    if !d.sent[i] { return }
+    let fence = d.nest.put(d.fences[i])
+    check(Call.wait(d.call.wait, d.dev, 1, fence, 1, std.u64.MAX), "running GPU work")?
+    check(Call.reset(d.call.reset, d.dev, 1, fence), "running GPU work")?
+    d.sent[i] = false
+    d.add_up(i)?
+}
+
+/// Runs everything recorded, and waits for it.
+pub fn Device.finish(mut d: Device) needs { Native } fails { GpuFailure } {
+    d.mark("copies and scores")
+    d.hand_over()
+    if d.dry { d.acts.push(.Look); return }
+    d.send()?
+    d.wait(1 - d.now)?
+}

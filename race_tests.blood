@@ -1,0 +1,169 @@
+/// The race between shaders, walked through on paper. Blood tries every course it can take for a few
+/// shaders: any of them may be right, wrong at once, wrong only for some weights, or bring the computer down,
+/// in any order and with any times, and blama may be started again after each crash. The code that decides is
+/// the program's own (race.blood), and the notes go through their file's text.
+///
+/// It is a proof for these small numbers of shaders, not for all: the code treats each one alike, but that
+/// step isn't proved. That a wrong shader is caught when it is asked is not part of it: "a wrong shader is
+/// never used on the card" shows that for planted mistakes.
+namespace blama
+
+/// What a shader is like. The race doesn't know, and only finds out by asking.
+@derive(Copy, Eq, Hash)
+priv enum Truth { Right, WrongAtOnce, WrongLater, CrashesAtOnce, CrashesLater }
+
+@derive(Eq, Hash)
+priv struct Course { truth: Vec<Truth>, race: Race, bad: Vec<str>, picked: Option<u64>, starts: u64 }
+
+@derive(Copy, Eq, Hash)
+priv struct Told { time: u64 }
+
+@derive(Copy, Eq)
+priv enum Lapse { None, NoVet, NoNotes, LateNotes }
+
+@derive(Copy)
+priv struct Races { lapse: Lapse, families: [u64; 3] }
+
+priv fn tag_of(i: u64) -> str { "way,$i" }
+priv fn three_tags() -> Vec<str> { [tag_of(0), tag_of(1), tag_of(2)] }
+
+priv fn paper_notes(bad: Vec<str>, trying: str) -> Notes {
+    let all: Vec<(str, str)> = []
+    for b in bad { all.push(("few-tall", b.clone())) }
+    Notes { path: "", key: "a card", bad: all, picks: [], trying: trying.clone() }
+}
+
+priv fn fault(what: str, why: str) -> verify.FailureId { verify.FailureId.invariant(what, verify.FailureKind.Custom(why.clone())) }
+
+/// A start of blama that finds `bad` in its notes.
+priv fn new_race(m: Races, bad: Vec<str>) -> Race {
+    let r = Race.new(std.slice.to_vec(m.families))
+    r.rule_out(three_tags(), bad)
+    r
+}
+
+impl verify.Model<Course, Told> for Races {
+    fn init(m: Self, mut out: Vec<Course>) {
+        let all: [Truth; 5] = [.Right, .WrongAtOnce, .WrongLater, .CrashesAtOnce, .CrashesLater]
+        for a in all { for b in all { for c in all {
+            out.push(Course { truth: [a, b, c], race: new_race(m, []), bad: [], picked: .None, starts: 0 })
+        } } }
+    }
+    fn actions(_m: Self, s: Course, mut out: Vec<Told>) {
+        if s.picked is .Some(_) || s.starts > 4 { return }
+        match s.race.next() {
+            .Done => (),
+            // 10 and 11 are close enough to be timed again, and 20 isn't.
+            .Try { .. } | .Again { .. } => { for time in [10u64, 11, 20] { out.push(Told { time }) } }
+            .Vet { .. } => { out.push(Told { time: 0 }) }
+        }
+    }
+    fn step(m: Self, s: Course, a: Told) -> Option<Course> {
+        let t = s.clone()
+        let now = t.race.next()
+        let (i, vet) = match now { .Try { i } | .Again { i } => (i, false), .Vet { i } => (i, true), .Done => return .None }
+        let truth = t.truth[i]
+        if truth == .CrashesAtOnce || (truth == .CrashesLater && vet) {
+            // What the file says when blama starts again.
+            let left = paper_notes(t.bad, if m.lapse == .NoNotes || (m.lapse == .LateNotes && vet) { "" } else { tag_of(i) })
+            let read = paper_notes([], "")
+            read.take(left.text())
+            t.bad = read.bad_for("few-tall")
+            t.race = new_race(m, t.bad)
+            t.starts += 1
+            return .Some(t)
+        }
+        let right = !(truth == .WrongAtOnce || (truth == .WrongLater && vet && m.lapse != .NoVet))
+        if !right { t.bad.push(tag_of(i)) }
+        t.race.heard(now, right, a.time)
+        if t.race.winner() is .Some(w) { t.picked = .Some(w) }
+        .Some(t)
+    }
+    fn check(m: Self, s: Course, mut broken: Vec<verify.FailureId>) {
+        if s.starts > 3 { broken.push(fault("starts", "crashes again and again")); return }
+        if s.picked is .Some(w) {
+            if s.truth[w] != .Right { broken.push(fault("choice", "uses a wrong shader")); return }
+            for i in 0..3 { if s.race.marks[i] == .Fast && s.race.times[i] < s.race.times[w] { broken.push(fault("choice", "a faster one was right so far")); return } }
+        } else if s.race.next() == .Done {
+            // Then none was right, except where one of the same family was wrong.
+            for i in 0..3 {
+                let excused = false
+                for j in 0..3 { if j != i && m.families[i] != 0 && m.families[i] == m.families[j] && s.truth[j] != .Right { excused = true } }
+                if s.truth[i] == .Right && !excused { broken.push(fault("choice", "missed a right shader")); return }
+            }
+        }
+    }
+}
+
+priv fn race_course(lapse: Lapse, families: [u64; 3]) -> verify.Proof<Told> {
+    verify.spec<Races, Course, Told>(Races { lapse, families }).try_explore(.{ name: "courses", max_states: .Some(400000) }).verdict
+}
+
+test "only a shader that was right every time wins a race" {
+    race_course(.None, [0, 0, 0]).assert_proved()
+}
+test "families don't change that" {
+    race_course(.None, [1, 1, 0]).assert_proved()
+}
+
+test "the walk through races notices what is left out" {
+    verify.assert_all_break([
+        verify.breaks("not every question asked", race_course(.NoVet, [0, 0, 0]), op: .Some("choice"), kind: .Some(.Custom("uses a wrong shader"))),
+        verify.breaks("nothing written down before trying", race_course(.NoNotes, [0, 0, 0]), op: .Some("starts"), kind: .Some(.Custom("crashes again and again"))),
+        verify.breaks("nothing written down before the last questions", race_course(.LateNotes, [0, 0, 0]), op: .Some("starts"), kind: .Some(.Custom("crashes again and again"))),
+    ])
+}
+
+test "notes come back as they were written, for the same card only" {
+    let n = paper_notes(["bytes,0,4,1", "one,32,4"], "round,64,32,1")
+    n.picks = [("one-tall", "one,64,4", 12345), ("few-short", "-", 0)]
+    let back = paper_notes([], "")
+    back.take(n.text())
+    assert back.bad_for("few-tall") == ["bytes,0,4,1", "one,32,4", "round,64,32,1"]
+    // Wrong for one kind of step says nothing of another. Bringing the computer down does.
+    assert back.bad_for("few-short") == ["round,64,32,1"]
+    assert back.picks == n.picks
+    assert back.picked("one-tall") == .Some(("one,64,4", 12345))
+    let other = Notes { path: "", key: "a card with a new driver", bad: [], picks: [], trying: "" }
+    other.take(n.text())
+    assert other.bad.len() == 0 && other.picks.len() == 0
+}
+
+test "notes that were cut short never name another shader" {
+    let n = paper_notes(["bytes,0,4,1"], "")
+    n.picks = [("one-tall", "one,64,4", 12345), ("few-tall", "many,4,2,32", 99)]
+    let text = n.text()
+    for i in 0..text.len() {
+        let back = paper_notes([], "")
+        back.take(text[0..i])
+        for b in back.bad { assert n.bad.contains(b) }
+        for p in back.picks { assert n.picks.contains(p) }
+    }
+}
+
+test "answers must fit, and nothing else may be written" {
+    let right: Vec<f32> = [1.0, -2.0, 3.0, -4.0]
+    let good: Vec<f32> = Vec.filled(EDGE * 2 + 8, UNTOUCHED)
+    for i in 0..8 { good[EDGE + i] = right[i % 4] }
+    assert how_far(good, right, 8, 2) == 0.0
+    for i in 0..good.len() {
+        for wrong in [std.f32.NAN, 0.0f32, good[i] + 0.1] {
+            let g = good.clone()
+            g[i] = wrong
+            assert how_far(g, right, 8, 2) > SLACK
+        }
+    }
+    // Too few.
+    assert how_far(good, right, 9, 2) > SLACK
+}
+
+test "a row of large weights may be off by more, and one of small weights by less" {
+    // Two rows, of which the first is a thousand times larger, and off by a thousandth of itself.
+    let right: Vec<f32> = [1000.0, 1.0, -1000.0, -1.0]
+    let good: Vec<f32> = Vec.filled(EDGE * 2 + 4, UNTOUCHED)
+    for i in 0..4 { good[EDGE + i] = right[i] }
+    good[EDGE] = 1001.0
+    assert how_far(good, right, 4, 2) <= SLACK
+    good[EDGE] = 1010.0
+    assert how_far(good, right, 4, 2) > SLACK
+}

@@ -1,0 +1,502 @@
+namespace blama
+
+/// Glimmer's drafter: a small model that guesses the next several tokens in one go, from what five of
+/// Glimmer's layers made of the text so far. This is the DFlash 2 kind. The layout follows llama.cpp's.
+pub struct Drafter {
+    /// Most tokens it handles at once, the last sure one included.
+    pub block: u64
+    /// The likeliest tokens weighed against each other at each place.
+    top: u64
+    /// It borrows what Glimmer's layers with these numbers are given.
+    taps: Vec<u64>
+    /// Stands for a token to be guessed.
+    mask: u32
+    width: u64, hidden: u64, heads: u64, kv_heads: u64, head: u64, window: u64, eps: f32
+    turn: Vec<f32>
+    fuse: Tensor, fuse_norm: Vec<f32>, out_norm: Vec<f32>
+    layers: Vec<DraftLayer>
+    /// Which token goes well after which, in `rank` numbers each: `gate` works out from a place what
+    /// matters there. `before` and `after` stay with the CPU, in `pairs`.
+    gate: Tensor, before: Tensor, after: Tensor, pairs: Vec<u8>
+}
+
+priv struct DraftLayer {
+    q: Tensor, k: Tensor, v: Tensor, o: Tensor, up: Tensor, gate: Tensor, down: Tensor
+    /// The per-token parts of the blends around attention and around the feed-forward part, and their
+    /// fixed parts.
+    attn_blend: Tensor, ffn_blend: Tensor, attn_base: Vec<f32>, ffn_base: Vec<f32>
+    attn_norm: Vec<f32>, ffn_norm: Vec<f32>, q_norm: Vec<f32>, k_norm: Vec<f32>
+}
+
+/// Numbers that share one weight in a blend, and the tokens it blends.
+priv const GROUP: u64 = 16
+priv const TAPS: u64 = 2
+/// Tokens the drafter remembers before the older ones are dropped, without the block being guessed.
+priv const DRAFT_ROOM: u64 = 5120
+/// Pairs of buffers it needs.
+pub const DRAFT_SETS: u64 = 128
+
+/// The drafter in the GGUF file `d`, for the model `m`.
+pub fn Drafter.load(d: [u8], m: Model) -> Drafter fails { Unsupported } {
+    let info = gguf.inspect(d, d.len())
+    if !info.is_ok() { fail Unsupported { what: "damaged or incomplete drafter file" } }
+    if (gguf.get_str(d, "general.architecture") ?? "") != "dflash" { fail Unsupported { what: "the drafter file, which isn't a DFlash drafter" } }
+    let f = Reader { info }
+    if f.find(d, "selector_hidden.weight")? is .None { fail Unsupported { what: "this drafter, which isn't a DFlash 2 one" } }
+    let width = setting(d, "dflash.embedding_length")
+    let heads = setting(d, "dflash.attention.head_count")
+    let kv_heads = setting(d, "dflash.attention.head_count_kv")
+    let head = setting(d, "dflash.attention.key_length")
+    let window = setting(d, "dflash.attention.sliding_window")
+    let taps: Vec<u64> = []
+    if gguf.find_kv(d, "dflash.target_layers") is .Some(e) {
+        if e.as_array_info(d) is .Some(a) { for i in 0..a.count { taps.push(word(d, a.data_offset + i * 4).to_u64()) } }
+    }
+    let known = setting(d, "dflash.conv_kernel_size") == TAPS && setting(d, "dflash.conv_group_size") == GROUP && setting(d, "dflash.selector_top_k") == 16
+        && (head == 32 || head == 64 || head == 128 || head == 256) && kv_heads > 0 && window > 0 && window * 2 <= DRAFT_ROOM - BATCH
+        && !(gguf.get_bool(d, "dflash.attention.causal") ?? false)
+    if !known { fail Unsupported { what: "the shape of this drafter" } }
+    if gguf.find_kv(d, "dflash.attention.sliding_window_pattern") is .Some(e) {
+        if e.as_array_info(d) is .Some(a) {
+            for i in 0..a.count { if d[a.data_offset + i] == 0 { fail Unsupported { what: "a drafter with layers that see everything" } } }
+        }
+    }
+    // Without this, the drafter would score its guesses differently.
+    for name in ["dflash.logit_scale", "dflash.final_logit_softcapping", "dflash.embedding_scale", "dflash.attention.scale", "dflash.target_feature_tap"] {
+        if gguf.find_kv(d, name) is .Some(_) { fail Unsupported { what: "a drafter with $name" } }
+    }
+    if width != m.shape.width || m.shape.family != .MuseGlimmer { fail Unsupported { what: "this drafter with this model" } }
+    for t in taps { if t >= m.shape.layers { fail Unsupported { what: "this drafter with this model" } } }
+    let layers: Vec<DraftLayer> = []
+    for i in 0..setting(d, "dflash.block_count") {
+        let p = "blk.$i"
+        layers.push(DraftLayer {
+            q: f.need(d, "$p.attn_q.weight")?, k: f.need(d, "$p.attn_k.weight")?, v: f.need(d, "$p.attn_v.weight")?, o: f.need(d, "$p.attn_output.weight")?,
+            up: f.need(d, "$p.ffn_up.weight")?, gate: f.need(d, "$p.ffn_gate.weight")?, down: f.need(d, "$p.ffn_down.weight")?,
+            attn_blend: f.need(d, "$p.attn_conv_proj.weight")?, ffn_blend: f.need(d, "$p.ffn_conv_proj.weight")?,
+            attn_base: f.bases(d, "$p.attn_conv_base")?, ffn_base: f.bases(d, "$p.ffn_conv_base")?,
+            attn_norm: f.numbers(d, "$p.attn_norm.weight")?, ffn_norm: f.numbers(d, "$p.ffn_norm.weight")?,
+            q_norm: f.numbers(d, "$p.attn_q_norm.weight")?, k_norm: f.numbers(d, "$p.attn_k_norm.weight")?,
+        })
+    }
+    let fuse = f.need(d, "fc.weight")?
+    if fuse.cols != taps.len() * width { fail Unsupported { what: "the shape of this drafter" } }
+    let pairs: Vec<u8> = []
+    let before = f.need(d, "selector_predecessor.weight")?
+    let after = f.need(d, "selector_successor.weight")?
+    if before.rows != m.shape.words || after.rows != m.shape.words || before.cols != after.cols { fail Unsupported { what: "this drafter with this model" } }
+    pairs.append_copy(std.slice.to_vec(d[before.at..before.at + before.size()]))
+    before.at = 0
+    let next = pairs.len()
+    pairs.append_copy(std.slice.to_vec(d[after.at..after.at + after.size()]))
+    after.at = next
+    Drafter {
+        block: setting(d, "dflash.block_size"), top: 16, taps, mask: gguf.get_u32(d, "tokenizer.ggml.mask_token_id") ?? 0,
+        width, hidden: setting(d, "dflash.feed_forward_length"), heads, kv_heads, head, window,
+        eps: gguf.get_f32(d, "dflash.attention.layer_norm_rms_epsilon") ?? 1e-5,
+        turn: turns(gguf.get_f32(d, "dflash.rope.freq_base") ?? 10000.0, head),
+        fuse, fuse_norm: f.numbers(d, "enc.output_norm.weight")?, out_norm: f.numbers(d, "output_norm.weight")?,
+        layers, gate: f.need(d, "selector_hidden.weight")?, before, after, pairs,
+    }
+}
+
+priv fn setting(d: [u8], name: str) -> u64 { (gguf.get_u32(d, name) ?? 0).to_u64() }
+
+/// The fixed weights of a blend, for both of its sides and every tap.
+priv fn Reader.bases(f: Reader, d: [u8], name: str) -> Vec<f32> fails { Unsupported } {
+    let t = f.need(d, name)?
+    let out: Vec<f32> = []
+    for r in 0..2 * TAPS { read_row(d, Tensor { kind: t.kind, at: t.at, cols: t.cols, rows: 2 * TAPS }, r, mut out) }
+    out
+}
+
+/// About how many bytes it takes on the card.
+pub fn Drafter.size(r: Drafter) -> u64 {
+    let sum = r.fuse.size() + r.gate.size() + r.room().1 * 4 + r.layers.len() * (DRAFT_ROOM + 32) * r.kv_heads * r.head * 8
+    for y in r.layers { for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_blend, y.ffn_blend] { sum += t.size() } }
+    sum
+}
+
+/// Where each step keeps its numbers in the drafter's own working buffer, counted in floats.
+@derive(Copy)
+pub struct DraftPlaces { taps: u64, x: u64, a: u64, b: u64, dyn: u64, q: u64, k: u64, v: u64, mixed: u64, up: u64, gate: u64, angles: u64, scores: u64, picks: u64, look: u64, packed: u64, lists: u64 }
+
+priv const PLACES: u64 = 16
+
+pub fn Drafter.room(r: Drafter) -> (DraftPlaces, u64) {
+    let kv = r.kv_heads * r.head
+    let next: u64 = 0
+    let taps = next; next += BATCH * r.fuse.cols
+    let x = next; next += PLACES * r.width
+    let a = next; next += BATCH * r.width
+    let b = next; next += PLACES * r.width
+    let dyn = next; next += PLACES * r.layers[0].attn_blend.rows
+    let q = next; next += PLACES * r.heads * r.head
+    // Every layer has its own, so that what they remember can be worked out side by side.
+    let k = next; next += r.layers.len() * BATCH * kv
+    let v = next; next += r.layers.len() * BATCH * kv
+    let mixed = next; next += PLACES * r.heads * r.head
+    let up = next; next += PLACES * r.hidden
+    let gate = next; next += PLACES * r.hidden
+    let angles = next; next += BATCH * r.head
+    let scores = next; next += PLACES * r.before.rows
+    let picks = next; next += PLACES * (r.top * 2 + r.gate.rows)
+    let look = next; next += PLACES * r.heads * (DRAFT_ROOM + 2 * PLACES)
+    let packed = next; next += packed_size(std.num.max(r.fuse.cols, r.hidden))
+    let lists = next; next += PLACES * lists_size(r.before.rows, r.top)
+    (DraftPlaces { taps, x, a, b, dyn, q, k, v, mixed, up, gate, angles, scores, picks, look, packed, lists }, next)
+}
+
+/// Where one of the drafter's layers is on the GPU.
+@derive(Copy)
+priv struct DraftPlaced {
+    q: u64, k: u64, v: u64, o: u64, up: u64, gate: u64, down: u64, attn_blend: u64, ffn_blend: u64
+    attn_base: u64, ffn_base: u64, attn_norm: u64, ffn_norm: u64, q_norm: u64, k_norm: u64
+    past: u64, keys: Buffer, values: Buffer
+}
+
+/// A drafter on the GPU, next to its model.
+pub struct Draft {
+    r: Drafter
+    layers: Vec<DraftPlaced>
+    fuse: u64, fuse_norm: u64, out_norm: u64, gate: u64
+    at: DraftPlaces, work: Buffer
+    /// Its working buffer with its fixed numbers, and by itself.
+    base: u64, alone: u64
+    kept: Kept
+    lay: u64, asks: u64, answers: u64, look: u64, conv: u64, best: (u64, u64)
+    /// Attention in pieces, or no queries to use `look` instead (see recall.blood).
+    recall: Recall
+}
+
+/// Which part of the conversation a drafter remembers: `held` tokens from the conversation's token
+/// `from` on. Guesses that were read count too. If they turn out wrong, the next tokens take their place.
+@derive(Copy, Eq, Hash)
+pub struct Kept { pub from: u64, pub held: u64 }
+
+/// Where new tokens go, and which place the last `window` ones before them must first be moved to the
+/// front from, if there would be no room.
+@derive(Copy)
+pub struct Berth { pub at: u64, pub moved: Option<u64> }
+
+/// Where the conversation's token `start` goes, if every token it needs before it is there.
+pub fn Kept.place(k: Kept, start: u64) -> Option<u64> { if start < k.from || start - k.from > k.held { .None } else { .Some(start - k.from) } }
+
+/// Takes in the `n` tokens from `start` on, in a memory for `room` tokens.
+pub fn Kept.take(mut k: Kept, start: u64, n: u64, window: u64, room: u64) -> Berth {
+    // The conversation may have been taken back to a point it no longer remembers.
+    let at: u64 = match k.place(start) { .Some(at) => at, .None => { k.from = start; 0 } }
+    let moved: Option<u64> = .None
+    if at + n > room {
+        // Only the last `window` tokens matter.
+        moved = .Some(at - window)
+        k.from += at - window
+        at = window
+    }
+    k.held = at + n
+    Berth { at, moved }
+}
+
+/// Puts a drafter on the card. `d` is its file.
+pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails { GpuFailure } {
+    if g.first > 0 { fail GpuFailure { what: "a drafter needs the whole model on the card" } }
+    let kv = r.kv_heads * r.head
+    let (at, floats) = r.room()
+    let work = g.d.buffer(floats * 4, false)?
+    let norms: Vec<f32> = []
+    let layers: Vec<DraftPlaced> = []
+    for i in 0..r.layers.len() {
+        let y = r.layers.get_view(i)
+        let .Some(y) = y else { break }
+        let keys = g.d.buffer((DRAFT_ROOM + 32) * kv * 4, false)?
+        let values = g.d.buffer((DRAFT_ROOM + 32) * kv * 4, false)?
+        layers.push(DraftPlaced {
+            q: place(mut g.d, g.stage, d, y.q)?, k: place(mut g.d, g.stage, d, y.k)?, v: place(mut g.d, g.stage, d, y.v)?, o: place(mut g.d, g.stage, d, y.o)?,
+            up: place(mut g.d, g.stage, d, y.up)?, gate: place(mut g.d, g.stage, d, y.gate)?, down: place(mut g.d, g.stage, d, y.down)?,
+            attn_blend: place(mut g.d, g.stage, d, y.attn_blend)?, ffn_blend: place(mut g.d, g.stage, d, y.ffn_blend)?,
+            attn_base: tuck(mut norms, y.attn_base), ffn_base: tuck(mut norms, y.ffn_base),
+            attn_norm: tuck(mut norms, y.attn_norm), ffn_norm: tuck(mut norms, y.ffn_norm),
+            q_norm: tuck(mut norms, y.q_norm), k_norm: tuck(mut norms, y.k_norm),
+            past: g.d.pair(keys, values)?, keys, values,
+        })
+        for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_blend, y.ffn_blend] { g.ready(t.kind)? }
+    }
+    g.ready(r.fuse.kind)?
+    g.ready(r.gate.kind)?
+    let fuse_norm = tuck(mut norms, r.fuse_norm)
+    let out_norm = tuck(mut norms, r.out_norm)
+    let fixed = g.d.buffer(norms.len() * 4, false)?
+    assert norms.len() * 4 <= g.stage.size
+    g.stage.write_f32(0, norms)
+    g.d.carry(g.stage, 0, fixed, 0, norms.len() * 4)
+    g.d.finish()?
+    let fuse = place(mut g.d, g.stage, d, r.fuse)?
+    let gate = place(mut g.d, g.stage, d, r.gate)?
+    let sides = (r.head / 32).to_u32()
+    g.draft = [Draft {
+        layers, fuse, fuse_norm, out_norm, gate, at, work, kept: Kept { from: 0, held: 0 },
+        base: g.d.pair(work, fixed)?, alone: g.d.pair(work, work)?,
+        lay: g.d.pipeline(LAY_SPV, [0])?, asks: g.d.pipeline(HEADS_SPV, [r.head.to_u32(), 0, 1])?, answers: g.d.pipeline(HEADS_SPV, [r.head.to_u32(), 1, 1])?, look: g.d.pipeline(FOCUS_SPV, [sides])?,
+        conv: g.d.pipeline(CONV_SPV, [GROUP.to_u32()])?, best: g.d.best_of(r.top)?,
+        recall: g.d.recall(r.head, r.heads / r.kv_heads, false, FETCHED, CROWD, 16)?,
+        r: move r,
+    }]
+}
+
+/// The weights of the drafter that `Gpu.mul` multiplies, and where they are on the card.
+pub fn Draft.weights(a: Draft) -> Vec<(Tensor, u64)> {
+    let all = [(a.r.fuse, a.fuse), (a.r.gate, a.gate)]
+    for i in 0..a.layers.len() {
+        let y = a.r.layers.get_view(i)
+        let .Some(y) = y else { break }
+        let on = a.layers[i]
+        for p in [(y.q, on.q), (y.k, on.k), (y.v, on.v), (y.o, on.o), (y.up, on.up), (y.gate, on.gate), (y.down, on.down), (y.attn_blend, on.attn_blend), (y.ffn_blend, on.ffn_blend)] { all.push(p) }
+    }
+    all
+}
+
+/// Builds the shaders for one more number format.
+priv fn Gpu.ready(mut g: Gpu, kind: Kind) needs { Native } fails { GpuFailure } {
+    for i in 0..KINDS.len() {
+        if KINDS[i] != kind || g.muls[i] != 0 { continue }
+        let (a, b, c, d) = mul_shaders(mut g.d, kind)?
+        g.muls[i] = a
+        g.many[i] = b
+        g.few[i] = c
+        g.tiled[i] = d
+        g.slim[i] = slim_shader(mut g.d, kind)?
+        if kind == .Q4_K { g.fast = fast_shaders(mut g.d)? }
+    }
+}
+
+/// Keeps what layer `l` is about to be given, if the drafter wants it.
+pub fn Gpu.tap(mut g: Gpu, m: Model, l: u64, n: u64) needs { Native } {
+    if g.draft.len() == 0 { return }
+    let width = m.shape.width
+    for i in 0..g.draft[0].r.taps.len() {
+        if g.draft[0].r.taps[i] != l { continue }
+        let step = g.draft[0].r.taps.len() * width
+        g.spread(g.draft[0].lay, g.draft[0].alone, [(n * width).to_u32(), width.to_u32(), g.at.x.to_u32(), (g.draft[0].at.taps + i * width).to_u32(), step.to_u32()], n * width)
+    }
+}
+
+/// The sine and cosine of every pair's angle, for `n` tokens from `start` on.
+priv fn angles_of(turn: Vec<f32>, start: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for t in start..start + n {
+        for by in turn {
+            let (sin, cos) = std.f32.sin_cos(t.to_f32() * by)
+            out.push(sin)
+            out.push(cos)
+        }
+    }
+    out
+}
+
+/// Lets the drafter remember the `n` tokens from `start` on that the model has just read. Doesn't wait
+/// after its last step.
+pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native } fails { GpuFailure } {
+    if g.draft.len() == 0 { return }
+    let p = g.draft[0].at
+    let kv_heads = g.draft[0].r.kv_heads
+    let head = g.draft[0].r.head
+    let eps = g.draft[0].r.eps
+    let kv = kv_heads * head
+    let window = g.draft[0].r.window
+    let Berth { at, moved } = g.draft[0].kept.take(start, n, window, DRAFT_ROOM)
+    // Nothing here waits for what `Gpu.read` just did: `Gpu.read` itself waited for all before that.
+    // order_tests.blood checks it.
+    if moved is .Some(from) {
+        // Clear of where they were, because the room is more than twice the window and a batch.
+        for l in 0..g.draft[0].layers.len() {
+            let y = g.draft[0].layers[l]
+            g.d.carry(y.keys, from * kv * 4, y.keys, 0, window * kv * 4)
+            g.d.carry(y.values, from * kv * 4, y.values, 0, window * kv * 4)
+        }
+    }
+
+    // `Gpu.read` has used the start of the stage already, and the card is done with it only later.
+    let angles = angles_of(g.draft[0].r.turn, start, n)
+    let to = g.stage.size - angles.len() * 4
+    assert to >= n * (m.shape.width + m.shape.head) * 4
+    g.stage.write_f32(to, angles)
+    g.d.carry(g.stage, to, g.draft[0].work, p.angles * 4, angles.len() * 4)
+    g.d.hand_over()
+    let (mine, packed) = (g.base, g.packed)
+    g.base = g.draft[0].base
+    g.packed = p.packed
+    g.holds = (0, 0, 0)
+    g.mul(g.draft[0].r.fuse, g.draft[0].fuse, p.taps, p.a, n)
+    g.step("drafter: remembering")
+    g.rms(m.shape.width, p.a, p.a, .Some(g.draft[0].fuse_norm), eps, n)
+    g.step("drafter: remembering")
+    let room = BATCH * kv
+    for l in 0..g.draft[0].layers.len() {
+        let y = g.draft[0].layers[l]
+        let (k, v) = (g.draft[0].r.layers[l].k, g.draft[0].r.layers[l].v)
+        g.mul(k, y.k, p.a, p.k + l * room, n)
+        g.mul(v, y.v, p.a, p.v + l * room, n)
+    }
+    g.step("drafter: remembering")
+    for l in 0..g.draft[0].layers.len() {
+        let y = g.draft[0].layers[l]
+        g.sharpen(y.past, kv_heads, p.k + l * room, y.k_norm, .Some((p.v + l * room, at * kv)), n)
+    }
+    // Whoever comes next waits for these.
+    g.d.mark("drafter: remembering")
+    g.base = mine
+    g.packed = packed
+    g.holds = (0, 0, 0)
+}
+
+/// Gets the drafter's queries, or keys and values, ready for attention: scaled by the weights at `by` and
+/// turned by their positions. `kept` says where the values are, and where both go in the memory `past`.
+priv fn Gpu.sharpen(mut g: Gpu, past: u64, heads: u64, src: u64, by: u64, kept: Option<(u64, u64)>, n: u64) needs { Native } {
+    let (values, to) = kept ?? (0, 0)
+    let eps = g.draft[0].r.eps.to_bits()
+    g.d.run(if kept is .Some(_) { g.draft[0].answers } else { g.draft[0].asks }, g.base, past, [
+        src.to_u32(), by.to_u32(), 1, 1, g.draft[0].at.angles.to_u32(), to.to_u32(), values.to_u32(), eps,
+    ], heads, n)
+}
+
+/// Adds what is at `p.b` to the running vectors, and writes those to `p.a`, scaled by the weights at `before`
+/// for the next step.
+priv fn Gpu.absorb(mut g: Gpu, before: u64, n: u64) needs { Native } {
+    let (p, width, eps) = (g.draft[0].at, g.draft[0].r.width, g.draft[0].r.eps.to_bits())
+    g.d.run(g.join, g.base, 0, [width.to_u32(), p.b.to_u32(), p.x.to_u32(), p.a.to_u32(), 0, 0, before.to_u32(), eps, eps], n, 1)
+}
+
+/// Blends each of `n` tokens with the one before. `side` 0 is the blend before a step, 1 the one after.
+priv fn Gpu.blend(mut g: Gpu, src: u64, dst: u64, base: u64, side: u64, n: u64) needs { Native } {
+    let w = g.draft[0].r.width
+    let each = 2 * TAPS * (w / GROUP)
+    g.spread(g.draft[0].conv, 0, [
+        (n * w).to_u32(), w.to_u32(), src.to_u32(), dst.to_u32(), (base + side * TAPS * w).to_u32(),
+        (g.draft[0].at.dyn + side * TAPS * (w / GROUP)).to_u32(), each.to_u32(), TAPS.to_u32(),
+    ], n * w)
+}
+
+/// Guesses the `count` tokens after `last`, which is the conversation's token `start`. The model must
+/// have read everything before it.
+pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Native } fails { GpuFailure } {
+    let r = g.draft[0].r.view_shape()
+    let .Some(at) = g.draft[0].kept.place(start) else { return [] }
+    let n = std.num.min(count + 1, std.num.min(r.block, PLACES))
+    if n < 2 { return [] }
+    let p = g.draft[0].at
+    let x: Vec<f32> = Vec.with_capacity(n * r.width)
+    // As they are in the file: only Glimmer itself scales them.
+    for i in 0..n { read_row(d, m.embed, (if i == 0 { last } else { r.mask }).to_u64(), mut x) }
+    let angles = angles_of(g.draft[0].r.turn, start, n)
+    g.stage.write_f32(0, x)
+    g.stage.write_f32(x.len() * 4, angles)
+    g.d.carry(g.stage, 0, g.draft[0].work, p.x * 4, x.len() * 4)
+    g.d.carry(g.stage, x.len() * 4, g.draft[0].work, p.angles * 4, angles.len() * 4)
+    g.d.hand_over()
+    let (mine, packed) = (g.base, g.packed)
+    g.base = g.draft[0].base
+    g.packed = p.packed
+    g.holds = (0, 0, 0)
+    let kv = r.kv_heads * r.head
+    let last_one = g.draft[0].layers.len() - 1
+    g.rms(r.width, p.x, p.a, .Some(g.draft[0].layers[0].attn_norm), r.eps, n)
+    g.step("drafter: adding and norms")
+    for l in 0..=last_one {
+        let on = g.draft[0].layers[l]
+        let (q, k, v, o) = (g.draft[0].r.layers[l].q, g.draft[0].r.layers[l].k, g.draft[0].r.layers[l].v, g.draft[0].r.layers[l].o)
+        let (up, gate, down) = (g.draft[0].r.layers[l].up, g.draft[0].r.layers[l].gate, g.draft[0].r.layers[l].down)
+        let (attn_blend, ffn_blend) = (g.draft[0].r.layers[l].attn_blend, g.draft[0].r.layers[l].ffn_blend)
+        g.mul(attn_blend, on.attn_blend, p.a, p.dyn, n)
+        g.step("drafter: blends")
+        g.blend(p.a, p.b, on.attn_base, 0, n)
+        g.step("drafter: blends")
+        g.mul(q, on.q, p.b, p.q, n)
+        g.mul(k, on.k, p.b, p.k, n)
+        g.mul(v, on.v, p.b, p.v, n)
+        g.step("drafter: weights")
+        g.sharpen(0, r.heads, p.q, on.q_norm, .None, n)
+        // Written after what is remembered, where the next tokens to remember will replace them.
+        g.sharpen(on.past, r.kv_heads, p.k, on.k_norm, .Some((p.v, at * kv)), n)
+        g.step("drafter: attention")
+        if g.draft[0].recall.asks != 0 {
+            let room = PLACES * r.heads * (DRAFT_ROOM + 2 * PLACES)
+            g.recall(g.draft[0].recall, g.base, on.past, Glance { heads: r.heads, kv_heads: r.kv_heads, head: r.head, start: at, window: r.window, n, block: true, q: p.q, open: 0, dst: p.mixed, parts: p.look, room }, "drafter: attention")
+        } else {
+            g.d.run(g.draft[0].look, g.base, on.past, [
+                r.head.to_u32(), r.heads.to_u32(), (r.heads / r.kv_heads).to_u32(), kv.to_u32(), at.to_u32(), r.window.to_u32(),
+                p.q.to_u32(), p.mixed.to_u32(), p.look.to_u32(), 0, n.to_u32(),
+            ], r.heads, n)
+        }
+        g.step("drafter: attention")
+        g.mul(o, on.o, p.mixed, p.a, n)
+        g.step("drafter: weights")
+        g.blend(p.a, p.b, on.attn_base, 1, n)
+        g.step("drafter: blends")
+        g.absorb(on.ffn_norm, n)
+        g.step("drafter: adding and norms")
+        g.mul(ffn_blend, on.ffn_blend, p.a, p.dyn, n)
+        g.step("drafter: blends")
+        g.blend(p.a, p.b, on.ffn_base, 0, n)
+        g.step("drafter: blends")
+        g.mul(up, on.up, p.b, p.up, n)
+        g.mul(gate, on.gate, p.b, p.gate, n)
+        g.step("drafter: weights")
+        g.each(g.silu, n * r.hidden, p.up, p.gate)
+        g.step("drafter: adding and norms")
+        g.mul(down, on.down, p.up, p.a, n)
+        g.step("drafter: weights")
+        g.blend(p.a, p.b, on.ffn_base, 1, n)
+        g.step("drafter: blends")
+        g.absorb(if l == last_one { g.draft[0].out_norm } else { g.draft[0].layers[l + 1].attn_norm }, n)
+        g.step("drafter: adding and norms")
+    }
+    // The first place holds the sure token, so nothing is guessed there.
+    let many = n - 1
+    let ways = p.picks + PLACES * r.top * 2
+    let (gate, rank) = (g.draft[0].r.gate, g.draft[0].r.gate.rows)
+    g.mul(m.out, g.out, p.a + r.width, p.scores, many)
+    g.mul(gate, g.draft[0].gate, p.a + r.width, ways, many)
+    g.step("drafter: weights")
+    g.best(g.draft[0].best, r.top, m.shape.words, p.scores, p.lists, p.picks, many)
+    g.base = mine
+    g.packed = packed
+    g.holds = (0, 0, 0)
+    g.d.hand_over()
+    let size = PLACES * (r.top * 2 + rank)
+    g.d.carry(g.draft[0].work, p.picks * 4, g.stage, 0, size * 4)
+    g.d.finish()?
+    let found: Vec<f32> = Vec.filled(size, 0.0)
+    g.stage.read_f32(0, mut found.items.slice_mut(0, size))
+    g.draft[0].r.choose(found, last, many)
+}
+
+@derive(Copy)
+priv struct DraftShape { block: u64, mask: u32, width: u64, hidden: u64, heads: u64, kv_heads: u64, head: u64, window: u64, eps: f32, top: u64 }
+priv fn Drafter.view_shape(r: Drafter) -> DraftShape {
+    DraftShape { block: r.block, mask: r.mask, width: r.width, hidden: r.hidden, heads: r.heads, kv_heads: r.kv_heads, head: r.head, window: r.window, eps: r.eps, top: r.top }
+}
+
+/// Walks through the places, taking the likely token that goes best after the one before it. `found`
+/// has each place's likely tokens and their scores, then what matters at each place.
+priv fn Drafter.choose(r: Drafter, found: Vec<f32>, last: u32, many: u64) -> Vec<u32> {
+    let rank = r.gate.rows
+    let out: Vec<u32> = []
+    let before = last
+    for i in 0..many {
+        let way: Vec<f32> = []
+        read_row(r.pairs, r.before, before.to_u64(), mut way)
+        for j in 0..rank { way[j] = way[j] * found[PLACES * r.top * 2 + i * rank + j] }
+        let best: u32 = 0
+        let high = std.f32.NEG_INFINITY
+        for c in 0..r.top {
+            let id = found[i * r.top * 2 + c].to_bits()
+            let to: Vec<f32> = []
+            read_row(r.pairs, r.after, id.to_u64(), mut to)
+            let score = found[i * r.top * 2 + r.top + c] + dot_f32(way, to)
+            if score > high { high = score; best = id }
+        }
+        out.push(best)
+        before = best
+    }
+    out
+}

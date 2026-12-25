@@ -1,0 +1,94 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// The first of two steps of attention for a few new tokens: a piece of what is remembered, looked at by
+// ASKS queries at once. All of them share a head of keys and values, which are so read once for all.
+// Every invocation has four numbers of the head, and neighbours have neighbouring ones. The blend is
+// kept as if the best score so far were 0, and shrinks when a better one turns up, so scores needn't be
+// stored. gather.comp puts the pieces together.
+layout(constant_id = 0) const uint LOTS = 32; // a head's numbers / 4, and the invocations in a workgroup
+layout(constant_id = 1) const uint ASKS = 16;
+layout(constant_id = 2) const uint STEP = 2; // remembered tokens fetched together
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer Work4 { vec4 w4[]; };
+layout(set = 1, binding = 0) readonly buffer Keys { vec4 keys[]; };
+layout(set = 1, binding = 1) readonly buffer Values { vec4 values[]; };
+// `count` new tokens follow `start` others. A piece has `size` tokens, and there are `pieces`. With
+// `block`, new tokens see each other, later ones too. `open` and `dst` are for gather.comp.
+layout(push_constant) uniform P { uint heads, share, kw, start, window, q, parts, count, size, pieces, block, open, dst; };
+const float LEAST = -1e38;
+// Subgroups have at least 4 invocations.
+shared float part[(LOTS + 3) / 4 * STEP * ASKS];
+
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint piece = gl_WorkGroupID.x;
+    // Rows of workgroups: for each head of keys, every lot of ASKS queries.
+    uint lots = (count * share + ASKS - 1) / ASKS;
+    uint kh = gl_WorkGroupID.y / lots;
+    uint lot = gl_WorkGroupID.y % lots;
+    uint head = LOTS * 4;
+    uint end = start + count;
+    uint p0 = (window != 0 && start >= window ? start + 1 - window : 0) + piece * size;
+    uint p1 = min(p0 + size, end);
+    vec4 asked[ASKS], mix_[ASKS];
+    float top[ASKS], sum[ASKS];
+    // The remembered tokens a query may see: from `low` to `high`.
+    uint low[ASKS], high[ASKS];
+    [[unroll]] for (uint a = 0; a < ASKS; a++) {
+        // Past the last query, one is done again that sees nothing.
+        uint i = lot * ASKS + a;
+        uint t = min(i / share, count - 1);
+        asked[a] = w4[(q + (t * heads + kh * share + i % share) * head) / 4 + me] / sqrt(float(head));
+        low[a] = window != 0 && start + t >= window ? start + t + 1 - window : 0;
+        high[a] = i >= count * share ? 0 : block != 0 ? end : start + t + 1;
+        mix_[a] = vec4(0.0);
+        top[a] = LEAST;
+        sum[a] = 0.0;
+    }
+    for (uint p = p0; p < p1; p += STEP) {
+        vec4 k[STEP], v[STEP];
+        // Both are asked for now, though the values are needed later.
+        [[unroll]] for (uint j = 0; j < STEP; j++) {
+            uint at = (min(p + j, p1 - 1) * kw + kh * head) / 4 + me;
+            k[j] = keys[at];
+            v[j] = values[at];
+        }
+        float s[STEP * ASKS];
+        [[unroll]] for (uint j = 0; j < STEP; j++)
+            [[unroll]] for (uint a = 0; a < ASKS; a++) s[j * ASKS + a] = subgroupAdd(dot(asked[a], k[j]));
+        if (gl_NumSubgroups > 1) {
+            if (subgroupElect()) [[unroll]] for (uint i = 0; i < STEP * ASKS; i++) part[gl_SubgroupID * STEP * ASKS + i] = s[i];
+            barrier();
+            [[unroll]] for (uint i = 0; i < STEP * ASKS; i++) {
+                s[i] = 0.0;
+                for (uint g = 0; g < gl_NumSubgroups; g++) s[i] += part[g * STEP * ASKS + i];
+            }
+            barrier();
+        }
+        [[unroll]] for (uint a = 0; a < ASKS; a++) {
+            float best = top[a];
+            bool sees[STEP];
+            [[unroll]] for (uint j = 0; j < STEP; j++) {
+                sees[j] = p + j < p1 && p + j >= low[a] && p + j < high[a];
+                if (sees[j]) best = max(best, s[j * ASKS + a]);
+            }
+            float less = exp(top[a] - best);
+            mix_[a] *= less;
+            sum[a] *= less;
+            [[unroll]] for (uint j = 0; j < STEP; j++) {
+                float e = sees[j] ? exp(s[j * ASKS + a] - best) : 0.0;
+                mix_[a] += e * v[j];
+                sum[a] += e;
+            }
+            top[a] = best;
+        }
+    }
+    // Four numbers before each blend: its best score and the sum of its shares.
+    uint to = parts / 4 + (gl_WorkGroupID.y * pieces + piece) * ASKS * (LOTS + 1);
+    [[unroll]] for (uint a = 0; a < ASKS; a++) {
+        if (me == 0) w4[to + a * (LOTS + 1)] = vec4(top[a], sum[a], 0.0, 0.0);
+        w4[to + a * (LOTS + 1) + 1 + me] = mix_[a];
+    }
+}

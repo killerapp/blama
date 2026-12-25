@@ -1,0 +1,13 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Rounds vectors to 8 bits for bytes.comp, round.comp, bulk.comp and stream.comp. A workgroup does 256 numbers of
+// one vector.
+#include "pack.glsl"
+// `padded` is `count` made a multiple of 16; the vectors added for that are zeros.
+layout(push_constant) uniform P { uint cols, x, y, count, padded; };
+
+void main() {
+    uint v = gl_WorkGroupID.y;
+    pack(v < count ? w4[(x + v * cols) / 4 + gl_WorkGroupID.x * 64 + gl_LocalInvocationID.x] : vec4(0.0), cols, y, padded);
+}

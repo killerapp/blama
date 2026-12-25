@@ -1,0 +1,85 @@
+namespace blama
+
+/// Most tokens guessed at once. With the one before them they make 16, which is what the shaders
+/// for small batches take in one go.
+priv const GUESSES: u64 = 15
+/// How many of the latest tokens must have come up before, in the same order, to guess from there.
+priv const ALIKE: u64 = 3
+
+/// Guesses of what comes next, read together with the last sure token. A graphics card spends most of
+/// a token's time fetching weights, and fetching them once for several tokens costs little more. Only
+/// guesses that equal the token chosen from the model's own scores are kept, so a wrong one costs a
+/// little time and never changes the reply.
+pub struct Ahead {
+    priv on: bool
+    /// How many tokens a drafter guesses at once.
+    priv count: u64
+    priv guess: Vec<u32>
+    /// The likeliest tokens after the sure token and after each guess, as `Gpu.read` answers them, how
+    /// many of each there are, and how many guesses have come true.
+    priv rows: Vec<f32>, priv each: u64, priv hits: u64
+    pub tried: u64, pub right: u64
+}
+
+/// What may come next: its likeliest tokens or, where those won't do, the score of every token.
+pub struct After { pub tops: Tops, pub all: Vec<f32> }
+
+pub fn Ahead.new(on: bool, count: u64) -> Ahead { Ahead { on, count, guess: [], rows: [], each: 0, hits: 0, tried: 0, right: 0 } }
+
+/// What follows `ids`. All but the last of them must have been read. `want` is how many of the
+/// likeliest tokens the choice is made from, or 0 if it takes every score.
+pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, want: u64) -> After needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
+    let next = ids[ids.len() - 1]
+    if a.hits < a.guess.len() && a.guess[a.hits] == next {
+        a.hits += 1
+        a.right += 1
+        return a.after(m, mut mem, want)?
+    }
+    // Forget the guesses that were wrong.
+    mem.rewind(m, ids.len() - 1)
+    a.hits = 0
+    a.guess = if !a.on || mem.gpu.len() == 0 { [] }
+        else if mem.gpu[0].draft.len() == 0 { repeat_of(ids) }
+        else { mem.gpu[0].guess(m, d, next, ids.len() - 1, std.num.min(a.count, GUESSES))? }
+    if mem.gpu.len() == 0 { return After { tops: Tops { ids: [], scores: [] }, all: m.read(d, mut mem, [next], false)? } }
+    let batch: Vec<u32> = [next]
+    batch.append_copy(a.guess)
+    a.tried += a.guess.len()
+    // Copying every score back and looking through them takes longer than the card needs to choose.
+    a.each = std.num.min(if want == 1 { 1 } else { TOPS }, m.shape.words)
+    mem.gpu[0].brief = a.each
+    let rows = try m.read(d, mut mem, batch, true)
+    mem.gpu[0].brief = 0
+    a.rows = rows?
+    a.after(m, mut mem, want)?
+}
+
+/// What follows the last guess that came true. The card still has every score of that batch.
+priv fn Ahead.after(a: Ahead, m: Model, mut mem: Memory, want: u64) -> After needs { Native } fails { GpuFailure } {
+    let tops = Tops { ids: [], scores: [] }
+    if want == 0 || (want > a.each && a.each < m.shape.words) { return After { tops, all: mem.gpu[0].row(m, a.hits)? } }
+    let size = a.rows.len() / (a.guess.len() + 1)
+    let from = a.hits * size
+    for i in 0..a.each { tops.ids.push(a.rows[from + i].to_bits()); tops.scores.push(a.rows[from + size / 2 + i]) }
+    After { tops, all: [] }
+}
+
+/// What followed the last time the text went like it does now: the longest match wins, and the latest
+/// of equals. A longer match gives more guesses.
+pub fn repeat_of(ids: Vec<u32>) -> Vec<u32> {
+    let n = ids.len()
+    if n <= ALIKE { return [] }
+    let best: u64 = 0
+    let from: u64 = 0
+    let end = n - 1
+    // `end` tokens come before the one that would be the first guess.
+    while end >= ALIKE && best < 32 {
+        let same: u64 = 0
+        while same < end && same < 32 && ids[end - 1 - same] == ids[n - 1 - same] { same += 1 }
+        if same > best { best = same; from = end }
+        end -= 1
+    }
+    if best < ALIKE { return [] }
+    let count: u64 = if best < 8 { 7 } else { GUESSES }
+    std.slice.to_vec(ids[from..std.num.min(from + count, n)])
+}

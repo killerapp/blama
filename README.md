@@ -1,6 +1,6 @@
 # blama
 
-A small language-model engine written in [Blood](https://github.com/anomalyco/blood). It reads the same GGUF files as llama.cpp and runs them on the CPU.
+A small language-model engine written in [Blood](https://github.com/anomalyco/blood). It reads the same GGUF files as llama.cpp and runs them on the CPU, on a graphics card through Vulkan, or on both.
 
 It is a new, much smaller program that follows llama.cpp's file format, tokenizer rules and arithmetic. It is not a full port.
 
@@ -11,12 +11,15 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 | Model families | `llama` (Llama-style models such as SmolLM2), `muse-glimmer` (Muse Glimmer 1.0 and 1.5, text only) |
 | Number formats | F32, F16, Q8_0, Q4_0, Q5_0, Q4_K, Q5_K, Q6_K |
 | Tokenizers | SentencePiece, GPT-2, SmolLM, and the o200k-style splitter Glimmer uses |
+| Graphics cards | any with Vulkan 1.1 and 16-bit storage, for every number format above. Layers that don't fit stay on the CPU |
+| LoRA | one GGUF LoRA on top of the model, on the CPU or a card |
 | Running | several threads, conversation memory, temperature / top-k / top-p |
-| Serving | `GET /v1/models` and `POST /v1/chat/completions`, on this machine only |
+| Serving | `GET /v1/models`, `POST /v1/chat/completions` with or without streaming, `POST /apply-template`, and `GET /health`, on this machine only |
+| Tool calls | with Muse Glimmer 1.5, several at once, in the shape llama-server returns them |
 
 ## What doesn't
 
-GPUs, images and video, streaming replies, speculative decoding (Glimmer's DFlash drafter), tool calls, mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not read.
+Images and video, JSON-only replies (`response_format`), mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
 
 ## Use
 
@@ -29,19 +32,132 @@ blood build blama.main -o blama
 
 On a CPU with AVX-512 VNNI (Intel Ice Lake, AMD Zen 4, or newer), build with `BLOOD_CPU=icelake-server` for more speed. That build won't run on older CPUs.
 
+### On a graphics card
+
+```sh
+./blama --gpus                              # what Vulkan offers
+./blama model.gguf -p "Hello" --gpu         # as many layers as should fit
+./blama model.gguf -p "Hello" --gpu-layers 20
+```
+
+`--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory.
+
+The GPU multiplies by full-precision vectors, where the CPU first rounds them to 8 bits. Scores from the two therefore differ slightly for packed formats, and the GPU's are the closer ones.
+
+NVIDIA cards with tensor cores (RTX 20 and later) read prompts of 5 tokens or more on those, through `VK_KHR_cooperative_matrix`. They round weights and vectors to 16-bit floats, as llama.cpp does. Other cards, and older drivers, use ordinary shaders; `--gpus` says "matrix hardware" where it is used.
+
+On a GPU, blama guesses the next tokens when the text repeats something from earlier in the conversation, and checks up to 15 guesses in one go. Only guesses the model would have written itself are kept. `--no-guess` turns this off. With a temperature above 0, matrix hardware's rounding to 16 bits can very occasionally tip a choice the other way.
+
+A shader can keep to every rule and still come out wrong on some driver, and which one is fastest depends on the card. So when blama starts on a real card, it asks the card questions with known answers, on the model's own weights: first the plain shaders, checked against the processor, and then every variant for one vector and for a round of guesses. Those that are right are timed, the fastest are timed again, and the winner has to answer every question before it is used. Matrices with many rows and with few get a winner each. A variant that gets anything wrong for one kind of matrix, or writes where it shouldn't, is never used for that kind.
+
+The choice is written to `gpu-….txt` in `%LOCALAPPDATA%\blama`, `$XDG_CACHE_HOME/blama` or `~/.cache/blama`, for this card, driver, set of shaders and sizes of weights. Later starts skip the race, but still ask the winner every question. Each variant's name is written down before it is tried, so one that brings down the driver or the computer is left out the next time. That also happens to a variant that was being tried when blama was stopped by hand. `--try-again` forgets the notes and tries everything, also on a software driver, where blama otherwise doesn't. `--profile` prints how each variant did, and `--layout N` picks one for rounds of guesses by hand, by the numbers that `--bench N` lists. On an RTX 4090, trying everything for Glimmer and its drafter took about 10 seconds, and later starts 1 to 2.
+
+One variant uses 8-bit matrix hardware without losing much: `split.comp` cuts every number of a vector into two halves of 8 bits, which keeps about 15, and `round.comp` multiplies both and adds them up. The weights, which take most of the time, are read once for both. It is used where it beats the 16-bit shaders.
+
+`--round auto` rounds vectors to 8 bits while checking guesses, as llama.cpp and blama do on the CPU, with the fastest shader the card gets right. That is off unless asked for, since it can word things slightly differently. On an RTX 4090, `--round 6,8,2` made the drafter write code at 92.7 tokens a second instead of 33.5. `--round WAY,SUBGROUPS,TILES` picks a variant of `bytes.comp` by hand, and is ignored if the card gets it wrong: on an RTX 4090 only ways 4, 6 and 7 of the eight come out right. `round.comp` is a second version, which fetches the next weights while it multiplies the last ones, because the first one spent most of its time there waiting for memory. With it, the same card wrote code at 154 tokens a second, and at 144 without `--round`, in the same words as without a drafter. These steps, and the one with halves, only work for Q4_K weights where each block of 256 has a single scale and offset, as in all the blocks sampled from Meta's Glimmer file. The card looks through all blocks at the start (`even.comp`), and the others are done the usual way.
+
+Two more steps read prompts faster on cards with 8-bit matrix hardware. blama uses both by itself where the card can and the model has Q4_K weights; `--bulk off` turns them off. An RTX 4090 with Glimmer read prompts of 790 and 3,959 tokens at about 2,600 a second with them, against 730 and 590 for an earlier build without.
+
+- `--bulk` multiplies Q4_K weights by batches of 17 tokens or more. It needs the same kind of weights as `--round`. It picks a shape of workgroup by the size of each matrix and batch, out of eight that the card checks and times at the start, and shares the work evenly over all cores, so that none waits for the last few workgroups (`stream.comp` and `mend.comp`, known as Stream-K, which llama.cpp uses too). It also puts the feed-forward gate and the rounding after it in one step.
+- `--together` lets 32 tokens of a prompt look back at earlier ones in one go, on 16-bit matrix hardware, and does the same for rounds of guesses (`glimpse.comp`).
+
+Vectors are rounded to 8 bits in one of two ways. With `--bulk fine`, the one blama uses by itself, the number that stands far out in most blocks of 256 is left out of the scale they share, and what it then lacks is multiplied by its weight separately. That stays closest to the 16-bit text (see below). `--bulk auto` leaves that out: it read about a fifth faster on that card, but its text strays a little more. `--bulk GROUP,ROWS,VECTORS` uses one fixed shape, such as `256,128,128`, with `auto`'s rounding. Asking for `--bulk` or `--together` by name turns on only what is asked for.
+
+`--bench-prompts N` times both on card N next to the steps they replace, and says whether their answers are right. `stream_tests.blood`, `bulk_tests.blood` and `together_tests.blood` run the compiled shaders with the 4090's matrix sizes on the card made of Blood code.
+
+`--judge FILE` measures what that rounding does to the text. It reads the file in 16 bits, then again with each 8-bit step that `--round`, `--bulk` and `--together` turn on, and compares how surprising the model finds every next token, how far apart the chances it gives are, and how often its first choice stays the same. That says more than two replies side by side, where one near tie can word the rest differently. Give it several times for several texts; `--ctx N` sets how many tokens of each to read, 2,048 unless you say otherwise.
+
+What rounding costs was also measured without a card, by rounding the same way inside llama.cpp on a processor, with Glimmer 30B in Q4_K_XL and 3,328 tokens of a story, code, a README and a tutorial. The model's surprise is in nats a token, where lower is better:
+
+| one scale for | surprise | chances apart (KL) | same first choice | sure choices changed, of 2,459 |
+|---|---|---|---|---|
+| 256 numbers (`--round auto`, `--bulk auto`) | +0.0040, give or take 0.0032 | 0.0087 | 97.3% | 24 |
+| 32 numbers (llama.cpp's CUDA code) | +0.0010, give or take 0.0014 | 0.0019 | 98.6% | 13 |
+
+"Give or take" is one standard error. The largest number of each block kept apart (`--bulk fine`) was measured on the first 1,024 tokens of the tutorial, the text where rounding shows most:
+
+| rounding | surprise | chances apart (KL) | same first choice | sure choices changed, of 955 |
+|---|---|---|---|---|
+| one scale for 256 | +0.0122, give or take 0.0089 | 0.0166 | 96.0% | 18 |
+| one scale for 32 | +0.0028, give or take 0.0035 | 0.0035 | 98.5% | 8 |
+| one for 256, the largest apart | +0.0020, give or take 0.0038 | 0.0027 | 98.5% | 4 |
+
+So none is clearly worse than 16 bits on these texts, but `--bulk fine` moves the model's choices about a sixth as far as `--bulk auto`, for one more multiplication in 256. The file was Unsloth's, not Meta's.
+
+With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens are guessed at once, up to 15: that many with a drafter, and 7 without, unless you say otherwise. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models).
+
+When it starts, blama reads a batch of made-up tokens, so that the card is awake and its shaders ready before the first prompt. While the card reads one batch of a long prompt, the processor prepares the next, and only the last batch gets scores.
+
+`--bench N` times card N's matrix steps by themselves on random weights, for tuning the shaders. `--profile` times every step on the card's own clock while it answers a prompt, and prints where the time went.
+
+### With a LoRA
+
+```sh
+./blama model.gguf --lora adapter.gguf -p "Hello" --gpu
+```
+
+`--lora-scale X` applies more or less of it. The LoRA is added while running, so the model file stays as it is. It must be a GGUF LoRA for the model's own family, and may adjust the attention and feed-forward matrices only; anything else is refused.
+
+### Behind llama-swap
+
+```yaml
+models:
+  glimmer:
+    cmd: C:\path\to\blama.exe C:\path\to\model.gguf --serve ${PORT} --gpu
+```
+
+`/health` answers once the model is loaded, which is what llama-swap waits for. Replies are written one at a time. A request that starts like the last one only reads the part that differs.
+
+### Tool calls
+
+Send `tools`, and optionally `tool_choice` and `parallel_tool_calls`, to `/v1/chat/completions`, then send each result back as a `tool` message. The model can only address tools that were offered. Its arguments are not forced to fit their schema, so check them as you would any input. A streamed call arrives whole, in one event. If the model writes a call that can't be read, its text is returned as the answer.
+
+### Thinking
+
+Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` sets how much, and a request can choose for itself with `reasoning_effort`. blama starts at `low`, while Glimmer 1.5's own template starts at `xhigh`. A reply ends after 8,192 tokens unless the request sets `max_tokens`.
+
+## Windows
+
+`.github/workflows/windows.yml` builds and tests `blama.exe` on GitHub. Runs on `main`, and runs started by hand, keep it for 14 days. To build it yourself, see Blood's [Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md).
+
 ## Tests
 
 ```sh
-blood test
+blood test --timeout 150
 ```
 
-`dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying.
+`dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying. `gpu_tests.blood` does the same on the first card Vulkan offers, and passes without checking anything when there is none.
+
+`race_tests.blood` proves the choice between variants: `verify` walks through every course a race between three of them can take, where each may be right, wrong at once, wrong only for some weights, or bring the computer down, with restarts in between. Only a right one is ever used, and a right one is found if there is any. `trial_tests.blood` plants shaders that leave out half the rows on the first card Vulkan offers, and checks that they lose although they are the fastest.
+
+`bytes_tests.blood`, `round_tests.blood` and `split_tests.blood` run the compiled 8-bit shaders on a card made of Blood code, with the 4090's matrix sizes and unknown weights, and prove them right for the sizes they try. That says nothing about the driver: all eight ways of `bytes.comp` pass there, and five of them are wrong on the real card. Hence the check at the start.
+
+`order_tests.blood` proves that the GPU may start and finish the steps of a token in any order its waits allow without changing what a step reads, and that no wait can go. It runs the real code for all of Muse Glimmer on a device that only takes notes, so it needs no card, and lets Blood's `verify` package try every order. The proof rests on a table of what each shader reads and writes, which a last test checks on a card. The same is proved for rounds of 1 to 15 guesses with Glimmer's drafter.
+
+`rollback_tests.blood` proves that wrong guesses leave no trace in a small conversation: `verify` walks through every order of rounds, right and wrong guesses, and edits to earlier text, with memories of a few tokens. Another test runs the shaders on a small random model after different wrong guesses, and wants the same bits as without any.
+
+Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26.3), so that shader can be checked without a card.
+
+`tools/compare.py` writes small random models in every format, then compares whole-model scores with the same weights unpacked, and a LoRA with the same LoRA already added to the weights: `pip install gguf numpy`, then `python tools/compare.py ./blama --card 0`.
+
+`tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming and refusals. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
 
 ## Files
 
 - `quant.blood`: number formats and matrix multiplication
 - `tokenizer.blood`, `unicode_table.blood`: text to tokens and back
 - `model.blood`: loading, the transformer itself, choosing tokens
+- `gpu.blood`: the transformer on a graphics card
+- `guess.blood`: guessing tokens ahead
+- `draft.blood`: Glimmer's drafter, on the GPU
+- `judge.blood`: comparing 8-bit readings of a text with 16-bit ones
+- `layout.blood`: the variants of the matrix steps for one vector and for a few
+- `trial.blood`: asking the card questions with known answers, and timing the variants
+- `race.blood`: choosing between them, and the notes that later starts read
+- `vulkan.blood`: calling the Vulkan driver
+- `round.blood`: the shapes of the 8-bit step for rounds of guesses
+- `tools.blood`: read-only file tools a model may call, not connected to anything yet
+- `shaders/`: the GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
 - `chat.blood`: conversation formats
 - `serve.blood`, `main.blood`: the API and the command line
 

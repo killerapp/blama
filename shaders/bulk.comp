@@ -1,0 +1,159 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+// Q4_K times the many vectors of a prompt, rounded to 8 bits by pack.comp, on hardware that multiplies
+// small matrices of 8-bit numbers whole. Like bytes.comp, it needs weights where all 256 of a block share
+// one scale and one offset. A workgroup makes TALL rows by WIDE vectors of the result. It goes through
+// its rows a block at a time: weights and vectors go to shared memory, where every subgroup takes what
+// its own share of the result needs. While the card multiplies, the numbers for the next round are
+// already on their way.
+layout(constant_id = 0) const uint GROUP = 256; // invocations in a workgroup
+layout(constant_id = 1) const uint TALL = 64;
+layout(constant_id = 2) const uint WIDE = 128;
+layout(constant_id = 3) const uint EDGE = 16;
+layout(constant_id = 4) const uint DEEP = 32; // columns the hardware adds up at a time; at most 32
+layout(constant_id = 5) const uint SUB = 32; // invocations in a subgroup
+layout(constant_id = 6) const uint DOWN = 2; // tiles from top to bottom in a subgroup's share
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer Work { float w[]; };
+layout(set = 0, binding = 0) readonly buffer Packed { uvec4 p[]; };
+layout(set = 1, binding = 0) readonly buffer Blocks { uvec4 d[]; };
+// `cols` is a multiple of 256. `stride` counts 16-bit halves. `x`, a multiple of 4, is what pack.comp
+// wrote, for `padded` vectors.
+layout(push_constant) uniform P { uint cols, rows, stride, x, y, count, padded; };
+
+#include "turns.glsl"
+
+const uint SUBS = GROUP / SUB;
+const uint ACROSS = (TALL / EDGE) * (WIDE / EDGE) / SUBS / DOWN;
+const uint SUBS_DOWN = TALL / EDGE / DOWN;
+const uint HELD = EDGE * EDGE / SUB; // numbers of a tile one invocation holds
+const uint ROWS_EACH = (TALL * 8 + GROUP - 1) / GROUP; // lots of 32 weights one invocation fetches
+const uint VECS_EACH = (WIDE * 8 + GROUP - 1) / GROUP; // lots of 16 columns
+shared int spots[EDGE * EDGE];
+shared uint weights[TALL * 32]; // a block of every row, two weights a byte
+shared uint vectors[WIDE * 32]; // 128 columns of every vector
+shared vec2 scales[TALL];
+shared vec2 about[WIDE]; // the step of every vector's block, and the block's sum
+
+#define Sums coopmat<int, gl_ScopeSubgroup, EDGE, EDGE, gl_MatrixUseAccumulator>
+#define Weights(T) coopmat<T, gl_ScopeSubgroup, EDGE, DEEP, gl_MatrixUseA>
+#define Vectors coopmat<int8_t, gl_ScopeSubgroup, DEEP, EDGE, gl_MatrixUseB>
+
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uvec2 mine = turn();
+    uint r0 = mine.x * TALL;
+    uint v0 = mine.y * WIDE;
+    uint top = (gl_SubgroupID % SUBS_DOWN) * DOWN;
+    uint left = (gl_SubgroupID / SUBS_DOWN) * ACROSS;
+    // Which numbers of a tile an invocation holds is up to the card. This finds out.
+    [[unroll]] for (uint i = me; i < EDGE * EDGE; i += GROUP) spots[i] = int(i);
+    barrier();
+    Sums where;
+    coopMatLoad(where, spots, 0, EDGE, gl_CooperativeMatrixLayoutRowMajor);
+
+    uint blocks = cols / 256;
+    uint totals = x + padded * (cols / 4);
+    float total[DOWN * ACROSS * HELD];
+    [[unroll]] for (uint i = 0; i < DOWN * ACROSS * HELD; i++) total[i] = 0.0;
+
+    // Past the last row or vector, the last one is done again and not written.
+    uvec4 next_w[ROWS_EACH];
+    uvec4 next_v[VECS_EACH];
+    [[unroll]] for (uint i = 0; i < ROWS_EACH; i++) {
+        uint at = me + i * GROUP;
+        if (at < TALL * 8) next_w[i] = d[min(r0 + at / 8, rows - 1) * (stride / 8) + 1 + at % 8];
+    }
+    [[unroll]] for (uint i = 0; i < VECS_EACH; i++) {
+        uint at = me + i * GROUP;
+        if (at < WIDE * 8) next_v[i] = p[(x + min(v0 + at / 8, count - 1) * (cols / 4)) / 4 + at % 8];
+    }
+    for (uint b = 0; b < blocks; b++) {
+        // The scales are few, and wanted only once the block is done.
+        [[unroll]] for (uint i = me; i < TALL; i += GROUP) {
+            uvec4 s = d[min(r0 + i, rows - 1) * (stride / 8) + b * 9];
+            scales[i] = unpackHalf2x16(s.x) * vec2(s.y & 63, s.z & 63);
+        }
+        [[unroll]] for (uint i = me; i < WIDE; i += GROUP) {
+            uint at = totals + (min(v0 + i, count - 1) * blocks + b) * 2;
+            about[i] = vec2(w[at], w[at + 1]);
+        }
+        [[unroll]] for (uint i = 0; i < ROWS_EACH; i++) {
+            uint at = me + i * GROUP;
+            if (at < TALL * 8) [[unroll]] for (uint j = 0; j < 4; j++) weights[at * 4 + j] = next_w[i][j];
+        }
+        Sums sums[DOWN * ACROSS];
+        [[unroll]] for (uint i = 0; i < DOWN * ACROSS; i++) sums[i] = Sums(0);
+        [[unroll]] for (uint half_ = 0; half_ < 2; half_++) {
+            [[unroll]] for (uint i = 0; i < VECS_EACH; i++) {
+                uint at = me + i * GROUP;
+                if (at < WIDE * 8) [[unroll]] for (uint j = 0; j < 4; j++) vectors[at * 4 + j] = next_v[i][j];
+            }
+            // Asked for now, needed after the next barrier.
+            if (half_ == 0 || b + 1 < blocks) {
+                [[unroll]] for (uint i = 0; i < VECS_EACH; i++) {
+                    uint at = me + i * GROUP;
+                    if (at < WIDE * 8) next_v[i] = p[(x + min(v0 + at / 8, count - 1) * (cols / 4)) / 4 + b * 16 + (half_ + 1) * 8 + at % 8];
+                }
+            }
+            if (half_ == 1 && b + 1 < blocks) {
+                [[unroll]] for (uint i = 0; i < ROWS_EACH; i++) {
+                    uint at = me + i * GROUP;
+                    if (at < TALL * 8) next_w[i] = d[min(r0 + at / 8, rows - 1) * (stride / 8) + (b + 1) * 9 + 1 + at % 8];
+                }
+            }
+            barrier();
+            [[unroll]] for (uint q = 0; q < 2; q++) {
+                [[unroll]] for (uint k = 0; k < 32; k += DEEP) {
+                    // A byte holds one weight in its lower half, and in its upper half the one 32 columns on.
+                    Vectors low[ACROSS];
+                    Vectors high[ACROSS];
+                    [[unroll]] for (uint j = 0; j < ACROSS; j++) {
+                        uint at = (left + j) * EDGE * 32 + q * 16 + k / 4;
+                        coopMatLoad(low[j], vectors, at, 32, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(high[j], vectors, at + 8, 32, gl_CooperativeMatrixLayoutColumnMajor);
+                    }
+                    [[unroll]] for (uint i = 0; i < DOWN; i++) {
+                        Weights(uint8_t) both;
+                        coopMatLoad(both, weights, (top + i) * EDGE * 32 + half_ * 16 + q * 8 + k / 4, 32, gl_CooperativeMatrixLayoutRowMajor);
+                        Weights(uint8_t) upper = both / Weights(uint8_t)(uint8_t(16));
+                        Weights(int8_t) one = Weights(int8_t)(both - upper * uint8_t(16));
+                        Weights(int8_t) two = Weights(int8_t)(upper);
+                        [[unroll]] for (uint j = 0; j < ACROSS; j++) {
+                            sums[i * ACROSS + j] = coopMatMulAdd(one, low[j], sums[i * ACROSS + j]);
+                            sums[i * ACROSS + j] = coopMatMulAdd(two, high[j], sums[i * ACROSS + j]);
+                        }
+                    }
+                }
+            }
+            if (half_ == 0) barrier();
+        }
+        [[unroll]] for (uint e = 0; e < HELD; e++) {
+            uint spot = uint(where[e]);
+            [[unroll]] for (uint i = 0; i < DOWN; i++) {
+                vec2 s = scales[(top + i) * EDGE + spot / EDGE];
+                [[unroll]] for (uint j = 0; j < ACROSS; j++) {
+                    vec2 a = about[(left + j) * EDGE + spot % EDGE];
+                    total[(i * ACROSS + j) * HELD + e] += float(sums[i * ACROSS + j][e]) * s.x * a.x - s.y * a.y;
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint e = 0; e < HELD; e++) {
+        uint spot = uint(where[e]);
+        [[unroll]] for (uint i = 0; i < DOWN; i++) {
+            [[unroll]] for (uint j = 0; j < ACROSS; j++) {
+                uint r = r0 + (top + i) * EDGE + spot / EDGE;
+                uint v = v0 + (left + j) * EDGE + spot % EDGE;
+                if (r < rows && v < count) w[y + v * rows + r] = total[(i * ACROSS + j) * HELD + e];
+            }
+        }
+    }
+}

@@ -1,30 +1,66 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text, --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, and --ctx N to set aside room for a conversation of N tokens.\n"
 
 struct BadUse { why: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        try { run()?; 0 } catch {
-            BadUse { why } => { std.sys.Stdio.eprintln("blama: $why\n$USAGE"); 2 }
-            Unsupported { what } => { std.sys.Stdio.eprintln("blama: can't run this model: $what"); 1 }
-            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("blama: can't read or write $path"); 1 }
-            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => { std.sys.Stdio.eprintln("blama: the API routes clash"); 1 }
-            std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("blama: an option needs a number\n$USAGE"); 2 }
+    // Raw memory first: calling a driver through its address needs it.
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call } {
+            try {
+                if run()? is .Some(job) {
+                    let Job { seat, path, port } = move job
+                    let desk = std.sync.Shared.new_mutex(Desk { seat: move seat, open: [] })
+                    defer std.sync.Shared.release_mutex(move desk)
+                    provide { ChatApp(desk, path) } { serve_chat(desk, path, port)? }
+                }
+                0
+            } catch {
+                BadChat { why } => { std.sys.Stdio.eprintln("blama: $why"); 1 }
+                BadUse { why } => { std.sys.Stdio.eprintln("blama: $why\n$USAGE"); 2 }
+                Unsupported { what } => { std.sys.Stdio.eprintln("blama: can't run this model: $what"); 1 }
+                GpuFailure { what } => { std.sys.Stdio.eprintln("blama: GPU: $what"); 1 }
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("blama: can't read or write $path"); 1 }
+                http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => { std.sys.Stdio.eprintln("blama: the API routes clash"); 1 }
+                std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("blama: an option needs a number\n$USAGE"); 2 }
+            }
         }
     }
 }
 
-fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConflict, Unsupported, std.sys.IoError, std.Malformed, std.Overflow } {
+/// What `--serve` asks for.
+struct Job { seat: Seat, path: str, port: u16 }
+
+/// Does what the command line says, except serving, which it hands back.
+fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { BadUse, BadChat, GpuFailure, Unsupported, std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
     let path = ""
     let prompt = ""
     let dump = ""
+    let lora = ""
+    let effort: Effort = .Low
+    let lora_scale: f32 = 1.0
     let limit: u64 = 200
     let port: u64 = 0
     let raw = false
     let ids_only = false
+    let gpu = false
+    let profile = false
+    let guess = true
+    let rounded: Vec<u32> = []
+    let eight = false
+    let again = false
+    let bulk: Vec<u32> = []
+    let together = false
+    let careful = true
+    let drafter = ""
+    let guesses: Option<u64> = .None
+    let judged: Vec<str> = []
+    let layout = "auto"
+    let gpu_layers: Option<u64> = .None
+    let card: Option<u64> = .None
+    let room = ROOM
     let taste = Taste {}
     let i: u64 = 0
     while i < args.len() {
@@ -32,6 +68,20 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConfl
         i += 1
         if a == "--raw" { raw = true; continue }
         if a == "--tokens" { raw = true; ids_only = true; continue }
+        if a == "--profile" { gpu = true; profile = true; continue }
+        if a == "--no-guess" { guess = false; continue }
+        if a == "--gpu" { gpu = true; continue }
+        if a == "--together" { together = true; careful = false; continue }
+        if a == "--try-again" { again = true; continue }
+        if a == "--gpus" {
+            let n: u64 = 0
+            for c in gpu_list()? {
+                std.sys.Stdio.write_out("$n: ${c.name}, ${c.what()}, ${c.memory / 1048576} MB${if c.tiles is .Some(_) { ", matrix hardware" } else { "" }}\n")?
+                for o in c.offers { std.sys.Stdio.write_out("    matrices: $o\n")? }
+                n += 1
+            }
+            return .None
+        }
         if !a.starts_with("-") { path = a; continue }
         if i >= args.len() { fail BadUse { why: "$a needs a value" } }
         let v = args[i].clone()
@@ -43,25 +93,87 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConfl
         else if a == "--top-k" { taste.top_k = std.num.parse_u64(v)? }
         else if a == "--top-p" { taste.top_p = std.num.parse_f64(v)?.to_f32() }
         else if a == "--seed" { taste.seed = std.num.parse_u64(v)? }
+        else if a == "--gpu-layers" { gpu = true; gpu_layers = .Some(std.num.parse_u64(v)?) }
+        else if a == "--ctx" { room = std.num.max(std.num.parse_u64(v)?, BATCH) }
+        else if a == "--card" { gpu = true; card = .Some(std.num.parse_u64(v)?) }
         else if a == "--dump" { dump = v }
+        else if a == "--judge" { gpu = true; judged.push(v) }
+        else if a == "--effort" {
+            let .Some(e) = Effort.named(v) else { fail BadUse { why: "--effort takes low, medium, high or xhigh" } }
+            effort = e
+        }
+        else if a == "--drafter" { drafter = v }
+        else if a == "--round" && v == "auto" { eight = true }
+        else if a == "--round" {
+            for p in v.split(",") { rounded.push(std.num.parse_u32(p)?) }
+            if rounded.len() != 3 || rounded[0] > 7 || rounded[1] == 0 || rounded[1] > 16 || rounded[2] == 0 || rounded[2] > 4 { fail BadUse { why: "--round needs auto or three numbers, such as 6,8,2" } }
+        }
+        else if a == "--bulk" {
+            // One 0 stands for `auto`.
+            careful = false
+            if v == "off" { continue }
+            if v == "auto" { bulk = std.slice.to_vec(BULK_AUTO); continue }
+            if v == "fine" { bulk = std.slice.to_vec(BULK_FINE); continue }
+            for p in v.split(",") { bulk.push(std.num.parse_u32(p)?) }
+            if bulk.len() != 3 || bulk[0] == 0 || bulk[0] > 1024 || bulk[1] == 0 || bulk[1] > 256 || bulk[2] == 0 || bulk[2] > 256 { fail BadUse { why: "--bulk needs three numbers, such as 256,64,128" } }
+        }
+        else if a == "--layout" { layout = v }
+        else if a == "--guesses" { guesses = .Some(std.num.parse_u64(v)?) }
+        else if a == "--lora" { lora = v }
+        else if a == "--lora-scale" { lora_scale = std.num.parse_f64(v)?.to_f32() }
+        else if a == "--bench" { bench_card(std.num.parse_u64(v)?)?; return .None }
+        else if a == "--bench-prompts" { bench_prompts(std.num.parse_u64(v)?)?; return .None }
         else if a == "--serve" { port = std.num.parse_u64(v)? }
         else { fail BadUse { why: "unknown option $a" } }
     }
-    if path == "" || (prompt == "" && port == 0) { fail BadUse { why: "a model and a prompt are needed" } }
+    if path == "" || (prompt == "" && port == 0 && judged.len() == 0) { fail BadUse { why: "a model and a prompt are needed" } }
+    // A drafter's guesses cost little more to check when there are many.
+    let guesses = guesses ?? (if drafter != "" { FEW - 1 } else { 7 })
     if taste.top_k == 0 { fail BadUse { why: "--top-k must be at least 1" } }
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer unmap(move map)
     let d = map.view_of()
     let m = Model.load(d)?
+    if lora != "" { m.adapt(std.sys.Fs.read(lora)?, lora_scale)? }
+    let gpus: Vec<Gpu> = []
+    if drafter != "" {
+        if !gpu { fail BadUse { why: "--drafter needs --gpu" } }
+        let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
+        defer unmap(move more)
+        let r = Drafter.load(more.view_of(), m)?
+        let g = Gpu.open(m, d, gpu_layers, card, room, r.size(), rounded)?
+        g.attach(move r, more.view_of())?
+        gpus.push(move g)
+    } else if gpu {
+        let g = Gpu.open(m, d, gpu_layers, card, room, 0, rounded)?
+        gpus.push(move g)
+    }
+    if gpus.len() > 0 {
+        let before = std.sys.Clock.now()
+        // One sure token is read along with the guesses.
+        gpus[0].tune(m, d, Wishes {
+            layout: if layout == "auto" { .None } else { .Some(std.num.parse_u64(layout)?) }, n: if guess { std.num.min(guesses, FEW - 1) + 1 } else { 0 },
+            eight, again, loud: profile, notes: notes_folder(),
+        })?
+        // Nobody has to ask for the steps that make prompts fast without changing what the model makes of them.
+        if careful && gpus[0].can_hurry(m) { gpus[0].hurry(m, d, std.slice.to_vec(BULK_FINE), true)? }
+        else if bulk.len() > 0 || together { gpus[0].hurry(m, d, bulk, together)? }
+        gpus[0].warm(m)?
+        gpus[0].size_up(m, profile)?
+        if profile { std.sys.Stdio.eprintln("blama: ${tenth((std.sys.Clock.now() - before).to_f64() / 1e9)} s of checks and warming up in all") }
+    }
+    let mem = Memory.new(m, move gpus)
+    if judged.len() > 0 {
+        let texts: Vec<(str, str)> = []
+        for f in judged { texts.push((f.clone(), std.sys.Fs.read_text(f)?)) }
+        judge(m, d, mut mem, texts, room)?
+        return .None
+    }
     if port > 0 {
         if port > 65535 { fail BadUse { why: "--serve needs a port below 65536" } }
-        provide { ChatLive(move std.sync.Shared.new_mutex(m), move path), Chat.App } {
-            std.sys.Stdio.eprintln("blama: chat API at http://127.0.0.1:$port/v1 (Ctrl-C to stop)")
-            http.serve(port.to_u16())?
-        }
-        return
+        return .Some(Job { seat: Seat { model: move m, mem: move mem, seen: [], effort, guess, guesses }, path: move path, port: port.to_u16() })
     }
-    let text = if raw { prompt } else { chat_prompt(m, [Turn { role: "user", content: prompt }]) }
+    let text = if raw { prompt } else { chat_prompt(m, [Turn { role: "user", content: prompt }], [], effort, today())? }
     let ids = m.vocab.encode(text, true)
     if ids.len() == 0 { fail BadUse { why: "the prompt is empty" } }
     if ids_only {
@@ -69,14 +181,14 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConfl
         for t in ids { line.push(" $t") }
         std.sys.Stdio.write_out("$line\n")?
     }
-    let mem = Memory.new(m)
+    if profile { mem.gpu[0].watch()? }
     let t0 = std.sys.Clock.now()
     let scores: Vec<f32> = []
     let read: u64 = 0
     let every: Vec<u8> = []
     while read < ids.len() {
-        let to = std.num.min(read + 32, ids.len())
-        scores = m.read(d, mut mem, ids[read..to], dump != "")
+        let to = std.num.min(read + (if dump != "" { SCORED } else { mem.stride() }), ids.len())
+        scores = m.read(d, mut mem, ids[read..to], dump != "", if dump != "" { [] } else { std.slice.to_vec(ids[to..std.num.min(to + mem.stride(), ids.len())]) })?
         if dump != "" {
             for v in scores {
                 let w = v.to_bits()
@@ -87,14 +199,18 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConfl
     }
     if dump != "" { std.sys.Fs.write(dump, every)? }
     let t1 = std.sys.Clock.now()
+    if profile { tell_times(mut mem.gpu[0], "reading the prompt", t1 - t0) }
     let words = m.shape.words
     let made: u64 = 0
     let line = "greedy"
     let out = std.bytes.Bytes.new()
-    let ear = Listener.new(m, !raw)
+    let ear = Listener.new(m, !raw, [], false)
     let thinking = false
+    let ahead = Ahead.new(guess, guesses)
+    let after = After { tops: Tops { ids: [], scores: [] }, all: std.slice.to_vec(scores[scores.len() - words..scores.len()]) }
     while made < limit {
-        let next = taste.pick(scores[scores.len() - words..scores.len()])
+        if after.all.len() > 0 { ear.guide(m, mut after.all.items.slice_mut(0, words)) }
+        let next = if after.all.len() > 0 { taste.pick(after.all) } else { taste.choose(after.tops) }
         if ids_only { line.push(" $next") }
         if m.vocab.stops.contains(next) { break }
         if !ids_only {
@@ -105,16 +221,35 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { BadUse, http.RouteConfl
             std.sys.Stdio.write_out(out)?
         }
         made += 1
-        scores = m.read(d, mut mem, [next], false)
+        ids.push(next)
+        after = ahead.read(m, d, mut mem, ids, if ear.guides() { 0 } else { taste.needs_top() })?
     }
     let t2 = std.sys.Clock.now()
+    if profile { tell_times(mut mem.gpu[0], "writing", t2 - t1) }
     std.sys.Stdio.write_out(if ids_only { "$line\n" } else { "\n" })?
-    let fast = ids.len().to_f64() * 1e9 / (t1 - t0).to_f64()
+    let fast = (ids.len() - made).to_f64() * 1e9 / (t1 - t0).to_f64()
     let slow = made.to_f64() * 1e9 / (t2 - t1).to_f64()
-    std.sys.Stdio.eprintln("blama: prompt ${tenth(fast)} tok/s, generate ${tenth(slow)} tok/s")
+    std.sys.Stdio.eprintln("blama: prompt ${tenth(fast)} tok/s, generate ${tenth(slow)} tok/s${if ahead.tried > 0 { ", ${ahead.right} of ${ahead.tried} guesses right" } else { "" }}")
+    .None
 }
 
-priv fn tenth(x: f64) -> str { let n = (x * 10.0).to_u64(); "${n / 10}.${n % 10}" }
+/// Today's date here, or in Greenwich when the computer doesn't know where it is.
+pub fn today() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let t = std.time.local(now) catch { std.sys.IoError { .. } => std.time.utc(now) }
+    std.time.format_civil(t, "%Y-%m-%d")
+}
+
+/// Prints where the GPU's time went out of `whole` nanoseconds, and starts over.
+priv fn tell_times(mut g: Gpu, what: str, whole: u64) needs { std.sys.Stdio } {
+    let line = "blama: $what:"
+    let sum: u64 = 0
+    for s in g.spent() { line.push(" ${s.0} ${tenth(s.1.to_f64() / 1e6)} ms;"); sum += s.1 }
+    line.push(" card idle ${tenth(whole.saturating_sub(sum).to_f64() / 1e6)} ms")
+    std.sys.Stdio.eprintln(line)
+}
+
+pub fn tenth(x: f64) -> str { let n = (x * 10.0).to_u64(); "${n / 10}.${n % 10}" }
 
 /// The process is ending, so a failed unmap has nothing left to protect.
 priv fn unmap(move m: std.ReadMap) { try { std.ReadMap.close(move m)? } catch { std.os.Errno { .. } => () } }

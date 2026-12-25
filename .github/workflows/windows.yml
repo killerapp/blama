@@ -1,0 +1,50 @@
+name: Windows
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.ps1 -OutFile $env:RUNNER_TEMP\install.ps1
+          & $env:RUNNER_TEMP\install.ps1 -Version 0.0.22
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+      - name: Find the C++ build tools
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(LIB|INCLUDE|LIBPATH|VCToolsInstallDir|WindowsSdkDir|WindowsSDKVersion|UCRTVersion|UniversalCRTSdkDir)=' } | ForEach-Object { $_ >> $env:GITHUB_ENV }
+      - run: blood pkg fetch
+      # The proofs on the paper card take longer than the usual 30 seconds on a slow machine.
+      - run: blood test --timeout 150
+      - run: blood build blama.main -o blama.exe
+      - name: Run it
+        run: |
+          pip install gguf numpy
+          python tools/compare.py .\blama.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools/calls.py .\blama.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # The build machine has no graphics card, so only check that blama says so and carries on.
+          .\blama.exe --gpus
+          exit 0
+      # GitHub's storage for these is small and shared by all of the account's private repositories.
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        with:
+          name: blama-windows
+          path: blama.exe
+          retention-days: 14

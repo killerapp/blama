@@ -1,0 +1,49 @@
+namespace blama
+
+/// How a workgroup of round.comp shares its work out: its invocations, its rows, and how many parts of it
+/// each take every so-manieth block of those rows.
+@derive(Copy, Eq, Show)
+pub struct RoundShape { pub group: u32, pub tall: u32, pub lanes: u32 }
+
+/// Shapes worth trying on a card, in a fixed order.
+pub const ROUND_SHAPES: [RoundShape; 7] = [
+    RoundShape { group: 128, tall: 64, lanes: 1 }, RoundShape { group: 64, tall: 32, lanes: 1 }, RoundShape { group: 128, tall: 32, lanes: 2 }, RoundShape { group: 64, tall: 16, lanes: 2 },
+    RoundShape { group: 64, tall: 64, lanes: 1 }, RoundShape { group: 96, tall: 16, lanes: 3 }, RoundShape { group: 32, tall: 32, lanes: 1 },
+]
+
+/// More of them for vectors in two halves, where bigger ones may not fit.
+pub const SPLIT_SHAPES: [RoundShape; 9] = [
+    RoundShape { group: 128, tall: 64, lanes: 1 }, RoundShape { group: 128, tall: 32, lanes: 1 }, RoundShape { group: 64, tall: 32, lanes: 1 }, RoundShape { group: 256, tall: 64, lanes: 1 },
+    RoundShape { group: 64, tall: 16, lanes: 1 }, RoundShape { group: 64, tall: 64, lanes: 1 }, RoundShape { group: 128, tall: 32, lanes: 2 }, RoundShape { group: 64, tall: 16, lanes: 2 },
+    RoundShape { group: 32, tall: 16, lanes: 1 },
+]
+
+/// round.comp's settings, or none if the card's tiles can't be shared out evenly that way, or don't fit in
+/// its shared memory.
+pub fn round_settings(t: TileShape, most: u32, s: RoundShape) -> Option<[u32; 7]> { settings_for(t, most, s, 16) }
+
+/// The same for up to `n` vectors that split.comp has cut in two: 4, 8 or 16.
+pub fn split_settings(t: TileShape, most: u32, s: RoundShape, n: u32) -> Option<[u32; 9]> {
+    let .Some(a) = settings_for(t, most, s, n * 2) else { return .None }
+    .Some([a[0], a[1], a[2], a[3], a[4], a[5], a[6], n * 2, 1])
+}
+
+priv fn settings_for(t: TileShape, most: u32, s: RoundShape, wide: u32) -> Option<[u32; 7]> {
+    if t.deep == 0 || s.group == 0 || s.group > most || s.tall == 0 || s.lanes == 0 { return .None }
+    if s.group % (t.sub * s.lanes) != 0 || s.tall % t.edge != 0 || wide % t.edge != 0 { return .None }
+    // Two places for the weights, the vectors and their scales, then the sums.
+    let shared = s.lanes * (s.tall * (256 + 16) + wide * (512 + 16)) + t.edge * t.edge * 4 + s.lanes * s.tall * wide * 4
+    if shared > t.shared { return .None }
+    let (high, long, subs) = (s.tall / t.edge, wide / t.edge, s.group / t.sub / s.lanes)
+    if high * long % subs != 0 { return .None }
+    let share = high * long / subs
+    // As square as it gets.
+    let best: u32 = 0
+    let down: u32 = 1
+    while down <= share {
+        if high % down == 0 && share % down == 0 && long % (share / down) == 0 && (best == 0 || down * down <= share) { best = down }
+        down *= 2
+    }
+    if best == 0 { return .None }
+    .Some([s.group, s.tall, s.lanes, t.edge, t.deep, t.sub, best])
+}

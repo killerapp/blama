@@ -1,0 +1,227 @@
+namespace blama
+
+// Attention in pieces: that every query sees what it should exactly once, and that the numbers are those
+// of the plain sums. The latter runs on the first card Vulkan offers, if there is one.
+
+test "pieces cover what is remembered once" {
+    for rows: u64 in [1u64, 2, 3, 8, 32, 128, 512] {
+        for room: u64 in [1u64, 5, 100000] {
+            for seen: u64 in 1..5000 {
+                let (size, count) = cut_up(seen, rows, room)
+                // glance.comp starts piece i at i * size, and ends the last one with the last token.
+                assert count > 0 && (count - 1) * size < seen && count * size >= seen
+                assert count <= room
+            }
+        }
+    }
+}
+
+priv struct Case { heads: u64, kv_heads: u64, head: u64, start: u64, window: u64, n: u64, block: bool, gated: bool, room: u64, way: Way }
+
+/// Queries of one token at once, 16 of several as in the drafter, or matrix hardware.
+@derive(Copy)
+priv enum Way { Plain, Mixed, Tiles }
+
+/// How far the card's answers are from plain sums at most, or none without a card.
+priv fn off_by(c: Case) -> Option<f64> needs { Native } fails { GpuFailure } {
+    // Without a graphics driver there is nothing to try, as on the machine that builds blama for Windows.
+    let v = Vulkan.open() catch { GpuFailure { .. } => return .None }
+    let cards = v.cards()?
+    let card = cards.get_view(0)
+    let .Some(card) = card else { return .None }
+    let d = v.device(card, 2)?
+    let how = match c.way {
+        .Plain => d.recall(c.head, c.heads / c.kv_heads, c.gated)?,
+        .Mixed => d.recall(c.head, c.heads / c.kv_heads, c.gated, FETCHED, CROWD, 16)?,
+        .Tiles => d.glimpse(c.head, c.gated)?,
+    }
+    if how.asks == 0 { return .None }
+    let (share, all, kw, seen, seed) = (c.heads / c.kv_heads, c.n * c.heads * c.head, c.kv_heads * c.head, c.start + c.n, 3u64)
+    let (q, open) = (spread(mut seed, all, 9.0), spread(mut seed, all, 4.0))
+    let (keys, values) = (spread(mut seed, seen * kw, 2.0), spread(mut seed, seen * kw, 3.0))
+    // Matrix hardware works on 16-bit numbers. These fit in them, so that a small error can't hide behind rounding.
+    if c.way is .Tiles { for i in 0..all { q[i] = (q[i] * 64.0).round() / 64.0 }; for i in 0..seen * kw { keys[i] = (keys[i] * 64.0).round() / 64.0; values[i] = (values[i] * 64.0).round() / 64.0 } }
+    let floats = all * 3 + c.room
+    let stage = d.buffer(std.num.max(floats, seen * kw) * 4, true)?
+    let (work, k, v2) = (d.buffer(floats * 4, false)?, d.buffer(seen * kw * 4, false)?, d.buffer(seen * kw * 4, false)?)
+    let both: Vec<f32> = q.clone()
+    both.append_copy(open)
+    // What the steps leave alone or fail to write shows up as this.
+    for _i in all * 2..floats { both.push(1e6) }
+    for (x, to) in [(both, work), (keys.clone(), k), (values.clone(), v2)] {
+        stage.write_f32(0, x)
+        d.carry(stage, 0, to, 0, x.len() * 4)
+        d.finish()?
+    }
+    let (base, past) = (d.pair(work, work)?, d.pair(k, v2)?)
+    let a = Glance { heads: c.heads, kv_heads: c.kv_heads, head: c.head, start: c.start, window: c.window, n: c.n, block: c.block, q: 0, open: all, dst: all * 2, parts: all * 3, room: c.room }
+    let (steps, push) = how.steps(a)
+    d.run(how.glance, base, past, push, steps.0, steps.1)
+    d.settle()
+    d.run(how.gather, base, 0, push, c.heads, c.n)
+    d.hand_over()
+    d.carry(work, 0, stage, 0, floats * 4)
+    d.finish()?
+    let got: Vec<f32> = Vec.filled(all * 3, 0.0)
+    stage.read_f32(0, mut got.items.slice_mut(0, all * 3))
+    let far: f64 = 0.0
+    for t in 0..c.n { for h in 0..c.heads { for i in 0..c.head {
+        // With `block`, every new token sees them all, as the last one does, though each from its own start.
+        let want = plain_glance(c, q, open, keys, values, t, h, i, share)
+        let v = got[all * 2 + (t * c.heads + h) * c.head + i].to_f64()
+        let d = (v - want).abs()
+        if !(d <= far) { far = if d >= 0.0 { d } else { std.f64.INFINITY } }
+    } } }
+    .Some(far)
+}
+
+/// Number `i` of head `h` for new token `t`, straight from the definition.
+priv fn plain_glance(c: Case, q: Vec<f32>, open: Vec<f32>, keys: Vec<f32>, values: Vec<f32>, t: u64, h: u64, i: u64, share: u64) -> f64 {
+    let (kw, at, g) = (c.kv_heads * c.head, (t * c.heads + h) * c.head, h / share * c.head)
+    let here = c.start + t
+    let from = if c.window != 0 && here >= c.window { here + 1 - c.window } else { 0 }
+    let end = if c.block { c.start + c.n } else { here + 1 }
+    let scores: Vec<f64> = []
+    let top = -std.f64.INFINITY
+    for p in from..end {
+        let s: f64 = 0.0
+        for j in 0..c.head { s += q[at + j].to_f64() * keys[p * kw + g + j].to_f64() }
+        s = s / std.f64.sqrt(c.head.to_f64())
+        scores.push(s)
+        top = std.num.max(top, s)
+    }
+    let (sum, mix): (f64, f64) = (0.0, 0.0)
+    for p in from..end {
+        let e = std.f64.exp(scores[p - from] - top)
+        sum += e
+        mix += e * values[p * kw + g + i].to_f64()
+    }
+    let gate = if c.gated { 1.0 / (1.0 + std.f64.exp(-open[at + i].to_f64())) } else { 1.0 }
+    mix / sum * gate
+}
+
+test "attention in pieces gives the plain sums" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let base = Case { heads: 32, kv_heads: 2, head: 32, start: 0, window: 0, n: 1, block: false, gated: true, room: 1 << 20, way: .Plain }
+        let cases: Vec<Case> = []
+        // One token: the first of all, short of a piece, and around the edges of pieces.
+        for start: u64 in [0u64, 1, 14, 15, 16, 17, 300] { cases.push(Case { start, ..base }) }
+        // Around the edge of a window, and far past it.
+        for start: u64 in [38u64, 39, 40, 41, 300] { cases.push(Case { start, window: 40, ..base }) }
+        // Rounds of guesses, with and without a window, and with later tokens in sight, as in the drafter.
+        for n: u64 in [2u64, 5, 16] {
+            cases.push(Case { n, start: 100, ..base })
+            cases.push(Case { n, start: 35, window: 40, ..base })
+            cases.push(Case { n, start: 100, window: 40, block: true, gated: false, ..base })
+        }
+        // Heads as long as Glimmer's, and other ways to share keys: by three, by none, and by more than 16.
+        cases.push(Case { head: 128, start: 200, window: 150, ..base })
+        cases.push(Case { heads: 9, kv_heads: 3, head: 64, start: 90, n: 5, gated: false, ..base })
+        cases.push(Case { heads: 4, kv_heads: 4, head: 64, start: 90, n: 3, gated: false, ..base })
+        cases.push(Case { heads: 40, kv_heads: 2, start: 90, n: 3, ..base })
+        // A drafter's heads, four of which share keys, with the queries of four tokens at once.
+        for n: u64 in [3u64, 16] { cases.push(Case { kv_heads: 8, start: 100, window: 40, n, block: true, gated: false, way: .Mixed, ..base }) }
+        // On matrix hardware, as the model and as the drafter.
+        for (start, window) in [(0u64, 0u64), (47, 0), (48, 0), (200, 0), (30, 40), (39, 40), (200, 40)] { for n: u64 in [2u64, 16] {
+            cases.push(Case { head: 64, start, window, n, way: .Tiles, ..base })
+        } }
+        cases.push(Case { head: 128, start: 700, window: 500, n: 7, way: .Tiles, ..base })
+        cases.push(Case { kv_heads: 8, head: 64, start: 200, window: 90, n: 15, block: true, gated: false, way: .Tiles, ..base })
+        // Hardly any room, so that a piece has to be long.
+        cases.push(Case { start: 300, room: 32 * 36 * 3, ..base })
+        for c in cases {
+            let far = off_by(c)?
+            // The share each token gets is still rounded to 16 bits on matrix hardware, and so are the queries of
+            // heads whose root isn't whole.
+            if far is .Some(far) { assert far < (if c.way is .Tiles { 0.005 } else { 0.0001 }) }
+        }
+    } }
+}
+
+/// Runs workgroup (`piece`, `y`) of glimpse.comp, as compiled into spirv.blood, on the paper card with an RTX
+/// 4090's matrix sizes, and says what is wrong with it. `heads` is 32, with `kv_heads` for keys and values, and
+/// pieces have 128 tokens. `without` leaves out one of the shader's barriers, counted from 0.
+priv fn glimpse_wrong(c: Case, deal: u64, piece: u64, y: u64, without: Option<u64>) -> str {
+    let .Some(settings) = glimpse_settings(RTX, c.head) else { return "no settings" }
+    let share = c.heads / c.kv_heads
+    let (kw, all, seen, seed) = (c.kv_heads * c.head, c.n * c.heads * c.head, c.start + c.n, 5u64)
+    let q = spread(mut seed, all, 9.0)
+    let (keys, values) = (spread(mut seed, seen * kw, 2.0), spread(mut seed, seen * kw, 3.0))
+    let code = words_of(GLIMPSE_SPV)
+    let found: u64 = 0
+    for i in 5..code.len() {
+        if code[i] != 4 << 16 | 224 { continue }
+        if without == .Some(found) { for j in 0..4 { code[i + j] = 1 << 16 } }
+        found += 1
+    }
+    if without is .Some(k) { if k >= found { return "" } }
+    let p = try { Paper.new(code, settings, PaperCard { sub: RTX.sub.to_u64(), deal, mixed: deal == 3 })? } catch { Fault { what } => return what }
+    let size: u64 = 128
+    let begin = if c.window != 0 && c.start >= c.window { c.start + 1 - c.window } else { 0 }
+    let count = (seen - begin + size - 1) / size
+    let lots = (c.n * share + GLIMPSED - 1) / GLIMPSED
+    let one = GLIMPSED * (c.head + 4)
+    for x in q { p.work.push(bits_(x)) }
+    for _i in 0..lots * c.kv_heads * count * one { p.work.push(BLANK) }
+    for x in keys { p.weights.push(bits_(x)) }
+    for x in values { p.second.push(bits_(x)) }
+    p.length = seen * kw
+    p.push = [c.heads.to_u32(), share.to_u32(), kw.to_u32(), c.start.to_u32(), c.window.to_u32(), 0, all.to_u32(), c.n.to_u32(), size.to_u32(), count.to_u32(), if c.block { 1 } else { 0 }, 0, 0]
+    p.all = (count, lots * c.kv_heads)
+    let why = try { p.run(piece, y)?; "" } catch { Fault { what } => what }
+    if why.len() > 0 { return why }
+    if p.written.len() != one { return "results are missing" }
+    let (from, to) = (begin + piece * size, std.num.min(begin + piece * size + size, seen))
+    for a in 0..GLIMPSED {
+        let i = y % lots * GLIMPSED + a
+        let at = all + (y * count + piece) * one + a * (c.head + 4)
+        for j in 0..c.head + 4 { if !is_known(p.work[at + j]) { return "a result is missing" } }
+        let (t, h) = (i / share, y / lots * share + i % share)
+        let here = c.start + t
+        let scores: Vec<(u64, f64)> = []
+        let top = -1e38f64
+        if t < c.n {
+            for s in from..to {
+                if s >= (if c.block { seen } else { here + 1 }) || (c.window != 0 && s + c.window <= here) { continue }
+                let sum: f64 = 0.0
+                for j in 0..c.head { sum += q[(t * c.heads + h) * c.head + j].to_f64() * keys[s * kw + y / lots * c.head + j].to_f64() }
+                sum = sum / std.f64.sqrt(c.head.to_f64())
+                scores.push((s, sum))
+                top = std.num.max(top, sum)
+            }
+        }
+        let shares: f64 = 0.0
+        for (_, s) in scores { shares += std.f64.exp(s - top) }
+        // Rounded to 16 bits, scores of up to 20 are off by a few thousandths.
+        let got = (real_(p.work[at]).to_f64(), real_(p.work[at + 1]).to_f64())
+        if scores.len() > 0 && !((got.0 - top).abs() <= 0.01) { return "query $i has ${got.0} as its best, not $top" }
+        if !((got.1 - shares).abs() <= 0.01 * shares) { return "query $i has shares of ${got.1}, not $shares" }
+        for j in 0..c.head {
+            let want: f64 = 0.0
+            for (s, by) in scores { want += std.f64.exp(by - top) * values[s * kw + y / lots * c.head + j].to_f64() }
+            if !((real_(p.work[at + 4 + j]).to_f64() - want).abs() <= 0.02 * std.num.max(shares, 1.0)) { return "query $i, number $j is off" }
+        }
+    }
+    ""
+}
+
+priv fn on_tiles() -> Case { Case { heads: 32, kv_heads: 2, head: 64, start: 100, window: 0, n: 16, block: false, gated: true, room: 0, way: .Tiles } }
+
+test "glimpse.comp is right on paper with an RTX 4090's tiles" {
+    // The first piece, and the last, which new tokens end in the middle of.
+    assert glimpse_wrong(on_tiles(), 0, 0, 0, .None) == ""
+    assert glimpse_wrong(Case { start: 180, ..on_tiles() }, 1, 1, 13, .None) == ""
+}
+
+test "glimpse.comp is right on paper for heads of 128, with a window" {
+    assert glimpse_wrong(Case { head: 128, start: 150, window: 90, ..on_tiles() }, 2, 0, 3, .None) == ""
+}
+
+test "glimpse.comp is right on paper for a drafter" {
+    // Later tokens are in sight, and the last lot has queries to spare.
+    assert glimpse_wrong(Case { kv_heads: 8, start: 150, window: 90, n: 15, block: true, ..on_tiles() }, 3, 0, 15, .None) == ""
+}
+
+test "glimpse.comp needs every one of its barriers" {
+    for i: u64 in 0..7 { assert glimpse_wrong(on_tiles(), 0, 0, 0, .Some(i)) != "" }
+}
