@@ -267,6 +267,51 @@ priv fn two_with_drafter(together: bool) -> Vec<Vec<f32>> needs { Cudas, std.sys
     found
 }
 
+/// What conversation 0 and its drafter remember after a round in which guesses that branch came true. With `between`, another conversation
+/// reads before those are moved side by side, is put away in the attic, reads something else and is brought back.
+priv fn left_untidy(between: bool) -> Vec<Vec<u32>> needs { Cudas, std.test.Asserts } fails { GpuFailure, Fault } {
+    let (m, r, d) = draft_pair()
+    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, .Token)?
+    g.attach(move r, d, m, d)?
+    g.attic = Attic.new(1 << 26, 8)
+    assert g.open_talk(64)? == 1
+    g.c.fill(g.work, g.spots.packed * 4, 0x5a5a5a5a, g.spots.tops - g.spots.packed)?
+    let _ = g.read_tokens(m, d, some_ids(0, 11), 0, false, true)?
+    g.before = [0, 0, 0, 1]
+    let _ = g.read_tokens(m, d, [11, 22, 33, 44], 11, true, true)?
+    g.before = []
+    g.keep(11, [1, 3])
+    if between {
+        g.now = 1
+        let (theirs, others) = (some_ids(100, 20), some_ids(200, 12))
+        let _ = g.read_tokens(m, d, theirs, 0, false, true)?
+        // Only its own guesses are in the way of putting a conversation away.
+        g.tidy_up(1)?
+        assert g.stow(theirs, 20, .None)?
+        assert g.talks[1].past.forget.rewind(0) == 0
+        let _ = g.read_tokens(m, d, others, 0, false, true)?
+        let prompt = theirs.clone()
+        prompt.push(299)
+        let .Some((id, n)) = g.attic.best(prompt, m.shape.window) else { fail GpuFailure { what: "not in the attic" } }
+        g.recall_talk(id, n)?
+        assert g.talks[0].untidy is .Some(_) && g.talks[1].untidy is .None
+        g.now = 0
+    }
+    // Reading on is what moves them.
+    let _ = g.read_tokens(m, d, [70], 14, false, false)?
+    assert g.talks[0].untidy is .None
+    let f = Follower.new()?
+    f.follow(mut g.c)?
+    remembered(g, f, 15)?
+}
+priv fn some_ids(from: u64, n: u64) -> Vec<u32> { [((from + i * 37) % 300).to_u32() for i in 0..n] }
+
+test "guesses that came true wait for their conversation while another one runs, is put away and comes back" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        assert left_untidy(true)? == left_untidy(false)?
+    } }
+}
+
 test "the drafter remembers two conversations read together as it does each alone" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
         let (both, alone) = (two_with_drafter(true)?, two_with_drafter(false)?)

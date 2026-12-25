@@ -386,7 +386,7 @@ test "scores of a large batch come in parts on the paper NVIDIA card" {
 /// Reads the last 3 tokens of a prompt and a round with guesses that branch. Answers all their scores.
 priv fn Pair.finish(mut p: Pair, from: u64) -> Vec<f32> needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
     let scores = p.on_card(some_words(from, 3), from, false, false)?
-    p.g.past.forget.mark(from + 3)
+    p.g.talks[0].past.forget.mark(from + 3)
     p.g.before = [0, 0, 0, 1, 3]
     scores.append_copy(p.on_card(some_words(from + 3, 5), from + 3, true, false)?)
     p.g.before = []
@@ -399,13 +399,13 @@ test "going back to a prompt after another one changes no bit on the paper NVIDI
         // batch chooses together which columns are kept apart.
         let p = Pair.new()?
         // Only a part of what the layers with a window saw is saved, so it comes back to another place than it had.
-        p.g.past.forget.margin = 1
+        p.g.talks[0].past.forget.margin = 1
         let _ = p.on_card(some_words(0, 12), 0, false, true)?
         let want = p.finish(12)?
-        assert p.g.past.forget.rewind(12) == 12
+        assert p.g.talks[0].past.forget.rewind(12) == 12
         for (start, n) in [(12u64, 20u64), (32, 9)] { let _ = p.on_card(some_words(start + 90, n), start, false, true)? }
-        assert p.g.past.forget.kept.from > 12
-        assert p.g.past.forget.rewind(12) == 12 && p.g.past.forget.back is .Some(_) && p.g.past.forget.kept.from > 0
+        assert p.g.talks[0].past.forget.kept.from > 12
+        assert p.g.talks[0].past.forget.rewind(12) == 12 && p.g.talks[0].past.forget.back is .Some(_) && p.g.talks[0].past.forget.kept.from > 0
         assert p.finish(12)? == want
     } }
 }
