@@ -3,7 +3,7 @@ namespace blama
 test "a pass's numbers don't overlap" {
     let s = Shape { family: .MuseGlimmer, layers: 1, width: 6656, hidden: 19968, heads: 32, kv_heads: 2, head: 128, words: 202048, train_ctx: 0, eps: 0.0, window: 2048, logit_scale: 1.0, logit_cap: 0.0 }
     for batch: u64 in [512u64, 2048] {
-        let (p, all) = spots(s, batch)
+        let (p, all) = spots(s, batch, 131072)
         let next: u64 = 0
         for (at, size) in [
             (p.x, batch * 6656), (p.a, batch * 6656), (p.looked, batch * (4096 + 256 + 256 + 4096)), (p.mixed, batch * 4096), (p.fed, batch * 39936),
@@ -12,7 +12,7 @@ test "a pass's numbers don't overlap" {
             assert at == next
             next += size
         }
-        assert p.packed == next && p.tops >= next + batch * (19968 / 4 + 78 * 3) && p.lists > p.tops && all > p.lists
+        assert p.packed == next && p.tops >= next + batch * (19968 / 4 + 78 * 3) && p.lists > p.tops && p.look > p.lists && all >= p.look + batch * 32 * 132 && all >= p.look + 32 * 131072
     }
 }
 
