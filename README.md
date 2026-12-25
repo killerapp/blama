@@ -102,7 +102,7 @@ When it starts, blama reads a batch of made-up tokens, so that the card is awake
 | 32,768 | 3,328 MB | 1,222 MB |
 | 131,072 | 13,312 MB | 3,718 MB |
 
-These are calculated from the sizes of the buffers for keys and values. Room is set aside in steps that double, so a conversation of 40,000 tokens takes as much as one of 65,536. Weights and working space come on top.
+These are calculated from the sizes of the buffers for keys and values. On an RTX 4090 with room for 16,384 tokens, forgetting saved 0.9 GB. Room is set aside in steps that double, so a conversation of 40,000 tokens takes as much as one of 65,536. Weights and working space come on top.
 
 Forgetting itself changes no reply. `forget_tests.blood` compares the scores with and without it, bit for bit, and proves for a small conversation that no layer ever misses a token it looks at.
 
@@ -113,7 +113,7 @@ What forgetting costs:
 - **Going back can mean rereading.** Up to 5,120 tokens, a conversation can be taken back to any point. A longer one only goes back to where the rolling memory last moved, or to the end of one of the last four prompts, and blama rereads what comes after that. So dropping the thoughts from the last reply, or asking for it again, stays quick. Changing something before those four prompts means reading everything again: at the speed above, about 40 seconds for 100,000 tokens.
 - **The same long instructions in a new conversation** are read again the first time, if the last conversation outgrew the 5,120 tokens. The point where the two part then counts as the end of a prompt, so going back there is quick while it is among the last four.
 - **Some of the computer's own memory.** What the layers saw at the end of a prompt is kept there once the card forgets it: 166 MB for each of up to four, and only in conversations of more than 5,120 tokens.
-- **A short pause.** Every 2,500 tokens or so, 156 MB move within the card, and sometimes another 166 MB to the computer. That hasn't been timed on a real card yet.
+- **A short pause.** Every 2,500 tokens or so, 156 MB move within the card, and sometimes another 166 MB to the computer. While reading a prompt of 11,690 tokens on an RTX 4090, that made no measurable difference. A move while a reply is being written hasn't been timed there yet.
 
 `--remember-all` turns it off. That suits conversations whose earlier parts change often, if the card has the memory.
 
