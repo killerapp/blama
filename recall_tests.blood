@@ -24,7 +24,8 @@ priv enum Way { Plain, Mixed, Tiles }
 
 /// How far the card's answers are from plain sums at most, or none without a card.
 priv fn off_by(c: Case) -> Option<f64> needs { Native } fails { GpuFailure } {
-    let v = Vulkan.open()?
+    // Without a graphics driver there is nothing to try, as on the machine that builds blama for Windows.
+    let v = Vulkan.open() catch { GpuFailure { .. } => return .None }
     let cards = v.cards()?
     let card = cards.get_view(0)
     let .Some(card) = card else { return .None }
