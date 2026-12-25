@@ -25,7 +25,7 @@ pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64)>, rounds: Bytes8) -> Weigh
         if seen.contains(cols) { continue }
         seen.push(cols)
         w.round.push((cols, c.load(round_program(cols, w.rounds))?))
-        if w.rounds.kept() > 0 { w.vote.push((cols, c.load(vote_program(cols, w.rounds.kept()))?)) }
+        if w.rounds.kept() > 0 { w.vote.push((cols, c.load(vote_program(cols, w.rounds))?)) }
     }
     w
 }
@@ -41,6 +41,9 @@ pub fn Packed.at(from: u64, cols: u64, n: u64, rounds: Bytes8) -> Packed {
     let columns = apart + padded * 4 * if rounds == .Token { 1 } else { blocks }
     Packed { vectors: from, about, apart, columns, end: columns + blocks * 4 * rounds.kept() }
 }
+
+/// Where `Cuda.weigh` leaves which column each block had apart, 4 bytes each, with one column at most.
+pub fn Weighers.columns_at(w: Weighers, packed: u64, cols: u64, n: u64) -> u64 { Packed.at(packed, cols, n, w.rounds).columns }
 
 priv fn kernel_for(all: [(u64, Kernel)], cols: u64) -> Kernel fails { GpuFailure } {
     for (have, kernel) in all { if have == cols { return kernel } }

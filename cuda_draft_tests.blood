@@ -154,7 +154,7 @@ priv fn whole_rounds(cuda: bool) -> (Vec<f32>, Vec<u32>) needs { Native, CudaCal
     let others: Vec<Gpu> = []
     let f = Follower.new()?
     if cuda {
-        let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, false)?
+        let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, .Blocks(1))?
         g.attach(move r, d, m, d)?
         g.c.fill(g.work, g.spots.packed * 4, 0x5a5a5a5a, g.spots.tops - g.spots.packed)?
         on_card.push(move g)
