@@ -131,7 +131,11 @@ pub fn Gpu.make_way(mut g: Gpu, m: Model, start: u64, n: u64) -> u64 needs { Nat
     let span = g.forget.span() * kv
     let sliding: Vec<u64> = []
     for i in 0..g.layers.len() { if m.layers[g.first + i].sliding { sliding.push(i) } }
-    if sliding.len() == 0 { return start }
+    if sliding.len() == 0 {
+        // Nothing here ever forgets, so any point can be gone back to.
+        g.forget.kept = Kept { from: 0, held: start + n }
+        return start
+    }
     if g.forget.back is .Some((slot, count)) {
         for j in 0..sliding.len() {
             let y = g.layers[sliding[j]]

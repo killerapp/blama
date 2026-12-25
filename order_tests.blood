@@ -723,6 +723,23 @@ test "a long conversation takes a fraction of the memory" {
     } }
 }
 
+/// Without a window there is nothing to forget, so any point can be gone back to: with a Llama-style model, and with
+/// Glimmer when none of its layers with a window are on the card. Taking back a wrong guess relies on it.
+test "layers without a window go back to any point" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let blind = hollow(glimmer(2), false)
+        for i in 0..2 { blind.layers[i].sliding = false }
+        for m in [hollow(smol(), false), blind] {
+            let g = on_paper(m, ROOM)?
+            let at: u64 = 0
+            for n in [512u64, 512, 16] { let _ = g.read(m, Vec.filled(n * m.shape.width, 0.0), at, n, false, [])?; at += n }
+            for left in [1030u64, 1025, 700, 1] { assert g.forget.rewind(left) == left }
+            let _ = g.read(m, Vec.filled(m.shape.width, 0.0), 1, 1, false, [])?
+            assert g.forget.rewind(2) == 2
+        }
+    } }
+}
+
 /// Also shows that the proofs above would notice a missing wait.
 test "every wait is needed" {
     provide { std.Unsafe } { provide { Sys, Call } {

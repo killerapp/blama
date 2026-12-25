@@ -1,6 +1,7 @@
 """Tests long conversations through the server, with a small random Glimmer-style model whose window is short.
 Requests go on, drop part of a reply, change earlier text and start anew. Each must be answered as by a server
-that has just started and forgets nothing.
+that has just started and forgets nothing. The same goes for a Llama-style model, which has no window, and on a card
+for Glimmer with only its last layer there, which has none either. Those must remember all that two requests share.
 
 usage: python tools/forget.py BLAMA [blama options, such as --card 0]
 """
@@ -47,15 +48,24 @@ if __name__ == '__main__':
         ('another conversation with them', rules + more(1400), 0, 1500),
         ('and one more', rules + more(200), 1500, 1500),
     ]
+    # Something to guess from.
+    asks.append(('text that repeats', 'abc' * 100, 0, 0))
+    ways = [('muse-glimmer', options, not {'--remember-all'} & {*options}), ('llama', options, False)]
+    if options: ways.append(('muse-glimmer', [*options, '--gpu-layers', '1'], False))
     with tempfile.TemporaryDirectory() as folder:
-        model = os.path.join(folder, 'm.gguf')
-        write(model, 'muse-glimmer', T.F32, False, 128, 128, 4, 2, 32, 5, window=WINDOW)
-        with Server(blama, model, options) as s:
-            for name, text, least, most in asks:
-                said, kept, size = ask(s, text)
-                with Server(blama, model, [*options, '--remember-all']) as fresh: right, none, _ = ask(fresh, text)
-                assert none == 0
-                print(f"{name}: {kept} of {size} tokens remembered{'' if said == right else ', and a DIFFERENT reply'}")
-                around = size - len(text)
-                if said != right or not least <= kept <= most + around: sys.exit('that is wrong')
+        for family, with_, forgets in ways:
+            print(' '.join([family, *with_]))
+            model = os.path.join(folder, 'm.gguf')
+            write(model, family, T.F32, False, 128, 128, 4, 2, 32, 4, window=WINDOW)
+            before = ''
+            with Server(blama, model, with_) as s:
+                for name, text, least, most in asks:
+                    said, kept, size = ask(s, text)
+                    with Server(blama, model, [*with_, '--remember-all']) as fresh: right, none, _ = ask(fresh, text)
+                    assert none == 0
+                    print(f"  {name}: {kept} of {size} tokens remembered{'' if said == right else ', and a DIFFERENT reply'}")
+                    around = size - len(text)
+                    if not forgets: least = len(os.path.commonprefix([before, text])) - 1; most = least + 1
+                    if said != right or not least <= kept <= most + around: sys.exit('that is wrong')
+                    before = text
     print('all replies are those of a fresh start')
