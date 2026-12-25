@@ -57,6 +57,9 @@ pub struct Gpu {
     priv bends: Vec<u64>
     priv out: u64, priv out_norm: u64
     priv room: u64
+    /// What the layers with a window remember, and where some of it waits in the computer's own memory (see
+    /// forget.blood).
+    pub forget: Forget, priv slots: Vec<Buffer>
     priv at: Places
     priv base: u64
     priv work: Buffer, priv fixed: Buffer, priv stage: Buffer
@@ -211,8 +214,9 @@ pub fn gpu_list() -> Vec<Graphics> needs { Native } fails { GpuFailure } {
 /// `card` is a position in `gpu_list`; without one, the best real graphics card is used. `room` is
 /// how many remembered tokens to make space for at first, and `spare` how many bytes to leave free for
 /// a drafter. `rounded` is for `Gpu.tune`: with bytes.comp's way, subgroups and tiles in it, that lets the card
-/// round vectors to 8 bits to check guesses. Empty, it never does.
-pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room: u64, spare: u64, rounded: Vec<u32>) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
+/// round vectors to 8 bits to check guesses. Empty, it never does. With `whole`, every layer remembers the whole
+/// conversation, also those that can't look back that far.
+pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room: u64, spare: u64, rounded: Vec<u32>, whole: bool = false) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
     let s = m.shape
     let v = Vulkan.open()?
     let cards = v.cards()?
@@ -228,6 +232,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     let .Some(c) = c else { fail GpuFailure { what: "there is no GPU $best (see --gpus)" } }
 
     let kv = s.kv_heads * s.head
+    let forget = Forget.new(s.window, whole)
     let (_, floats) = places(m, room)
     let count: u64 = match layers {
         .Some(n) => std.num.min(n, s.layers),
@@ -237,7 +242,8 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
             let used = floats * 4 + STAGE + m.out.size() + spare
             let n: u64 = 0
             while n < s.layers {
-                used += m.layers[s.layers - 1 - n].size() + room * kv * 8
+                let y = m.layers[s.layers - 1 - n]
+                used += y.size() + (if y.sliding { std.num.min(room, forget.most) } else { room }) * kv * 8
                 if used > left { break }
                 n += 1
             }
@@ -261,8 +267,9 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     for i in first..s.layers {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }
-        let keys = dev.buffer(room * kv * 4, false)?
-        let values = dev.buffer(room * kv * 4, false)?
+        let mine_room = if y.sliding { std.num.min(room, forget.most) } else { room }
+        let keys = dev.buffer(mine_room * kv * 4, false)?
+        let values = dev.buffer(mine_room * kv * 4, false)?
         let mine = bends.len()
         for b in y.bends {
             bends.push(place(mut dev, stage, m.extra, b.a)?)
@@ -318,7 +325,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     // One workgroup scales a whole long vector, and a big one waits for more numbers at once.
     let wide: u32 = if c.group >= 512 { 512 } else { 64 }
     Gpu {
-        first, layers: placed, bends, out, out_norm, room, at, work, fixed, stage, muls, many, few, tiled, fast, one: Pick.none(), quick: Pick.none(), eight: Pick.none(), twice: Pick.none(), brief: 0,
+        first, layers: placed, bends, out, out_norm, room, forget, slots: [], at, work, fixed, stage, muls, many, few, tiled, fast, one: Pick.none(), quick: Pick.none(), eight: Pick.none(), twice: Pick.none(), brief: 0,
         top_one: dev.best_of(1)?, top_many: dev.best_of(TOPS)?,
         rounded: rounded.clone(), pack: 0, split: 0, packed: at.packed, holds: (0, 0, 0), uneven: [], scanned: false, prompt: Prompt.none(),
         base: dev.pair(work, fixed)?,
@@ -440,10 +447,13 @@ priv fn Gpu.grow(mut g: Gpu, m: Model, need: u64) needs { Native } fails { GpuFa
     let kv = s.kv_heads * s.head * 4
     for i in 0..g.layers.len() {
         let y = g.layers[i]
-        let keys = g.d.buffer(room * kv, false)?
-        let values = g.d.buffer(room * kv, false)?
-        g.d.carry(y.keys, 0, keys, 0, g.room * kv)
-        g.d.carry(y.values, 0, values, 0, g.room * kv)
+        let sliding = m.layers[g.first + i].sliding
+        let (old, new) = (g.room_of(sliding, g.room), g.room_of(sliding, room))
+        if old == new { continue }
+        let keys = g.d.buffer(new * kv, false)?
+        let values = g.d.buffer(new * kv, false)?
+        g.d.carry(y.keys, 0, keys, 0, old * kv)
+        g.d.carry(y.values, 0, values, 0, old * kv)
         g.d.finish()?
         g.d.repair(y.past, keys, values)
         g.d.drop_buffer(y.keys)
@@ -613,6 +623,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
     let p = g.at
     let kv = s.kv_heads * s.head
     let more = g.prompt.coming.len() > 0
+    let rolling = g.make_way(m, start, n)?
 
     let angles: Vec<f32> = Vec.with_capacity(n * s.head)
     for t in 0..n {
@@ -644,15 +655,17 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         g.bend(y, on, [(.Q, p.a, p.q), (.K, p.a, p.k), (.V, p.a, p.v), (.AttnGate, p.a, p.open)], n)
         g.step("weights")
         let turned = !glimmer || y.sliding
+        // Where the new tokens' keys and values go in this layer's memory.
+        let at = if y.sliding { rolling } else { start }
         g.prepare(s, g.asks, 0, s.heads, p.q, if glimmer { .Some(on.q_norm) } else { .None }, turned, 0, n)
-        g.prepare(s, g.answers, on.past, s.kv_heads, p.k, if glimmer { .Some(on.k_norm) } else { .None }, turned, start * kv, n)
+        g.prepare(s, g.answers, on.past, s.kv_heads, p.k, if glimmer { .Some(on.k_norm) } else { .None }, turned, at * kv, n)
         g.step("queries and keys")
         let window: u64 = if y.sliding { s.window } else { 0 }
-        let some = std.num.min(n, std.num.max(p.looks / (s.heads * (start + n)), 1))
+        let some = std.num.min(n, std.num.max(p.looks / (s.heads * (at + n)), 1))
         let t: u64 = 0
         if g.prompt.together != 0 && n > FEW {
             g.d.run(g.prompt.together, g.base, on.past, [
-                s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), start.to_u32(), window.to_u32(),
+                s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), at.to_u32(), window.to_u32(),
                 p.q.to_u32(), p.mixed.to_u32(), 0, 0, 0, p.open.to_u32(), n.to_u32(),
             ], s.heads, (n + ASKING - 1) / ASKING)
             // If this was all, the longer wait below is enough.
@@ -661,14 +674,14 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         }
         if g.recall.asks != 0 && n <= FEW {
             let how = if g.glimpse.asks != 0 && n * (s.heads / s.kv_heads) >= GLIMPSED { g.glimpse } else { g.recall }
-            g.recall(how, g.base, on.past, Glance { heads: s.heads, kv_heads: s.kv_heads, head: s.head, start, window, n, block: false, q: p.q, open: p.open, dst: p.mixed, parts: p.look, room: p.looks }, "attention")
+            g.recall(how, g.base, on.past, Glance { heads: s.heads, kv_heads: s.kv_heads, head: s.head, start: at, window, n, block: false, q: p.q, open: p.open, dst: p.mixed, parts: p.look, room: p.looks }, "attention")
             g.step("attention")
             t = n
         }
         while t < n {
             let now = std.num.min(some, n - t)
             g.d.run(g.attend, g.base, on.past, [
-                s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), start.to_u32(), window.to_u32(),
+                s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), at.to_u32(), window.to_u32(),
                 p.q.to_u32(), p.mixed.to_u32(), p.look.to_u32(), t.to_u32(), 0, p.open.to_u32(),
             ], s.heads, now)
             g.step("attention")

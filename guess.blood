@@ -39,7 +39,9 @@ pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32
         return a.after(m, mut mem, want)?
     }
     // Forget the guesses that were wrong.
-    mem.rewind(m, ids.len() - 1)
+    // They are always recent enough, since nothing is ever dropped after the last sure token.
+    let left = mem.rewind(m, ids.len() - 1)
+    assert left + 1 == ids.len()
     a.hits = 0
     a.guess = if !a.on || mem.gpu.len() == 0 { [] }
         else if mem.gpu[0].draft.len() == 0 { repeat_of(ids) }

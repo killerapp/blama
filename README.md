@@ -40,7 +40,7 @@ On a CPU with AVX-512 VNNI (Intel Ice Lake, AMD Zen 4, or newer), build with `BL
 ./blama model.gguf -p "Hello" --gpu-layers 20
 ```
 
-`--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory.
+`--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory; see "Long conversations" below.
 
 The GPU multiplies by full-precision vectors, where the CPU first rounds them to 8 bits. Scores from the two therefore differ slightly for packed formats, and the GPU's are the closer ones.
 
@@ -90,6 +90,28 @@ With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 draf
 When it starts, blama reads a batch of made-up tokens, so that the card is awake and its shaders ready before the first prompt. While the card reads one batch of a long prompt, the processor prepares the next, and only the last batch gets scores.
 
 `--bench N` times card N's matrix steps by themselves on random weights, for tuning the shaders. `--profile` times every step on the card's own clock while it answers a prompt, and prints where the time went.
+
+### Long conversations
+
+39 of Glimmer's 52 layers only look back 2,048 tokens. On a card, blama lets them forget the rest (`forget.blood`). They share a rolling memory of 5,120 tokens, whose last 2,048 move to the front when it is full. The other 13 layers remember everything, and so do layers on the CPU.
+
+| tokens in the conversation | every layer remembers all | with forgetting |
+|---|---|---|
+| up to 4,096 | 416 MB | 416 MB |
+| 8,192 | 832 MB | 598 MB |
+| 32,768 | 3,328 MB | 1,222 MB |
+| 131,072 | 13,312 MB | 3,718 MB |
+
+These are calculated from the sizes of the buffers for keys and values. Room is set aside in steps that double, so a conversation of 40,000 tokens takes as much as one of 65,536. Weights and working space come on top.
+
+The replies are the same, bit for bit: `forget_tests.blood` compares the two on a card, and proves for a small conversation that no layer ever misses a token it looks at. What it costs:
+
+- **Going back can mean rereading.** Up to 5,120 tokens, a conversation can be taken back to any point. A longer one only goes back to where the rolling memory last moved, or to the end of one of the last four prompts, and blama rereads what comes after that. So dropping the thoughts from the last reply, or asking for it again, stays quick. Changing something before those four prompts means reading everything again: at the speed above, about 40 seconds for 100,000 tokens.
+- **The same long instructions in a new conversation** are read again the first time, if the last conversation outgrew the 5,120 tokens. The point where the two part then counts as the end of a prompt, so going back there is quick while it is among the last four.
+- **Some of the computer's own memory.** What the layers saw at the end of a prompt is kept there once the card forgets it: 166 MB for each of up to four, and only in conversations of more than 5,120 tokens.
+- **A short pause.** Every 2,500 tokens or so, 156 MB move within the card, and sometimes another 166 MB to the computer. That hasn't been timed on a real card yet.
+
+`--remember-all` turns it off. That suits conversations whose earlier parts change often, if the card has the memory.
 
 ### With a LoRA
 
@@ -151,6 +173,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `tokenizer.blood`, `unicode_table.blood`: text to tokens and back
 - `model.blood`: loading, the transformer itself, choosing tokens
 - `gpu.blood`: the transformer on a graphics card
+- `forget.blood`: what layers that only look back so far may forget, and going back to earlier text
 - `guess.blood`: guessing tokens ahead
 - `draft.blood`: Glimmer's drafter, on the GPU
 - `judge.blood`: comparing 8-bit readings of a text with 16-bit ones

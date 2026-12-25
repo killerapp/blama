@@ -44,7 +44,7 @@ priv fn note(scores: [f32], next: Option<u32>, ids: [f32], mut out: [f32]) {
 /// Reads `ids` from the start, `batch` at a time, and answers notes on each. `like` holds an earlier
 /// reading's, to keep the same tokens, or nothing.
 pub fn Model.sit(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, batch: u64, like: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
-    mem.rewind(m, 0)
+    let _ = mem.rewind(m, 0)
     let notes: Vec<f32> = Vec.filled(ids.len() * NOTE, 0.0)
     let words = m.shape.words
     let at: u64 = 0

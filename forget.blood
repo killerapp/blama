@@ -1,0 +1,162 @@
+namespace blama
+
+// Forgetting what can't be seen. Three of four Glimmer layers only look back `window` tokens, so on a card they
+// share a rolling memory: when it is full, its last `window` tokens move to the front, like the drafter's. Their
+// places in it then differ from their positions in the conversation, which is all the attention shaders notice.
+//
+// The price is that the conversation can't be taken back to just any point. What the layers saw there may be
+// gone, and it can't be made again without reading everything before it. So the last few places where a prompt
+// ended are marked, and what was in sight there goes to the computer's own memory before it is lost.
+
+/// How many places are marked.
+pub const MARKS: u64 = 4
+/// A new prompt may part from the old one a little before the old one's end, so this many tokens more are saved.
+priv const MARGIN: u64 = 128
+/// Stands for no slot.
+priv const UNSAVED: u64 = std.u64.MAX
+
+/// A place in the conversation to go back to: the tokens from `from` up to `at` are saved in `slot`, or not yet.
+@derive(Copy, Eq, Hash)
+pub struct Haven { pub at: u64, pub from: u64, pub slot: u64 }
+
+/// What the layers with a window remember, all of them the same.
+@derive(Eq, Hash)
+pub struct Forget {
+    pub kept: Kept
+    /// Oldest first.
+    pub marks: Vec<Haven>
+    /// The slot that has to be put back before the next tokens are read, and how many tokens of it.
+    pub back: Option<(u64, u64)>
+    window: u64, margin: u64, limit: u64
+    /// The most tokens they have room for.
+    pub most: u64
+}
+
+/// `count` tokens from place `from` on that go to `slot`.
+@derive(Copy)
+pub struct Saving { pub from: u64, pub count: u64, pub slot: u64 }
+
+/// With `whole`, nothing is forgotten.
+pub fn Forget.new(window: u64, whole: bool) -> Forget {
+    // Room for the window twice, so that it moves clear of where it was, and for a few batches between moves.
+    Forget { kept: Kept { from: 0, held: 0 }, marks: [], back: .None, window, margin: MARGIN, limit: MARKS, most: if whole || window == 0 { std.u64.MAX } else { 2 * window + 2 * BATCH } }
+}
+
+/// The most tokens a slot holds.
+pub fn Forget.span(f: Forget) -> u64 { f.window + f.margin }
+
+/// Whether the token after `n` finds all it may look at in a memory that starts at `from`.
+priv fn Forget.sees(f: Forget, from: u64, n: u64) -> bool { n >= from && (from == 0 || n - from >= f.window) }
+
+/// Takes the conversation back to its first `n` tokens, or to fewer if what is needed there is gone. Answers how
+/// many are left. The rest has to be read again.
+pub fn Forget.rewind(mut f: Forget, n: u64) -> u64 {
+    let left = n
+    if !f.sees(f.kept.from, n) || n - f.kept.from > f.kept.held {
+        left = 0
+        let best: Option<Haven> = .None
+        for m in f.marks {
+            let at = std.num.min(m.at, n)
+            if m.slot != UNSAVED && f.sees(m.from, at) && at > left { left = at; best = .Some(m) }
+        }
+        f.back = .None
+        f.kept = Kept { from: 0, held: 0 }
+        if best is .Some(m) {
+            f.kept = Kept { from: m.from, held: left - m.from }
+            f.back = .Some((m.slot, left - m.from))
+        }
+    }
+    // What was marked after that belongs to other text now.
+    let marks: Vec<Haven> = []
+    for i in 0..f.marks.len() {
+        let m = f.marks[i]
+        m.at = std.num.min(m.at, left)
+        if m.at == 0 || (m.slot != UNSAVED && !f.sees(m.from, m.at)) { continue }
+        if marks.len() > 0 && marks[marks.len() - 1].at == m.at {
+            if marks[marks.len() - 1].slot != UNSAVED { continue }
+            marks.truncate(marks.len() - 1)
+        }
+        marks.push(m)
+    }
+    f.marks = marks
+    // Text that was kept up to here once may be again, such as long instructions that many conversations share.
+    if left < n { f.mark(n) }
+    left
+}
+
+/// Marks the conversation's first `at` tokens as a point to go back to. They may still have to be read.
+pub fn Forget.mark(mut f: Forget, at: u64) {
+    if at == 0 { return }
+    let marks: Vec<Haven> = []
+    for m in f.marks { if m.at == at { return } }
+    let from: u64 = if f.marks.len() >= f.limit { f.marks.len() + 1 - f.limit } else { 0 }
+    for i in from..f.marks.len() { marks.push(f.marks[i]) }
+    marks.push(Haven { at, from: 0, slot: UNSAVED })
+    f.marks = marks
+}
+
+/// Takes in the `n` tokens from `start` on, in a memory that has room for `room` now. Answers where they go, and
+/// what must be saved before anything moves.
+pub fn Forget.take(mut f: Forget, start: u64, n: u64, room: u64) -> (Berth, Vec<Saving>) {
+    let old = f.kept
+    // `rewind` comes before any step back, and says how far it went.
+    assert old.place(start) is .Some(_) && f.sees(old.from, start)
+    let berth = f.kept.take(start, n, f.window, room)
+    let saves: Vec<Saving> = []
+    if berth.moved is .None { return (berth, saves) }
+    for i in 0..f.marks.len() {
+        let m = f.marks[i]
+        // Later ones are still in sight.
+        if m.slot != UNSAVED || m.at > start { continue }
+        m.from = std.num.max(old.from, m.at.saturating_sub(f.span()))
+        m.slot = 0
+        while taken_by(f.marks, m.slot) { m.slot += 1 }
+        f.marks[i] = m
+        saves.push(Saving { from: m.from - old.from, count: m.at - m.from, slot: m.slot })
+    }
+    (berth, saves)
+}
+priv fn taken_by(marks: Vec<Haven>, slot: u64) -> bool {
+    for m in marks { if m.slot == slot { return true } }
+    false
+}
+
+/// Tokens' worth of room for a layer when the conversation has room for `room`.
+pub fn Gpu.room_of(g: Gpu, sliding: bool, room: u64) -> u64 { if sliding { std.num.min(room, g.forget.most) } else { room } }
+
+/// Gets the memory of the layers with a window ready for `n` tokens from `start` on, and answers where they go.
+/// Nothing on the card uses that memory at this point, and what comes next waits for these copies.
+pub fn Gpu.make_way(mut g: Gpu, m: Model, start: u64, n: u64) -> u64 needs { Native } fails { GpuFailure } {
+    let kv = m.shape.kv_heads * m.shape.head * 4
+    let span = g.forget.span() * kv
+    let sliding: Vec<u64> = []
+    for i in 0..g.layers.len() { if m.layers[g.first + i].sliding { sliding.push(i) } }
+    if sliding.len() == 0 { return start }
+    if g.forget.back is .Some((slot, count)) {
+        for j in 0..sliding.len() {
+            let y = g.layers[sliding[j]]
+            g.d.carry(g.slots[slot], j * 2 * span, y.keys, 0, count * kv)
+            g.d.carry(g.slots[slot], (j * 2 + 1) * span, y.values, 0, count * kv)
+        }
+        g.d.hand_over()
+        g.forget.back = .None
+    }
+    let (berth, saves) = g.forget.take(start, n, g.room_of(true, g.room))
+    for s in saves {
+        while g.slots.len() <= s.slot { g.slots.push(g.d.buffer(sliding.len() * 2 * span, true)?) }
+        for j in 0..sliding.len() {
+            let y = g.layers[sliding[j]]
+            g.d.carry(y.keys, s.from * kv, g.slots[s.slot], j * 2 * span, s.count * kv)
+            g.d.carry(y.values, s.from * kv, g.slots[s.slot], (j * 2 + 1) * span, s.count * kv)
+        }
+    }
+    if berth.moved is .Some(from) {
+        if saves.len() > 0 { g.d.hand_over() }
+        for i in sliding {
+            let y = g.layers[i]
+            g.d.carry(y.keys, from * kv, y.keys, 0, m.shape.window * kv)
+            g.d.carry(y.values, from * kv, y.values, 0, m.shape.window * kv)
+        }
+    }
+    berth.at
+}

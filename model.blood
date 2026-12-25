@@ -239,13 +239,19 @@ pub fn Memory.new(m: Model, move gpu: Vec<Gpu>) -> Memory {
     Memory { len: 0, keys, values, gpu: move gpu }
 }
 
-/// Forgets everything after the first `n` tokens. A GPU just writes over what it forgot.
-pub fn Memory.rewind(mut mem: Memory, m: Model, n: u64) {
-    if n >= mem.len { return }
+/// Forgets everything after the first `n` tokens. A GPU just writes over what it forgot. If it no longer has what
+/// its layers saw there, it goes back further. Answers how many tokens are left; the rest must be read again.
+pub fn Memory.rewind(mut mem: Memory, m: Model, n: u64) -> u64 {
+    if n >= mem.len { return mem.len }
+    let n = if mem.gpu.len() > 0 { mem.gpu[0].forget.rewind(n) } else { n }
     let w = m.shape.kv_heads * m.shape.head
     for l in 0..mem.keys.len() { mem.keys[l].truncate(n * w); mem.values[l].truncate(n * w) }
     mem.len = n
+    n
 }
+
+/// Marks this point of the conversation as one to go back to, such as the end of a prompt.
+pub fn Memory.mark(mut mem: Memory) { if mem.gpu.len() > 0 { mem.gpu[0].forget.mark(mem.len) } }
 
 /// Scales `x` to unit root-mean-square, then by `by` when it isn't empty.
 pub fn rms_norm(mut x: [f32], by: [f32], eps: f32) {
