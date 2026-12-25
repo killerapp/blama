@@ -422,7 +422,7 @@ pub fn tile_runs(kind: Kind, t: TileShape, group: u32, tall: u32, wide: u32, pad
 }
 
 /// Appends `part` and answers where it starts.
-priv fn tuck(mut all: Vec<f32>, part: Vec<f32>) -> u64 {
+pub fn tuck(mut all: Vec<f32>, part: Vec<f32>) -> u64 {
     let at = all.len()
     all.append_copy(part)
     at

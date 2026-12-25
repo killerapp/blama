@@ -12,7 +12,7 @@ test "a pass's numbers don't overlap" {
             assert at == next
             next += size
         }
-        assert p.packed == next && p.tops >= next + batch * (19968 / 4 + 78 * 3) && p.lists > p.tops && p.look > p.lists && all >= p.look + batch * 32 * 132 && all >= p.look + 32 * 131072
+        assert p.packed == next && p.tops >= next + batch * (19968 / 4 + 78 * 3) && p.lists > p.tops && p.look > p.lists && all >= p.look + batch * 32 * 132 && all >= p.look + 256 * 32 * 132
     }
 }
 
@@ -23,10 +23,14 @@ test "matrices become one on the card, in order" {
         let parts = [Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 5 }, Tensor { kind: .Q4_K, at: 5 * 288, cols: 512, rows: 3 }, Tensor { kind: .Q4_K, at: 8 * 288, cols: 512, rows: 1200 }]
         let d = even_weights(1208 * 288, mut seed)
         for t in parts { assert joins(d, t) }
-        let j = c.join(d, parts)?
-        assert j.rows == 1208 && j.first == [0, 5, 8] && j.stride() == 288
-        let back = c.read_f32(j.span, 0, 1208 * 72)?
-        for i in 0..back.len() { assert back[i].to_bits() == word(d, i * 4) }
+        let by = c.splitter()?
+        let j = c.join(by, d, parts)?
+        assert j.rows == 1208 && j.first == [0, 5, 8]
+        let back = c.read_f32(j.span, 0, 1208 * 68)?
+        let (weights, scales) = split_weights(d, Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 1208 })
+        for i in 0..weights.len() / 4 { assert back[i].to_bits() == word(weights, i * 4) }
+        for i in 0..scales.len() { assert back[weights.len() / 4 + i].to_bits() == scales[i].to_bits() }
+        c.drop_splitter(by)?
         c.drop_span(j.span)?
     } }
 }
