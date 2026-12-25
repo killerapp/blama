@@ -72,7 +72,18 @@ Vectors are rounded to 8 bits in one of two ways. With `--bulk fine`, the one bl
 
 `--bench-prompts N` times both on card N next to the steps they replace, and says whether their answers are right. `stream_tests.blood`, `bulk_tests.blood` and `together_tests.blood` run the compiled shaders with the 4090's matrix sizes on the card made of Blood code.
 
-With a drafter, the guesses of a round may branch. The drafter gives 16 likely tokens for each place and says how well they go after each other. blama turns that into chances and checks the 15 guesses that the text is most likely to reach, so where the drafter isn't sure, there are several for one place. The idea and how much it helps are described for DFlash 2 drafters in [Arbora](https://arxiv.org/abs/2611.38735); in blama it isn't timed on a real card yet. Each guess only sees the ones it follows (`sight.glsl`), and what is remembered of those that come true is then moved side by side (`tidy.comp`). `--one-chain` turns it off.
+With a drafter, the guesses of a round may branch. The drafter gives 16 likely tokens for each place and says how well they go after each other. blama turns that into chances and checks the 15 guesses that the text is most likely to reach, so where the drafter isn't sure, there are several for one place. The idea is described for DFlash 2 drafters in [Arbora](https://arxiv.org/abs/2611.38735), which also trains a part for it; blama uses the drafter as it is. Each guess only sees the ones it follows (`sight.glsl`), and what is remembered of those that come true is then moved side by side (`tidy.comp`). `--one-chain` turns it off.
+
+On an RTX 4090 with `--round auto`, blama wrote this many tokens a second (median of three starts, or one start where marked). llama.cpp's figures are from the same morning.
+
+| after a prompt of | branches | `--one-chain` | llama.cpp |
+|---|---|---|---|
+| 3,959 tokens | 132 | 99 | 112 |
+| 11,694 tokens | 242 | 253 | 246 |
+| 195 tokens, code (once) | 177 | 181 | 157 |
+| 790 tokens (once) | 322 | 319 | 262 |
+
+A round takes the same time either way. At 11,694 tokens the ranges overlap (241 to 259 and 242 to 254). The texts part after a few dozen tokens, since 8-bit rounding differs between batches, and other words are easier or harder to guess, so part of these differences is chance. On the same text, by `tools/guesses.py`, branches get 17% more tokens a round than one chain at 3,959 tokens, 6% at 11,694, 7% for code, and none at 790.
 
 `--log-guesses FILE` notes what a drafter weighed for every token it writes: the 16 likeliest tokens at each place, their scores, and how well they go after each other. It checks no guesses meanwhile, so it is slow. `tools/guesses.py` plays rounds on such notes, to see what other ways of using the guesses would be worth.
 
