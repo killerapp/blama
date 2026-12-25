@@ -664,10 +664,10 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         let some = std.num.min(n, std.num.max(p.looks / (s.heads * (at + n)), 1))
         let t: u64 = 0
         if g.prompt.together != 0 && n > FEW {
-            g.d.run(g.prompt.together, g.base, on.past, [
+            g.look_together(on.past, [
                 s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), at.to_u32(), window.to_u32(),
                 p.q.to_u32(), p.mixed.to_u32(), 0, 0, 0, p.open.to_u32(), n.to_u32(),
-            ], s.heads, (n + ASKING - 1) / ASKING)
+            ], s.heads, n)
             // If this was all, the longer wait below is enough.
             if more && l + 1 == s.layers { g.d.mark("attention") } else { g.step("attention") }
             t = n

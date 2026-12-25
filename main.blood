@@ -163,6 +163,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         else if bulk.len() > 0 || together { gpus[0].hurry(m, d, bulk, together)? }
         gpus[0].warm(m)?
         gpus[0].size_up(m, profile)?
+        gpus[0].size_up_looks(m, profile)?
         if profile { std.sys.Stdio.eprintln("blama: ${tenth((std.sys.Clock.now() - before).to_f64() / 1e9)} s of checks and warming up in all") }
     }
     let mem = Memory.new(m, move gpus)

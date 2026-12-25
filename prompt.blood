@@ -2,7 +2,7 @@ namespace blama
 
 // Reading a prompt fast. Both steps here work on many tokens at once and are off unless asked for,
 // since 8-bit rounding can change the text a little: `--bulk` multiplies Q4_K weights with 8-bit
-// matrix hardware (bulk.comp), and `--together` lets 32 tokens of a head look back together (together.comp).
+// matrix hardware (bulk.comp), and `--together` lets 32 or 64 tokens of a head look back together (together.comp).
 
 /// The two steps, or 0 for one that isn't used.
 pub struct Prompt {
@@ -12,7 +12,10 @@ pub struct Prompt {
     tail: u64
     /// The weights it can do: those with one scale and one offset in every block.
     flat: Vec<u64>
+    /// together.comp for `ASKING` tokens a workgroup, or 0.
     pub together: u64
+    /// The same in every shape there is to choose from. With none, the one above is used.
+    pub lookers: Vec<Looker> = []
     /// stream.comp in every shape there is to choose from. With any, bulk.comp isn't used.
     pub shapes: Vec<Shaped> = []
     /// Whether the largest of every 256 numbers of a vector is kept apart, so that the others round better.
@@ -46,6 +49,16 @@ pub struct Share { pub shape: u64, pub groups: u64, pub whole: bool, pub cost: f
 @derive(Copy)
 priv struct Mend { pipe: u64, push: [u32; 6], tiles: u64 }
 
+/// together.comp for workgroups that take `asks` new tokens each. `each` is how long a core takes for a
+/// workgroup, in no particular unit, and `beside` how many fit on a core together.
+@derive(Copy)
+pub struct Looker { pub pipe: u64, pub asks: u64, pub beside: u64, pub each: f64 }
+
+/// Shapes of together.comp, as invocations and new tokens, and how long a core should take for one. That is a
+/// guess, for cards that aren't timed. More tokens share what is read, but leave more of the card idle when
+/// a batch is small.
+priv const LOOKERS: [(u32, u32, f64); 3] = [(256, 32, 1.0), (256, 64, 1.3), (128, 32, 1.6)]
+
 /// As many cores as an RTX 4090 has, for cards that don't say.
 pub const CORES: u64 = 128
 
@@ -62,7 +75,7 @@ pub fn Prompt.none() -> Prompt { Prompt { bulk: 0, tall: 1, wide: 1, tail: 0, fl
 pub const TAIL: u64 = 128
 priv const TAIL_SHAPE: (u32, u32, u32) = (128, 64, 64)
 
-/// How many new tokens a workgroup of together.comp takes.
+/// How many new tokens a workgroup of together.comp takes, unless there is a better shape.
 pub const ASKING: u64 = 32
 
 /// bulk.comp's settings for `group` invocations that make `tall` rows by `wide` vectors, or none if the
@@ -122,13 +135,48 @@ pub fn share_out(shapes: Vec<Shaped>, cores: u64, rows: u64, blocks: u64, n: u64
     best
 }
 
-/// together.comp's settings for heads of `head` numbers, or none if the card can't.
-pub fn together_settings(t: TileShape, group: u32, head: u32, gated: bool) -> Option<[u32; 5]> {
+/// together.comp's settings for heads of `head` numbers and `asks` new tokens, or none if the card can't.
+pub fn together_settings(t: TileShape, group: u32, head: u32, gated: bool, asks: u32 = 32) -> Option<[u32; 9]> {
     if head == 0 || head % 64 != 0 || group < 128 || group > 256 || group % t.sub != 0 || head * 16 % group != 0 { return .None }
-    if 32 % t.edge != 0 || t.edge * t.edge < t.sub { return .None }
+    if asks != 32 && asks != 64 || 32 % t.edge != 0 || t.edge * t.edge < t.sub { return .None }
     // Vectors, scores, their shares, the best of them, and what's left.
-    if head * 128 + 8192 + 4096 + group * 4 + 256 + t.edge * t.edge * 4 > t.shared { return .None }
-    .Some([group, head, t.edge, t.sub, if gated { 1 } else { 0 }])
+    if looks_take(t, group, head, asks) > t.shared { return .None }
+    let (downs, deeps, subs) = (asks / t.edge, head / t.edge, group / t.sub)
+    // A subgroup makes a column of scores, and a block of the blend.
+    let looks = smallest(downs, (downs * (64 / t.edge) + subs - 1) / subs)
+    let blends = (downs * deeps + subs - 1) / subs
+    let tall: u32 = if blends >= 4 && downs % 2 == 0 { 2 } else { 1 }
+    let wide = smallest(deeps, (blends + tall - 1) / tall)
+    if looks == 0 || wide == 0 { return .None }
+    .Some([group, head, t.edge, t.sub, if gated { 1 } else { 0 }, asks, looks, tall, wide])
+}
+
+/// The shared memory that takes, in bytes.
+priv fn looks_take(t: TileShape, group: u32, head: u32, asks: u32) -> u32 { head * 128 + asks * (256 + 128 + 8) + group * 4 + t.edge * t.edge * 4 }
+
+/// The smallest number from `least` on that `n` can be divided by, or 0.
+priv fn smallest(n: u32, least: u32) -> u32 {
+    for i in std.num.max(least, 1)..n + 1 { if n % i == 0 { return i } }
+    0
+}
+
+/// Which shape should be done first with `n` new tokens for each of `heads` heads. Every core does the
+/// same number of workgroups, or waits for those that do one more.
+pub fn pick_looker(lookers: Vec<Looker>, cores: u64, heads: u64, n: u64) -> Looker {
+    let best = lookers[0]
+    for l in lookers { if l.takes(cores, heads, n) < best.takes(cores, heads, n) { best = l } }
+    best
+}
+
+priv fn Looker.takes(l: Looker, cores: u64, heads: u64, n: u64) -> f64 {
+    let slots = cores * l.beside
+    ((heads * ((n + l.asks - 1) / l.asks) + slots - 1) / slots).to_f64() * l.each
+}
+
+/// Records attention for `n` new tokens with together.comp. `past` has the keys and values.
+pub fn Gpu.look_together(mut g: Gpu, past: u64, push: [u32; 13], heads: u64, n: u64) needs { Native } {
+    let l = if g.prompt.lookers.len() > 0 { pick_looker(g.prompt.lookers, g.prompt.cores, heads, n) } else { Looker { pipe: g.prompt.together, asks: ASKING, beside: 1, each: 1.0 } }
+    g.d.run(l.pipe, g.base, past, push, heads, (n + l.asks - 1) / l.asks)
 }
 
 /// What `Gpu.hurry` takes instead of a shape, to have the card choose one, and for `BULK_FINE` to keep the
@@ -204,6 +252,13 @@ pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) 
     if together {
         if together_settings(tiles, 256, m.shape.head.to_u32(), m.shape.family == .MuseGlimmer) is .Some(settings) {
             g.prompt.together = g.d.pipeline(TOGETHER_SPV, settings)?
+            if tiles.cores > 0 { g.prompt.cores = tiles.cores.to_u64() }
+            for (group, asks, each) in LOOKERS {
+                let (head, gated) = (m.shape.head.to_u32(), m.shape.family == .MuseGlimmer)
+                let .Some(s) = together_settings(tiles, group, head, gated, asks) else { continue }
+                let beside: u64 = if group <= 128 && looks_take(tiles, group, head, asks) * 2 <= tiles.shared { 2 } else { 1 }
+                g.prompt.lookers.push(Looker { pipe: g.d.pipeline(TOGETHER_SPV, s)?, asks: asks.to_u64(), beside, each })
+            }
             // Rounds of guesses can do theirs that way too, and so can a drafter.
             g.glimpse = g.d.glimpse(m.shape.head, m.shape.family == .MuseGlimmer)?
             if g.draft.len() > 0 {
@@ -397,5 +452,84 @@ pub fn Gpu.size_up(mut g: Gpu, m: Model, loud: bool) needs { Native, std.sys.Std
     g.prompt.shapes = move kept
     g.holds = (0, 0, 0)
     // Trying them was not part of answering anything.
+    let _ = g.spent()
+}
+
+/// Tries every shape of together.comp on made-up tokens, with and without a window. Those that differ from
+/// focus.comp on this card are dropped, and on a real card the others are timed, for `pick_looker`.
+pub fn Gpu.size_up_looks(mut g: Gpu, m: Model, loud: bool) needs { Native, std.sys.Stdio, std.sys.Clock } fails { GpuFailure } {
+    if g.prompt.lookers.len() == 0 || g.layers.len() == 0 { return }
+    let s = m.shape
+    let (all, kv, y) = (s.heads * s.head, s.kv_heads * s.head, g.layers[0])
+    // On a real card, enough remembered tokens that reading them counts, as in a long prompt.
+    let room = std.num.min(g.room, g.forget.most)
+    let n = std.num.min(BATCH, room)
+    let start = std.num.min(room - n, if g.d.real { 1536 } else { 64 })
+    let (seen, few) = (start + n, std.num.min(n, 40))
+    // Queries, gates, keys and values, a few vectors of each again and again.
+    let seed: u64 = 11
+    let lot = 16 * std.num.max(all, kv)
+    let x: Vec<f32> = []
+    for _i in 0..lot { seed = random_step(seed); x.push(((seed >> 40).to_f32() / 8388608.0 - 1.0) * 2.0) }
+    g.stage.write_f32(0, x)
+    for (to, at, each, count) in [(g.work, g.at.q, all, n), (g.work, g.at.open, all, n), (y.keys, 0u64, kv, seen), (y.values, 0, kv, seen)] {
+        let t: u64 = 0
+        while t < count {
+            let some = std.num.min(16, count - t)
+            g.d.carry(g.stage, 0, to, (at + t * each) * 4, some * each * 4)
+            t += some
+        }
+    }
+    g.d.hand_over()
+    let kept: Vec<Looker> = []
+    // Glimmer's layers with a window see fewer tokens than there are.
+    for l in g.prompt.lookers {
+        let off: f64 = 0.0
+        for window in [0u64, n / 2 + 7] {
+            // The first tokens of the batch and the last.
+            for t in [0u64, n - few] {
+                let push: [u32; 13] = [
+                    s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), start.to_u32(), window.to_u32(),
+                    g.at.q.to_u32(), g.at.mixed.to_u32(), g.at.look.to_u32(), t.to_u32(), 0, g.at.open.to_u32(), n.to_u32(),
+                ]
+                let to = g.at.mixed + t * all
+                g.d.run(g.attend, g.base, y.past, push[0..12], s.heads, few)
+                let good = g.fetch(to, few * all)?
+                let none: Vec<f32> = Vec.filled(few * all, 0.0)
+                g.stage.write_f32(0, none)
+                g.d.carry(g.stage, 0, g.work, to * 4, none.len() * 4)
+                g.d.hand_over()
+                g.d.run(l.pipe, g.base, y.past, push, s.heads, (n + l.asks - 1) / l.asks)
+                off = std.num.max(off, apart(g.fetch(to, few * all)?, good))
+            }
+        }
+        let each = l.each
+        // 16-bit floats are off by half a percent at most on such numbers.
+        if !(off < 0.05) {
+            std.sys.Stdio.eprintln("blama: this card gets --together wrong for ${l.asks} tokens at a time (off by ${tenth(off * 100.0)}%), so it isn't used that way")
+            continue
+        }
+        if g.d.real {
+            let push: [u32; 13] = [
+                s.head.to_u32(), s.heads.to_u32(), (s.heads / s.kv_heads).to_u32(), kv.to_u32(), start.to_u32(), 0,
+                g.at.q.to_u32(), g.at.mixed.to_u32(), 0, 0, 0, g.at.open.to_u32(), n.to_u32(),
+            ]
+            let took: f64 = 0.0
+            let times: u64 = 8
+            while took == 0.0 {
+                let clock = std.sys.Clock.now()
+                for _j in 0..times { g.d.run(l.pipe, g.base, y.past, push, s.heads, (n + l.asks - 1) / l.asks); g.d.settle() }
+                g.d.finish()?
+                let all = std.sys.Clock.now() - clock
+                if all > 10000000 || times >= 512 { took = std.num.max(all, 1).to_f64() / times.to_f64() }
+                times *= 2
+            }
+            if loud { std.sys.Stdio.eprintln("blama: prompts, attention for ${l.asks} tokens at a time, ${l.beside} beside each other: ${tenth(took / 1e3)} us for $n tokens after $start, right") }
+            each *= took / l.takes(g.prompt.cores, s.heads, n)
+        }
+        kept.push(Looker { each, ..l })
+    }
+    if kept.len() == 0 { g.prompt.together = 0 }
+    g.prompt.lookers = move kept
     let _ = g.spent()
 }
