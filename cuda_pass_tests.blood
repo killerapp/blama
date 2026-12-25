@@ -60,7 +60,7 @@ priv fn small_glimmer() -> (Model, Vec<u8>) {
 }
 
 /// How large the difference between `a` and `b` is next to `b`.
-priv fn off_on_average(a: Vec<f32>, b: Vec<f32>) -> f64 needs { std.test.Asserts } {
+pub fn off_on_average(a: Vec<f32>, b: Vec<f32>) -> f64 needs { std.test.Asserts } {
     assert a.len() == b.len()
     let (off, all): (f64, f64) = (0.0, 0.0)
     for i in 0..a.len() { let (x, y) = (a[i].to_f64(), b[i].to_f64()); off += (x - y) * (x - y); all += y * y }
@@ -86,14 +86,14 @@ priv fn Model.bend_all(mut m: Model) {
 }
 
 /// Glimmer on the paper card beside one on the processor.
-priv struct Pair { m: Model, d: Vec<u8>, g: CudaModel, f: Follower, mem: Memory }
-priv fn Pair.new(bent: bool = false) -> Pair needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
+pub struct Pair { pub m: Model, pub d: Vec<u8>, pub g: CudaModel, pub f: Follower, pub mem: Memory }
+pub fn Pair.new(bent: bool = false) -> Pair needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
     let (m, d) = small_glimmer()
     if bent { m.bend_all() }
     assert not_for_cuda(m, d) is .None
     let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 32, false, .Blocks(1))?
     // Little enough room in layers with a window that what they remember has to move.
-    g.past.forget.most = 40
+    g.talks[0].past.forget.most = 40
     let f = Follower.new()?
     f.follow(mut g.c)?
     // The weight step may read past the last vector, and mustn't care what is there.
@@ -101,7 +101,7 @@ priv fn Pair.new(bent: bool = false) -> Pair needs { Cudas, std.test.Asserts } f
     let mem = Memory.new(m, [])
     Pair { m: move m, d: move d, g: move g, f: move f, mem: move mem }
 }
-priv fn Pair.on_card(mut p: Pair, ids: Vec<u32>, start: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
+pub fn Pair.on_card(mut p: Pair, ids: Vec<u32>, start: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
     // Both ways of handing over the tokens take turns.
     if start % 2 == 0 {
         assert p.g.knows(p.m, ids)
@@ -115,7 +115,7 @@ priv fn Pair.on_card(mut p: Pair, ids: Vec<u32>, start: u64, all: bool, more: bo
     if more { return [] }
     p.f.memory.floats(p.g.work.at + p.g.spots.scores * 4, (if all { ids.len() } else { 1 }) * 512)?
 }
-priv fn some_words(from: u64, n: u64) -> Vec<u32> { [((from + i) * 37 % 512).to_u32() for i in 0..n] }
+pub fn some_words(from: u64, n: u64) -> Vec<u32> { [((from + i) * 37 % 512).to_u32() for i in 0..n] }
 /// Scores differ because the processor rounds vectors in another way.
 priv fn alike(got: Vec<f32>, want: Vec<f32>) needs { std.test.Asserts } {
     let off = off_on_average(got, want)
@@ -135,7 +135,7 @@ test "a pass on the paper NVIDIA card gives the processor's scores" {
             if !more { alike(got, want) }
             start += n
         }
-        assert p.g.past.forget.kept.from > 0 && p.f.runs > 60
+        assert p.g.talks[0].past.forget.kept.from > 0 && p.f.runs > 60
     } }
 }
 
@@ -231,8 +231,8 @@ test "a round of 32 tokens on the paper NVIDIA card" {
         p.g.round_by(.Token)?
         q.g.round_by(.Token)?
         // More than a pair has, so that the round fits without moving anything.
-        p.g.past.forget.most = 80
-        q.g.past.forget.most = 80
+        p.g.talks[0].past.forget.most = 80
+        q.g.talks[0].past.forget.most = 80
         let _ = p.on_card(first, 0, false, true)?
         let _ = q.on_card(first, 0, false, true)?
         // Two chains of 15 and 14 guesses, and a short one.
@@ -295,7 +295,7 @@ test "a pass on a real NVIDIA card gives the processor's scores" {
             if !more { alike(got, want) }
             start += n
         }
-        assert g.past.forget.kept.from > 0
+        assert g.talks[0].past.forget.kept.from > 0
         g.c.time_steps()?
         let _ = g.read(m, Vec.filled(256, 0.5), start, 1, false, false)?
         g.c.add_up()?

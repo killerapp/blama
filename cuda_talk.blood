@@ -1,0 +1,111 @@
+namespace blama
+
+// One conversation on an NVIDIA card: all that the model and its drafter remember of it. Weights, programs and working memory
+// are shared by all conversations and stay in `CudaModel` and `CudaDraft`. Memory is named by address and size, so a
+// conversation's may as well be parts of a larger piece.
+
+/// What a drafter remembers of a conversation: keys and values of each of its layers, and which part of the text those are.
+pub struct DraftPast { pub layers: Vec<(Span_, Span_)>, pub kept: Kept }
+
+pub struct CudaTalk {
+    /// How many tokens it has. While `Memory` is at this one, its own `len` counts instead.
+    pub len: u64
+    /// Keys and values of every layer: 16-bit floats, token after token, for each its heads one after the other.
+    pub layers: Vec<(Span_, Span_)>
+    /// The bookkeeping of layers with a window, and those layers' memory once more.
+    pub past: CudaPast
+    /// How many tokens there is room for in layers that remember everything.
+    pub room: u64
+    /// The batch whose tokens must move next to each other: its first token, and which of it came true.
+    pub untidy: Option<(u64, Vec<u64>)>
+    /// One if there is a drafter.
+    pub draft: Vec<DraftPast>
+}
+
+/// Bytes of a token's keys in one layer. Its values take as many.
+pub fn Shape.each(s: Shape) -> u64 { s.kv_heads * s.head * 2 }
+
+/// Memory for a conversation of `room` tokens. `sliding` says which layers have a window. What it set aside is given back if there
+/// isn't enough.
+pub fn Cuda.new_talk(mut c: Cuda, s: Shape, sliding: Vec<bool>, batch: u64, room: u64, whole: bool) -> CudaTalk needs { Cudas } fails { GpuFailure } {
+    let past = CudaPast.new(s.window, s.each(), batch, whole)
+    let sizes: Vec<u64> = [(if slides { std.num.min(room, past.forget.most) } else { room }) * s.each() for slides in sliding]
+    let layers = c.span_pairs(sizes)?
+    for i in 0..sliding.len() { if sliding[i] { past.layers.push(layers[i]) } }
+    CudaTalk { len: 0, layers, past, room, untidy: .None, draft: [] }
+}
+
+/// Two pieces of memory of each of `sizes`, or none at all.
+pub fn Cuda.span_pairs(mut c: Cuda, sizes: Vec<u64>) -> Vec<(Span_, Span_)> needs { Cudas } fails { GpuFailure } {
+    let got: Vec<Span_> = []
+    let why = try { for size in sizes { got.push(c.span(size)?); got.push(c.span(size)?) }; "" } catch { GpuFailure { what } => what }
+    if why != "" {
+        for s in got { c.drop_span(s)? }
+        fail GpuFailure { what: why }
+    }
+    [(got[i * 2], got[i * 2 + 1]) for i in 0..sizes.len()]
+}
+
+/// One more conversation, empty, with room for `room` tokens. Answers which it is. If the card has no room for it, nothing changes.
+pub fn CudaModel.open_talk(mut g: CudaModel, room: u64) -> u64 needs { Cudas } fails { GpuFailure } {
+    g.c.use_here()?
+    let t = g.c.new_talk(g.shape, g.sliding, g.batch, room, g.whole)?
+    if g.draft.len() > 0 {
+        let more: Option<DraftPast> = .None
+        let why = try { more = .Some(g.c.draft_past(g.draft[0])?); "" } catch { GpuFailure { what } => what }
+        if why != "" {
+            g.c.drop_talk(move t)?
+            fail GpuFailure { what: why }
+        }
+        if move more is .Some(p) { t.draft.push(move p) }
+    }
+    g.talks.push(move t)
+    g.talks.len() - 1
+}
+/// Gives back what conversation `i` holds. Those after it move up by one. It can't be the one the model is at.
+pub fn CudaModel.close_talk(mut g: CudaModel, i: u64) needs { Cudas } fails { GpuFailure } {
+    assert i != g.now && i < g.talks.len()
+    g.c.use_here()?
+    let rest: Vec<CudaTalk> = []
+    let all: Vec<CudaTalk> = []
+    std.mem.swap(mut all, mut g.talks)
+    let gone: Vec<CudaTalk> = []
+    let n: u64 = 0
+    for t in move all { if n == i { gone.push(move t) } else { rest.push(move t) }; n += 1 }
+    g.talks = move rest
+    if g.now > i { g.now -= 1 }
+    for t in move gone { g.c.drop_talk(move t)? }
+}
+priv fn Cuda.drop_talk(mut c: Cuda, move t: CudaTalk) needs { Cudas } fails { GpuFailure } {
+    for (keys, values) in t.layers { c.drop_span(keys)?; c.drop_span(values)? }
+    for d in t.draft { for (keys, values) in d.layers { c.drop_span(keys)?; c.drop_span(values)? } }
+    c.drop_slots(move t.past)?
+}
+
+/// Makes room for `need` remembered tokens in conversation `i`, twice as much each time so that it is seldom needed.
+pub fn CudaModel.grow(mut g: CudaModel, i: u64, need: u64) needs { Cudas } fails { GpuFailure } {
+    if need <= g.talks[i].room { return }
+    let room = std.num.max(g.talks[i].room * 2, need)
+    let each = g.shape.each()
+    let j: u64 = 0
+    for l in 0..g.sliding.len() {
+        let mine = if g.sliding[l] { std.num.min(room, g.talks[i].past.forget.most) } else { room }
+        // One after the other, so that a failure leaves each layer with memory it can go on with.
+        if mine * each > g.talks[i].layers[l].0.size { g.talks[i].layers[l].0 = g.c.widen(g.talks[i].layers[l].0, mine * each)? }
+        if mine * each > g.talks[i].layers[l].1.size { g.talks[i].layers[l].1 = g.c.widen(g.talks[i].layers[l].1, mine * each)? }
+        if g.sliding[l] { g.talks[i].past.layers[j] = g.talks[i].layers[l]; j += 1 }
+    }
+    g.talks[i].room = room
+}
+
+/// Moves what is remembered of guesses that came true in conversation `i` side by side, before anything else is read there.
+pub fn CudaModel.tidy_up(mut g: CudaModel, i: u64) needs { Cudas } fails { GpuFailure } {
+    let .Some((start, taken)) = g.talks[i].untidy.clone() else { return }
+    g.talks[i].untidy = .None
+    let each = g.shape.each()
+    let all: Vec<(Span_, Span_)> = []
+    for l in 0..g.sliding.len() { if !g.sliding[l] { all.push(g.talks[i].layers[l]) } }
+    g.c.tidy(g.tidy, all, each, start, taken)?
+    if g.talks[i].past.forget.kept.place(start) is .Some(at) { g.c.tidy(g.tidy, g.talks[i].past.layers, each, at, taken)? }
+    if g.draft.len() > 0 { g.c.settle(g.draft[0], g.talks[i].draft[0], start, taken)? }
+}

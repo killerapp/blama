@@ -246,6 +246,16 @@ pub fn Memory.new(m: Model, move gpu: Vec<Gpu>) -> Memory {
 /// Whether a card does the last layers, and so answers with the likeliest tokens.
 pub fn Memory.on_card(mem: Memory) -> bool { mem.gpu.len() + mem.cuda.len() > 0 }
 
+/// Which conversation it is at. Only `CudaModel` can hold several.
+pub fn Memory.who(mem: Memory) -> u64 { if mem.cuda.len() > 0 { mem.cuda[0].now } else { 0 } }
+/// Goes to conversation `who` of those on the card. All else here is about the one it is at.
+pub fn Memory.turn_to(mut mem: Memory, who: u64) {
+    if who == mem.who() { return }
+    mem.cuda[0].talks[mem.cuda[0].now].len = mem.len
+    mem.cuda[0].now = who
+    mem.len = mem.cuda[0].talks[who].len
+}
+
 /// See `Gpu.keep`.
 pub fn Memory.keep(mut mem: Memory, start: u64, taken: Vec<u64>) {
     if mem.gpu.len() > 0 { mem.gpu[0].keep(start, taken) }
@@ -265,7 +275,7 @@ pub fn Memory.row(mut mem: Memory, m: Model, i: u64) -> Vec<f32> needs { Native,
 /// its layers saw there, it goes back further. Answers how many tokens are left; the rest must be read again.
 pub fn Memory.rewind(mut mem: Memory, m: Model, n: u64) -> u64 {
     if n >= mem.len { return mem.len }
-    let n = if mem.gpu.len() > 0 { mem.gpu[0].forget.rewind(n) } else if mem.cuda.len() > 0 { mem.cuda[0].past.forget.rewind(n) } else { n }
+    let n = if mem.gpu.len() > 0 { mem.gpu[0].forget.rewind(n) } else if mem.cuda.len() > 0 { mem.cuda[0].talks[mem.cuda[0].now].past.forget.rewind(n) } else { n }
     let w = m.shape.kv_heads * m.shape.head
     for l in 0..mem.keys.len() { mem.keys[l].truncate(n * w); mem.values[l].truncate(n * w) }
     mem.len = n
@@ -275,7 +285,7 @@ pub fn Memory.rewind(mut mem: Memory, m: Model, n: u64) -> u64 {
 /// Marks this point of the conversation as one to go back to, such as the end of a prompt.
 pub fn Memory.mark(mut mem: Memory) {
     if mem.gpu.len() > 0 { mem.gpu[0].forget.mark(mem.len) }
-    if mem.cuda.len() > 0 { mem.cuda[0].past.forget.mark(mem.len) }
+    if mem.cuda.len() > 0 { mem.cuda[0].talks[mem.cuda[0].now].past.forget.mark(mem.len) }
 }
 
 /// Scales `x` to unit root-mean-square, then by `by` when it isn't empty.

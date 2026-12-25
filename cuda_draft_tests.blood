@@ -53,6 +53,7 @@ priv fn paper_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Cudas, std.
     // The model's weight step may read past the last vector, and mustn't care what is there.
     c.fill(packed, 0, 0x5a5a5a5a, packed.size / 4)?
     let a = c.attach(move r, d, m, d, 12)?
+    let past = c.draft_past(a)?
     let x = c.span(12 * 512 * 4)?
     let card = Follower.new()?
     let found: Vec<Vec<f32>> = []
@@ -65,11 +66,11 @@ priv fn paper_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Cudas, std.
             c.write_f32(x, 0, these)?
             c.tap(a, l, x.at, t.n)?
         }
-        c.inform(mut a, t.start, t.n, t.before)?
+        c.inform(mut a, mut past, t.start, t.n, t.before)?
         let next = t.start + if t.taken.len() > 0 { 1 + t.taken.len() } else { t.n }
-        if t.taken.len() > 0 { c.settle(a, t.start, t.taken)? }
+        if t.taken.len() > 0 { c.settle(a, past, t.start, t.taken)? }
         if t.count == 0 { continue }
-        assert c.consider(mut a, m, d, weighers, out, packed.at, t.last, next, t.count)? == t.count
+        assert c.consider(mut a, past, m, d, weighers, out, packed.at, t.last, next, t.count)? == t.count
         card.follow(mut c)?
         let (at, _) = a.found_at()
         let one = card.memory.floats(at, t.count * 32)?
