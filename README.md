@@ -118,7 +118,7 @@ Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` se
 
 ## Windows
 
-`.github/workflows/windows.yml` builds and tests `blama.exe` on GitHub and keeps it with the run. To build it yourself, see Blood's [Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md).
+`.github/workflows/windows.yml` builds and tests `blama.exe` on GitHub. Runs on `main`, and runs started by hand, keep it for 14 days. To build it yourself, see Blood's [Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md).
 
 ## Tests
 
