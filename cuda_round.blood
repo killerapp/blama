@@ -14,8 +14,11 @@ priv fn Ptx.all_of(mut k: Ptx, op: str, one: Val) -> Val {
     v
 }
 
+/// Where vector `nth` begins, `stride` floats after the one before.
+priv fn Ptx.vector(mut k: Ptx, from: Val, nth: Val, stride: Val) -> Val { k.longs("add.s64", [from, k.longs("shl.b64", [k.longs("mul.wide.u32", [nth, stride]), .Num(2)])]) }
+
 /// The eight numbers of a lane in block `block`.
-priv fn Ptx.eight(mut k: Ptx, x: Val, block: Val) -> [Val; 8] {
+priv fn Ptx.lane_of(mut k: Ptx, x: Val, block: Val) -> [Val; 8] {
     let v = [k.real(), k.real(), k.real(), k.real(), k.real(), k.real(), k.real(), k.real()]
     let at = k.reach(x, block, 1024)
     k.line("ld.global.v4.f32 ${braced([v[0], v[1], v[2], v[3]])}, ${spot_text(at, 0)}")
@@ -24,8 +27,9 @@ priv fn Ptx.eight(mut k: Ptx, x: Val, block: Val) -> [Val; 8] {
 }
 
 /// Rounds vectors of `cols` numbers. A group does one vector, and a warp every eighth block of it. It takes the
-/// addresses of the numbers, as floats, one vector after the other; of what `read_program` calls
-/// `vectors`, `about` and `apart`; and of `columns`, which have to be known already (see `vote_program`).
+/// addresses of the numbers, as floats; of what `read_program` calls `vectors`, `about` and `apart`; and of
+/// `columns`, which have to be known already (see `vote_program`); then how many floats there are from the start of one vector
+/// to that of the next.
 pub fn round_program(cols: u64, rounds: Bytes8) -> Program {
     assert cols % 256 == 0 && cols > 0
     let k = Ptx.new()
@@ -36,7 +40,7 @@ pub fn round_program(cols: u64, rounds: Bytes8) -> Program {
     // A lane has eight numbers that are next to each other afterwards: four columns, and the four 32 columns on.
     let column = k.words("shl.b32", [k.words("and.b32", [lane, .Num(3)]), .Num(2)])
     for (up, by) in [(2i64, 16i64), (3, 64), (4, 128)] { column = k.times(k.words("and.b32", [k.words("shr.u32", [lane, .Num(up)]), .Num(1)]), by, column) }
-    let x = k.reach(k.reach(from, nth, blocks * 1024), column, 4)
+    let x = k.reach(k.vector(from, nth, k.count(5)), column, 4)
     let to = k.reach(k.reach(vectors, nth, blocks * 256), lane, 8)
     let to_about = k.reach(about, nth, blocks * rounds.wide().to_i64())
     let to_apart = if rounds == .Token { k.reach(apart, nth, 4) } else { k.reach(apart, nth, blocks * 4) }
@@ -49,7 +53,7 @@ pub fn round_program(cols: u64, rounds: Bytes8) -> Program {
         let top = k.reals("mov.f32", [.Float(0.0)])
         k.only(past, "bra seen")
         let turn = k.label()
-        for v in k.eight(x, block) { k.op("max.f32", top, [top, k.reals("abs.f32", [v])]) }
+        for v in k.lane_of(x, block) { k.op("max.f32", top, [top, k.reals("abs.f32", [v])]) }
         k.op("add.s32", block, [block, .Num(8)])
         k.again(turn, k.asks("setp.lt.u32", [block, .Num(blocks)]))
         k.mark("seen")
@@ -69,7 +73,7 @@ pub fn round_program(cols: u64, rounds: Bytes8) -> Program {
     }
     k.only(past, "bra done")
     let turn = k.label()
-    let v = k.eight(x, block)
+    let v = k.lane_of(x, block)
     // Whether each number is in a column kept apart.
     let (own, columns_): (Vec<Vec<Val>>, Vec<Val>) = ([], [])
     for i in 0..rounds.kept() {
@@ -129,22 +133,22 @@ pub fn round_program(cols: u64, rounds: Bytes8) -> Program {
     k.op("add.s32", block, [block, .Num(8)])
     k.again(turn, k.asks("setp.lt.u32", [block, .Num(blocks)]))
     k.mark("done")
-    move k.done("rounding $cols numbers", 256, if rounds == .Token { 32 } else { 0 }, 5, 0)
+    move k.done("rounding $cols numbers", 256, if rounds == .Token { 32 } else { 0 }, 5, 1)
 }
 
 /// Finds the columns to keep apart: for every block, the one where most vectors have their largest number, and with
 /// `kept` 2 the one where most have the largest of what is left. A group does one block, and a thread looks at one vector:
-/// up to 64 of them, evenly spread. It takes the addresses of the numbers and of `columns`, and how many vectors
-/// there are. vote.comp does the same for Vulkan.
+/// up to 64 of them, evenly spread. It takes the addresses of the numbers and of `columns`, how many vectors
+/// there are, and the floats from one to the next. vote.comp does the same for Vulkan.
 pub fn vote_program(cols: u64, kept: u64) -> Program {
     assert cols % 256 == 0 && kept > 0 && kept <= 2
     let k = Ptx.new()
-    let (from, columns, count) = (k.address(0), k.address(1), k.count(2))
+    let (from, columns, count, stride) = (k.address(0), k.address(1), k.count(2), k.count(3))
     let (me, block, stage) = (k.given("%tid.x"), k.given("%ctaid.x"), k.stage())
     let on = k.asks("setp.lt.u32", [me, count])
     let spread = k.words("shr.u32", [k.words("mul.lo.u32", [me, count]), .Num(6)])
     let nth = k.words("selp.b32", [me, spread, k.asks("setp.le.u32", [count, .Num(64)])])
-    let x = k.reach(k.reach(from, nth, cols.to_i64() * 4), block, 1024)
+    let x = k.reach(k.vector(from, nth, stride), block, 1024)
     let to = k.reach(columns, block, kept.to_i64() * 4)
     let is_first = k.asks("setp.eq.u32", [me, .Num(0)])
     let before: Val = .Num(256)
@@ -192,7 +196,7 @@ pub fn vote_program(cols: u64, kept: u64) -> Program {
         k.only(is_first, "st.global.b32 ${spot_text(to, round.to_i64() * 4)}, ${winner.text()}")
         before = winner
     }
-    move k.done("voting on $cols columns", 64, kept * 512, 2, 1)
+    move k.done("voting on $cols columns", 64, kept * 512, 2, 2)
 }
 
 /// Takes weights apart as they are in a model file into the two planes the weight steps read. A thread does one block.

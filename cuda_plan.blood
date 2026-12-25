@@ -197,7 +197,6 @@ priv fn words_in(bytes: [u8]) -> Vec<u32> {
     for i in 0..bytes.len() / 4 { all.push(word(bytes, i * 4)) }
     all
 }
-priv fn bits_of(floats: [f32]) -> Vec<u32> { [x.to_bits() for x in floats] }
 /// `times` copies of `one`, one after the other, or a single word if it is empty.
 priv fn repeated(one: [u32], times: u64) -> Vec<u32> {
     let all: Vec<u32> = Vec.with_capacity<u32>(one.len() * times)
@@ -224,7 +223,7 @@ pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: Bytes8, with: Option
     weights.truncate(rows * blocks * 32)
     scales.truncate(rows * blocks * 2)
     let given: Vec<Given> = [
-        .Words(weights), .Words(scales), .Words(repeated(words_in(r.vectors[0..few * cols]), across)), .Words(repeated(bits_of(r.about[0..few * per]), across)),
+        .Words(weights), .Words(scales), .Words(repeated(words_in(r.vectors[0..few * cols]), across)), .Words(repeated(bits_of(std.slice.to_vec(r.about[0..few * per])), across)),
         .Words(repeated(r.apart[0..few * apart], across)), .Words(repeated(r.columns, 1)), .Room(rows * count),
     ]
     let right = s.right(rounds)
@@ -245,12 +244,14 @@ pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: Bytes8, with: Option
     CudaCase { program, given, counts: run.counts(rows, count), x: run.x, y: run.y, out: 6, want, slack: 0.0001, weights: (rows * cols * count).to_f64() / 1000000000.0 }
 }
 
-/// Adds small weight steps to `all`, for the pretend card and to begin with on a real one.
-pub fn weigh_cases(mut all: Vec<CudaCase>) {
+/// Small weight steps, for the pretend card and to begin with on a real one.
+pub fn weigh_cases() -> Vec<CudaCase> {
+    let all: Vec<CudaCase> = []
     for rounds in [Bytes8.Blocks(1), .Token] {
         for count: u64 in [1u64, 16, 32, 40] { all.push(weigh_case(40, 768, count, rounds)) }
         for g in [SMALL, MIDDLE, LARGE] { all.push(weigh_case(g.rows() + 10, 768, g.vectors() + 3, rounds, .Some(g))) }
     }
+    all
 }
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they

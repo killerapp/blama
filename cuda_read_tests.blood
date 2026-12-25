@@ -69,6 +69,8 @@ test "a few vectors are multiplied right in every shape, with every rounding" {
     }
 }
 
+test "the weight steps of --bench-cuda are right" { for t in weigh_cases() { t.on_paper()? } }
+
 test "a plan does every row once" {
     for rows: u64 in [16u64, 64, 100, 128, 256, 4096, 6656, 8704, 39936, 202048] { for count: u64 in [1u64, 8, 9, 16, 32, 33, 199, 200, 512, 1000, 2048] { for shared: u64 in [101376u64, 98304] {
         let next: u64 = 0
@@ -91,8 +93,15 @@ test "a plan in two parts makes the whole" {
     assert parts.len() == 2 && s.tried(parts, .Blocks(1))? < 0.000001
 }
 
+/// `x` with `gap` numbers nobody may read after each vector.
+priv fn gapped(x: [f32], cols: u64, gap: u64) -> Vec<f32> {
+    let all: Vec<f32> = []
+    for v in 0..x.len() / cols { all.append_copy(std.slice.to_vec(x[v * cols..(v + 1) * cols])); for _i in 0..gap { all.push(1000000.0) } }
+    all
+}
+
 test "vectors are rounded as the processor does it" {
-    for rounds in ALL_ROUNDS { for count: u64 in [3u64, 70] {
+    for rounds in ALL_ROUNDS { for (count, gap) in [(3u64, 0u64), (70, 256)] {
         let blocks: u64 = 10
         let s = weigh_sample(1, blocks * 256, count, rounds, count)
         // A block of nothing, and one with a single number.
@@ -100,11 +109,12 @@ test "vectors are rounded as the processor does it" {
         for c: u64 in 256..768 { x[c] = 0.0 }
         x[600] = -3.0
         let right = round_vectors(x, s.cols, rounds)
+        let far = gapped(x, s.cols, gap)
         let program = round_program(s.cols, rounds)
         let c = PtxCard.new(program.text.clone())?
-        let (from, columns) = (c.give_floats(x), c.give_words(some(right.columns)))
+        let (from, columns) = (c.give_floats(far), c.give_words(some(right.columns)))
         let (vectors, about, apart) = (c.room(count * s.cols), c.room(right.about.len() * 4), c.room(std.num.max(right.apart.len(), 1) * 4))
-        c.launch((count, 1, 1), (program.threads, 1, 1), program.shared, [from, vectors, about, apart, columns])?
+        c.launch((count, 1, 1), (program.threads, 1, 1), program.shared, [from, vectors, about, apart, columns, s.cols + gap])?
         let words = c.words(vectors, count * s.cols / 4)?
         for i in 0..words.len() { assert words[i] == word(right.vectors, i * 4) }
         assert c.words(apart, right.apart.len())? == right.apart
@@ -113,10 +123,23 @@ test "vectors are rounded as the processor does it" {
         if rounds.kept() == 0 { continue }
         let program = vote_program(s.cols, rounds.kept())
         let c = PtxCard.new(program.text.clone())?
-        let (from, to) = (c.give_floats(x), c.room(right.columns.len() * 4))
-        c.launch((blocks, 1, 1), (program.threads, 1, 1), program.shared, [from, to, count])?
+        let (from, to) = (c.give_floats(far), c.room(right.columns.len() * 4))
+        c.launch((blocks, 1, 1), (program.threads, 1, 1), program.shared, [from, to, count, s.cols + gap])?
         assert c.words(to, right.columns.len())? == right.columns
     } }
+}
+
+test "all sizes of batches have their programs, and rounded vectors fit where the pass puts them" {
+    for rounds in ALL_ROUNDS { for rows: u64 in [6656u64, 8704, 39936, 202048] {
+        let have = weighs_for([(6656, rows)], 128, 101376, rounds)
+        assert have.len() <= 6
+        for count: u64 in [1u64, 100, 512, 777, 2048] { for p in weigh_plan(rows, count, 128, 101376, rounds) { assert have.contains((6656, p.weigh)) } }
+    } }
+    for cols: u64 in [4096u64, 6656, 19968] { for batch: u64 in [512u64, 2048] { for n: u64 in [1u64, 129, batch] {
+        let p = Packed.at(0, cols, n, .Blocks(2))
+        assert p.about >= padded_vectors(n) * cols && p.about % 16 == 0
+        assert p.end <= batch * (19968 / 4 + 79 * 3) * 4
+    } } }
 }
 
 test "weights are taken apart as the processor does it" {
