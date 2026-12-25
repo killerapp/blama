@@ -16,10 +16,9 @@ pub fn weighs_for(all: [(u64, u64)], cores: u64, shared: u64, rounds: Bytes8) ->
     have
 }
 
-/// Has the programs compiled for matrices of these columns and rows. With `whole`, a vector has one scale, and
-/// otherwise every 256 numbers have one, which is made without the column that most vectors have their largest number in.
-pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64)>, whole: bool) -> Weighers needs { Cudas } fails { GpuFailure } {
-    let w = Weighers { rounds: if whole { .Token } else { .Blocks(1) }, weigh: [], round: [], vote: [] }
+/// Has the programs compiled for matrices of these columns and rows, with vectors rounded by `rounds`.
+pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64)>, rounds: Bytes8) -> Weighers needs { Cudas } fails { GpuFailure } {
+    let w = Weighers { rounds, weigh: [], round: [], vote: [] }
     for (cols, weigh) in weighs_for(all, c.cores, c.shared, w.rounds) { w.weigh.push((cols, weigh, c.load(weigh.program(cols, w.rounds))?)) }
     let seen: Vec<u64> = []
     for (cols, _) in all {

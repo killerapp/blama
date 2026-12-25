@@ -74,7 +74,7 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     }
     let out = c.join(by, d, [m.out])?
     c.drop_splitter(by)?
-    let weighers = c.weighers([(s.width, (s.heads + s.kv_heads) * s.head * 2), (s.heads * s.head, s.width), (s.width, s.hidden * 2), (s.hidden, s.width), (s.width, s.words)], fast)?
+    let weighers = c.weighers(sizes_of(s), if fast { .Token } else { .Blocks(1) })?
     let lookers = c.lookers(Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: true, asks: 0, branching: false })?
     let h = Heading { head: s.head, keep: false, scaled: true, turned: false, apart: false, eps: s.eps }
     let steady = Steady {
@@ -89,6 +89,20 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     for _i: u64 in 0..2 { stages.push((c.near(batch * (s.width + s.head) * 4)?, c.moment()?)) }
     CudaModel { c: Cuda.on_paper(), shape: s, past, room, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, untidy: .None }
 }
+
+/// The columns and rows of every matrix the weight step works on.
+priv fn sizes_of(s: Shape) -> Vec<(u64, u64)> {
+    [(s.width, (s.heads + s.kv_heads) * s.head * 2), (s.heads * s.head, s.width), (s.width, s.hidden * 2), (s.hidden, s.width), (s.width, s.words)]
+}
+
+/// Has the weight step round vectors by `rounds` from now on.
+pub fn CudaModel.round_by(mut g: CudaModel, rounds: Bytes8) needs { Cudas } fails { GpuFailure } {
+    g.c.use_here()?
+    g.weighers = g.c.weighers(sizes_of(g.shape), rounds)?
+}
+/// The programs of the weight step, for `use_weighers` to go back to.
+pub fn CudaModel.its_weighers(g: CudaModel) -> Weighers { g.weighers.clone() }
+pub fn CudaModel.use_weighers(mut g: CudaModel, w: Weighers) { g.weighers = w.clone() }
 
 /// Makes room for `need` remembered tokens, twice as much each time so that it is seldom needed.
 priv fn CudaModel.grow(mut g: CudaModel, need: u64) needs { Cudas } fails { GpuFailure } {

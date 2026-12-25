@@ -63,3 +63,35 @@ test "small numbers are printed whole" {
     assert places_of(2.99996, 4) == "3.0000"
     assert places_of(98.4375, 2) == "98.44"
 }
+
+priv fn refused(d: Vec<u8>, mark: u64) -> bool { try { let _ = unpack_sat(d, mark)?; false } catch { GpuFailure { .. } => true } }
+
+test "readings come back from a file as they were" {
+    let notes: Vec<f32> = [i.to_f32() * 0.25 - 7.0 for i in 0..NOTE * 3]
+    notes[5] = std.f32.NEG_INFINITY
+    notes[2] = std.f32.from_bits(0x7fc12345)
+    let all: Vec<Sat> = [Sat { ids: [5, 200000, 7], notes }, Sat { ids: [1, 2], notes: Vec.filled(NOTE * 2, 1.5) }]
+    let file = pack_sat(all, 0xb23e350c6ad1ca1c)
+    let back = unpack_sat(file, 0xb23e350c6ad1ca1c)?
+    assert back.len() == 2
+    for i in 0..2 {
+        assert back[i].ids == all[i].ids && back[i].notes.len() == all[i].notes.len()
+        for j in 0..all[i].notes.len() { assert back[i].notes[j].to_bits() == all[i].notes[j].to_bits() }
+    }
+    // Another model, a file cut short, and one of something else.
+    assert refused(file, 1)
+    for n in [0u64, 4, 20, 24, file.len() - 4, file.len() - 1] { assert refused(std.slice.to_vec(file[0..n]), 0xb23e350c6ad1ca1c) }
+    assert refused(Vec.filled(400, 65u8), 0xb23e350c6ad1ca1c)
+}
+
+test "a likeliest token counts as sure by its own reading's chance" {
+    // Both readings kept the tokens of a third, whose likeliest was 9.
+    let (a, b): (Vec<f32>, Vec<f32>) = (Vec.filled(NOTE * 2, std.f32.NEG_INFINITY), Vec.filled(NOTE * 2, std.f32.NEG_INFINITY))
+    for t in 0..2u64 {
+        for i in 0..KEPT { a[t * NOTE + 2 + i] = std.f32.from_bits((9 + i).to_u32()); b[t * NOTE + 2 + i] = a[t * NOTE + 2 + i] }
+        a[t * NOTE] = 1.0; b[t * NOTE] = 1.0
+        a[t * NOTE + 1] = std.f32.from_bits(10); b[t * NOTE + 1] = std.f32.from_bits(9)
+        for i in 0..2u64 { a[t * NOTE + 2 + KEPT + i] = std.f32.ln(if i == 1 { 0.75 } else { 0.25 }); b[t * NOTE + 2 + KEPT + i] = std.f32.ln(if i == 1 { 0.25 } else { 0.75 }) }
+    }
+    assert weigh(a, b).swung == 2
+}

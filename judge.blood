@@ -63,6 +63,12 @@ pub fn Model.sit(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, batch: u64, 
     notes
 }
 
+/// What a reading noted as the chance of token `id`, or 0 if it wasn't kept.
+priv fn chance_of(x: [f32], id: u32) -> f64 {
+    for i in 2..2 + KEPT { if x[i].to_bits() == id { return std.f64.exp(x[i + KEPT].to_f64()) } }
+    0.0
+}
+
 /// Compares the notes of two readings of one text, of at least two tokens.
 pub fn weigh(a: Vec<f32>, b: Vec<f32>) -> Verdict {
     let n = a.len() / NOTE
@@ -74,7 +80,7 @@ pub fn weigh(a: Vec<f32>, b: Vec<f32>) -> Verdict {
         before += x[0].to_f64()
         after += y[0].to_f64()
         square += more * more
-        if x[1].to_bits() == y[1].to_bits() { same += 1.0 } else if std.f64.exp(x[2 + KEPT].to_f64()) >= 0.5 { swung += 1 }
+        if x[1].to_bits() == y[1].to_bits() { same += 1.0 } else if chance_of(x, x[1].to_bits()) >= 0.5 { swung += 1 }
         let (left, others) = (1.0f64, 1.0f64)
         for i in 2 + KEPT..NOTE {
             let p = std.f64.exp(x[i].to_f64())
@@ -109,9 +115,89 @@ pub fn Verdict.line(v: Verdict) -> str {
     "surprise ${places_of(v.after, 4)}, ${if v.after < v.before { "" } else { "+" }}${places_of(v.after - v.before, 4)} (give or take ${places_of(v.give, 4)}); chances ${places_of(v.apart, 6)} apart; same likeliest token ${places_of(v.same * 100.0, 2)}%, ${v.swung} sure ones changed"
 }
 
+/// The notes on a reading of the text `ids`, kept in a file so that another start can compare its own with them.
+pub struct Sat { pub ids: Vec<u32>, pub notes: Vec<f32> }
+
+/// The first word of such a file, "bjn1".
+priv const SAT: u32 = 0x316e6a62
+
+/// Puts readings in the form of a file: `SAT`, `KEPT`, the model's mark in two words, how many texts there are, and
+/// for each how many tokens it has, the tokens and the notes. Every word has 4 bytes, the lowest first.
+pub fn pack_sat(all: Vec<Sat>, mark: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(20)
+    for v in [SAT, KEPT.to_u32(), (mark & 0xffffffff).to_u32(), (mark >> 32).to_u32(), all.len().to_u32()] { b.push_u32_le(v) }
+    for s in all {
+        b.push_u32_le(s.ids.len().to_u32())
+        for id in s.ids { b.push_u32_le(id) }
+        for v in s.notes { b.push_u32_le(v.to_bits()) }
+    }
+    std.slice.to_vec(b.view_of())
+}
+
+/// Takes them out again, or answers why it can't.
+pub fn unpack_sat(d: [u8], mark: u64) -> Vec<Sat> fails { GpuFailure } {
+    let words = d.len() / 4
+    if d.len() % 4 != 0 || words < 5 || word(d, 0) != SAT || word(d, 4).to_u64() != KEPT { fail GpuFailure { what: "the file for --judge-with isn't one that this blama's --judge-save wrote" } }
+    if word(d, 8).to_u64() | (word(d, 12).to_u64() << 32) != mark { fail GpuFailure { what: "the readings for --judge-with are of another model" } }
+    let all: Vec<Sat> = []
+    let at: u64 = 5
+    for _i in 0..word(d, 16).to_u64() {
+        let n = if at < words { word(d, at * 4).to_u64() } else { words }
+        if at + 1 + n * (1 + NOTE) > words { fail GpuFailure { what: "the file for --judge-with ends too early" } }
+        at += 1
+        let ids: Vec<u32> = [word(d, (at + i) * 4) for i in 0..n]
+        at += n
+        let notes: Vec<f32> = [std.f32.from_bits(word(d, (at + i) * 4)) for i in 0..n * NOTE]
+        at += n * NOTE
+        all.push(Sat { ids, notes })
+    }
+    all
+}
+
+/// The ways of rounding that `judge_cuda` compares, from the finest on.
+priv const WAYS: [(Bytes8, str); 3] = [(.Blocks(2), "2 columns apart"), (.Blocks(1), "1 column apart"), (.Token, "one scale a token")]
+
+/// Reads each text through CUDA with every way of rounding to 8 bits, and prints how the readings compare with each
+/// other, and with the 16-bit ones in `plain` if there are any. Takes at most `most` tokens of a text.
+pub fn judge_cuda(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64, plain: Vec<Sat>) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
+    // Nobody should wait for the readings to learn that there is nothing to compare one with.
+    let all: Vec<(str, Vec<u32>, Vec<f32>)> = []
+    for (name, text) in texts {
+        let ids = m.vocab.encode(text, true)
+        ids.truncate(most)
+        if ids.len() < 2 { continue }
+        let like: Vec<f32> = []
+        for s in plain { if s.ids == ids { like = s.notes.clone() } }
+        if plain.len() > 0 && like.len() == 0 { fail GpuFailure { what: "the file for --judge-with has no reading of $name with these ${ids.len()} tokens" } }
+        all.push((name.clone(), ids, like))
+    }
+    let first = mem.cuda[0].its_weighers()
+    let ways: Vec<Weighers> = []
+    for (rounds, _) in WAYS {
+        mem.cuda[0].round_by(rounds)?
+        // The start only tried the way it was going to use.
+        mem.cuda[0].prove(m, d)?
+        ways.push(mem.cuda[0].its_weighers())
+    }
+    for (name, ids, like) in all {
+        std.sys.Stdio.eprintln("blama: $name, ${ids.len()} tokens, $SCORED at a time${if like.len() > 0 { ", in 16 bits: surprise ${places_of(weigh(like, like).before, 4)}" } else { "" }}")
+        let read: Vec<Vec<f32>> = []
+        for i in 0..WAYS.len() {
+            mem.cuda[0].use_weighers(ways[i])
+            let notes = m.sit(d, mut mem, ids, SCORED, if like.len() > 0 { like } else if i > 0 { read[0] } else { [] })?
+            if like.len() > 0 { std.sys.Stdio.eprintln("blama:   ${WAYS[i].1}, after 16 bits: ${weigh(like, notes).line()}") }
+            else if i == 0 { std.sys.Stdio.eprintln("blama:   ${WAYS[0].1}: surprise ${places_of(weigh(notes, notes).before, 4)}") }
+            for j in 0..i { std.sys.Stdio.eprintln("blama:   ${WAYS[i].1}, after ${WAYS[j].1}: ${weigh(read[j], notes).line()}") }
+            read.push(notes)
+        }
+    }
+    mem.cuda[0].use_weighers(first)
+}
+
 /// Reads each text in 16 bits, then with every kind of 8-bit step this `Gpu` was given, and prints how the
-/// readings compare. Takes at most `most` tokens of a text.
-pub fn judge(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
+/// readings compare. Takes at most `most` tokens of a text. Answers the 16-bit readings.
+pub fn judge(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64) -> Vec<Sat> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
+    let kept: Vec<Sat> = []
     let (eight, prompt) = (mem.gpu[0].eight, mem.gpu[0].prompt.clone())
     for (name, text) in texts {
         let ids = m.vocab.encode(text, true)
@@ -133,7 +219,9 @@ pub fn judge(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u
             let v = weigh(plain, m.sit(d, mut mem, ids, SCORED, plain)?)
             std.sys.Stdio.eprintln("blama:   ${if !bulk { "--together" } else if prompt.together == 0 { "--bulk" } else { "--bulk --together" }}, $SCORED at a time: ${v.line()}")
         }
+        kept.push(Sat { ids, notes: plain })
     }
     mem.gpu[0].eight = eight
     mem.gpu[0].prompt = prompt
+    kept
 }
