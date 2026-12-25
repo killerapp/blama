@@ -47,10 +47,11 @@ pub fn sum_case(each: u64, groups: u64) -> CudaCase {
 }
 
 /// Small cases with every answer known. The first is the simplest: if it fails, nothing else will tell more.
-pub fn cuda_cases() -> Vec<CudaCase> {
-    let all = [sum_case(128, 5), sum_case(4096, 200)]
-    all.append(step_cases())
-    all.append(look_cases())
+pub fn sum_cases() -> Vec<CudaCase> { [sum_case(128, 5), sum_case(4096, 200)] }
+/// All of what `bench_cuda` runs. Those of `long_look_cases` are too long for the paper card.
+priv fn cuda_cases() -> Vec<CudaCase> {
+    let all: Vec<CudaCase> = []
+    for list in [sum_cases(), step_cases(), look_cases(), long_look_cases()] { for t in list { all.push(t.clone()) } }
     all
 }
 

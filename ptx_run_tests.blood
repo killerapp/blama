@@ -1310,7 +1310,7 @@ pub fn CudaCase.on_paper(t: CudaCase) needs { std.test.Asserts } fails { Fault }
     if why is .Some(w) { dbg("${t.program.name}: $w") }
     assert why is .None
 }
-test "what --bench-cuda runs is right on the paper NVIDIA card" { for t in cuda_cases() { t.on_paper()? } }
+test "what --bench-cuda runs is right on the paper NVIDIA card" { for t in sum_cases() { t.on_paper()? } }
 
 test "the paper NVIDIA card notices what a real one lets pass" {
     let put = "st.shared.u32 [%r2], %r0;"

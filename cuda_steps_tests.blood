@@ -18,8 +18,7 @@ test "the small steps' texts" {
 }
 
 /// Runs every fourth case from `first` on, on the paper card, and says which went wrong.
-priv fn steps_right(first: u64) -> bool {
-    let cases = step_cases()
+pub fn cases_right(cases: Vec<CudaCase>, first: u64) -> bool {
     let right = true
     for i in 0..cases.len() {
         let .Some(t) = cases.get_view(i) else { break }
@@ -48,10 +47,10 @@ priv fn CudaCase.run_on_paper(t: CudaCase) -> (PtxCard, Vec<u64>) fails { Fault 
     (move card, at)
 }
 
-test "the small steps are right on the paper NVIDIA card, 1" { assert steps_right(0) }
-test "the small steps are right on the paper NVIDIA card, 2" { assert steps_right(1) }
-test "the small steps are right on the paper NVIDIA card, 3" { assert steps_right(2) }
-test "the small steps are right on the paper NVIDIA card, 4" { assert steps_right(3) }
+test "the small steps are right on the paper NVIDIA card, 1" { assert cases_right(step_cases(), 0) }
+test "the small steps are right on the paper NVIDIA card, 2" { assert cases_right(step_cases(), 1) }
+test "the small steps are right on the paper NVIDIA card, 3" { assert cases_right(step_cases(), 2) }
+test "the small steps are right on the paper NVIDIA card, 4" { assert cases_right(step_cases(), 3) }
 
 test "the likeliest tokens' places are right on the paper NVIDIA card" {
     for (t, width, best, lists) in [(lists_case(9000, 1), 9000u64, 1u64, true), (lists_case(5000, 40), 5000, 40, true), (choose_case(9000, 40), 9000, 40, false)] {
