@@ -304,7 +304,7 @@ priv fn Reply.advance(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part 
             // The last token is always read again, because its scores are what comes next.
             let same: u64 = 0
             while same < s.seen.len() && same + 1 < r.ids.len() && s.seen[same] == r.ids[same] { same += 1 }
-            s.mem.rewind(s.model, same)
+            same = s.mem.rewind(s.model, same)
             s.seen.truncate(same)
             r.at = same
             if r.made == 0 { r.reused = same }
@@ -314,6 +314,8 @@ priv fn Reply.advance(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part 
             else { After { tops: Tops { ids: [], scores: [] }, all: s.model.read(d, mut s.mem, r.ids[r.at..to], false, std.slice.to_vec(r.ids[to..std.num.min(to + s.mem.stride(), r.ids.len())]))? } }
         for i in r.at..to { s.seen.push(r.ids[i]) }
         r.at = to
+        // The next request may leave out what comes next, such as the thoughts before an answer.
+        if r.made == 0 && to == r.ids.len() { s.mem.mark() }
         if r.made == 0 { r.ready = std.sys.Clock.now() }
         return .Nothing
     }

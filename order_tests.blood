@@ -362,12 +362,12 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false, even: bool = false) -
     let (at, floats) = places(m, room)
     let (work, fixed) = (d.buffer(floats * 4, false)?, d.buffer(1 << 30, false)?)
     let stage = d.buffer(std.num.max(SCORED * s.words, BATCH * (s.width + s.head)) * 4, true)?
-    let kv = room * s.kv_heads * s.head * 4
     let layers: Vec<Placed> = []
     let bends: Vec<u64> = []
     // Each layer has norms of its own.
     let norms: u64 = 0
     for i in 0..s.layers {
+        let kv = if m.layers[i].sliding { std.num.min(room, Forget.new(s.window, false).most) } else { room } * s.kv_heads * s.head * 4
         let (keys, values) = (d.buffer(kv, false)?, d.buffer(kv, false)?)
         let mine = bends.len()
         for _b in 0..m.layers[i].bends.len() * 2 { bends.push(weights(mut d)?) }
@@ -398,7 +398,7 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false, even: bool = false) -
     }
     let asks = std.num.min(s.heads / s.kv_heads, 16)
     Gpu {
-        d, first: 0, layers, bends, out, out_norm: span(mut norms, s.width), room, at, base, work, fixed, stage,
+        d, first: 0, layers, bends, out, out_norm: span(mut norms, s.width), room, forget: Forget.new(s.window, false), slots: [], at, base, work, fixed, stage,
         muls: mul.clone(), many: mul.clone(), few: mul.clone(), tiled: Vec.filled(KINDS.len(), 0), fast: WEIGHTS,
         one: Pick.none(), quick: Pick.none(), eight: Pick.none(), twice: Pick.none(), brief: 0, top_one: (LISTS + 1, CHOOSE + 1), top_many: (LISTS + TOPS, CHOOSE + TOPS),
         rounded: [], pack: PACK, split: 0, packed: at.packed, holds: (0, 0, 0), uneven: [], scanned: false, prompt, draft: [],
@@ -416,8 +416,15 @@ priv fn noted_brief(s: Shape, lora: bool, start: u64, n: u64, brief: u64, withou
     let m = hollow(s, lora)
     let g = on_paper(m, std.num.max(ROOM, start + n), quick)?
     g.brief = brief
+    g.has_read(start)
     let _ = g.read(m, Vec.filled(n * s.width, 0.0), start, n, false, [])?
     plan(g.d, g.stage, s.head, s.family == .MuseGlimmer, without)
+}
+
+/// As if `g` had read `n` tokens already.
+priv fn Gpu.has_read(mut g: Gpu, n: u64) {
+    let from = if n <= g.forget.most { 0 } else { n - g.forget.window }
+    g.forget.kept = Kept { from, held: n - from }
 }
 
 /// Gives `g` a drafter like Glimmer's, with two layers.
@@ -473,6 +480,7 @@ priv fn round_of(n: u64, start: u64, held: u64, without: Option<u64>, way: u64 =
         g.draft[0].recall = Recall { gather: GATHER + UNGATED + GLIMPSED, ..g.glimpse }
     }
     g.draft[0].kept = Kept { from: start - held, held }
+    g.has_read(start)
     let file: Vec<u8> = Vec.filled(m.embed.stride(), 0)
     let _ = g.guess(m, file, 0, start, n - 1)?
     let _ = g.read(m, Vec.filled(n * s.width, 0.0), start, n, true, [])?
@@ -534,6 +542,7 @@ priv fn in_a_row(s: Shape, lora: bool, sizes: Vec<u64>, start: u64) -> (Gpu, Vec
     let g = on_paper(m, 8192, true, true)?
     let file: Vec<u8> = Vec.filled(m.embed.stride(), 0)
     let begun: Vec<u64> = []
+    g.has_read(start)
     let at = start
     for i in 0..sizes.len() {
         g.prompt.ready = []
@@ -549,7 +558,7 @@ priv fn in_a_row(s: Shape, lora: bool, sizes: Vec<u64>, start: u64) -> (Gpu, Vec
 
 test "the same for batches that follow each other without a break, with stream.comp" {
     provide { std.Unsafe } { provide { Sys, Call } {
-        for (s, lora, sizes, start) in [(glimmer(4), false, [512u64, 278u64, 0], 0u64), (glimmer(4), false, [512, 512, 33], 3000), (glimmer(2), true, [512, 100, 0], 0), (smol(), false, [512, 40, 0], 0)] {
+        for (s, lora, sizes, start) in [(glimmer(4), false, [512u64, 278u64, 0], 0u64), (glimmer(4), false, [512, 512, 33], 3000), (glimmer(2), true, [512, 100, 0], 0), (glimmer(4), false, [512, 512, 100], 4700), (smol(), false, [512, 40, 0], 0)] {
             let (g, begun) = in_a_row(s, lora, if sizes[2] == 0 { [sizes[0], sizes[1]] } else { sizes.to_vec() }, start)?
             // Every kind of step is in there, or this would show little.
             let steps: Vec<u64> = [FINE_STREAM, MEND, if lora { KEEP_SWISH } else { TOGETHER }]
@@ -657,10 +666,77 @@ test "the same for a long prompt with a drafter" {
         g.brief = 1
         g.draft[0].kept = Kept { from: 0, held: DRAFT_ROOM - 100 }
         let start = DRAFT_ROOM - 100
+        g.has_read(start)
+        // The end of an earlier prompt, which the layers with a window have to save when they run out of room,
+        // and one to go back to.
+        g.forget.mark(start - 700)
         for (from, n) in [(start, BATCH), (start + BATCH, BATCH), (start + 2 * BATCH, 100u64)] { let _ = g.read(m, Vec.filled(n * s.width, 0.0), from, n, false, [])? }
         let file: Vec<u8> = Vec.filled(m.embed.stride(), 0)
         let _ = g.guess(m, file, 0, start + 2 * BATCH + 100, 15)?
         walk(plan(g.d, g.stage, s.head, true, .None)).assert_proved()
+    } }
+}
+
+/// The layers with a window run out of room (see forget.blood). They save what was in sight at the end of an
+/// earlier prompt and move the rest to the front, or first put back what they saved. Then a round follows.
+priv fn moving(back: bool, quick: bool, without: Option<u64>) -> Plan needs { Native } fails { GpuFailure } {
+    let s = glimmer(2)
+    let m = hollow(s, false)
+    let g = on_paper(m, 8192, quick, quick)?
+    let start = g.forget.most - 100
+    g.has_read(start)
+    // Far enough back that what is saved lies where the rest moves to.
+    g.forget.mark(start - 1000)
+    if back { g.slots = [g.d.buffer(4 * g.forget.span() * s.kv_heads * s.head * 4, true)?]; g.forget.back = .Some((0, 2176)); g.forget.kept = Kept { from: 3000, held: 2176 }; start = 5176 }
+    let moves = g.d.acts.len()
+    for (from, n) in [(start, BATCH), (start + BATCH, 16u64)] { let _ = g.read(m, Vec.filled(n * s.width, 0.0), from, n, false, [])? }
+    let copies: u64 = 0
+    for a in moves..g.d.acts.len() { if g.d.acts[a] is .Carry { .. } { copies += 1 } }
+    // Two layers save and move their keys and values, or get them back. Each read brings two of its own.
+    assert copies >= if back { 4 } else { 8 } + 4
+    plan(g.d, g.stage, s.head, true, without)
+}
+
+test "the same when layers with a window run out of room" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        for back in [false, true] { for quick in [false, true] { walk(moving(back, quick, .None)?).assert_proved() } }
+        // The wait between saving and moving, and the one after putting back.
+        verify.assert_all_break([verify.breaks("moved while saving", walk(moving(false, false, .Some(0))?), op: .Some("memory"), kind: .Some(.Custom("race")))])
+    } }
+}
+
+/// What the README says long conversations take, in MB, from the buffers that Glimmer's layers get as they grow.
+test "a long conversation takes a fraction of the memory" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        for (n, whole, some) in [(4096u64, 416u64, 416u64), (8192, 832, 598), (32768, 3328, 1222), (131072, 13312, 3718)] {
+            for all in [true, false] {
+                let m = hollow(glimmer(52), false)
+                let g = on_paper(m, ROOM)?
+                if all { g.forget = Forget.new(m.shape.window, true) }
+                g.has_read(n - 1)
+                let _ = g.read(m, Vec.filled(m.shape.width, 0.0), n - 1, 1, false, [])?
+                let size: u64 = 0
+                for y in g.layers { size += y.keys.size + y.values.size }
+                assert size == (if all { whole } else { some }) * 1048576
+            }
+        }
+    } }
+}
+
+/// Without a window there is nothing to forget, so any point can be gone back to: with a Llama-style model, and with
+/// Glimmer when none of its layers with a window are on the card. Taking back a wrong guess relies on it.
+test "layers without a window go back to any point" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let blind = hollow(glimmer(2), false)
+        for i in 0..2 { blind.layers[i].sliding = false }
+        for m in [hollow(smol(), false), blind] {
+            let g = on_paper(m, ROOM)?
+            let at: u64 = 0
+            for n in [512u64, 512, 16] { let _ = g.read(m, Vec.filled(n * m.shape.width, 0.0), at, n, false, [])?; at += n }
+            for left in [1030u64, 1025, 700, 1] { assert g.forget.rewind(left) == left }
+            let _ = g.read(m, Vec.filled(m.shape.width, 0.0), 1, 1, false, [])?
+            assert g.forget.rewind(2) == 2
+        }
     } }
 }
 

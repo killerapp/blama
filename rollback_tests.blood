@@ -182,10 +182,10 @@ priv fn rows_of(m: Model, d: [u8], tokens: [u32]) -> Vec<f32> {
 }
 
 /// A small random Glimmer and a drafter for it. Every matrix is a piece of the same few numbers.
-priv fn small_pair() -> (Model, Drafter, Vec<u8>) {
+priv fn small_pair(width: u64 = 512) -> (Model, Drafter, Vec<u8>) {
     let d: Vec<u8> = []
     let seed: u64 = 3
-    let blocks: u64 = 3200
+    let blocks: u64 = if width == 512 { 3200 } else { width * width / 256 + 64 }
     for _i in 0..blocks * 18 { seed = random_step(seed); for k: u64 in 0..8 { d.push(((seed >> (k * 8)) & 255).to_u8()) } }
     for b in 0..blocks {
         let at = b * 144
@@ -199,18 +199,18 @@ priv fn small_pair() -> (Model, Drafter, Vec<u8>) {
     // After those, numbers of the size of 0.05 as the upper halves of 32-bit floats.
     let halves = d.len()
     for _i: u64 in 0..300 * 512 { seed = random_step(seed); d.push(((seed >> 20) & 255).to_u8()); d.push((0x3d | ((seed >> 30) & 1) << 7).to_u8()) }
-    let shape = Shape { family: .MuseGlimmer, layers: 3, width: 512, hidden: 512, heads: 4, kv_heads: 2, head: 64, words: 300, train_ctx: 8192, eps: 1e-5, window: 5, logit_scale: 0.5, logit_cap: 30.0 }
+    let shape = Shape { family: .MuseGlimmer, layers: 3, width, hidden: width, heads: 4, kv_heads: 2, head: 64, words: 300, train_ctx: 8192, eps: 1e-5, window: 5, logit_scale: 0.5, logit_cap: 30.0 }
     let layers: Vec<Layer> = []
     for i in 0..3u64 {
         layers.push(Layer {
-            bends: [], q: four_bit(i, 256, 512), k: four_bit(i + 1, 128, 512), v: four_bit(i + 2, 128, 512), o: four_bit(i + 3, 512, 256),
-            up: four_bit(i + 4, 512, 512), gate: four_bit(i + 5, 512, 512), down: four_bit(i + 6, 512, 512), attn_gate: .Some(four_bit(i + 7, 256, 512)),
-            attn_norm: Vec.filled(512, 1.0), ffn_norm: Vec.filled(512, 1.0), attn_post: Vec.filled(512, 1.0), ffn_post: Vec.filled(512, 1.0),
+            bends: [], q: four_bit(i, 256, width), k: four_bit(i + 1, 128, width), v: four_bit(i + 2, 128, width), o: four_bit(i + 3, width, 256),
+            up: four_bit(i + 4, width, width), gate: four_bit(i + 5, width, width), down: four_bit(i + 6, width, width), attn_gate: .Some(four_bit(i + 7, 256, width)),
+            attn_norm: Vec.filled(width, 1.0), ffn_norm: Vec.filled(width, 1.0), attn_post: Vec.filled(width, 1.0), ffn_post: Vec.filled(width, 1.0),
             q_norm: Vec.filled(64, 1.0), k_norm: Vec.filled(64, 1.0), sliding: i != 1,
         })
     }
     let vocab = Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], stops: Set.new(), bos: .None, space_first: false, whole_words: false }
-    let m = Model { shape, vocab, embed: four_bit(9, 300, 512), out: four_bit(11, 300, 512), out_norm: Vec.filled(512, 1.0), layers, turn: turns(10000.0, 64), calls_tools: false, extra: [] }
+    let m = Model { shape, vocab, embed: four_bit(9, 300, width), out: four_bit(11, 300, width), out_norm: Vec.filled(width, 1.0), layers, turn: turns(10000.0, 64), calls_tools: false, extra: [] }
     let mine: Vec<DraftLayer> = []
     for i in 0..2u64 {
         let blend = Tensor { kind: .BF16, at: halves + i * 512, cols: 512, rows: 128 }

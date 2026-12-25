@@ -1,0 +1,232 @@
+/// Forgetting leaves no trace. Two things are shown about forget.blood. The first is a proof for a small
+/// conversation: `verify` walks through every order of batches, wrong guesses, ends of prompts and steps back,
+/// with the program's own bookkeeping (`Forget`), and checks that the layers with a window always see the right
+/// tokens. The second runs the shaders, with and without forgetting, and wants the same bits.
+namespace blama
+
+priv const VIEW: u64 = 2
+priv const SPACE: u64 = 7
+priv const LENGTH: u64 = 11
+/// Stands for what must not be looked at.
+priv const NOBODY: u64 = 99
+
+/// Which tokens they are doesn't matter, only where they belong. When the text changes, everything remembered of
+/// what came after counts as junk, even if the same text could come back.
+@derive(Eq, Hash)
+priv struct Tale {
+    /// How many tokens the conversation has.
+    long: u64
+    /// Whose keys and values each place holds, as positions in the conversation.
+    past: Vec<u64>, slots: Vec<Vec<u64>>
+    f: Forget
+    bad: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Beat {
+    /// `n` tokens are read, and all but the last `wrong` of them stay.
+    Batch { n: u64, wrong: u64 }
+    /// A prompt ends here.
+    Mark
+    /// The text changes after `left` tokens.
+    Back { left: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum Flaw { None, NoSaving, NoReturn, HalfWindow, MoveFirst, DeafToRewind }
+
+@derive(Copy)
+priv struct Tales { flaw: Flaw }
+
+priv fn shift(mut past: Vec<u64>, to: Berth, n: u64) { if to.moved is .Some(from) { for i in 0..n { past[i] = past[from + i] } } }
+
+priv fn go(m: Tales, s: Tale, a: Beat) -> Option<Tale> {
+    let t = s.clone()
+    match a {
+        .Mark => { t.f.mark(t.long); if t.f == s.f { return .None } }
+        .Back { left } => {
+            if left >= t.long { return .None }
+            let n = t.f.rewind(left)
+            if m.flaw == .DeafToRewind && n < left { n = left; t.f.kept = Kept { from: left.saturating_sub(VIEW), held: std.num.min(left, VIEW) }; t.f.back = .None }
+            t.long = n
+            t.scrap(left)
+        }
+        .Batch { n, wrong } => {
+            let start = t.long
+            if start + n - wrong > LENGTH { return .None }
+            if t.f.back is .Some((slot, count)) {
+                if m.flaw != .NoReturn { for i in 0..count { t.past[i] = t.slots[slot][i] } }
+                t.f.back = .None
+            }
+            let (berth, saves) = t.f.take(start, n, SPACE)
+            let moved = if m.flaw == .HalfWindow { VIEW - 1 } else { VIEW }
+            if m.flaw == .MoveFirst { shift(mut t.past, berth, moved) }
+            if m.flaw != .NoSaving { for v in saves { for i in 0..v.count { t.slots[v.slot][i] = t.past[v.from + i] } } }
+            if m.flaw != .MoveFirst { shift(mut t.past, berth, moved) }
+            for i in 0..n { t.past[berth.at + i] = start + i }
+            // Each token of the batch looks at the last `VIEW`, itself included.
+            for i in 0..n { for k in 0..std.num.min(VIEW, start + i + 1) {
+                if berth.at + i < k || t.past[berth.at + i - k] != start + i - k { t.bad = true }
+            } }
+            t.long = start + n - wrong
+            if wrong > 0 {
+                // A wrong guess is taken back at once, and that must never cost more than the guess.
+                if t.f.rewind(t.long) != t.long { t.bad = true }
+                t.scrap(t.long)
+            }
+        }
+    }
+    // What nothing refers to is junk too, which keeps the walk short.
+    for i in 0..t.past.len() { if t.f.back is .Some(_) || i >= t.f.kept.held { t.past[i] = NOBODY } }
+    for i in 0..t.slots.len() { if !taken_by(t.f.marks, i) && !(t.f.back is .Some((b, _)) && b == i) { for k in 0..t.slots[i].len() { t.slots[i][k] = NOBODY } } }
+    .Some(t)
+}
+
+priv fn Tale.scrap(mut t: Tale, from: u64) {
+    for i in 0..t.past.len() { if t.past[i] >= from { t.past[i] = NOBODY } }
+    for s in 0..t.slots.len() { for i in 0..t.slots[s].len() { if t.slots[s][i] >= from { t.slots[s][i] = NOBODY } } }
+}
+
+impl verify.Model<Tale, Beat> for Tales {
+    fn init(_m: Self, mut out: Vec<Tale>) {
+        let f = Forget { kept: Kept { from: 0, held: 0 }, marks: [], back: .None, window: VIEW, margin: 1, limit: 2, most: SPACE }
+        out.push(Tale { long: 0, past: Vec.filled(SPACE, NOBODY), slots: Vec.filled(2, Vec.filled(VIEW + 1, NOBODY)), f, bad: false })
+    }
+    fn actions(m: Self, s: Tale, mut out: Vec<Beat>) {
+        let all: Vec<Beat> = [.Mark]
+        for (n, wrong) in [(1u64, 0u64), (3, 0), (3, 2)] { all.push(.Batch { n, wrong }) }
+        for left in 0..s.long { all.push(.Back { left }) }
+        for a in all { if go(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: Tale, a: Beat) -> Option<Tale> { go(m, s, a) }
+    fn check(_m: Self, s: Tale, mut broken: Vec<verify.FailureId>) {
+        if s.bad { broken.push(verify.FailureId.invariant("window", verify.FailureKind.Custom("sees the wrong tokens"))) }
+    }
+}
+
+priv fn tell(flaw: Flaw) -> verify.Proof<Beat> {
+    verify.spec<Tales, Tale, Beat>(Tales { flaw }).try_explore(.{ name: "forgetting", max_states: .Some(400000) }).verdict
+}
+
+test "forgetting never hides what a layer looks at" { tell(.None).assert_proved() }
+
+test "the walk notices when a step of forgetting is left out" {
+    let out: Vec<verify.BreakVerdict> = []
+    for (name, flaw) in [("nothing saved", Flaw.NoSaving), ("nothing put back", .NoReturn), ("half a window moved", .HalfWindow), ("moved before saving", .MoveFirst), ("rewind's answer ignored", .DeafToRewind)] {
+        out.push(verify.breaks(name, tell(flaw), op: .Some("window"), kind: .Some(.Custom("sees the wrong tokens"))))
+    }
+    verify.assert_all_break(out)
+}
+
+test "a short conversation goes back to any point, and a long one to the end of a prompt" {
+    let f = Forget.new(2048, false)
+    assert f.most == 5120
+    let _ = f.take(0, 512, 5120)
+    let at: u64 = 512
+    while at < 4096 { let _ = f.take(at, 512, 5120); at += 512 }
+    assert f.rewind(17) == 17
+    at = 17
+    while at < 9000 { let _ = f.take(at, 1, 5120); at += 1; if at == 3000 || at == 6000 { f.mark(at) } }
+    // Dropping a reply of 3,000 tokens.
+    let g = f.clone()
+    assert g.rewind(6000) == 6000
+    let h = f.clone()
+    assert h.rewind(5990) == 5990
+    // Changing something in the middle of it goes back to where the reply began.
+    let i = f.clone()
+    assert i.rewind(6400) == 6000
+    let j = f.clone()
+    assert j.rewind(4000) == 3000
+    // Before the first mark nothing is left. The point where the texts part is marked for the next time.
+    assert f.rewind(2000) == 0
+    assert f.marks == [Haven { at: 2000, from: 0, slot: std.u64.MAX }]
+}
+
+/// The shaders, on the first card Vulkan offers. Passes without checking when there is none.
+test "forgetting changes no bit on the card" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
+        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        if cards.len() == 0 { return }
+        for together in [false, true] {
+            let all = long_talk(true, together)?
+            let some = long_talk(false, together)?
+            assert all.len() > 0 && some == all
+        }
+    } }
+}
+
+/// Batches of many sizes around the points where the memory runs full, which are 1,034 tokens apart at most, and
+/// then steps back. Answers the bits of every score. Steps back may read more again without `whole`, which mustn't
+/// show.
+priv fn long_talk(whole: bool, together: bool) -> Vec<u32> needs { Native, std.sys.Stdio } fails { GpuFailure } {
+    let (m, _r, d) = small_pair()
+    let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [], whole)?
+    if together { g.hurry(m, d, [], true)? }
+    let text: Vec<u32> = []
+    let seed: u64 = 5
+    for _i in 0..5000 { seed = random_step(seed); text.push((seed % 300).to_u32()) }
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    // The third begins just before the memory is full.
+    for n in [512u64, 510, 512, 1, 16, 5, 300, 200, 7, 512, 1, 1, 16, 16, 3, 512, 20] {
+        for v in g.read(m, rows_of(m, d, text[at..at + n]), at, n, false, [])? { out.push(v.to_bits()) }
+        at += n
+        if n == 300 || n == 7 { g.forget.mark(at) }
+    }
+    assert whole || g.forget.kept.from > 0
+    let end = at
+    // Wrong guesses, then dropping a reply, then a change in the middle and at the start.
+    for (left, n) in [(end - 15, 16u64), (2063, 40), (1900, 9), (700, 30), (30, 16)] {
+        let kept = g.forget.rewind(left)
+        assert !whole || kept == left
+        for i in left..left + n { text[i] = (text[i] + 1) % 300 }
+        let from = kept
+        while from < left { let k = std.num.min(left - from, BATCH); let _ = g.read(m, rows_of(m, d, text[from..from + k]), from, k, false, [])?; from += k }
+        for v in g.read(m, rows_of(m, d, text[left..left + n]), left, n, n <= SCORED, [])? { out.push(v.to_bits()) }
+        // And on for long enough to move again.
+        from = left + n
+        for k in [512u64, 512, 77] { for v in g.read(m, rows_of(m, d, text[from..from + k]), from, k, false, [])? { out.push(v.to_bits()) }; from += k }
+    }
+    out
+}
+
+/// The same with stream.comp, one shape at a time. Cutting the work inside tiles adds up a row's blocks in another
+/// order, so one shape rounds differently from the next, with or without forgetting: on a card that picks its shape
+/// by the clock, two starts may differ in the last bits. With the same shape, forgetting must change nothing.
+test "with the same shape for prompts, forgetting changes no bit" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
+        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        if cards.len() == 0 { return }
+        let seen: Vec<Vec<u32>> = []
+        for shape in 0..SHAPES.len() {
+            let some = streamed(shape, false)?
+            // The card can't do more of them.
+            if some.len() == 0 { break }
+            assert some == streamed(shape, true)?
+            if !seen.contains(some) { seen.push(some) }
+        }
+        std.sys.Stdio.eprintln("shapes that round differently: ${seen.len()}")
+    } }
+}
+
+/// The bits of the scores after each batch of 1,324 tokens, or nothing if the card can't do that shape.
+priv fn streamed(shape: u64, whole: bool) -> Vec<u32> needs { Native, std.sys.Stdio } fails { GpuFailure } {
+    let (m, _r, d) = small_pair(1536)
+    let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [], whole)?
+    g.hurry(m, d, std.slice.to_vec(BULK_FINE), true)?
+    if shape >= g.prompt.shapes.len() { return [] }
+    g.prompt.shapes = [g.prompt.shapes[shape]]
+    // Few enough that sharing the work out evenly cuts it inside tiles.
+    g.prompt.cores = 7
+    assert g.prompt.flat.len() > 0
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    for n in [512u64, 512, 300] {
+        let text: Vec<u32> = []
+        for i in at..at + n { text.push(((i * 37 + i / 7) % 300).to_u32()) }
+        for v in g.read(m, rows_of(m, d, text[0..n]), at, n, false, [])? { out.push(v.to_bits()) }
+        at += n
+    }
+    assert whole || g.forget.kept.from > 0
+    out
+}
