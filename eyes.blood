@@ -226,18 +226,20 @@ pub fn plain_fours(wide: u64, high: u64) -> Vec<u64> {
 
 /// The pixels of every patch as numbers from -1 to 1: all its red, then green, then blue, and the same for the
 /// second frame, which for a still picture is the first one again.
-pub fn Eyes.pixels(e: Eyes, p: Shown, o: Walk) -> Vec<f32> {
+pub fn Eyes.pixels(e: Eyes, p: Shown, o: Walk) -> Vec<f32> needs { std.tasks.Tasks } {
     let level: Vec<f32> = []
     for v: u32 in 0..256 { level.push((v.to_f32() / 255.0 - 0.5) / 0.5) }
     let line = p.wide * e.patch
-    let out: Vec<f32> = Vec.with_capacity(o.at.len() * e.cell)
+    let size = o.at.len() * e.cell
+    let out: Vec<f32> = Vec.filled(size, 0.0)
     let next = if p.pair { p.rgb.len() / 2 } else { 0 }
-    for (a, b) in o.at {
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, size), e.cell) { t, mut to =>
+        let (a, b) = o.at[t]
+        let k: u64 = 0
         for frame in [0u64, next] { for c: u64 in 0..3 { for y in 0..e.patch {
             let from = frame + ((b * e.patch + y) * line + a * e.patch) * 3 + c
-            for x in 0..e.patch { out.push(level[p.rgb[from + x * 3].to_u64()]) }
+            for x in 0..e.patch { to[k] = level[p.rgb[from + x * 3].to_u64()]; k += 1 }
         } } }
-        for _i in e.patch * e.patch * 6..e.cell { out.push(0.0) }
     }
     out
 }
@@ -533,7 +535,7 @@ pub fn Memory.see(mut mem: Memory, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Ve
 /// as go together.
 pub fn Eyes.gather(e: Eyes, mut a: Album, looks: Vec<Framed>, first: u64, scenes: Vec<Scene>) -> Vec<Framed> {
     let out: Vec<Framed> = []
-    let all: u64 = 0
+    let all = Sheaf {}
     for i in first..looks.len() {
         let l = looks[i]
         let new = !a.has(l.page)
@@ -541,8 +543,8 @@ pub fn Eyes.gather(e: Eyes, mut a: Album, looks: Vec<Framed>, first: u64, scenes
         if !new { continue }
         let p = scenes[l.scene].shown.get_view(l.nth)
         let .Some(p) = p else { break }
-        if out.len() > 0 && all + p.wide * p.high > e.patches() { break }
-        all += p.wide * p.high
+        all = all.with(p)
+        if out.len() > 0 && !e.holds(all) { break }
         out.push(l)
     }
     out

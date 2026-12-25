@@ -268,7 +268,9 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         for (f, film) in images {
             marks.push(picture_mark(scenes.len()))
             let file = std.sys.Fs.read(f)?
+            let before = std.sys.Clock.now()
             scenes.push(if film { e.film(mut m, move file)? } else { Scene { shown: [e.show(file)?] } })
+            if profile && film { std.sys.Stdio.eprintln("blama: unpacked a video in ${tenth((std.sys.Clock.now() - before).to_f64() / 1e6)} ms") }
         }
     }
     let text = if raw { "$marks$prompt" } else { chat_prompt(m, [Turn { role: "user", content: "$marks$prompt" }], [], effort, today())? }
@@ -296,6 +298,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
             return .None
         }
         if looks.len() > 0 { std.sys.Stdio.eprintln("blama: looked at ${looks.len()} pictures or pairs of frames in ${tenth((std.sys.Clock.now() - t0).to_f64() / 1e9)} s") }
+        if profile && looks.len() > 0 { tell_times(mem.spent_looking(), "looking", std.sys.Clock.now() - t0) }
         t0 = std.sys.Clock.now()
     }
     let scores: Vec<f32> = []
