@@ -30,6 +30,14 @@ priv fn reading(g: Group, from: u64, to: u64, count: u64) -> Launch {
     Launch { weigh: .Read(g), from, to, x: (count + g.vectors() - 1) / g.vectors(), y: (to - from + g.rows() - 1) / g.rows() }
 }
 
+/// All rows with the same program.
+priv fn launch_of(w: Weigh, rows: u64, count: u64) -> Launch {
+    match w {
+        .Read(g) => reading(g, 0, rows, count)
+        .Few(s) => Launch { weigh: w, from: 0, to: rows, x: (count + s.vectors() - 1) / s.vectors(), y: (rows + s.rows() - 1) / s.rows() }
+    }
+}
+
 /// What to start, one after the other, to multiply `rows` rows, at least 16, by `count` vectors, on a card with so many `cores`
 /// whose groups can share `shared` bytes. The shapes and where they change are those ninfer's authors timed on an
 /// RTX 4090 (docs/maintainer/muse-int4-linear.md there); with blama's programs nothing is timed yet.
@@ -38,7 +46,7 @@ pub fn weigh_plan(rows: u64, count: u64, cores: u64, shared: u64, rounds: Bytes8
     if count < 200 || rows < 64 {
         let s = if count <= 8 { Sheet { wide: 1, down: 1, parts: 8 } } else if count <= 16 { Sheet { wide: 2, down: 1, parts: 8 } }
             else if count <= 32 { Sheet { wide: 4, down: 1, parts: 4 } } else if rows >= 2048 { Sheet { wide: 4, down: 8, parts: 1 } } else { Sheet { wide: 4, down: 4, parts: 1 } }
-        return [Launch { weigh: .Few(s), from: 0, to: rows, x: (count + s.vectors() - 1) / s.vectors(), y: (rows + s.rows() - 1) / s.rows() }]
+        return [launch_of(.Few(s), rows, count)]
     }
     let big = if LARGE.shares(rounds) <= shared { LARGE } else { MIDDLE }
     let one = reading(big, 0, rows, count)
@@ -208,11 +216,11 @@ priv fn repeated(one: [u32], times: u64) -> Vec<u32> {
 
 /// The weight step for sizes as large as Glimmer's, with sample numbers and known answers. A few rows and vectors are repeated as
 /// often as it takes. Where the plan has two parts, this is the first. `with` tries other groups than the plan has.
-pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: Bytes8, with: Option<Group> = .None) -> CudaCase {
+pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: Bytes8, with: Option<Weigh> = .None) -> CudaCase {
     let (few_rows, few): (u64, u64) = (std.num.min(rows, 32), std.num.min(count, 8))
     let s = weigh_sample(few_rows, cols, few, rounds, rows + cols + count)
     let (blocks, padded) = (cols / 256, padded_vectors(count))
-    let run = if with is .Some(g) { reading(g, 0, rows, count) } else { weigh_plan(rows, count, CORES, 101376, rounds)[0] }
+    let run = if with is .Some(w) { launch_of(w, rows, count) } else { weigh_plan(rows, count, CORES, 101376, rounds)[0] }
     // Of the sample, only the vectors that count are repeated.
     let r = s.rounded
     let per = blocks * rounds.wide() / 4
@@ -249,14 +257,14 @@ pub fn weigh_cases() -> Vec<CudaCase> {
     let all: Vec<CudaCase> = []
     for rounds in [Bytes8.Blocks(1), .Token] {
         for count: u64 in [1u64, 16, 32, 40] { all.push(weigh_case(40, 768, count, rounds)) }
-        for g in [SMALL, MIDDLE, LARGE] { all.push(weigh_case(g.rows() + 10, 768, g.vectors() + 3, rounds, .Some(g))) }
+        for g in [SMALL, MIDDLE, LARGE] { all.push(weigh_case(g.rows() + 10, 768, g.vectors() + 3, rounds, .Some(.Read(g)))) }
     }
     all
 }
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 17
+pub const WEIGH_TIMINGS: u64 = 19
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
@@ -267,10 +275,13 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         // What a column kept apart costs, and a second one.
         4 => weigh_case(rows, cols, 2048, .Blocks(0)), 5 => weigh_case(rows, cols, 2048, .Blocks(2)),
         // Other groups for the same.
-        6 => weigh_case(rows, cols, 2048, one, .Some(MIDDLE)), 7 => weigh_case(rows, cols, 2048, one, .Some(SMALL)),
-        8 => weigh_case(rows, cols, 512, one, .Some(MIDDLE)),
+        6 => weigh_case(rows, cols, 2048, one, .Some(.Read(MIDDLE))), 7 => weigh_case(rows, cols, 2048, one, .Some(.Read(SMALL))),
+        8 => weigh_case(rows, cols, 512, one, .Some(.Read(MIDDLE))),
         // One token, rounds of guesses, and the ends of prompts.
         9 => weigh_case(rows, cols, 1, one), 10 => weigh_case(rows, cols, 1, .Token), 11 => weigh_case(rows, cols, 16, one), 12 => weigh_case(rows, cols, 16, .Token),
-        13 => weigh_case(rows, cols, 32, one), 14 => weigh_case(rows, cols, 32, .Token), 15 => weigh_case(rows, cols, 64, one), _ => weigh_case(rows, cols, 128, one),
+        13 => weigh_case(rows, cols, 32, one), 14 => weigh_case(rows, cols, 32, .Token), 15 => weigh_case(rows, cols, 64, one), 16 => weigh_case(rows, cols, 128, one),
+        // The last kinds run out of registers a little with a column apart. Groups of half as many tokens don't, but read
+        // the weights twice as often.
+        17 => weigh_case(rows, cols, 32, one, .Some(.Few(Sheet { wide: 2, down: 1, parts: 8 }))), _ => weigh_case(rows, cols, 128, one, .Some(.Few(Sheet { wide: 2, down: 8, parts: 1 }))),
     }
 }

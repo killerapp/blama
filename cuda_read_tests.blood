@@ -58,7 +58,7 @@ test "reading multiplies right for any number of blocks" {
 
 test "a few vectors are multiplied right in every shape, with every rounding" {
     for rounds in ALL_ROUNDS {
-        for (sheet, count) in [(Sheet { wide: 1, down: 1, parts: 8 }, 1u64), (Sheet { wide: 2, down: 1, parts: 8 }, 16), (Sheet { wide: 4, down: 1, parts: 4 }, 21), (Sheet { wide: 4, down: 8, parts: 1 }, 40), (Sheet { wide: 4, down: 4, parts: 1 }, 33)] {
+        for (sheet, count) in [(Sheet { wide: 1, down: 1, parts: 8 }, 1u64), (Sheet { wide: 2, down: 1, parts: 8 }, 16), (Sheet { wide: 4, down: 1, parts: 4 }, 21), (Sheet { wide: 4, down: 8, parts: 1 }, 40), (Sheet { wide: 4, down: 4, parts: 1 }, 33), (Sheet { wide: 2, down: 8, parts: 1 }, 20)] {
             // Of 11 blocks, some warps have two and some one. Of 3, some have none.
             for blocks: u64 in [3u64, 11] {
                 let s = weigh_sample(40, blocks * 256, count, rounds, blocks + count)
