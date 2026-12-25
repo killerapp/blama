@@ -10,7 +10,7 @@ namespace blama
 /// Patches that go through a feed-forward step at once.
 priv const PORTION: u64 = 1024
 /// Pairs of buffers that `Gpu.watch_pictures` takes.
-pub const GAZE_SETS: u64 = 8
+pub const GAZE_SETS: u64 = 9
 /// Pieces of a buffer that shaders use on their own start at multiples of this, the most Vulkan lets a card ask for.
 priv const ALIGNED: u64 = 256
 
