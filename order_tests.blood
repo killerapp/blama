@@ -559,7 +559,7 @@ priv fn in_a_row(s: Shape, lora: bool, sizes: Vec<u64>, start: u64) -> (Gpu, Vec
 
 test "the same for batches that follow each other without a break, with stream.comp" {
     provide { std.Unsafe } { provide { Sys, Call } {
-        for (s, lora, sizes, start) in [(glimmer(4), false, [512u64, 278u64, 0], 0u64), (glimmer(4), false, [512, 512, 33], 3000), (glimmer(2), true, [512, 100, 0], 0), (smol(), false, [512, 40, 0], 0)] {
+        for (s, lora, sizes, start) in [(glimmer(4), false, [512u64, 278u64, 0], 0u64), (glimmer(4), false, [512, 512, 33], 3000), (glimmer(2), true, [512, 100, 0], 0), (glimmer(4), false, [512, 512, 100], 4700), (smol(), false, [512, 40, 0], 0)] {
             let (g, begun) = in_a_row(s, lora, if sizes[2] == 0 { [sizes[0], sizes[1]] } else { sizes.to_vec() }, start)?
             // Every kind of step is in there, or this would show little.
             let steps: Vec<u64> = [FINE_STREAM, MEND, if lora { KEEP_SWISH } else { TOGETHER }]
