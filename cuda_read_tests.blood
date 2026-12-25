@@ -1,0 +1,23 @@
+namespace blama
+
+test "bytes of a vector each have their own place" {
+    let seen: Vec<bool> = Vec.filled(256, false)
+    for c: u64 in 0..256 { assert !seen[place_of(c)]; seen[place_of(c)] = true }
+}
+
+test "groups fit in the memory they share" {
+    for rounds in [Bytes8.Blocks(0), .Blocks(1), .Blocks(2), .Token] {
+        // What a 4090 has. Two small groups go on a core of 100 KB together.
+        assert LARGE.shares(rounds) <= 101376 && SMALL.shares(rounds) * 2 <= 102400
+    }
+}
+
+test "write the programs down for NVIDIA's assembler" {
+    provide { std.sys.Host } { if std.sys.Env.var("BLAMA_PTX") is .Some(to) {
+        for (name, rounds) in [("0", Bytes8.Blocks(0)), ("1", .Blocks(1)), ("2", .Blocks(2)), ("token", .Token)] {
+            for (size, t) in [("large", LARGE), ("small", SMALL)] { for cols: u64 in [256u64, 512, 768, 1024, 1792, 6656] {
+                std.sys.write_text("$to/$size-$name-$cols.ptx", read_program(cols, rounds, t).text)?
+            } }
+        }
+    } }
+}

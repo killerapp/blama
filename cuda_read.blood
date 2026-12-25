@@ -1,0 +1,428 @@
+namespace blama
+
+// The weight step for NVIDIA cards: Q4_K weights times many vectors rounded to 8 bits, on the tensor cores. Reading a
+// prompt spends nearly all its time here. The programs are written for one number of columns, so that every
+// loop over blocks of 256 columns and every distance is known.
+//
+// How the work is laid out follows ninfer's fq4_gemm.cu, by JGamboa, under the Apache License 2.0
+// (https://github.com/JGamboa/ninfer-4090-windows, commit 61c9652; the licence is in LICENSE-ninfer): which number goes
+// into which register of a multiplication, two blocks in shared memory at a time with every other row turned round
+// so that loads don't wait for the same bank, one wait a block, copies spread between the multiplications, and
+// adding a block up right before its sums start over. blama's version is written as PTX, keeps its own scales for
+// every block, can keep columns apart, and stores weights and results differently.
+//
+// The weights are two planes. `weights` has 128 bytes for each row and block, as they are in the model file: byte
+// c / 64 * 32 + c % 32 has column c in its lower half, or in its upper half if c / 32 is odd. `scales` has two floats
+// for each: the scale and what to take off, so that a weight is n * scale - less.
+//
+// The vectors are in `vectors`, a byte for each number, in the order `place_of` tells. What goes with them depends
+// on `Bytes8`.
+
+/// How vectors are rounded to 8 bits.
+@derive(Copy, Eq)
+pub enum Bytes8 {
+    /// Every 256 numbers have their own scale, which is made without so many columns, 0 to 2, that are the same for all
+    /// vectors. In those a number may be too large for 8 bits. `about` has two floats for each vector and block: the
+    /// scale, and the sum of the rounded numbers in full size. `apart` has a word for each: how many steps the
+    /// numbers in those columns lack, 16 bits each. `columns` has the columns, so many for each block.
+    Blocks(u64)
+    /// All numbers of a vector have the same scale. Meta trained the INT4 version of Glimmer 1.5 for this. `about` has
+    /// a float for each vector and block: the sum of the rounded numbers, in steps. `apart` has the scale of
+    /// each vector.
+    Token
+}
+
+/// How many columns are kept apart.
+pub fn Bytes8.kept(r: Bytes8) -> u64 { match r { .Blocks(n) => n, .Token => 0 } }
+
+/// Bytes of `about` for each vector and block.
+pub fn Bytes8.wide(r: Bytes8) -> u64 { match r { .Blocks(_) => 8, .Token => 4 } }
+
+/// Where the byte for column `c` of a block is in `vectors`. Eight bytes in a row are what one register pair of a
+/// multiplication takes: four columns, and the four that share their weights' bytes.
+pub fn place_of(c: u64) -> u64 { c / 128 * 128 + c / 64 % 2 * 64 + c % 32 / 16 * 32 + c % 16 / 4 * 8 + c / 32 % 2 * 4 + c % 4 }
+
+/// What a group makes: `down` times `across` warps, each 16 * `tall` rows by 8 * `wide` vectors.
+@derive(Copy, Eq)
+pub struct Group { pub tall: u64, pub wide: u64, pub down: u64, pub across: u64 }
+
+/// A core does one of the large ones at a time, or two of the small ones.
+pub const LARGE: Group = Group { tall: 4, wide: 4, down: 2, across: 4 }
+pub const SMALL: Group = Group { tall: 2, wide: 2, down: 2, across: 4 }
+
+pub fn Group.rows(t: Group) -> u64 { t.tall * t.down * 16 }
+pub fn Group.vectors(t: Group) -> u64 { t.wide * t.across * 8 }
+pub fn Group.threads(t: Group) -> u64 { t.down * t.across * 32 }
+
+/// The registers of a program being written, and what is known about it.
+priv struct Reading {
+    k: Ptx, t: Group, rounds: Bytes8
+    /// Blocks of 256 columns.
+    blocks: i64
+    /// Bytes of shared memory: the weights of one block, those and the vectors, and what goes with the vectors.
+    a: i64, held: i64, words: i64
+    // The parameters.
+    weights: Val, scales: Val, vectors: Val, about: Val, apart: Val, columns: Val
+    /// Nothing, though NVIDIA's assembler can't know. Adding it makes one instruction wait for another.
+    zero: Val
+    /// What a thread copies: where from, and where to in shared memory.
+    from_a: Val, to_a: Val, from_b: Val, to_b: Val, from_words: Val, to_wide: Val, to_apart: Val, is_wide: Val, is_apart: Val
+    /// What it multiplies, in shared memory.
+    near_a: Val, near_a2: Val, near_b: [Val; 2], near_wide: Val, near_apart: Val
+    /// Its first row's bytes in `scales`, and where that row's weights are in shared memory.
+    row_scales: Val, row_near: Val, turned: Val
+    /// Results so far, the sums of this block, and what is multiplied next.
+    f: Vec<[Val; 4]>, sums: Vec<[Val; 4]>, now_a: [[Val; 4]; 2], now_b: Vec<[[Val; 4]; 2]>
+    /// Scale and offset of the two rows that are added up next.
+    rows: [Val; 4]
+    /// The weights of eight rows in each column kept apart, 4 bits each, for the block that is added up next; and
+    /// the columns of the block that comes.
+    lacking: Vec<Val>, coming: Vec<Val>
+}
+
+/// Copies a thread starts for each block: 16 bytes of weights each, and then of vectors.
+priv fn Reading.copies_a(r: Reading) -> i64 { (r.t.rows() * 8 / r.t.threads()).to_i64() }
+priv fn Reading.copies(r: Reading) -> i64 { r.copies_a() + (r.t.vectors() * 16 / r.t.threads()).to_i64() }
+/// How many of them go out right after the wait of the block before, and how many between the multiplications of a
+/// pass. In the large shape every warp loads from shared memory after the wait, so nothing else should then.
+priv fn Reading.early(r: Reading) -> i64 { if r.t.tall == 2 { 4 } else { 0 } }
+priv fn Reading.each(r: Reading) -> i64 { if r.t.tall == 2 { 4 } else { 3 } }
+
+/// Bytes of shared memory a group needs.
+pub fn Group.shares(t: Group, r: Bytes8) -> u64 {
+    let words = t.vectors() * (r.wide() + if r.kept() > 0 { 4 } else { 0 })
+    2 * (t.rows() * 128 + t.vectors() * 256 + words)
+}
+
+priv fn four(mut k: Ptx) -> [Val; 4] { [k.word(), k.word(), k.word(), k.word()] }
+
+/// Starts copy `nth` of block `block` to the half of shared memory that begins at `half`. With `after`, not before
+/// that is known.
+priv fn Reading.copy(mut r: Reading, nth: i64, block: Val, half: i64, after: Option<Val>) {
+    let threads = r.t.threads().to_i64()
+    let (first, bytes, from, to, plane, step, near) = if nth < r.copies_a() {
+        (nth, 128, r.from_a, r.to_a, r.weights, threads / 8 * r.blocks * 128, half + nth * threads / 8 * 128)
+    } else {
+        let n = nth - r.copies_a()
+        (n, 256, r.from_b, r.to_b, r.vectors, threads / 16 * r.blocks * 256, half + r.a + n * threads / 16 * 256)
+    }
+    if after is .Some(v) { to = r.k.words("add.s32", [to, r.k.words("and.b32", [v, r.zero])]) }
+    let on = r.k.add(r.k.times(block, bytes, from), .Num(first * step))
+    r.k.fetch16(to, near, r.k.reach(plane, on, 1), 0)
+}
+
+/// Starts to copy what goes with the vectors for block `block`.
+priv fn Reading.copy_words(mut r: Reading, block: Val, half: i64) {
+    let on = r.k.add(r.from_words, block)
+    let wide = r.rounds.wide().to_i64()
+    let at = 2 * r.held + half * r.words
+    let from = r.k.reach(r.about, on, wide)
+    r.k.only(r.is_wide, "cp.async.ca.shared.global ${spot_text(r.to_wide, at)}, ${spot_text(from, 0)}, $wide")
+    if r.rounds.kept() > 0 {
+        let from = r.k.reach(r.apart, on, 4)
+        r.k.only(r.is_apart, "cp.async.ca.shared.global ${spot_text(r.to_apart, at + r.t.vectors().to_i64() * wide)}, ${spot_text(from, 0)}, 4")
+    }
+}
+
+/// Loads weights of two rows, 32 each.
+priv fn Reading.load_a(mut r: Reading, to: [[Val; 4]; 2], at: Val, off: i64) {
+    r.k.near16(to[0], at, off)
+    r.k.near16(to[1], at, off + 1024)
+}
+/// Loads half of what a warp multiplies the weights of 128 columns by.
+priv fn Reading.load_b(mut r: Reading, part: u64, off: i64) {
+    for n in 0..r.t.wide { r.k.near16(r.now_b[n][part], r.near_b[part], off + r.a + n.to_i64() * 2048) }
+}
+/// Loads the scales of the two rows of tile `m` for block `block`, from the card's memory: the group's own has no room.
+/// That takes a while, so it is asked for one pass ahead.
+priv fn Reading.load_rows(mut r: Reading, block: Val, m: u64) {
+    let on = r.k.times(block, 8, r.row_scales)
+    let at = r.k.reach(r.scales, r.k.add(on, .Num(m.to_i64() * 16 * r.blocks * 8)), 1)
+    r.k.line("ld.global.nc.v2.f32 ${braced([r.rows[0], r.rows[1]])}, ${spot_text(at, 0)}")
+    r.k.line("ld.global.nc.v2.f32 ${braced([r.rows[2], r.rows[3]])}, ${spot_text(at, 64 * r.blocks)}")
+}
+/// Loads the columns kept apart in block `block`.
+priv fn Reading.load_columns(mut r: Reading, block: Val) {
+    let kept = r.rounds.kept()
+    if kept == 0 { return }
+    let at = r.k.reach(r.columns, r.k.words("mov.u32", [block]), 4 * kept.to_i64())
+    for i in 0..kept { r.k.load("ld.global.nc.u32", r.coming[i], at, i.to_i64() * 4) }
+}
+
+/// What goes with the two vectors of a thread: their scales, their sums, and what the columns kept apart lack.
+@derive(Copy)
+priv struct About { scale: [Val; 2], sum: [Val; 2], lacks: [[Val; 2]; 2] }
+
+priv fn Reading.load_about(mut r: Reading, half: i64, n: u64) -> About {
+    let at = 2 * r.held + half * r.words
+    let none: Val = .Num(0)
+    if r.rounds == .Token {
+        let s = r.k.near8(r.near_wide, at + n.to_i64() * 32)
+        return About { scale: [none, none], sum: s, lacks: [[none, none], [none, none]] }
+    }
+    let s = [r.k.real(), r.k.real(), r.k.real(), r.k.real()]
+    r.k.line("ld.shared.v4.f32 ${braced(s)}, ${spot_text(r.near_wide, at + n.to_i64() * 64)}")
+    let lacks = [[none, none], [none, none]]
+    if r.rounds.kept() > 0 {
+        let two = [r.k.word(), r.k.word()]
+        r.k.line("ld.shared.v2.b32 ${braced(two)}, ${spot_text(r.near_apart, at + r.t.vectors().to_i64() * 8 + n.to_i64() * 32)}")
+        for v: u64 in 0..2 { for i in 0..r.rounds.kept() { lacks[v][i] = r.k.words("bfe.s32", [two[v], .Num(16 * i.to_i64()), .Num(16)]) } }
+    }
+    About { scale: [s[0], s[2]], sum: [s[1], s[3]], lacks }
+}
+
+/// The weights of tile `m`'s two rows in the columns kept apart.
+priv fn Reading.weights_apart(mut r: Reading, m: u64) -> [[Val; 2]; 2] {
+    let all: [[Val; 2]; 2] = [[.Num(0), .Num(0)], [.Num(0), .Num(0)]]
+    for i in 0..r.rounds.kept() { for row: u64 in 0..2 { all[i][row] = r.k.words("bfe.u32", [r.lacking[i], .Num((4 * (2 * m + row)).to_i64()), .Num(4)]) } }
+    all
+}
+
+/// Adds a block's sums for tile `m`, `n` to the results. An instruction on floats takes time from the tensor cores,
+/// where one on whole numbers hardly does, so there are as few as can be.
+priv fn Reading.add_up(mut r: Reading, m: u64, n: u64, about: About, less: [Val; 2], apart: [[Val; 2]; 2]) {
+    let i = m * r.t.wide + n
+    for row: u64 in 0..2 { for v: u64 in 0..2 {
+        let (sum, f) = (r.sums[i][row * 2 + v], r.f[i][row * 2 + v])
+        for c in 0..r.rounds.kept() { sum = r.k.words("mad24.lo.s32", [apart[c][row], about.lacks[v][c], sum]) }
+        let x = r.k.reals("cvt.rn.f32.s32", [sum])
+        if r.rounds != .Token { x = r.k.reals("mul.rn.f32", [x, about.scale[v]]) }
+        r.k.op("fma.rn.f32", f, [r.rows[row * 2], x, f])
+        r.k.op("fma.rn.f32", f, [less[row], about.sum[v], f])
+    } }
+}
+
+/// What is taken off, turned round, so that it can be added.
+priv fn Reading.less(mut r: Reading) -> [Val; 2] { [r.k.reals("neg.f32", [r.rows[1]]), r.k.reals("neg.f32", [r.rows[3]])] }
+
+/// What a pass does besides multiplying.
+priv struct Extra {
+    /// Where the next weights are, unless there are none, and where the vectors for the next 128 columns begin.
+    next: Option<(Val, i64)> = .None, next_b: i64 = 0
+    /// The half of shared memory with what goes with the block before, whose sums are added up first.
+    before: Option<i64> = .None
+    /// The first copy to start, its block, and the half it goes to.
+    copy: Option<i64> = .None, block: Val = .Num(0), half: i64 = 0
+    /// The scales to load for the next pass that adds up: block and tile.
+    scales: Option<(Val, u64)> = .None
+    /// The columns kept apart to look up in this pass: where each is, how far up in its byte, and where that goes.
+    looks: Vec<(Val, Val, Val)> = [], at: i64 = 0
+}
+
+/// A pass: 128 columns of the 16 rows of tile `m`, for all of a warp's vectors.
+priv fn Reading.pass(mut r: Reading, m: u64, e: Extra) {
+    let next = [four(mut r.k), four(mut r.k)]
+    if e.next is .Some((at, off)) { r.load_a(next, at, off) }
+    let about: Vec<About> = []
+    let (less, apart): ([Val; 2], [[Val; 2]; 2]) = ([.Num(0), .Num(0)], [[.Num(0), .Num(0)], [.Num(0), .Num(0)]])
+    if e.before is .Some(half) {
+        for n in 0..r.t.wide { about.push(r.load_about(half, n)) }
+        less = r.less()
+        apart = r.weights_apart(m)
+    }
+    for j: u64 in 0..4 {
+        // The lower and upper halves of the bytes are different columns, and go into different registers.
+        let a: Vec<Val> = []
+        for shift: i64 in [0i64, 4] { for row: u64 in 0..2 {
+            let w = r.now_a[row][j]
+            if shift > 0 { w = r.k.words("shr.u32", [w, .Num(shift)]) }
+            a.push(r.k.words("and.b32", [w, .Num(0x0f0f0f0f)]))
+        } }
+        for n in 0..r.t.wide {
+            let i = m * r.t.wide + n
+            let sums = r.sums[i]
+            let was = sums
+            if e.before is .Some(_) && j == 0 {
+                r.add_up(m, n, about[n], less, apart)
+                // The sums start over from nothing, but only after the old ones were used. Otherwise both would
+                // need registers, and there aren't enough.
+                for s: u64 in 0..4 { was[s] = r.k.words("and.b32", [r.k.words("mov.b32", [r.f[i][s]]), r.zero]) }
+            }
+            let b = r.now_b[n][j / 2]
+            r.k.tensor(sums, [a[0], a[1], a[2], a[3]], [b[j % 2 * 2], b[j % 2 * 2 + 1]], was)
+        }
+        if j == 0 {
+            if e.scales is .Some((block, tile)) { r.load_rows(block, tile) }
+            for (at, up, to) in e.looks { for row: u64 in 0..2 {
+                let w = r.k.word()
+                r.k.load("ld.shared.u8", w, at, e.at + (m * 16 + row * 8).to_i64() * 128)
+                r.k.op("bfi.b32", to, [r.k.words("and.b32", [r.k.words("shr.u32", [w, up]), .Num(15)]), to, .Num((4 * (2 * m + row)).to_i64()), .Num(4)])
+            } }
+        }
+        if m + 1 == r.t.tall && e.next is .Some(_) && j % 2 == 1 { r.load_b(j / 2, e.next_b) }
+        if e.copy is .Some(first) && j.to_i64() < r.each() && first + j.to_i64() < r.copies() {
+            r.copy(first + j.to_i64(), e.block, e.half, .Some(r.sums[m * r.t.wide + r.t.wide - 1][0]))
+        }
+    }
+    if e.next is .Some(_) { for row: u64 in 0..2 { for i: u64 in 0..4 { r.k.op("mov.b32", r.now_a[row][i], [next[row][i]]) } } }
+}
+
+/// Block `block`, which is in half `half` of shared memory. `more` says how many blocks follow, as far as 2.
+priv fn Reading.block(mut r: Reading, block: Val, half: i64, more: u64) {
+    let (here, there) = (half * r.held, (1 - half) * r.held)
+    let next = r.k.add(block, .Num(1))
+    let looks: Vec<(Val, Val, Val)> = []
+    for i in 0..r.rounds.kept() {
+        let (c, to) = (r.coming[i], r.k.words("mov.b32", [.Num(0)]))
+        let byte = r.k.words("add.s32", [r.k.words("shl.b32", [r.k.words("shr.u32", [c, .Num(6)]), .Num(5)]), r.k.words("and.b32", [c, .Num(31)])])
+        let at = r.k.words("add.s32", [r.row_near, r.k.words("xor.b32", [byte, r.turned])])
+        looks.push((at, r.k.words("and.b32", [r.k.words("shr.u32", [c, .Num(3)]), .Num(4)]), to))
+    }
+    // The first 128 columns. The block before is added up here, tile by tile.
+    let is_first = block is .Num(0)
+    for m in 0..r.t.tall {
+        let e = Extra { next: .Some(if m + 1 < r.t.tall { (r.near_a, here + (m + 1).to_i64() * 2048) } else { (r.near_a2, here) }), next_b: here + 128, before: .Some(1 - half), looks: looks.clone(), at: here }
+        let first = r.early() + r.each() * m.to_i64()
+        if more > 0 && first < r.copies() { e.copy = .Some(first); e.block = next; e.half = there }
+        if m + 1 < r.t.tall && !is_first { e.scales = .Some((r.k.add(block, .Num(-1)), m + 1)) }
+        r.pass(m, e)
+    }
+    for i in 0..r.rounds.kept() { r.k.op("mov.b32", r.lacking[i], [looks[i].2]) }
+    for m in 0..r.t.tall {
+        let last = m + 1 == r.t.tall
+        let e = Extra { next: if !last { .Some((r.near_a2, here + (m + 1).to_i64() * 2048)) } else if more > 0 { .Some((r.near_a, there)) } else { .None }, next_b: there }
+        if last {
+            if more > 0 {
+                // Every warp has read all there is of this block by now, and added up the one before. So the next
+                // copies can go over this one, once the next block is there.
+                r.k.fetched()
+                r.k.meet()
+                r.copy_words(next, 1 - half)
+                r.load_columns(next)
+            }
+            if more > 1 && r.early() > 0 { e.copy = .Some(0); e.block = r.k.add(block, .Num(2)); e.half = here }
+            e.scales = .Some((block, 0))
+        }
+        r.pass(m, e)
+    }
+}
+
+/// The weight step for `cols` columns with groups that make `t`. It starts with (see above) the addresses of
+/// `weights`, `scales`, `vectors`, `about`, `apart`, `columns` and the results, and takes four counts: how many rows
+/// there are, the first row to do and the one after the last, and how many vectors. It takes at least as many
+/// rows as a group makes, and room for as many vectors in `vectors`, `about` and `apart`. Row r of vector v
+/// goes to float v * rows + r of the results.
+pub fn read_program(cols: u64, rounds: Bytes8, t: Group) -> Program {
+    assert cols % 256 == 0 && cols > 0 && rounds.kept() <= 2
+    let k = Ptx.new()
+    let threads = t.threads().to_i64()
+    let blocks = (cols / 256).to_i64()
+    let (tall, wide) = (t.rows().to_i64(), t.vectors().to_i64())
+    let a = tall * 128
+    let (weights, scales, vectors, about, apart, columns, out) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4), k.address(5), k.address(6))
+    let (rows, from, to, count) = (k.count(7), k.count(8), k.count(9), k.count(10))
+    let (me, gx, gy, stage) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"), k.stage())
+    let zero = k.words("and.b32", [from, .Num(1)])
+    // The last rows and vectors are moved back until they fill a group, and what was there already isn't stored.
+    let row_want = k.times(gy, tall, from)
+    let row = k.words("min.u32", [row_want, k.words("sub.s32", [to, .Num(tall)])])
+    let vec_want = k.times(gx, wide, .Num(0))
+    let vec = k.words("max.s32", [k.words("min.s32", [vec_want, k.words("sub.s32", [count, .Num(wide)])]), .Num(0)])
+    // Each thread copies 16 of the 128 bytes of a row, for some rows, and 16 of the 256 of a vector. Rows and
+    // vectors with odd numbers are stored with their pieces swapped.
+    let (row_a, part_a) = (k.words("shr.u32", [me, .Num(3)]), k.words("and.b32", [me, .Num(7)]))
+    let from_a = k.times(k.add(row, row_a), blocks * 128, k.words("shl.b32", [part_a, .Num(4)]))
+    let to_a = k.times(row_a, 128, k.times(k.words("xor.b32", [part_a, k.words("shl.b32", [k.words("and.b32", [row_a, .Num(1)]), .Num(2)])]), 16, stage))
+    let (row_b, part_b) = (k.words("shr.u32", [me, .Num(4)]), k.words("and.b32", [me, .Num(15)]))
+    let from_b = k.times(k.add(vec, row_b), blocks * 256, k.words("shl.b32", [part_b, .Num(4)]))
+    let to_b = k.times(row_b, 256, k.times(k.words("xor.b32", [part_b, k.words("and.b32", [row_b, .Num(1)])]), 16, stage))
+    // The first threads copy what goes with a vector, and the next ones what goes with it if columns are kept apart.
+    let mine = k.words("and.b32", [me, .Num(wide - 1)])
+    let from_words = k.times(k.add(vec, mine), blocks, .Num(0))
+    let is_wide = k.asks("setp.lt.u32", [me, .Num(wide)])
+    let is_apart = k.asks("setp.lt.u32", [k.words("sub.s32", [me, .Num(wide)]), .Num(wide)])
+    let word = rounds.wide().to_i64()
+    // Which rows and vectors a thread holds when it multiplies is up to the instruction; see `Ptx.tensor`.
+    let (warp, lane) = (k.words("shr.u32", [me, .Num(5)]), k.words("and.b32", [me, .Num(31)]))
+    let across = k.words("and.b32", [warp, .Num(t.across.to_i64() - 1)])
+    let down = k.words("div.u32", [warp, .Num(t.across.to_i64())])
+    let (g, q) = (k.words("shr.u32", [lane, .Num(2)]), k.words("and.b32", [lane, .Num(3)]))
+    let odd = k.words("and.b32", [g, .Num(1)])
+    let my_row = k.times(down, t.tall.to_i64() * 16, g)
+    let my_vec = k.times(across, t.wide.to_i64() * 8, k.words("shl.b32", [q, .Num(1)]))
+    let row_near = k.times(my_row, 128, stage)
+    let near_a = k.times(k.words("xor.b32", [q, k.words("shl.b32", [odd, .Num(2)])]), 16, row_near)
+    let near_a2 = k.times(k.words("xor.b32", [q, k.times(odd, 4, .Num(4))]), 16, row_near)
+    let row_b = k.times(k.times(across, t.wide.to_i64() * 8, g), 256, stage)
+    let near_b = [k.times(k.words("xor.b32", [k.words("shl.b32", [q, .Num(1)]), odd]), 16, row_b), k.times(k.words("xor.b32", [k.times(q, 2, .Num(1)), odd]), 16, row_b)]
+    let count_ = t.tall * t.wide
+    let (f, sums, now_b): (Vec<[Val; 4]>, Vec<[Val; 4]>, Vec<[[Val; 4]; 2]>) = ([], [], [])
+    for _i in 0..count_ { f.push([k.real(), k.real(), k.real(), k.real()]); sums.push(four(mut k)) }
+    for _i in 0..t.wide { now_b.push([four(mut k), four(mut k)]) }
+    let (lacking, coming): (Vec<Val>, Vec<Val>) = ([], [])
+    for _i in 0..rounds.kept() { lacking.push(k.words("mov.b32", [.Num(0)])); coming.push(k.word()) }
+    let r = Reading {
+        t, rounds, blocks, a, held: a + wide * 256, words: (t.shares(rounds) / 2).to_i64() - a - wide * 256, weights, scales, vectors, about, apart, columns, zero, from_a, to_a, from_b, to_b, from_words,
+        to_wide: k.times(mine, word, stage), to_apart: k.times(mine, 4, stage), is_wide, is_apart, near_a, near_a2, near_b, near_wide: k.times(my_vec, word, stage), near_apart: k.times(my_vec, 4, stage),
+        row_scales: k.times(k.add(row, my_row), blocks * 8, .Num(0)), row_near, turned: k.words("shl.b32", [odd, .Num(6)]), f, sums, now_a: [four(mut k), four(mut k)], now_b,
+        rows: [k.real(), k.real(), k.real(), k.real()], lacking, coming, k,
+    }
+    for x in r.f { for y in x { r.k.op("mov.f32", y, [.Float(0.0)]) } }
+    for x in r.sums { for y in x { r.k.op("mov.b32", y, [.Num(0)]) } }
+    for y in r.rows { r.k.op("mov.f32", y, [.Float(0.0)]) }
+    // The first block adds up one before it that isn't there: nothing times nothing.
+    let (at, some) = (r.k.times(me, 4, stage), r.words / 4)
+    for i in 0..(some + threads - 1) / threads {
+        let on = r.k.asks("setp.lt.u32", [me, .Num(some - i * threads)])
+        r.k.only(on, "st.shared.b32 ${spot_text(at, 2 * r.held + r.words + i * threads * 4)}, 0")
+    }
+    r.copy_words(.Num(0), 0)
+    for i in 0..r.copies() { r.copy(i, .Num(0), 0, .None) }
+    r.k.line("cp.async.commit_group")
+    if blocks > 1 { for i in 0..std.num.min(r.early(), r.copies()) { r.copy(i, .Num(1), r.held, .None) } }
+    r.k.line("cp.async.commit_group")
+    r.load_columns(.Num(0))
+    r.k.line("cp.async.wait_group 1")
+    r.k.meet()
+    r.load_a(r.now_a, r.near_a, 0)
+    r.load_b(0, 0)
+    r.load_b(1, 0)
+    // Two blocks a turn, so that it is known which half of shared memory each is in. The first block and the last two
+    // differ from the others.
+    r.block(.Num(0), 0, (blocks - 1).to_u64())
+    let next: i64 = 1
+    if blocks > 3 && (blocks - 3) % 2 == 1 { r.block(.Num(1), 1, 2); next = 2 }
+    if blocks - 2 > next {
+        let b = r.k.words("mov.u32", [.Num(next)])
+        let turn = r.k.label()
+        r.block(b, next % 2, 2)
+        r.block(r.k.add(b, .Num(1)), 1 - next % 2, 2)
+        r.k.op("add.s32", b, [b, .Num(2)])
+        let more = r.k.asks("setp.lt.u32", [b, .Num(blocks - 2)])
+        r.k.again(turn, more)
+        next = blocks - 2
+    }
+    while next < blocks { r.block(.Num(next), next % 2, (blocks - 1 - next).to_u64()); next += 1 }
+    if blocks > 1 { r.k.fetched(); r.k.meet() }
+    for m in 0..t.tall {
+        if m > 0 { r.load_rows(.Num(blocks - 1), m) }
+        let (less, apart) = (r.less(), r.weights_apart(m))
+        for n in 0..t.wide { let about = r.load_about((blocks - 1) % 2, n); r.add_up(m, n, about, less, apart) }
+    }
+    r.store(out, rows, count, row, row_want, my_row, vec, vec_want, my_vec)
+    move r.k.done("reading $cols columns", t.threads(), t.shares(rounds), 7, 4)
+}
+
+/// Writes a thread's results, but none before the row and vector its group was meant for.
+priv fn Reading.store(mut r: Reading, out: Val, rows: Val, count: Val, row: Val, row_want: Val, my_row: Val, vec: Val, vec_want: Val, my_vec: Val) {
+    let first = r.k.add(row, my_row)
+    for n in 0..r.t.wide { for v: u64 in 0..2 {
+        let nth = r.k.add(r.k.add(vec, my_vec), .Num((n * 8 + v).to_i64()))
+        let on = r.k.asks("and.pred", [r.k.asks("setp.ge.u32", [nth, vec_want]), r.k.asks("setp.lt.u32", [nth, count])])
+        let base = r.k.longs("add.s64", [out, r.k.longs("shl.b64", [r.k.longs("mul.wide.u32", [nth, rows]), .Num(2)])])
+        let scale = r.k.real()
+        if r.rounds == .Token {
+            r.k.op("mov.f32", scale, [.Float(0.0)])
+            let at = r.k.reach(r.apart, nth, 4)
+            r.k.only(on, "ld.global.nc.f32 ${scale.text()}, ${spot_text(at, 0)}")
+        }
+        for m in 0..r.t.tall { for i: u64 in 0..2 {
+            let to = r.k.add(first, .Num((m * 16 + i * 8).to_i64()))
+            let on = r.k.asks("and.pred", [on, r.k.asks("setp.ge.u32", [to, row_want])])
+            let x = r.f[m * r.t.wide + n][i * 2 + v]
+            if r.rounds == .Token { x = r.k.reals("mul.rn.f32", [x, scale]) }
+            let at = r.k.reach(base, to, 4)
+            r.k.only(on, "st.global.f32 ${spot_text(at, 0)}, ${x.text()}")
+        } }
+    } }
+}
