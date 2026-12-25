@@ -1,13 +1,13 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo show it pictures, use --mmproj FILE.gguf, the picture file that goes with the model. The API then takes them, and --image FILE adds one to the prompt. --image-max-tokens N sets how finely it looks (1024, at most 4096).\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, which it does by itself for the INT4 Glimmer that Meta trained for that, --round off not to, or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text, --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without), --one-chain to never let it guess several tokens for one place, --log-guesses FILE to note what the drafter weighed for every token (slow, see tools/guesses.py), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, --ctx N to set aside room for a conversation of N tokens, and --remember-all to keep the whole conversation in every layer, which takes up to four times the memory with Glimmer but lets it go back to any earlier point without rereading.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo show it pictures, use --mmproj FILE.gguf, the picture file that goes with the model. The API then takes them, and --image FILE adds one to the prompt. --image-max-tokens N sets how finely it looks (1024, at most 4096).\nTo use a graphics card, add --gpu, or --cuda to have an NVIDIA one do it through CUDA where it can (new, and not timed yet), or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, which it does by itself for the INT4 Glimmer that Meta trained for that, --round off not to, or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both, --bench-cuda N checks and times what blama has for CUDA so far), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text (with --cuda, its ways to round to 8 bits; --judge-save FILE keeps the 16-bit reading of a start without --cuda, and --judge-with FILE compares those of --cuda with it), --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without), --one-chain to never let it guess several tokens for one place, --log-guesses FILE to note what the drafter weighed for every token (slow, see tools/guesses.py), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, --ctx N to set aside room for a conversation of N tokens, and --remember-all to keep the whole conversation in every layer, which takes up to four times the memory with Glimmer but lets it go back to any earlier point without rereading.\n"
 
 struct BadUse { why: str }
 
 pub fn main() -> u8 {
     // Raw memory first: calling a driver through its address needs it.
     provide { std.Unsafe } {
-        provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call } {
+        provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
             try {
                 if run()? is .Some(job) {
                     let Job { seat, path, sight, port } = move job
@@ -33,7 +33,7 @@ pub fn main() -> u8 {
 struct Job { seat: Seat, path: str, sight: str, port: u16 }
 
 /// Does what the command line says, except serving, which it hands back.
-fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { BadUse, BadChat, GpuFailure, Unsupported, std.sys.IoError, std.Malformed, std.Overflow } {
+fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall } fails { BadUse, BadChat, GpuFailure, Unsupported, std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
     let path = ""
     let prompt = ""
@@ -49,6 +49,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let raw = false
     let ids_only = false
     let gpu = false
+    let cuda = false
     let profile = false
     let guess = true
     let rounded: Vec<u32> = []
@@ -64,6 +65,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let notes = ""
     let branch = true
     let judged: Vec<str> = []
+    let save = ""
+    let with = ""
     let layout = "auto"
     let gpu_layers: Option<u64> = .None
     let card: Option<u64> = .None
@@ -79,6 +82,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         if a == "--no-guess" { guess = false; continue }
         if a == "--one-chain" { branch = false; continue }
         if a == "--gpu" { gpu = true; continue }
+        if a == "--cuda" { gpu = true; cuda = true; continue }
         if a == "--remember-all" { whole = true; continue }
         if a == "--together" { together = true; careful = false; continue }
         if a == "--try-again" { again = true; continue }
@@ -108,6 +112,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         else if a == "--card" { gpu = true; card = .Some(std.num.parse_u64(v)?) }
         else if a == "--dump" { dump = v }
         else if a == "--judge" { gpu = true; judged.push(v) }
+        else if a == "--judge-save" { save = v }
+        else if a == "--judge-with" { with = v }
         else if a == "--effort" {
             let .Some(e) = Effort.named(v) else { fail BadUse { why: "--effort takes low, medium, high or xhigh" } }
             effort = e
@@ -139,6 +145,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         else if a == "--lora" { lora = v }
         else if a == "--lora-scale" { lora_scale = std.num.parse_f64(v)?.to_f32() }
         else if a == "--bench" { bench_card(std.num.parse_u64(v)?)?; return .None }
+        else if a == "--bench-cuda" { bench_cuda(std.num.parse_u64(v)?)?; return .None }
         else if a == "--bench-prompts" { bench_prompts(std.num.parse_u64(v)?)?; return .None }
         else if a == "--serve" { port = std.num.parse_u64(v)? }
         else { fail BadUse { why: "unknown option $a" } }
@@ -146,6 +153,9 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     // With only a picture, `--dump` tells what the model sees of it.
     let looking = images.len() == 1 && prompt == "" && dump != ""
     if path == "" || (prompt == "" && port == 0 && judged.len() == 0 && !looking) { fail BadUse { why: "a model and a prompt are needed" } }
+    if (save != "" || with != "") && judged.len() == 0 { fail BadUse { why: "--judge-save and --judge-with need --judge" } }
+    if save != "" && cuda { fail BadUse { why: "--judge-save keeps readings in 16 bits, which --cuda doesn't have" } }
+    if with != "" && !cuda { fail BadUse { why: "--judge-with needs --cuda" } }
     // A drafter's guesses cost little more to check when there are many.
     let guesses = guesses ?? (if drafter != "" { FEW - 1 } else { 7 })
     if taste.top_k == 0 { fail BadUse { why: "--top-k must be at least 1" } }
@@ -159,18 +169,26 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     defer unmap(move seen)
     let eyes: Option<Eyes> = if sight == "" { .None } else { .Some(Eyes.load(seen.view_of(), m, most_seen)?) }
     let gpus: Vec<Gpu> = []
-    // What it takes to look at pictures on the card.
-    let on_card = gpu && (if eyes is .Some(e) { e.even() } else { false })
+    let cudas: Vec<CudaModel> = []
+    if cuda {
+        // Whatever keeps it from working, Vulkan may still do.
+        let started = std.sys.Clock.now()
+        try { cudas.push(open_cuda(m, d, card ?? 0, room, whole, asked && eight, if gpu_layers is .Some(_) { "only some layers" } else { "" }, drafter)?) }
+        catch { GpuFailure { what } => std.sys.Stdio.eprintln("blama: no CUDA, so Vulkan: $what"), _ => ? }
+        if cudas.len() > 0 { std.sys.Stdio.eprintln("blama: CUDA on ${cudas[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s") }
+    }
+    if drafter != "" && !gpu { fail BadUse { why: "--drafter needs --gpu or --cuda" } }
+    // What it takes to look at pictures on the card. Through CUDA, blama can't yet, so the processor does.
+    let on_card = gpu && cudas.len() == 0 && (if eyes is .Some(e) { e.even() } else { false })
     let (least, beside): (u64, u64) = if eyes is .Some(e) && on_card { e.room() } else { (0, 0) }
-    if drafter != "" {
-        if !gpu { fail BadUse { why: "--drafter needs --gpu" } }
+    if drafter != "" && cudas.len() == 0 {
         let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
         defer unmap(move more)
         let r = Drafter.load(more.view_of(), m)?
         let g = Gpu.open(m, d, gpu_layers, card, room, r.size() + beside, rounded, whole, least)?
         g.attach(move r, more.view_of())?
         gpus.push(move g)
-    } else if gpu {
+    } else if gpu && cudas.len() == 0 {
         let g = Gpu.open(m, d, gpu_layers, card, room, beside, rounded, whole, least)?
         gpus.push(move g)
     }
@@ -198,10 +216,18 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         if profile { std.sys.Stdio.eprintln("blama: ${tenth((std.sys.Clock.now() - before).to_f64() / 1e9)} s of checks and warming up in all") }
     }
     let mem = Memory.new(m, move gpus)
+    std.mem.swap(mut mem.cuda, mut cudas)
     if judged.len() > 0 {
         let texts: Vec<(str, str)> = []
         for f in judged { texts.push((f.clone(), std.sys.Fs.read_text(f)?)) }
-        judge(m, d, mut mem, texts, room)?
+        if mem.cuda.len() > 0 {
+            let plain: Vec<Sat> = if with != "" { unpack_sat(std.sys.Fs.read(with)?, m.mark(d))? } else { [] }
+            judge_cuda(m, d, mut mem, texts, room, plain)?
+            return .None
+        }
+        if with != "" { fail GpuFailure { what: "--judge-with compares readings through CUDA, which doesn't work here" } }
+        let kept = judge(m, d, mut mem, texts, room)?
+        if save != "" { std.sys.Fs.write(save, pack_sat(kept, m.mark(d)))? }
         return .None
     }
     if port > 0 {
@@ -219,7 +245,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         for t in ids { line.push(" $t") }
         std.sys.Stdio.write_out("$line\n")?
     }
-    if profile { mem.gpu[0].watch()? }
+    if profile { mem.watch()? }
     let t0 = std.sys.Clock.now()
     if eyes is .Some(e) {
         for g in looks { if !m.pictures.has(g.page) { m.pictures.keep(g.page, mem.see(e, seen.view_of(), shown[g.shown])?) } }
@@ -243,7 +269,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     }
     if dump != "" { std.sys.Fs.write(dump, every)? }
     let t1 = std.sys.Clock.now()
-    if profile { tell_times(mut mem.gpu[0], "reading the prompt", t1 - t0) }
+    if profile { tell_times(mem.spent()?, "reading the prompt", t1 - t0) }
     let words = m.shape.words
     let made: u64 = 0
     let line = "greedy"
@@ -254,7 +280,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     ahead.branch = branch
     if notes != "" {
         if drafter == "" { fail BadUse { why: "--log-guesses needs --drafter" } }
-        mem.gpu[0].draft[0].noting = true
+        mem.note_guesses()
     }
     let after = After { tops: Tops { ids: [], scores: [] }, all: std.slice.to_vec(scores[scores.len() - words..scores.len()]) }
     while made < limit {
@@ -280,15 +306,47 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         put_word(mut all, ids.len().to_u32())
         put_word(mut all, made.to_u32())
         for t in ids { put_word(mut all, t) }
-        all.append_copy(mem.gpu[0].draft[0].notes)
+        all.append_copy(mem.guess_notes())
         std.sys.Fs.write(notes, all)?
     }
-    if profile { tell_times(mut mem.gpu[0], "writing", t2 - t1) }
+    if profile { tell_times(mem.spent()?, "writing", t2 - t1) }
     std.sys.Stdio.write_out(if ids_only { "$line\n" } else { "\n" })?
     let fast = (ids.len() - made).to_f64() * 1e9 / (t1 - t0).to_f64()
     let slow = made.to_f64() * 1e9 / (t2 - t1).to_f64()
     std.sys.Stdio.eprintln("blama: prompt ${tenth(fast)} tok/s, generate ${tenth(slow)} tok/s${if ahead.tried > 0 { ", ${ahead.right} of ${ahead.tried} guesses right" } else { "" }}")
     .None
+}
+
+/// Puts `m` on NVIDIA card `nth` through CUDA. `odd` is something asked for that can't be done there yet, or nothing.
+/// `drafter` is a drafter's file, or nothing.
+priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, fast: bool, odd: str, drafter: str) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks, std.sys.Fs } fails { GpuFailure, std.sys.IoError, Unsupported } {
+    if odd != "" { fail GpuFailure { what: "$odd doesn't work through it yet" } }
+    if drafter == "" { return start_cuda(m, d, nth, room, whole, fast, 0)? }
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
+    defer unmap(move file)
+    let r = Drafter.load(file.view_of(), m)?
+    if draft_not_for_cuda(r) is .Some(why) { fail GpuFailure { what: "the drafter can't: $why" } }
+    let g = start_cuda(m, d, nth, room, whole, fast, r.cuda_size(m, BATCH))?
+    let why = try { g.attach(move r, file.view_of(), m, d)?; g.prove_drafter()?; g.warm(m)?; "" } catch { GpuFailure { what } => what }
+    if why != "" { g.close()?; fail GpuFailure { what: why } }
+    move g
+}
+/// The same without a drafter, but with `beside` bytes left for one.
+priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, fast: bool, beside: u64) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
+    let c = Cuda.open(nth)?
+    if c.kind < 80 { c.close()?; fail GpuFailure { what: "it takes an RTX 30 or newer" } }
+    // Leave a tenth of the card for the screen and other programs.
+    let size = cuda_size(m, BATCH, room, if whole { std.u64.MAX } else { 2 * m.shape.window + 2 * BATCH }) + beside
+    if size > c.memory / 10 * 9 {
+        c.close()?
+        fail GpuFailure { what: "it takes ${size / 1048576} MB, too much for the card" }
+    }
+    let g = CudaModel.open(move c, m, d, BATCH, room, whole, fast)?
+    // A driver may take a program and still run it wrong.
+    // With a drafter, warming up waits for it.
+    let why = try { g.prove(m, d)?; if beside == 0 { g.warm(m)? }; "" } catch { GpuFailure { what } => what }
+    if why != "" { g.close()?; fail GpuFailure { what: why } }
+    move g
 }
 
 /// Today's date here, or in Greenwich when the computer doesn't know where it is.
@@ -305,10 +363,10 @@ priv fn bytes_of(x: Vec<f32>) -> Vec<u8> {
 }
 
 /// Prints where the GPU's time went out of `whole` nanoseconds, and starts over.
-priv fn tell_times(mut g: Gpu, what: str, whole: u64) needs { std.sys.Stdio } {
+priv fn tell_times(spent: Vec<(str, u64)>, what: str, whole: u64) needs { std.sys.Stdio } {
     let line = "blama: $what:"
     let sum: u64 = 0
-    for s in g.spent() { line.push(" ${s.0} ${tenth(s.1.to_f64() / 1e6)} ms;"); sum += s.1 }
+    for s in spent { line.push(" ${s.0} ${tenth(s.1.to_f64() / 1e6)} ms;"); sum += s.1 }
     line.push(" card idle ${tenth(whole.saturating_sub(sum).to_f64() / 1e6)} ms")
     std.sys.Stdio.eprintln(line)
 }

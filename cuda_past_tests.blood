@@ -1,0 +1,76 @@
+namespace blama
+
+/// A word that says which token and which part of it it is.
+priv fn token_word(t: u64, i: u64, side: u64) -> u32 { (side * 100000 + t * 100 + i).to_u32() }
+
+test "guesses that came true move side by side on the paper NVIDIA card" {
+    let each: u64 = 64
+    let p = tidy_program(each)
+    let rounds: Vec<Vec<u64>> = [[2, 5, 6], [1, 2, 3], [3], [2, 4, 5, 7, 8, 9, 10, 12, 13, 15]]
+    for taken in rounds {
+        let card = PtxCard.new(p.text)?
+        let at: Vec<u64> = []
+        for side: u64 in 0..2 {
+            let words: Vec<u32> = []
+            for t: u64 in 0..20 { for i in 0..each / 4 { words.push(token_word(t, i, side)) } }
+            at.push(card.give_words(words))
+        }
+        let from: [u64; 2] = [0, 0]
+        for i in 0..taken.len() { from[i / 8] |= (taken[i] - 1) << (i % 8 * 4) }
+        // The batch begins at place 3.
+        card.launch((1, 1, 1), (p.threads, 1, 1), p.shared, [at[0] + 4 * each, at[1] + 4 * each, taken.len(), from[0], from[1]])?
+        for side: u64 in 0..2 {
+            let got = card.words(at[side], 20 * each / 4)?
+            for t: u64 in 0..20 { for i in 0..each / 4 {
+                let was = if t >= 4 && t < 4 + taken.len() { 3 + taken[t - 4] } else { t }
+                assert got[t * each / 4 + i] == token_word(was, i, side)
+            } }
+        }
+    }
+}
+
+/// Every word of a token's keys is its place in the conversation, and of its values that and a lot more.
+priv fn Cuda.play(mut c: Cuda, mut p: CudaPast, mut text: Vec<u32>, start: u64, n: u64, mut next: u32) needs { Cudas, std.test.Asserts } fails { GpuFailure } {
+    let at = c.make_way(mut p, start, n)?
+    text.truncate(start)
+    for _i in 0..n { text.push(next); next += 1 }
+    for layer in 0..p.layers.len() {
+        let (keys, values) = p.layers[layer]
+        for (what, add) in [(keys, 0u32), (values, 1000000u32)] {
+            let words: Vec<f32> = []
+            for i in 0..n { for _j: u64 in 0..4 { words.push(std.f32.from_bits(text[start + i] + add + layer.to_u32() * 100000)) } }
+            c.write_f32(what, at * 16, words)?
+            // All that the first new token sees is there.
+            let seen = std.num.min(start, 39)
+            let got = c.read_f32(what, (at - seen) * 16, (seen + n) * 4)?
+            for i in 0..got.len() { assert got[i].to_bits() == text[start - seen + i / 4] + add + layer.to_u32() * 100000 }
+        }
+    }
+}
+
+test "a long conversation keeps what its layers look at, on a card" {
+    provide { std.Unsafe } { provide { Sys, CudaCall } {
+        let c = Cuda.open(0) catch { GpuFailure { .. } => return }
+        // A window of 40 tokens of 16 bytes, and batches of up to 24.
+        let p = CudaPast.new(40, 16, 24, false)
+        for _i: u64 in 0..3 { p.layers.push((c.span(p.forget.most * 16)?, c.span(p.forget.most * 16)?)) }
+        let (text, next): (Vec<u32>, u32) = ([], 1)
+        let (seed, moves, returns): (u64, u64, u64) = (3, 0, 0)
+        for i: u64 in 0..400 {
+            seed = random_step(seed)
+            let n = seed / 7 % 24 + 1
+            let before = p.forget.kept.from
+            c.play(mut p, mut text, text.len(), n, mut next)?
+            if p.forget.kept.from != before { moves += 1 }
+            if i % 9 == 4 { p.forget.mark(text.len()) }
+            if i % 23 == 22 {
+                // Back to somewhere, and what is gone has to be read again.
+                let left = p.forget.rewind(text.len() * (seed / 11 % 10) / 10)
+                if left > 0 && p.forget.back is .Some(_) { returns += 1 }
+                text.truncate(left)
+            }
+        }
+        assert moves > 5 && returns > 2
+        for (keys, values) in p.layers { c.drop_span(keys)?; c.drop_span(values)? }
+    } }
+}

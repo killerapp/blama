@@ -1,0 +1,67 @@
+namespace blama
+
+// Multiplying a Glimmer's weights on an NVIDIA card, with the programs of cuda_read.blood, cuda_few.blood and
+// cuda_round.blood.
+
+/// The weight step's programs on the card.
+pub struct Weighers { priv rounds: Bytes8, priv weigh: Vec<(u64, Weigh, Kernel)>, priv round: Vec<(u64, Kernel)>, priv vote: Vec<(u64, Kernel)> }
+
+/// The programs that `weigh_plan` asks for with matrices of these columns and rows and any number of vectors up to
+/// 2,048, each with its columns.
+pub fn weighs_for(all: [(u64, u64)], cores: u64, shared: u64, rounds: Bytes8) -> Vec<(u64, Weigh)> {
+    let have: Vec<(u64, Weigh)> = []
+    for (cols, rows) in all { for n: u64 in 1..2049 {
+        for p in weigh_plan(rows, n, cores, shared, rounds) { if !have.contains((cols, p.weigh)) { have.push((cols, p.weigh)) } }
+    } }
+    have
+}
+
+/// Has the programs compiled for matrices of these columns and rows, with vectors rounded by `rounds`.
+pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64)>, rounds: Bytes8) -> Weighers needs { Cudas } fails { GpuFailure } {
+    let w = Weighers { rounds, weigh: [], round: [], vote: [] }
+    for (cols, weigh) in weighs_for(all, c.cores, c.shared, w.rounds) { w.weigh.push((cols, weigh, c.load(weigh.program(cols, w.rounds))?)) }
+    let seen: Vec<u64> = []
+    for (cols, _) in all {
+        if seen.contains(cols) { continue }
+        seen.push(cols)
+        w.round.push((cols, c.load(round_program(cols, w.rounds))?))
+        if w.rounds.kept() > 0 { w.vote.push((cols, c.load(vote_program(cols, w.rounds.kept()))?)) }
+    }
+    w
+}
+
+/// Where rounded vectors go, from address `vectors` on, and where that ends.
+@derive(Copy)
+pub struct Packed { pub vectors: u64, pub about: u64, pub apart: u64, pub columns: u64, pub end: u64 }
+
+pub fn Packed.at(from: u64, cols: u64, n: u64, rounds: Bytes8) -> Packed {
+    let (padded, blocks) = (padded_vectors(n), cols / 256)
+    let about = from + padded * cols
+    let apart = about + padded * blocks * rounds.wide()
+    let columns = apart + padded * 4 * if rounds == .Token { 1 } else { blocks }
+    Packed { vectors: from, about, apart, columns, end: columns + blocks * 4 * rounds.kept() }
+}
+
+priv fn kernel_for(all: [(u64, Kernel)], cols: u64) -> Kernel fails { GpuFailure } {
+    for (have, kernel) in all { if have == cols { return kernel } }
+    fail GpuFailure { what: "no program for $cols columns" }
+}
+
+/// Rounds the `n` vectors at `x`, which are `stride` floats apart, to 8 bits at `packed`, and multiplies `j` by them. The
+/// results go to `y`, all rows of the first vector and then of the next. All three are addresses on the card, and
+/// `packed` is a multiple of 16.
+pub fn Cuda.weigh(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, y: u64, n: u64, packed: u64) needs { Cudas } fails { GpuFailure } {
+    assert packed % 16 == 0 && x % 16 == 0 && stride % 4 == 0
+    let to = Packed.at(packed, j.cols, n, w.rounds)
+    if w.rounds.kept() > 0 { c.run(kernel_for(w.vote, j.cols)?, [x, to.columns], [n.to_u32(), stride.to_u32()], j.cols / 256, 1)? }
+    c.run(kernel_for(w.round, j.cols)?, [x, to.vectors, to.about, to.apart, to.columns], [stride.to_u32()], n, 1)?
+    for p in weigh_plan(j.rows, n, c.cores, c.shared, w.rounds) {
+        let found = false
+        for (cols, weigh, kernel) in w.weigh {
+            if cols != j.cols || weigh != p.weigh { continue }
+            c.run(kernel, [j.weights(), j.scales(), to.vectors, to.about, to.apart, to.columns, y], p.counts(j.rows, n), p.x, p.y)?
+            found = true
+        }
+        if !found { fail GpuFailure { what: "no program for ${j.cols} columns and $n vectors" } }
+    }
+}

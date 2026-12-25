@@ -1,0 +1,91 @@
+namespace blama
+
+test "attention's text" {
+    provide { std.sys.Host } {
+        let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
+        for asks in [16u64, 32] {
+            for branching in [false, true] {
+                let s = Looks { head: 128, kv_heads: 2, share: 16, asks, branching, gated: true }
+                std.sys.write_text("$to/look-$asks-$branching.ptx", look_program(s).text)?
+                for lanes in [1u64, 8] { std.sys.write_text("$to/gather-$asks-$lanes.ptx", gather_program(s, lanes).text)? }
+            }
+        }
+    }
+}
+
+/// Runs both programs on the paper card, and answers how far they are from plain sums at most.
+priv fn cuda_off_by(c: Case) -> f64 fails { Fault } {
+    let (share, kw, seen, seed) = (c.heads / c.kv_heads, c.kv_heads * c.head, c.start + c.n, 3u64)
+    // Queries and gates lie among other numbers, as they do after the weights.
+    let (stride, all) = (c.heads * c.head * 2 + 64, c.n * c.heads * c.head)
+    let (q, open) = (spread(mut seed, all, 9.0), spread(mut seed, all, 4.0))
+    let (keys, values) = (spread(mut seed, seen * kw, 2.0), spread(mut seed, seen * kw, 3.0))
+    for i in 0..all { q[i] = (q[i] * 64.0).round() / 64.0 }
+    for i in 0..seen * kw { keys[i] = (keys[i] * 64.0).round() / 64.0; values[i] = (values[i] * 64.0).round() / 64.0 }
+    let laid: Vec<f32> = Vec.filled(c.n * stride, 1e6)
+    for t in 0..c.n { for i in 0..c.heads * c.head {
+        laid[t * stride + i] = q[t * c.heads * c.head + i]
+        laid[t * stride + c.heads * c.head + 64 + i] = open[t * c.heads * c.head + i]
+    } }
+    let s = Looks { head: c.head, kv_heads: c.kv_heads, share, asks: 0, branching: false, gated: c.gated }
+    let sight: Option<Sight> = if c.block || c.branches { .Some(sight_of(c.before(), c.n, c.block, c.window)) } else { .None }
+    let how = looking(s, c.start, c.window, c.n, sight, stride, c.heads * c.head, c.room)
+    assert how.room <= c.room
+    let s = Looks { asks: how.asks, branching: how.branching, ..s }
+    let first = look_program(s)
+    let card = PtxCard.new(first.text)?
+    let given: Vec<u64> = [card.give_floats(laid), card.give(halves_of(keys)), card.give(halves_of(values)), card.room(how.room * 4)]
+    let parts = given[3]
+    for x in how.look { given.push(x.to_u64()) }
+    card.launch((how.groups.0, how.groups.1, 1), (first.threads, 1, 1), first.shared, given)?
+    let found = card.floats(parts, how.room)?
+    let second = gather_program(s, how.lanes)
+    let card = PtxCard.new(second.text)?
+    let open_at = card.give_floats(laid) + (c.heads * c.head + 64) * 4
+    let given: Vec<u64> = [card.give_floats(found), open_at, card.room(all * 4)]
+    let out = given[2]
+    for x in how.gather { given.push(x.to_u64()) }
+    card.launch((c.heads, c.n, 1), (second.threads, 1, 1), second.shared, given)?
+    let got = card.floats(out, all)?
+    let far: f64 = 0.0
+    for t in 0..c.n { for h in 0..c.heads { for i in 0..c.head {
+        let d = (got[(t * c.heads + h) * c.head + i].to_f64() - plain_glance(c, q, open, keys, values, t, h, i, share)).abs()
+        if !(d <= far) { far = if d >= 0.0 { d } else { std.f64.INFINITY } }
+    } } }
+    far
+}
+pub fn halves_of(x: Vec<f32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in x { let b = v.to_f16().to_bits(); out.push((b & 255).to_u8()); out.push((b >> 8).to_u8()) }
+    out
+}
+
+priv fn cuda_case() -> Case { Case { heads: 4, kv_heads: 2, head: 128, start: 70, window: 0, n: 1, block: false, gated: true, room: 100000, way: .Tiles } }
+priv fn looks_right(cases: [Case]) -> bool {
+    let right = true
+    for c in cases {
+        let far = cuda_off_by(c) catch { Fault { what } => { dbg(what); 9.0 } }
+        if !(far <= 0.01) { dbg("${c.heads} heads, ${c.n} after ${c.start}, window ${c.window}: off by $far"); right = false }
+    }
+    right
+}
+
+test "one token's attention on the paper NVIDIA card is that of the plain sums" {
+    let one = cuda_case()
+    // The very first token, a window that begins inside a piece, and all in one piece or two, which take several rounds.
+    assert looks_right([Case { start: 0, ..one }, Case { start: 70, ..one }, Case { start: 200, window: 100, ..one }, Case { start: 250, room: 4224, ..one }, Case { start: 250, room: 8448, ..one }])
+}
+
+test "a round's attention on the paper NVIDIA card is that of the plain sums" {
+    let one = cuda_case()
+    // The window hides some of the new tokens' oldest.
+    assert looks_right([Case { heads: 8, n: 5, start: 90, window: 64, ..one }, Case { heads: 32, n: 3, ..one }, Case { heads: 8, n: 9, start: 150, room: 16896, branches: true, ..one }, Case { heads: 8, n: 9, start: 150, window: 70, branches: true, ..one }])
+}
+
+test "attention without a gate, and a prompt's, on the paper NVIDIA card are those of the plain sums" {
+    let one = cuda_case()
+    // A drafter's tokens see each other. A prompt's may start anywhere.
+    assert looks_right([Case { heads: 8, n: 6, block: true, gated: false, window: 40, ..one }, Case { n: 40, start: 150, window: 90, room: 25344, ..one }, Case { n: 40, start: 0, room: 25344, ..one }, Case { n: 17, start: 130, room: 16896, ..one }])
+}
+
+test "attention's programs for --bench-cuda are right on the paper NVIDIA card" { for i: u64 in 0..4 { assert cases_right(look_cases(), i) } }

@@ -292,7 +292,7 @@ priv fn whole(b: [u8]) -> u64 {
 }
 
 /// Reads some tokens, looks at a picture, or writes a token. `sight` is the picture file, if there is one. New text is appended to `out`. An answer ends at a stop text.
-pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
+pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     if r.stops.is_empty() { return r.advance(mut s, d, sight, mut out)? }
     let bit = ""
     let made = r.made
@@ -309,7 +309,7 @@ pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], mut out: str)
     part
 }
 
-priv fn Reply.advance(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
+priv fn Reply.advance(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     // Waiting behind another reply isn't reading.
     if !r.begun { r.begun = true; r.began = std.sys.Clock.now() }
     // Another reply has used the memory since, so find out what is left of this one.
@@ -394,7 +394,7 @@ pub struct Open { pub id: http.ConnId, pub reply: Reply, pub greeted: bool }
 
 /// The part of the OpenAI chat API that local chat apps need, and llama-server's health check.
 /// Streamed replies are written between requests, by `serve_chat`; others are written at once.
-pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight: str): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native } {
+pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight: str): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native, CudaCall } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
         b.add(.Get, "/v1/models", 1)?
@@ -470,7 +470,7 @@ priv fn model_name(path: str) -> str {
     parts[parts.len() - 1].replace(".gguf", "")
 }
 
-priv fn whole_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>, move r: Reply, path: str, sight: str) -> Answer needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, Native } fails { GpuFailure, std.sys.IoError } {
+priv fn whole_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>, move r: Reply, path: str, sight: str) -> Answer needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, Native, CudaCall } fails { GpuFailure, std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer unmap(move map)
     let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(if sight == "" { path } else { sight }))?
@@ -512,7 +512,7 @@ priv fn failure(what: str) -> str {
 
 /// Moves the oldest streamed reply, if there is one, on by one step. Answers its connection, the
 /// events to send, and whether they are its last.
-priv fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Option<(http.ConnId, str, bool)> needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
+priv fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Option<(http.ConnId, str, bool)> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     if k.open.len() == 0 { return .None }
     let id = k.open[0].id
     let first = !k.open[0].greeted
@@ -544,7 +544,7 @@ priv fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Option<(http
 
 /// Serves the chat API on this machine only. One thread answers requests, and moves one streamed
 /// reply on between them, so a client that hangs up stops its reply.
-pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight: str, port: u16) needs { http.StreamApp, std.tasks.Tasks, std.sys.Host, Native } fails { http.RouteConflict, std.sys.IoError } {
+pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight: str, port: u16) needs { http.StreamApp, std.tasks.Tasks, std.sys.Host, Native, CudaCall } fails { http.RouteConflict, std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer unmap(move map)
     // Without a picture file, the model's stands in for it, and nothing reads it.

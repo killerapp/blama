@@ -1,0 +1,163 @@
+namespace blama
+
+// `--bench-cuda CARD`: whether blama's programs for NVIDIA cards give the right answers on this one, and how fast they
+// are. It needs no model. The same cases run on the paper card in ptx_run_tests.blood, so a case that is right there and
+// wrong here points to the driver, the card, or to something the paper card reads differently.
+
+/// A program with numbers to work on and some of the answers it should give.
+pub struct CudaCase {
+    pub program: Program
+    /// What the program's addresses point to, in order: words to start with, or how many words of room.
+    pub given: Vec<Given>, pub counts: Vec<u32>
+    /// Groups across and down.
+    pub x: u64, pub y: u64
+    /// Which of `given` holds the answers as floats, some of them by their place, and how far off each may be: a share of its
+    /// size plus the same share of 1.
+    pub out: u64, pub want: Vec<(u64, f32)>, pub slack: f32
+    /// How far off each of `want` may be, where that was worked out one by one. `slack` doesn't count then.
+    pub bounds: Vec<f64> = []
+    /// Billions of weights it multiplies, or 0 where that says nothing.
+    pub weights: f64 = 0.0
+    /// Whether the answers have 16 bits, two to a word.
+    pub halves: bool = false
+}
+pub enum Given { Words(Vec<u32>), Room(u64) }
+
+/// How many words of the buffer with the answers hold those that `want` names.
+pub fn CudaCase.words_wanted(c: CudaCase) -> u64 {
+    let most: u64 = 0
+    for (i, _) in c.want { most = std.num.max(most, i + 1) }
+    if c.halves { (most + 1) / 2 } else { most }
+}
+/// The answers in what was read as floats.
+pub fn CudaCase.answers(c: CudaCase, move read: Vec<f32>) -> Vec<f32> {
+    if !c.halves { return read }
+    let out: Vec<f32> = []
+    for v in read {
+        let w = v.to_bits()
+        out.push(std.f16.from_bits((w & 0xffff).to_u16()).to_f32())
+        out.push(std.f16.from_bits((w >> 16).to_u16()).to_f32())
+    }
+    out
+}
+
+/// What is wrong with the answers `got`, or nothing.
+pub fn CudaCase.wrong(c: CudaCase, got: [f32]) -> Option<str> {
+    let (bad, first): (u64, str) = (0, "")
+    for nth in 0..c.want.len() {
+        let (i, want) = c.want[nth]
+        let off = (got[i].to_f64() - want.to_f64()).abs()
+        let most = if c.bounds.len() > 0 { c.bounds[nth] } else { c.slack.to_f64() * (want.abs().to_f64() + 1.0) }
+        // Written so that what is no number counts as wrong.
+        if off <= most { continue }
+        if bad == 0 { first = "answer $i is ${got[i]} instead of $want, off by $off where $most is allowed" }
+        bad += 1
+    }
+    if bad == 0 { .None } else { .Some("$bad of ${c.want.len()} answers are wrong, $first") }
+}
+
+/// Adds up `each` floats for each of `groups` groups, as ptx.blood's example does.
+pub fn sum_case(each: u64, groups: u64) -> CudaCase {
+    let words: Vec<u32> = []
+    for i in 0..each * groups { words.push((i % 1000).to_f32().to_bits()) }
+    let want: Vec<(u64, f32)> = []
+    for g in 0..std.num.min(groups, 20) {
+        // Whole numbers this small add up without rounding.
+        let sum: u64 = 0
+        for i in 0..each { sum += (g * each + i) % 1000 }
+        want.push((g, sum.to_f32()))
+    }
+    CudaCase { program: sum_program(), given: [.Words(words), .Room(groups)], counts: [each.to_u32()], x: groups, y: 1, out: 1, want, slack: 0.0 }
+}
+
+/// Small cases with every answer known. The first is the simplest: if it fails, nothing else will tell more.
+pub fn sum_cases() -> Vec<CudaCase> { [sum_case(128, 5), sum_case(4096, 200)] }
+/// All of what `bench_cuda` runs. Those of `long_look_cases` are too long for the paper card.
+priv fn cuda_cases() -> Vec<CudaCase> {
+    let all: Vec<CudaCase> = []
+    for list in [sum_cases(), step_cases(), weigh_cases(), look_cases(), long_look_cases(), long_step_cases(), draft_cases(), long_half_cases()] { for t in list { all.push(t.clone()) } }
+    all
+}
+
+/// Runs a case `times` times and answers the quickest run in nanoseconds and how many registers a thread has. Fails if
+/// an answer is wrong.
+pub fn Cuda.try_case(mut c: Cuda, t: CudaCase, times: u64) -> (u64, u64) needs { Cudas } fails { GpuFailure } {
+    let (all, used) = c.run_case(t, times, 0)?
+    (all[0], used)
+}
+
+/// The same, but goes on until the card has worked for `least` nanoseconds or did 300 runs. Answers what each run took,
+/// the quickest first.
+priv fn Cuda.run_case(mut c: Cuda, t: CudaCase, times: u64, least: u64) -> (Vec<u64>, u64) needs { Cudas } fails { GpuFailure } {
+    let kernel = c.load(t.program)?
+    let spans: Vec<Span_> = []
+    let at: Vec<u64> = []
+    for g in t.given {
+        let s = match g {
+            .Words(w) => {
+                let s = c.span(w.len() * 4)?
+                let b = std.bytes.Bytes.with_capacity(w.len() * 4)
+                for v in w { b.push_u32_le(v) }
+                c.write(s, 0, b.view_of())?
+                s
+            }
+            .Room(n) => {
+                let s = c.span(n * 4)?
+                // What is no number shows an answer that nobody wrote.
+                c.fill(s, 0, 0x7fc07fc0, n)?
+                s
+            }
+        }
+        spans.push(s)
+        at.push(s.at)
+    }
+    let (all, sum): (Vec<u64>, u64) = ([], 0)
+    let got: Vec<f32> = []
+    while all.len() < times || (sum < least && all.len() < 300) {
+        c.spent.clear()
+        c.time_steps()?
+        c.run(kernel, at, t.counts, t.x, t.y)?
+        c.mark("case")?
+        c.add_up()?
+        all.push(c.spent[0].1)
+        sum += c.spent[0].1
+        // Only the first run starts from the case's own numbers: some programs change them where they lie.
+        if all.len() == 1 { got = t.answers(c.read_f32(spans[t.out], 0, t.words_wanted())?) }
+    }
+    for s in spans { c.drop_span(s)? }
+    let used = kernel.registers
+    c.unload(kernel)?
+    if t.wrong(got) is .Some(why) { fail GpuFailure { what: "${t.program.name}: $why" } }
+    all.sort()
+    (move all, used)
+}
+
+/// Runs a case for 40 ms of the card's time, since a card that did nothing before is slow at first, and says how it went.
+priv fn Cuda.time_case(mut c: Cuda, t: CudaCase) needs { std.sys.Stdio, Cudas } fails { GpuFailure } {
+    let (all, used) = c.run_case(t, 5, 40000000)?
+    let best = all[0]
+    std.sys.Stdio.eprintln("${t.program.name}, ${t.x} by ${t.y} groups: right, ${best / 1000} us at best and ${all[all.len() / 2] / 1000} usually${if t.weights > 0.0 { ", ${(t.weights * 1000000000.0 / std.num.max(best, 1).to_f64()).round()} billion weights/s" } else { "" }}, $used registers")
+}
+
+pub fn bench_cuda(card: u64) needs { std.sys.Host, Cudas } fails { GpuFailure } {
+    let c = Cuda.open(card)?
+    std.sys.Stdio.eprintln("${c.name}, generation ${c.kind}, ${c.cores} cores, ${c.shared} bytes shared at most, driver up to CUDA ${c.version / 1000}.${c.version % 1000 / 10}")
+    let bad: u64 = 0
+    let cases = cuda_cases()
+    let all = cases.len() + WEIGH_TIMINGS
+    for i in 0..all {
+        let why = try {
+            // The large weight steps are only made when it's their turn, since each takes a few hundred megabytes.
+            if cases.get_view(i) is .Some(t) { c.time_case(t)? } else { c.time_case(weigh_timing(i - cases.len()))? }
+            ""
+        } catch { GpuFailure { what } => what }
+        if why == "" { continue }
+        std.sys.Stdio.eprintln("WRONG: $why")
+        if i == 0 { fail GpuFailure { what: "the simplest program doesn't run right, so the others weren't tried" } }
+        bad += 1
+        // After a fault in memory the driver refuses all further work.
+        if (try { c.finish()?; "" } catch { GpuFailure { what } => what }) != "" { fail GpuFailure { what: "the card gave up" } }
+    }
+    if bad > 0 { fail GpuFailure { what: "$bad of $all programs are wrong" } }
+    std.sys.Stdio.eprintln("all $all programs are right")
+}

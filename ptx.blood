@@ -1,0 +1,194 @@
+namespace blama
+
+// Writes programs for NVIDIA cards, as PTX: the portable assembly that NVIDIA's graphics driver compiles for the
+// card it finds (https://docs.nvidia.com/cuda/parallel-thread-execution/). blama writes them while it starts, so
+// neither building nor running it takes NVIDIA's compiler, and a program can be made for the model at hand: what
+// is known of the model becomes plain numbers in it, and loops over them disappear.
+
+/// What an instruction works on: a register of 32 or 64 bits, one for a float, 16 bits, a yes or no, or a plain
+/// number, whole or not.
+@derive(Copy)
+pub enum Val { Word(u64), Long(u64), Real(u64), Half(u64), Flag(u64), Num(i64), Float(f32) }
+
+pub fn Val.text(v: Val) -> str {
+    match v { .Word(n) => "%r$n", .Long(n) => "%d$n", .Real(n) => "%f$n", .Half(n) => "%h$n", .Flag(n) => "%p$n", .Num(n) => "$n", .Float(x) => "0f${hex(x.to_bits())}" }
+}
+
+/// Eight digits, as PTX wants a float's bits.
+priv fn hex(bits: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let s = ""
+    for i: u32 in 0..8 { let d = (bits >> (28 - i * 4) & 15).to_u64(); s.push(digits[d..d + 1]) }
+    s
+}
+
+/// A program being written. The registers are as many as it takes. The driver finds room for them.
+pub struct Ptx { priv code: str, priv words: u64, priv longs: u64, priv reals: u64, priv halves: u64, priv flags: u64, priv labels: u64 }
+
+pub fn Ptx.new() -> Ptx { Ptx { code: "", words: 0, longs: 0, reals: 0, halves: 0, flags: 0, labels: 0 } }
+
+/// Registers with nothing in them yet.
+pub fn Ptx.word(mut k: Ptx) -> Val { k.words += 1; .Word(k.words - 1) }
+pub fn Ptx.long(mut k: Ptx) -> Val { k.longs += 1; .Long(k.longs - 1) }
+pub fn Ptx.real(mut k: Ptx) -> Val { k.reals += 1; .Real(k.reals - 1) }
+pub fn Ptx.half(mut k: Ptx) -> Val { k.halves += 1; .Half(k.halves - 1) }
+pub fn Ptx.flag(mut k: Ptx) -> Val { k.flags += 1; .Flag(k.flags - 1) }
+
+/// Adds a line as it is.
+pub fn Ptx.line(mut k: Ptx, what: str) { k.code.push("\t"); k.code.push(what); k.code.push(";\n") }
+
+/// Adds instruction `op`, which puts what it makes of `from` into `to`.
+pub fn Ptx.op(mut k: Ptx, op: str, to: Val, from: [Val]) {
+    k.code.push("\t")
+    k.code.push(op)
+    k.code.push(" ")
+    k.code.push(to.text())
+    for v in from { k.code.push(", "); k.code.push(v.text()) }
+    k.code.push(";\n")
+}
+/// The same with a new register for what it makes.
+pub fn Ptx.words(mut k: Ptx, op: str, from: [Val]) -> Val { let to = k.word(); k.op(op, to, from); to }
+pub fn Ptx.longs(mut k: Ptx, op: str, from: [Val]) -> Val { let to = k.long(); k.op(op, to, from); to }
+pub fn Ptx.reals(mut k: Ptx, op: str, from: [Val]) -> Val { let to = k.real(); k.op(op, to, from); to }
+
+/// Yes or no, such as `setp.lt.s32`.
+pub fn Ptx.asks(mut k: Ptx, op: str, from: [Val]) -> Val { let to = k.flag(); k.op(op, to, from); to }
+
+/// What the card tells a thread about itself, such as `%tid.x`, its number in the group, and `%ctaid.x`, the group's.
+pub fn Ptx.given(mut k: Ptx, what: str) -> Val { let to = k.word(); k.line("mov.u32 ${to.text()}, $what"); to }
+/// Where the memory a group shares begins. The driver decides, so programs count from here.
+pub fn Ptx.stage(mut k: Ptx) -> Val { k.given("stage") }
+/// Parameter `i`, which is an address or a count.
+pub fn Ptx.address(mut k: Ptx, i: u64) -> Val { let to = k.long(); k.line("ld.param.u64 ${to.text()}, [go_$i]"); to }
+pub fn Ptx.count(mut k: Ptx, i: u64) -> Val { let to = k.word(); k.line("ld.param.u32 ${to.text()}, [go_$i]"); to }
+
+/// Whole numbers of 32 bits. What can be worked out now is.
+pub fn Ptx.add(mut k: Ptx, a: Val, b: Val) -> Val {
+    match (a, b) { (.Num(x), .Num(y)) => .Num(x + y), (.Num(0), v) | (v, .Num(0)) => v, (.Num(_), _) => k.words("add.s32", [b, a]), _ => k.words("add.s32", [a, b]) }
+}
+/// `a * by + plus`.
+pub fn Ptx.times(mut k: Ptx, a: Val, by: i64, plus: Val) -> Val {
+    match a { .Num(x) => k.add(.Num(x * by), plus), _ => k.words("mad.lo.s32", [a, .Num(by), plus]) }
+}
+
+/// `base + a * by`, for an address. `a` has no sign.
+pub fn Ptx.reach(mut k: Ptx, base: Val, a: Val, by: i64) -> Val { k.longs("add.s64", [base, k.longs("mul.wide.u32", [a, .Num(by)])]) }
+
+/// Loads and stores of one number, such as `ld.global.f32`.
+pub fn Ptx.load(mut k: Ptx, op: str, to: Val, base: Val, off: i64) { k.line("$op ${to.text()}, ${spot_text(base, off)}") }
+pub fn Ptx.store(mut k: Ptx, op: str, base: Val, off: i64, what: Val) { k.line("$op ${spot_text(base, off)}, ${what.text()}") }
+/// Does what `line` says only where `on` says yes.
+pub fn Ptx.only(mut k: Ptx, on: Val, what: str) { k.line("@${on.text()} $what") }
+
+/// A place in memory: what is in `base`, and `off` bytes on.
+pub fn spot_text(base: Val, off: i64) -> str { if off == 0 { "[${base.text()}]" } else { "[${base.text()}+$off]" } }
+
+/// 16 and 8 bytes of the memory a group shares, in four words or two floats.
+pub fn Ptx.near16(mut k: Ptx, to: [Val; 4], base: Val, off: i64) { k.line("ld.shared.v4.b32 ${braced(to)}, ${spot_text(base, off)}") }
+pub fn Ptx.near8(mut k: Ptx, base: Val, off: i64) -> [Val; 2] {
+    let to = [k.real(), k.real()]
+    k.line("ld.shared.v2.f32 ${braced(to)}, ${spot_text(base, off)}")
+    to
+}
+/// Starts to copy 16 or 8 bytes of the card's memory into the memory a group shares. The thread carries on meanwhile,
+/// until `fetched`.
+pub fn Ptx.fetch16(mut k: Ptx, to: Val, off: i64, from: Val, on: i64) { k.line("cp.async.cg.shared.global ${spot_text(to, off)}, ${spot_text(from, on)}, 16") }
+pub fn Ptx.fetch8(mut k: Ptx, to: Val, off: i64, from: Val, on: i64) { k.line("cp.async.ca.shared.global ${spot_text(to, off)}, ${spot_text(from, on)}, 8") }
+pub fn Ptx.fetched(mut k: Ptx) { k.line("cp.async.commit_group"); k.line("cp.async.wait_group 0") }
+/// Waits until the whole group is here.
+pub fn Ptx.meet(mut k: Ptx) { k.line("bar.sync 0") }
+
+/// The tensor cores: `to` = a * b + c for 16 rows by 8 columns of whole numbers of 8 bits, 32 deep. A warp of 32
+/// threads does it together. Thread t brings eight numbers of rows t / 4 and t / 4 + 8 of `a`, eight of
+/// column t / 4 of `b`, and holds columns t % 4 * 2 and one on, of both rows, of the results.
+pub fn Ptx.tensor(mut k: Ptx, to: [Val; 4], a: [Val; 4], b: [Val; 2], c: [Val; 4]) {
+    k.line("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 ${braced(to)}, ${braced(a)}, ${braced(b)}, ${braced(c)}")
+}
+
+/// The same for 16-bit floats, 16 deep, added up in 32 bits. Thread t brings numbers 0-1 and 8-9 of the 16, plus
+/// t % 4 * 2, where `tensor` has fours.
+pub fn Ptx.tensor_half(mut k: Ptx, to: [Val; 4], a: [Val; 4], b: [Val; 2], c: [Val; 4]) {
+    k.line("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 ${braced(to)}, ${braced(a)}, ${braced(b)}, ${braced(c)}")
+}
+/// Loads four 8 by 8 tiles of 16-bit numbers from shared memory for a whole warp, each thread having the start of one
+/// of their rows in `base`. `turned` swaps rows and columns.
+pub fn Ptx.tiles(mut k: Ptx, to: [Val; 4], base: Val, off: i64, turned: bool) {
+    k.line("ldmatrix.sync.aligned.m8n8.x4${if turned { ".trans" } else { "" }}.shared.b16 ${braced(to)}, ${spot_text(base, off)}")
+}
+
+pub fn braced(all: [Val]) -> str {
+    let s = "{"
+    for i in 0..all.len() { if i > 0 { s.push(", ") }; s.push(all[i].text()) }
+    s.push("}")
+    s
+}
+
+/// A place to jump to, and the jump back to it while `on` says yes.
+pub fn Ptx.label(mut k: Ptx) -> u64 {
+    k.labels += 1
+    k.code.push("again${k.labels}:\n")
+    k.labels
+}
+pub fn Ptx.again(mut k: Ptx, label: u64, on: Val) { k.line("@${on.text()} bra again$label") }
+
+/// A program ready for the card. `name` is for people. The entry is always called `go`. A group has `threads` threads,
+/// which share `shared` bytes under the name `stage` (see `Ptx.stage`). `takes` has the types of the
+/// parameters: first a "b64" for every address, then a "b32" for every count.
+pub struct Program { pub name: str, pub text: str, pub threads: u64, pub shared: u64, pub takes: Vec<str> }
+
+/// What was written, as a program that takes `addresses` addresses and `counts` counts.
+pub fn Ptx.done(move k: Ptx, name: str, threads: u64, shared: u64, addresses: u64, counts: u64) -> Program {
+    // The versions are the oldest that know everything used here, so that older drivers take it too.
+    let s = ".version 7.0\n.target sm_80\n.address_size 64\n\n.extern .shared .align 16 .b8 stage[];\n\n.visible .entry go("
+    let takes: Vec<str> = []
+    for _i in 0..addresses { takes.push("b64") }
+    for _i in 0..counts { takes.push("b32") }
+    for i in 0..takes.len() { s.push("${if i > 0 { ", " } else { "" }}.param .${takes[i]} go_$i") }
+    s.push(")\n.maxntid $threads, 1, 1\n{\n")
+    for (kind, letter, n) in [(".b32", "r", k.words), (".b64", "d", k.longs), (".f32", "f", k.reals), (".b16", "h", k.halves), (".pred", "p", k.flags)] {
+        if n > 0 { s.push("\t.reg $kind %$letter<$n>;\n") }
+    }
+    s.push(k.code)
+    s.push("\tret;\n}\n")
+    Program { name: name.clone(), text: s, threads, shared, takes }
+}
+
+/// The smallest program that uses most of what a step needs, as an example and a test: adds up `count` floats
+/// for each of its groups, which are as many as the results. It takes the addresses of the numbers and of the
+/// results, and `count`, a multiple of 64.
+pub fn sum_program() -> Program {
+    let k = Ptx.new()
+    let (from, to, count) = (k.address(0), k.address(1), k.count(2))
+    let (me, group) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    // Every thread adds up every 64th number, beginning with its own.
+    let nth = k.words("mad.lo.s32", [group, count, me])
+    let at = k.reach(from, nth, 4)
+    let left = k.words("shr.u32", [count, .Num(6)])
+    let sum = k.reals("mov.f32", [.Float(0.0)])
+    let x = k.real()
+    let round = k.label()
+    k.load("ld.global.f32", x, at, 0)
+    k.op("add.rn.f32", sum, [sum, x])
+    k.op("add.s64", at, [at, .Num(256)])
+    k.op("add.s32", left, [left, .Num(-1)])
+    let more = k.asks("setp.gt.s32", [left, .Num(0)])
+    k.again(round, more)
+    // Then everyone puts theirs where the first one finds it.
+    let stage = k.stage()
+    let mine = k.words("mad.lo.s32", [me, .Num(4), stage])
+    k.store("st.shared.f32", mine, 0, sum)
+    k.meet()
+    let first = k.asks("setp.eq.s32", [me, .Num(0)])
+    k.op("mov.f32", sum, [.Float(0.0)])
+    let next = k.words("mov.u32", [stage])
+    let end = k.words("add.s32", [stage, .Num(256)])
+    let round = k.label()
+    k.load("ld.shared.f32", x, next, 0)
+    k.op("add.rn.f32", sum, [sum, x])
+    k.op("add.s32", next, [next, .Num(4)])
+    let more = k.asks("setp.lt.s32", [next, end])
+    k.again(round, more)
+    let out = k.reach(to, group, 4)
+    k.only(first, "st.global.f32 ${spot_text(out, 0)}, ${sum.text()}")
+    k.done("adding up", 64, 256, 2, 1)
+}

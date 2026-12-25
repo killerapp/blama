@@ -1,0 +1,464 @@
+namespace blama
+
+// Attention on NVIDIA cards, as programs that ptx.blood writes. It takes two steps, as glimpse.comp and gather.comp
+// do: groups of threads each look at a piece of what is remembered for several queries at once, and then what they
+// found is put together. A guess, a round of guesses and a prompt all go this way, with different settings.
+
+/// Remembered tokens a group takes at a time, and its threads. Every warp of 32 makes the scores of eight of them.
+priv const KEPT_: u64 = 64
+priv const CROWD_: u64 = 256
+/// Rows of 16-bit numbers in shared memory have this many bytes more, so that the eight rows a tile load wants
+/// aren't all in the same bank.
+priv const PAD: u64 = 16
+priv const LEAST_: f32 = -1e38
+
+/// What is fixed about attention for a model: numbers in a head, heads of keys and how many heads of queries share
+/// each. A group takes `asks` queries, 16 or 32: more need more registers than there are. With `branching`, up to 16 new tokens say which others they
+/// see (see `Sight`). Without, each sees those before it. `gated` multiplies answers by the sigmoid of a gate.
+@derive(Copy, Eq)
+pub struct Looks { pub head: u64, pub kv_heads: u64, pub share: u64, pub asks: u64, pub branching: bool, pub gated: bool }
+
+/// Four floats at `base + off` in the card's memory.
+pub fn Ptx.load4(mut k: Ptx, base: Val, off: i64) -> [Val; 4] {
+    let to = [k.real(), k.real(), k.real(), k.real()]
+    k.line("ld.global.v4.f32 ${braced(to)}, ${spot_text(base, off)}")
+    to
+}
+pub fn Ptx.store4(mut k: Ptx, base: Val, off: i64, what: [Val]) { k.line("st.global.v4.f32 ${spot_text(base, off)}, ${braced(what)}") }
+/// e to the power of `x`. Cards only have powers of 2.
+pub fn Ptx.exp(mut k: Ptx, x: Val) -> Val { k.reals("ex2.approx.f32", [k.reals("mul.rn.f32", [x, .Float(1.442695)])]) }
+/// 1 / (1 + e to the power of -`x`).
+pub fn Ptx.sigmoid(mut k: Ptx, x: Val) -> Val {
+    let less = k.reals("min.f32", [k.reals("neg.f32", [x]), .Float(80.0)])
+    k.reals("div.rn.f32", [.Float(1.0), k.reals("add.rn.f32", [k.exp(less), .Float(1.0)])])
+}
+/// `x` in 16 bits. 65504 is the most they hold.
+pub fn Ptx.small(mut k: Ptx, x: Val) -> Val {
+    let y = k.reals("min.f32", [k.reals("max.f32", [x, .Float(-65504.0)]), .Float(65504.0)])
+    let to = k.half()
+    k.op("cvt.rn.f16.f32", to, [y])
+    to
+}
+/// What the threads whose numbers in the warp differ in the bits of `apart` make of their `x` together: `how` is
+/// "add.rn.f32" or "max.f32".
+pub fn Ptx.pool(mut k: Ptx, how: str, x: Val, apart: [i64]) -> Val {
+    let sum = x
+    for bit in apart {
+        let other = k.reals("shfl.sync.bfly.b32", [sum, .Num(bit), .Num(31), .Num(-1)])
+        sum = k.reals(how, [sum, other])
+    }
+    sum
+}
+/// Eight floats in a row of shared memory, one of each warp, made into one.
+priv fn Ptx.eight(mut k: Ptx, how: str, base: Val, off: i64) -> Val {
+    let all: Vec<Val> = []
+    for i: i64 in 0..2 {
+        let v = [k.real(), k.real(), k.real(), k.real()]
+        k.line("ld.shared.v4.f32 ${braced(v)}, ${spot_text(base, off + i * 16)}")
+        for x in v { all.push(x) }
+    }
+    let sum = all[0]
+    for i in 1..8 { sum = k.reals(how, [sum, all[i]]) }
+    sum
+}
+/// The first token that one at `at` sees through `window`, which is 0 if it sees all.
+priv fn Ptx.low(mut k: Ptx, at: Val, window: Val) -> Val {
+    let from = k.words("sub.s32", [k.add(at, .Num(1)), window])
+    let far = k.asks("setp.ge.u32", [at, window])
+    let some = k.asks("setp.ne.s32", [window, .Num(0)])
+    k.words("selp.b32", [from, .Num(0), k.asks("and.pred", [far, some])])
+}
+
+/// The first step. x is the piece, y a lot of queries of one head of keys. Takes the queries, the layer's keys and
+/// values, both in 16 bits, and where its findings go. Then the number of new tokens, how many are remembered before them, the
+/// window, tokens in a piece, pieces, floats from one token's queries to the next one's, and lots for each head of
+/// keys. With `branching`, the ten words of a `Sight` follow.
+pub fn look_program(s: Looks) -> Program {
+    assert (s.head == 128 || s.head == 256) && (s.asks == 16 || s.asks == 32)
+    let k = Ptx.new()
+    let (q, keys, values, parts) = (k.address(0), k.address(1), k.address(2), k.address(3))
+    let (count, start, window, size, pieces, stride, lots) = (k.count(4), k.count(5), k.count(6), k.count(7), k.count(8), k.count(9), k.count(10))
+    let (me, piece, y) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let stage = k.stage()
+    let quarter = s.head / 4
+    let kw = s.kv_heads * s.head
+    let row = (s.head * 2 + PAD).to_i64()
+    let share_row = (KEPT_ * 2 + PAD).to_i64()
+    // Shared memory: keys, values (and queries at first), each query's share of each token, and a number of each
+    // warp for each query.
+    let at_values = KEPT_.to_i64() * row
+    let at_shares = at_values * 2
+    let at_best = at_shares + s.asks.to_i64() * share_row
+    let shared = (at_best + s.asks.to_i64() * 32).to_u64()
+
+    let warp = k.words("shr.u32", [me, .Num(5)])
+    let lane = k.words("and.b32", [me, .Num(31)])
+    // The tensor cores give a thread two neighbouring columns of rows `nth` and `nth` + 8.
+    let nth = k.words("shr.u32", [lane, .Num(2)])
+    let pair = k.words("shl.b32", [k.words("and.b32", [lane, .Num(3)]), .Num(1)])
+    let leads = k.asks("setp.eq.s32", [pair, .Num(0)])
+    let kh = k.words("div.u32", [y, lots])
+    let lot = k.words("rem.u32", [y, lots])
+    let first = k.words("mul.lo.s32", [lot, .Num(s.asks.to_i64())])
+    let end = k.words("sub.s32", [count, .Num(1)])
+    let asked_all = k.words("mul.lo.s32", [count, .Num(s.share.to_i64())])
+
+    // The tokens to look at: from the first that this lot sees, or with branches the first of the new tokens, to the last.
+    let (from, last) = if s.branching {
+        (k.low(start, window), k.add(start, end))
+    } else {
+        let a = k.words("min.s32", [k.words("div.u32", [first, .Num(s.share.to_i64())]), end])
+        let b = k.words("min.s32", [k.words("div.u32", [k.add(first, .Num(s.asks.to_i64() - 1)), .Num(s.share.to_i64())]), end])
+        (k.low(k.add(start, a), window), k.add(start, b))
+    }
+    let p = k.words("mad.lo.s32", [piece, size, from])
+    let stop = k.words("min.s32", [k.words("sub.s32", [k.add(p, size), .Num(1)]), last])
+
+    // What this thread's queries see: tokens from `low` on, and up to `high` or, of the new ones, those in `news`. Past the
+    // last query, some are done again that see nothing.
+    let sight: Vec<Val> = []
+    if s.branching { for i: u64 in 0..10 { sight.push(k.count(11 + i)) } }
+    let (low, high): (Vec<Val>, Vec<Val>) = ([], [])
+    let rows = s.asks / 8
+    for r in 0..rows {
+        let i = k.add(k.add(first, nth), .Num((r * 8).to_i64()))
+        let t = k.words("min.s32", [k.words("div.u32", [i, .Num(s.share.to_i64())]), end])
+        let real = k.asks("setp.lt.s32", [i, asked_all])
+        if s.branching {
+            let early = k.asks("setp.lt.s32", [t, .Num(8)])
+            let deep = k.words("selp.b32", [sight[0], sight[1], early])
+            deep = k.words("shr.u32", [deep, k.words("shl.b32", [k.words("and.b32", [t, .Num(7)]), .Num(2)])])
+            deep = k.words("and.b32", [deep, .Num(15)])
+            let half = k.words("shr.u32", [t, .Num(1)])
+            let news = sight[2]
+            for j in 1..8 { news = k.words("selp.b32", [sight[2 + j], news, k.asks("setp.eq.s32", [half, .Num(j.to_i64())])]) }
+            news = k.words("shr.u32", [news, k.words("shl.b32", [k.words("and.b32", [t, .Num(1)]), .Num(4)])])
+            news = k.words("and.b32", [news, .Num(65535)])
+            high.push(k.words("selp.b32", [news, .Num(0), real]))
+            low.push(k.words("selp.b32", [k.low(k.add(start, deep), window), .Num(2147483647), real]))
+        } else {
+            let at = k.add(start, t)
+            high.push(at)
+            low.push(k.words("selp.b32", [k.low(at, window), .Num(2147483647), real]))
+        }
+    }
+
+    // Queries wait where the values will be, until every thread has the parts it multiplies.
+    let scale = 1.0 / std.f32.sqrt(s.head.to_f32())
+    let mine = k.words("div.u32", [me, .Num(quarter.to_i64())])
+    let part = k.words("rem.u32", [me, .Num(quarter.to_i64())])
+    let abreast = CROWD_ / quarter
+    let place = k.words("add.s32", [k.times(mine, row, stage), k.words("shl.b32", [part, .Num(3)])])
+    for i in 0..s.asks / abreast {
+        let ask = k.add(k.add(first, mine), .Num((i * abreast).to_i64()))
+        let t = k.words("min.s32", [k.words("div.u32", [ask, .Num(s.share.to_i64())]), end])
+        let h = k.times(kh, s.share.to_i64(), k.words("rem.u32", [ask, .Num(s.share.to_i64())]))
+        let at = k.words("mad.lo.s32", [t, stride, k.times(h, s.head.to_i64(), k.times(part, 4, .Num(0)))])
+        let v = k.load4(k.reach(q, at, 4), 0)
+        let small: Vec<Val> = []
+        for x in v { small.push(k.small(k.reals("mul.rn.f32", [x, .Float(scale)]))) }
+        k.line("st.shared.v4.b16 ${spot_text(place, at_values + (i * abreast).to_i64() * row)}, ${braced(small)}")
+    }
+    k.meet()
+    // Where a thread's row of a tile begins, for loads of four 8 by 8 tiles.
+    let which = k.words("shr.u32", [lane, .Num(3)])
+    let inner = k.words("and.b32", [lane, .Num(7)])
+    let below = k.times(k.words("and.b32", [which, .Num(1)]), 8, inner)
+    let beside = k.times(k.words("shr.u32", [which, .Num(1)]), 16, stage)
+    let left = k.times(below, row, beside)
+    let left_shares = k.times(below, share_row, beside)
+    let right_keys = k.times(k.times(warp, 8, inner), row, k.times(which, 16, stage))
+    let numbers = s.head / 8
+    let right_values = k.times(warp, numbers.to_i64() * 2, left)
+    let asked: Vec<[Val; 4]> = []
+    for a in 0..s.asks / 16 {
+        for d in 0..s.head / 16 {
+            let to = [k.word(), k.word(), k.word(), k.word()]
+            k.tiles(to, left, at_values + (a * 16).to_i64() * row + (d * 32).to_i64(), false)
+            asked.push(to)
+        }
+    }
+
+    // For each row of this thread: the best score so far, and the sum of its shares as if that were 0.
+    let (top, sum): (Vec<Val>, Vec<Val>) = ([], [])
+    for _r in 0..rows { top.push(k.reals("mov.f32", [.Float(LEAST_)])); sum.push(k.reals("mov.f32", [.Float(0.0)])) }
+    let mix_: Vec<Val> = []
+    for _i in 0..s.asks / 16 * (numbers / 8) * 4 { mix_.push(k.reals("mov.f32", [.Float(0.0)])) }
+
+    // Copies go straight to shared memory, 16 bytes at a time, while the threads work on something else.
+    let pieces_of = CROWD_ / (s.head / 8)
+    let fetch = Fetch {
+        token: k.words("div.u32", [me, .Num((s.head / 8).to_i64())]), last, abreast: pieces_of, kw: kw.to_i64(), row, stage,
+        part: k.words("rem.u32", [me, .Num((s.head / 8).to_i64())]), head: k.words("mul.lo.s32", [kh, .Num(s.head.to_i64())]),
+    }
+    k.recalled(fetch, keys, p, 0)
+    let round = k.label()
+    k.fetched()
+    k.meet()
+    // Nobody needs the last values any more. The new ones are asked for now, though the scores come first.
+    k.recalled(fetch, values, p, at_values)
+    let scores: Vec<Val> = []
+    for _i in 0..s.asks / 16 * 4 { scores.push(k.reals("mov.f32", [.Float(0.0)])) }
+    for d in 0..s.head / 32 {
+        let b = [k.word(), k.word(), k.word(), k.word()]
+        k.tiles(b, right_keys, (d * 64).to_i64(), false)
+        for a in 0..s.asks / 16 {
+            let c = [scores[a * 4], scores[a * 4 + 1], scores[a * 4 + 2], scores[a * 4 + 3]]
+            k.tensor_half(c, asked[a * (s.head / 16) + d * 2], [b[0], b[1]], c)
+            k.tensor_half(c, asked[a * (s.head / 16) + d * 2 + 1], [b[2], b[3]], c)
+        }
+    }
+    // Scores of tokens that a query doesn't see become the least there is.
+    let at0 = k.add(k.add(k.times(warp, 8, pair), p), .Num(0))
+    let spots = [at0, k.add(at0, .Num(1))]
+    let (since, old): (Vec<Val>, Vec<Val>) = ([], [])
+    if s.branching {
+        for x in spots {
+            let d = k.words("sub.s32", [x, start])
+            since.push(k.words("min.u32", [d, .Num(31)]))
+            old.push(k.asks("setp.lt.s32", [d, .Num(0)]))
+        }
+    }
+    let best = k.words("shl.b32", [nth, .Num(5)])
+    best = k.add(best, stage)
+    let mine_best = k.times(warp, 4, best)
+    for r in 0..rows {
+        for c in 0..2 {
+            let s0 = scores[r * 2 + c]
+            let after = k.asks("setp.ge.s32", [spots[c], low[r]])
+            if s.branching {
+                let bit = k.words("and.b32", [k.words("shr.u32", [high[r], since[c]]), .Num(1)])
+                let new = k.asks("setp.ne.s32", [bit, .Num(0)])
+                let a = k.reals("selp.f32", [s0, .Float(LEAST_), after])
+                let b = k.reals("selp.f32", [s0, .Float(LEAST_), new])
+                k.op("selp.f32", s0, [a, b, old[c]])
+            } else {
+                let before = k.asks("setp.le.s32", [spots[c], high[r]])
+                k.op("selp.f32", s0, [s0, .Float(LEAST_), k.asks("and.pred", [after, before])])
+            }
+        }
+        let most = k.pool("max.f32", k.reals("max.f32", [scores[r * 2], scores[r * 2 + 1]]), [1, 2])
+        k.only(leads, "st.shared.f32 ${spot_text(mine_best, at_best + (r * 256).to_i64())}, ${most.text()}")
+    }
+    k.fetched()
+    k.meet()
+    // Everyone is done with the keys.
+    k.op("add.s32", p, [p, .Num(KEPT_.to_i64())])
+    k.recalled(fetch, keys, p, 0)
+    let less: Vec<Val> = []
+    let share_at = k.times(nth, share_row, k.times(k.times(warp, 8, pair), 2, stage))
+    for r in 0..rows {
+        let high_ = k.reals("max.f32", [top[r], k.eight("max.f32", best, at_best + (r * 256).to_i64())])
+        less.push(k.exp(k.reals("sub.rn.f32", [top[r], high_])))
+        k.op("mov.f32", top[r], [high_])
+        k.op("mul.rn.f32", sum[r], [sum[r], less[r]])
+        let halves: Vec<Val> = []
+        for c in 0..2 {
+            let x = scores[r * 2 + c]
+            let seen = k.asks("setp.gt.f32", [x, .Float(LEAST_)])
+            let e = k.reals("selp.f32", [k.exp(k.reals("sub.rn.f32", [x, high_])), .Float(0.0), seen])
+            k.op("add.rn.f32", sum[r], [sum[r], e])
+            let h = k.half()
+            k.op("cvt.rn.f16.f32", h, [e])
+            halves.push(h)
+        }
+        k.line("st.shared.v2.b16 ${spot_text(share_at, at_shares + (r * 8).to_i64() * share_row)}, ${braced(halves)}")
+    }
+    k.meet()
+    for i in 0..mix_.len() {
+        // Which of this thread's rows it belongs to.
+        let r = i / 4 / (numbers / 8) * 2 + i % 4 / 2
+        k.op("mul.rn.f32", mix_[i], [mix_[i], less[r]])
+    }
+    for d in 0..KEPT_ / 16 {
+        let shares: Vec<[Val; 4]> = []
+        for a in 0..s.asks / 16 {
+            let to = [k.word(), k.word(), k.word(), k.word()]
+            k.tiles(to, left_shares, at_shares + (a * 16).to_i64() * share_row + (d * 32).to_i64(), false)
+            shares.push(to)
+        }
+        for c in 0..numbers / 16 {
+            let b = [k.word(), k.word(), k.word(), k.word()]
+            k.tiles(b, right_values, at_values + (d * 16).to_i64() * row + (c * 32).to_i64(), true)
+            for a in 0..s.asks / 16 {
+                for e in 0..2 {
+                    let m = (a * (numbers / 8) + c * 2 + e) * 4
+                    let to = [mix_[m], mix_[m + 1], mix_[m + 2], mix_[m + 3]]
+                    k.tensor_half(to, shares[a], [b[e * 2], b[e * 2 + 1]], to)
+                }
+            }
+        }
+    }
+    k.again(round, k.asks("setp.le.s32", [p, stop]))
+    // The last keys asked for were one piece too many.
+    k.fetched()
+
+    // Four numbers before each blend: its best score and the sum of its shares.
+    for r in 0..rows {
+        let all = k.pool("add.rn.f32", sum[r], [1, 2])
+        k.only(leads, "st.shared.f32 ${spot_text(mine_best, at_best + (r * 256).to_i64())}, ${all.text()}")
+    }
+    k.meet()
+    let one = (s.head + 4).to_i64() * 4
+    let out = k.words("mad.lo.s32", [y, pieces, piece])
+    let to = k.reach(parts, out, s.asks.to_i64() * one)
+    to = k.reach(to, nth, one)
+    let heads = k.asks("setp.lt.s32", [me, .Num(32)])
+    let writes = k.asks("and.pred", [heads, leads])
+    let spot = k.reach(to, k.times(warp, numbers.to_i64(), pair), 4)
+    for r in 0..rows {
+        let all = k.eight("add.rn.f32", best, at_best + (r * 256).to_i64())
+        let zero = k.reals("mov.f32", [.Float(0.0)])
+        k.only(writes, "st.global.v4.f32 ${spot_text(to, (r * 8).to_i64() * one)}, ${braced([top[r], all, zero, zero])}")
+        for c in 0..numbers / 8 {
+            let m = (r / 2 * (numbers / 8) + c) * 4 + r % 2 * 2
+            k.line("st.global.v2.f32 ${spot_text(spot, (r * 8).to_i64() * one + 16 + (c * 32).to_i64())}, ${braced([mix_[m], mix_[m + 1]])}")
+        }
+    }
+    k.done("attention", CROWD_, shared, 4, if s.branching { 17 } else { 7 })
+}
+
+/// A thread's part of fetching `KEPT_` tokens of one head: 16 bytes of every `abreast`th token from `token` on.
+@derive(Copy)
+priv struct Fetch { token: Val, part: Val, last: Val, head: Val, abreast: u64, kw: i64, row: i64, stage: Val }
+
+/// Starts to copy the tokens from `p` on to `off` in shared memory. Past the last one, that is copied again.
+priv fn Ptx.recalled(mut k: Ptx, f: Fetch, base: Val, p: Val, off: i64) {
+    let to = k.times(f.token, f.row, k.times(f.part, 16, f.stage))
+    let within = k.times(f.part, 8, f.head)
+    for i in 0..KEPT_ / f.abreast {
+        let t = k.words("min.s32", [k.add(k.add(p, f.token), .Num((i * f.abreast).to_i64())), f.last])
+        k.fetch16(to, off + (i * f.abreast).to_i64() * f.row, k.reach(base, k.times(t, f.kw, within), 2), 0)
+    }
+}
+
+/// The second step: puts together what `look_program` found in every piece. x is the head and y the new token.
+/// `lanes` warps' worth of threads share the pieces of one answer: 1 or 8. Takes the findings, the gates and where the
+/// answers go. Then pieces, lots for each head of keys, and floats from one token to the next, of gates and of answers.
+pub fn gather_program(s: Looks, lanes: u64) -> Program {
+    assert lanes == 1 || lanes == 8
+    let k = Ptx.new()
+    let (parts, open, dst) = (k.address(0), k.address(1), k.address(2))
+    let (pieces, lots, open_stride, dst_stride) = (k.count(3), k.count(4), k.count(5), k.count(6))
+    let (me, h, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let stage = k.stage()
+    let quarter = (s.head / 4).to_i64()
+    let lane = k.words("div.u32", [me, .Num(quarter)])
+    let part = k.words("rem.u32", [me, .Num(quarter)])
+    let share = s.share.to_i64()
+    let i = k.times(t, share, k.words("rem.u32", [h, .Num(share)]))
+    let row = k.words("mad.lo.s32", [k.words("div.u32", [h, .Num(share)]), lots, k.words("div.u32", [i, .Num(s.asks.to_i64())])])
+    let one = (s.head + 4).to_i64() * 4
+    let base = k.reach(parts, k.words("mul.lo.s32", [row, pieces]), s.asks.to_i64() * one)
+    base = k.reach(base, k.words("rem.u32", [i, .Num(s.asks.to_i64())]), one)
+    let end = k.words("sub.s32", [pieces, .Num(1)])
+    let ahead: u64 = 4
+    // The best score of all pieces.
+    let top = k.reals("mov.f32", [.Float(LEAST_)])
+    let p = k.words("mov.b32", [lane])
+    let round = k.label()
+    let heads: Vec<Val> = []
+    for j in 0..ahead {
+        let x = k.real()
+        let at = k.words("min.s32", [k.add(p, .Num((j * lanes).to_i64())), end])
+        k.load("ld.global.f32", x, k.reach(base, at, s.asks.to_i64() * one), 0)
+        heads.push(x)
+    }
+    for x in heads { k.op("max.f32", top, [top, x]) }
+    k.op("add.s32", p, [p, .Num((ahead * lanes).to_i64())])
+    k.again(round, k.asks("setp.lt.s32", [p, pieces]))
+    let firsts = k.asks("setp.eq.s32", [part, .Num(0)])
+    if lanes > 1 {
+        k.only(firsts, "st.shared.f32 ${spot_text(k.times(lane, 4, stage), 0)}, ${top.text()}")
+        k.meet()
+        top = k.eight("max.f32", stage, 0)
+    }
+    // The pieces' blends, each shrunk to fit that score.
+    let blend: [Val; 4] = [k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)])]
+    let sum = k.reals("mov.f32", [.Float(0.0)])
+    k.op("mov.b32", p, [lane])
+    let round = k.label()
+    let found: Vec<([Val; 4], [Val; 4], Val)> = []
+    for j in 0..ahead {
+        let q = k.add(p, .Num((j * lanes).to_i64()))
+        let there = k.asks("setp.lt.s32", [q, pieces])
+        let at = k.reach(base, k.words("min.s32", [q, end]), s.asks.to_i64() * one)
+        let head = k.load4(at, 0)
+        found.push((head, k.load4(k.reach(at, part, 16), 16), there))
+    }
+    for (head, v, there) in found {
+        let a = k.reals("selp.f32", [k.exp(k.reals("sub.rn.f32", [head[0], top])), .Float(0.0), there])
+        for e in 0..4 { k.op("fma.rn.f32", blend[e], [a, v[e], blend[e]]) }
+        k.op("fma.rn.f32", sum, [a, head[1], sum])
+    }
+    k.op("add.s32", p, [p, .Num((ahead * lanes).to_i64())])
+    k.again(round, k.asks("setp.lt.s32", [p, pieces]))
+    if lanes > 1 {
+        // Eight floats of each number, one of each lane, and before them the sums.
+        k.only(firsts, "st.shared.f32 ${spot_text(k.times(lane, 4, stage), 32)}, ${sum.text()}")
+        let mine = k.times(part, 128, k.times(lane, 4, stage))
+        for e: u64 in 0..4 { k.store("st.shared.f32", mine, 64 + (e * 32).to_i64(), blend[e]) }
+        k.meet()
+        let from = k.times(part, 128, stage)
+        sum = k.eight("add.rn.f32", stage, 32)
+        for e: u64 in 0..4 { blend[e] = k.eight("add.rn.f32", from, 64 + (e * 32).to_i64()) }
+    }
+    let spot = k.times(h, s.head.to_i64(), k.times(part, 4, .Num(0)))
+    let gate = if s.gated { k.load4(k.reach(open, k.words("mad.lo.s32", [t, open_stride, spot]), 4), 0) } else { blend }
+    for e in 0..4 {
+        blend[e] = k.reals("div.rn.f32", [blend[e], sum])
+        if s.gated { blend[e] = k.reals("mul.rn.f32", [blend[e], k.sigmoid(gate[e])]) }
+    }
+    let to = k.reach(dst, k.words("mad.lo.s32", [t, dst_stride, spot]), 4)
+    // With several lanes, all have the answer, and the first writes it.
+    let writes = k.asks("setp.eq.s32", [lane, .Num(0)])
+    k.only(writes, "st.global.v4.f32 ${spot_text(to, 0)}, ${braced(blend)}")
+    k.done("putting attention together", lanes * s.head / 4, if lanes > 1 { 64 + s.head / 4 * 128 } else { 0 }, 3, 4)
+}
+
+/// How `n` new tokens look at what a layer remembers: which settings, how many warps' worth put an answer together,
+/// the groups of the first step, and what both are told. `start` is where the new ones are in the layer's memory.
+pub struct Looking { pub asks: u64, pub branching: bool, pub lanes: u64, pub groups: (u64, u64), pub look: Vec<u32>, pub gather: Vec<u32>, pub room: u64 }
+
+/// Plans it. `sight` is for up to 16 tokens that don't just follow each other (see `sight_of`). `stride` is floats from
+/// one token's queries and gates to the next one's, and `out` the same for the answers. `room` is the floats there are for
+/// the findings.
+pub fn looking(s: Looks, start: u64, window: u64, n: u64, sight: Option<Sight>, stride: u64, out: u64, room: u64) -> Looking {
+    let asks: u64 = if n * s.share <= 16 { 16 } else { 32 }
+    let lots = (n * s.share + asks - 1) / asks
+    let rows = lots * s.kv_heads
+    let row = rows * asks * (s.head + 4)
+    assert row <= room
+    let seen = (if window != 0 && start >= window { window - 1 } else { start }) + n
+    let branching = sight is .Some(_)
+    // Enough groups to keep the card busy. A prompt has them without cutting up what is remembered.
+    let (size, pieces) = cut_up(seen, rows, room / row, CROWD, 1, KEPT_)
+    let look: Vec<u32> = [n.to_u32(), start.to_u32(), window.to_u32(), size.to_u32(), pieces.to_u32(), stride.to_u32(), lots.to_u32()]
+    if sight is .Some(see) { for x in see.deep { look.push(x) }; for x in see.sees { look.push(x) } }
+    Looking { asks, branching, lanes: if pieces == 1 { 1 } else { 8 }, groups: (pieces, rows), look, gather: [pieces.to_u32(), lots.to_u32(), stride.to_u32(), out.to_u32()], room: row * pieces }
+}
+
+/// Attention's programs on the card, for a model or a drafter.
+pub struct Lookers { priv s: Looks, priv kernels: Vec<(u64, bool, Kernel)>, priv gathers: Vec<(u64, u64, Kernel)> }
+
+/// Has them compiled. `s.asks` and `s.branching` don't matter here.
+pub fn Cuda.lookers(mut c: Cuda, s: Looks) -> Lookers needs { Cudas } fails { GpuFailure } {
+    let all = Lookers { s, kernels: [], gathers: [] }
+    for asks: u64 in [16u64, 32] {
+        for branching in [false, true] { all.kernels.push((asks, branching, c.load(look_program(Looks { asks, branching, ..s }))?)) }
+        for lanes: u64 in [1u64, 8] { all.gathers.push((asks, lanes, c.load(gather_program(Looks { asks, ..s }, lanes))?)) }
+    }
+    all
+}
+
+/// Attention for `n` new tokens, from `queries` and `gates` to `answers`, all of them addresses. See `looking` for the rest.
+/// `parts` is `room` floats of working room.
+pub fn Cuda.look(mut c: Cuda, all: Lookers, queries: u64, gates: u64, answers: u64, keys: Span_, values: Span_, parts: u64, room: u64, start: u64, window: u64, n: u64, sight: Option<Sight>, stride: u64, out: u64) needs { Cudas } fails { GpuFailure } {
+    let how = looking(all.s, start, window, n, sight, stride, out, room)
+    for (asks, branching, kernel) in all.kernels {
+        if asks == how.asks && branching == how.branching { c.run(kernel, [queries, keys.at, values.at, parts], how.look, how.groups.0, how.groups.1)? }
+    }
+    for (asks, lanes, kernel) in all.gathers {
+        if asks == how.asks && lanes == how.lanes { c.run(kernel, [parts, gates, answers], how.gather, all.s.kv_heads * all.s.share, n)? }
+    }
+}

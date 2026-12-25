@@ -67,7 +67,23 @@ A picture that comes back in the next request, as in any longer chat, isn't look
 ./blama --gpus                              # what Vulkan offers
 ./blama model.gguf -p "Hello" --gpu         # as many layers as should fit
 ./blama model.gguf -p "Hello" --gpu-layers 20
+./blama model.gguf -p "Hello" --cuda        # through CUDA, on NVIDIA cards
 ```
+
+`--cuda` is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan. Pictures are looked at by the processor with it, which is slow.
+
+It has been timed once on an RTX 4090, on 25 December 2026, with Glimmer 1.5 and its drafter. Tokens a second, one run each:
+
+| prompt | reading, `--cuda` | reading, `--gpu` | writing, `--cuda` | writing, `--gpu` |
+|---|---|---|---|---|
+| 195 tokens, code | 622 | 2,740* | 177 | 172* |
+| 790 tokens | 4,474 | 3,689 | 293 | 268 |
+| 3,959 tokens | 5,070 | 3,782 | 143 | 139 |
+| 11,694 tokens | 4,869 | 3,553 to 3,572* | 226 | 217 to 241* |
+
+\* from an earlier build on the same day. Without the drafter, `--cuda` read these at 3,451, 4,741, 5,455 and 5,227 tokens a second. The card's memory peaked at 18.4 GB with the drafter, against 19.0 with `--gpu`, about 1.8 of it other programs.
+
+The 622 was the first prompt ever read that way, and nearly every step in it was slow, not just one. Why isn't known. That build began with only the first layer's weights tried, so blama now also reads a batch of made-up tokens before the first prompt, as it does with `--gpu`. Whether that cures it hasn't been measured.
 
 `--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory; see "Long conversations" below.
 
@@ -118,6 +134,27 @@ A round takes the same time either way. At 11,694 tokens the ranges overlap (241
 
 `--judge FILE` measures what that rounding does to the text. It reads the file in 16 bits, then again with each 8-bit step that `--round`, `--bulk` and `--together` turn on, and compares how surprising the model finds every next token, how far apart the chances it gives are, and how often its first choice stays the same. That says more than two replies side by side, where one near tie can word the rest differently. Give it several times for several texts; `--ctx N` sets how many tokens of each to read, 2,048 unless you say otherwise.
 
+CUDA always rounds to 8 bits, so with `--cuda` this compares its three ways to do that: a scale for every 256 numbers with two columns or one kept apart, and one scale a token. To compare them with 16 bits too, read the same texts through Vulkan first and keep that in a file:
+
+```
+blama MODEL.gguf --judge FILE --judge-save FILE.notes
+blama MODEL.gguf --cuda --judge FILE --judge-with FILE.notes
+```
+
+The texts, `--ctx` and the model must be the same both times. The file has the tokens of the texts in it.
+
+On an RTX 4090, 8,192 tokens came out like this against 16 bits, whose surprise was 1.0675:
+
+| rounding | surprise | same first choice |
+|---|---|---|
+| CUDA, two columns apart | +0.0008, give or take 0.0007 | 98.6% |
+| CUDA, one column apart | +0.0015, give or take 0.0009 | 98.6% |
+| CUDA, one scale a token | +0.0363, give or take 0.0043 | 93.1% |
+| Vulkan, reading prompts | +0.0016, give or take 0.0007 | 98.8% |
+| Vulkan, checking guesses | +0.0025, give or take 0.0012 | 97.8% |
+
+One scale a token is what Meta names for this file, and its weight steps are about 13% faster, but it costs some twenty times as much. `--cuda` uses it only where `--round auto` asks for it.
+
 What rounding costs was also measured without a card, by rounding the same way inside llama.cpp on a processor, with Glimmer 30B in Q4_K_XL and 3,328 tokens of a story, code, a README and a tutorial. The model's surprise is in nats a token, where lower is better:
 
 | one scale for | surprise | chances apart (KL) | same first choice | sure choices changed, of 2,459 |
@@ -136,7 +173,7 @@ What rounding costs was also measured without a card, by rounding the same way i
 
 So none is clearly worse than 16 bits on these texts, but `--bulk fine` moves the model's choices about a quarter as far as `--bulk auto`. The file was Unsloth's, not Meta's.
 
-With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens are guessed at once, up to 15: that many with a drafter, and 7 without, unless you say otherwise. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models). Where the last 32 tokens have come up before in the same order, blama copies what followed then instead of asking the drafter, which saves the drafter's share of the round.
+With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, through CUDA too with `--cuda`, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens are guessed at once, up to 15: that many with a drafter, and 7 without, unless you say otherwise. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models). Where the last 32 tokens have come up before in the same order, blama copies what followed then instead of asking the drafter, which saves the drafter's share of the round.
 
 When it starts, blama reads a batch of made-up tokens, so that the card is awake and its shaders ready before the first prompt. While the card reads one batch of a long prompt, the processor prepares the next, and only the last batch gets scores.
 
@@ -239,6 +276,11 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `draft.blood`: Glimmer's drafter, on the GPU
 - `judge.blood`: comparing 8-bit readings of a text with 16-bit ones
 - `layout.blood`: the variants of the matrix steps for one vector and for a few
+- `ptx.blood`, `cuda.blood`: writing programs for NVIDIA cards, and calling CUDA's driver (only used with `--cuda`)
+- `cuda_model.blood`, `cuda_pass.blood`: a Glimmer's weights and working numbers on such a card, and a whole pass through it
+- `cuda_read.blood`, `cuda_few.blood`, `cuda_round.blood`, `cuda_plan.blood`, `cuda_weigh.blood`: multiplying by its weights there, for many tokens and for a few, rounding vectors to 8 bits for that, and choosing between them. The first two follow ninfer's `fq4_gemm.cu` ([JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows), Apache License 2.0, in `LICENSE-ninfer`), rewritten as PTX and changed
+- `cuda_look.blood`, `cuda_steps.blood`, `cuda_past.blood`, `cuda_bend.blood`: attention there, the small steps between, what is remembered, and LoRAs
+- `cuda_draft.blood`, `cuda_half.blood`: the drafter there, and multiplying by its weights in 16 bits
 - `origin.blood`: recognising Meta's INT4 Glimmer by its weights
 - `trial.blood`: asking the card questions with known answers, and timing the variants
 - `race.blood`: choosing between them, and the notes that later starts read
