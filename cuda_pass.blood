@@ -18,6 +18,8 @@ pub struct CudaModel {
     pub talks: Vec<CudaTalk>
     /// Which of them it reads and guesses for. See `Memory.turn_to`.
     pub now: u64
+    /// Conversations in the computer's memory. It takes none until `limit` is set.
+    pub attic: Attic
     /// Whether layers with a window remember everything too.
     whole: bool
     /// How many it reads at once at most.
@@ -95,7 +97,7 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     }
     let stages: Vec<(Near_, Moment_)> = []
     for _i: u64 in 0..2 { stages.push((c.near(batch * (s.width + s.head) * 4)?, c.moment()?)) }
-    CudaModel { c: Cuda.on_paper(), shape: s, talks: move talks, now: 0, whole, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, benders: c.benders(m, batch)? }
+    CudaModel { c: Cuda.on_paper(), shape: s, talks: move talks, now: 0, attic: Attic.new(0), whole, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, benders: c.benders(m, batch)? }
 }
 
 /// The columns and rows of every matrix the weight step works on.
@@ -157,6 +159,8 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     let who = g.now
     g.tidy_up(who)?
     g.grow(who, start + n)?
+    // From here on it differs from its copy in the attic.
+    if g.talks[who].stowed is .Some((id, same)) { g.talks[who].stowed = .Some((id, std.num.min(same, start))) }
     let p = g.spots
     let at = g.work.at
     let before = g.before.clone()

@@ -193,7 +193,8 @@ pub fn Cuda.attach(mut c: Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8],
 
 /// Memory for what `a` remembers of a conversation.
 pub fn Cuda.draft_past(mut c: Cuda, a: CudaDraft) -> DraftPast needs { Cudas } fails { GpuFailure } {
-    DraftPast { layers: c.span_pairs(Vec.filled(a.layers.len(), (a.room + PLACES) * a.r.kv_heads * a.r.head * 2))?, kept: Kept { from: 0, held: 0 } }
+    let each = a.r.kv_heads * a.r.head * 2
+    DraftPast { layers: c.span_pairs(Vec.filled(a.layers.len(), (a.room + PLACES) * each))?, kept: Kept { from: 0, held: 0 }, each, window: a.r.window }
 }
 
 /// Keeps what layer `l` of the model is about to be given, if the drafter wants it: `n` vectors at address `x`.

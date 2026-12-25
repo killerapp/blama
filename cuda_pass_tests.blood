@@ -37,7 +37,7 @@ priv fn next(mut at: u64, rows: u64, cols: u64) -> Tensor {
 }
 
 /// A Glimmer of three layers with random weights, and a window of 9 tokens in the first and last.
-priv fn small_glimmer() -> (Model, Vec<u8>) {
+pub fn small_glimmer() -> (Model, Vec<u8>) {
     let (width, hidden, words, seed): (u64, u64, u64, u64) = (256, 512, 512, 21)
     let d = even_weights(8192 * 144, mut seed)
     seed = 21

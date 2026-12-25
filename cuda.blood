@@ -273,6 +273,12 @@ pub fn Cuda.keep(mut c: Cuda, s: Span_, at: u64, n: Near_, to: u64, size: u64) n
     if c.noted(.Copy { from: s.at + at, to: n.at + to, size }) { return }
     cuda_check(CudaCall.c4(c.call.take_later, n.at + to, s.at + at, size, 0), "copying from the card")?
 }
+/// Copies between two such memories, at once.
+pub fn Cuda.pass_on(mut c: Cuda, a: Near_, at: u64, b: Near_, to: u64, size: u64) needs { Cudas } {
+    assert at + size <= a.size && to + size <= b.size
+    if c.noted(.Copy { from: a.at + at, to: b.at + to, size }) { return }
+    let _ = Sys.shift(b.at + to, a.at + at, std.ffi.CSize.from_u64(size))
+}
 /// Puts `numbers` at `at` in `n`. Nothing the card was told before may still use them there.
 pub fn Cuda.lay(mut c: Cuda, n: Near_, at: u64, numbers: [f32]) needs { Cudas } {
     assert at + numbers.len() * 4 <= n.size

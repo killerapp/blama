@@ -211,6 +211,16 @@ What forgetting costs:
 
 `--remember-all` turns it off. That suits conversations whose earlier parts change often, if the card has the memory.
 
+### Going back to an earlier conversation
+
+A card has room for one conversation, so a prompt from another chat, or an app that asks for a title in between, used to mean reading everything again on the way back. With `--serve` and `--cuda`, blama first copies the conversation to the computer's own memory, and copies it back when a prompt goes on with it (`cuda_attic.blood`). Of the layers with a window, only what they can see from the end of the last prompt and from the end of the conversation is kept, and the drafter's memory comes along.
+
+- **What it takes:** about 14 MB for every 1,024 tokens, plus up to 190 MB for the layers with a window, plus what the drafter remembers. Without a drafter that makes roughly 270 MB for 11,700 tokens. `--cache-ram N` sets how many MB all of them may take together (4,096 unless you say otherwise, 0 for none, as with llama-server's option of that name). The memory is taken as it is needed, and is not given back before blama ends. The conversation unused for the longest goes first.
+- **What it saves:** at 25 GB a second, copying those 270 MB takes about 11 ms, where reading 11,700 tokens takes over 2 seconds. This is calculated; it hasn't been timed on a card yet.
+- **What it doesn't do:** conversations of fewer than 512 tokens are read again. A conversation can be taken up at the end of its last prompt, or anywhere after that as far as the prompt is the same. If something earlier was changed, all of it is read again, except in short conversations of up to about 2,000 tokens. `--gpu` without `--cuda` doesn't have this yet, and nothing outlasts blama itself.
+
+Replies don't change: `cuda_attic_tests.blood` follows every copy on a card made of Blood code, through 180 prompts in up to four mixed conversations, and a pass after coming back gives the same bits as one that was never interrupted.
+
 ### With a LoRA
 
 ```sh
@@ -286,6 +296,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `cuda_model.blood`, `cuda_pass.blood`: a Glimmer's weights and working numbers on such a card, and a whole pass through it
 - `cuda_read.blood`, `cuda_few.blood`, `cuda_round.blood`, `cuda_plan.blood`, `cuda_weigh.blood`: multiplying by its weights there, for many tokens and for a few, rounding vectors to 8 bits for that, and choosing between them. The first two follow ninfer's `fq4_gemm.cu` ([JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows), Apache License 2.0, in `LICENSE-ninfer`), rewritten as PTX and changed
 - `cuda_look.blood`, `cuda_steps.blood`, `cuda_past.blood`, `cuda_bend.blood`: attention there, the small steps between, what is remembered, and LoRAs
+- `cuda_talk.blood`, `cuda_attic.blood`: all that belongs to one conversation there, and conversations put away in the computer's memory
 - `cuda_draft.blood`, `cuda_half.blood`: the drafter there, and multiplying by its weights in 16 bits
 - `origin.blood`: recognising Meta's INT4 Glimmer by its weights
 - `trial.blood`: asking the card questions with known answers, and timing the variants
