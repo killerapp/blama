@@ -1,10 +1,10 @@
-"""Checks how blama sees pictures, on small random models with Glimmer's picture part.
+"""Checks how blama sees pictures and videos, on small random models with Glimmer's picture part.
 
 usage: python tools/pictures.py BLAMA [--llama FOLDER] [blama options, such as --card 0]
 
 Compares blama's processor with whatever the options choose, such as a graphics card. With --llama, also with
 llama.cpp: FOLDER is its source, built in build/, and a C++ compiler is needed for tools/seen.cpp.
-Then asks for the same picture over the API, and wants the reply the command line gives.
+Then asks for the same picture and video over the API, and wants the reply the command line gives. Needs ffmpeg.
 """
 import base64, json, os, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 import numpy as np
@@ -13,13 +13,16 @@ from gguf import GGMLQuantizationType as T, GGUFWriter
 from gguf.quants import dequantize
 from compare import tensor, write
 
-SPECIAL = ['<|start|>', '<|message|>', '<|eot|>', '<|eom|>', '<|image_start|>', '<|image_end|>']
+SPECIAL = ['<|start|>', '<|message|>', '<|eot|>', '<|eom|>', '<|image_start|>', '<|image_end|>', '<|vid_start|>', '<|vid_frame_separator|>', '<|vid_end|>']
 # Width, feed-forward width, heads, layers, side of a window, the format of most weights, version.
 SHAPES = [(256, 512, 8, 5, 4, T.F32, '-1.5'), (384, 768, 4, 9, 6, T.Q4_1, '-1.5'), (256, 512, 4, 4, 5, T.Q8_0, '')]
 TEXT = 256
 # Across and down in pixels: small, wide, tall, and one that is shrunk.
 SIZES = [(56, 56), (300, 90), (83, 411), (900, 700)]
 MOST = 160
+# Videos: across, down, frames a second, frames and ending. The second is shrunk, the third has an odd rate, no
+# count of its frames and few of them, and the last is one frame.
+FILMS = [(224, 168, 30, 95, 'mp4'), (1280, 720, 25, 60, 'mp4'), (168, 280, '30000/1001', 44, 'mkv'), (112, 112, 10, 1, 'mp4')]
 
 def half(a):
     # BF16 is the upper half of a 32-bit float.
@@ -60,6 +63,10 @@ def picture(path, w, h, seed):
     a = np.stack([np.sin(x * f + y * g + p) for f, g, p in rng.uniform(0.3, 2, (3, 3))], 2) * 100 + 128 + rng.normal(0, 8, (h, w, 3))
     Image.fromarray(a.clip(0, 255).astype(np.uint8)).save(path)
 
+def film(path, w, h, rate, frames):
+    # Without loss, and with a different picture in every frame.
+    run('ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', f'testsrc2=s={w}x{h}:r={rate}', '-frames:v', str(frames), '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv444p', path)
+
 def run(*command):
     r = subprocess.run(command, capture_output=True)
     if r.returncode: sys.exit(f"{' '.join(command)}: {r.stderr.decode(errors='replace')}")
@@ -72,7 +79,8 @@ def post(port, path, body):
     return json.load(urllib.request.urlopen(r))
 
 def ask(port, *urls, text='What is this?'):
-    body = {'messages': [{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': u}} for u in urls] + [{'type': 'text', 'text': text}]}], 'max_tokens': 12, 'temperature': 0}
+    kind = lambda u: 'video_url' if u.startswith('data:video') else 'image_url'
+    body = {'messages': [{'role': 'user', 'content': [{'type': kind(u), kind(u): {'url': u}} for u in urls] + [{'type': 'text', 'text': text}]}], 'max_tokens': 12, 'temperature': 0}
     try: a = post(port, '/v1/chat/completions', body)
     except urllib.error.HTTPError as e: return e.code, json.load(e)['error']['message'], 0, 0
     m = a['choices'][0]['message']
@@ -104,17 +112,27 @@ if __name__ == '__main__':
             run('c++', '-O2', '-o', at('seen'), os.path.join(os.path.dirname(os.path.abspath(__file__)), 'seen.cpp'), *('-I' + os.path.join(llama, p) for p in ('include', 'ggml/include', 'tools/mtmd', 'vendor')),
                 '-L' + lib, '-lmtmd', '-lllama', '-lggml', '-lggml-base', '-Wl,-rpath,' + lib)
         for n, (w, h) in enumerate(SIZES): picture(at(f'{n}.png'), w, h, n)
+        films = [f'film{n}.{f[4]}' for n, f in enumerate(FILMS)]
+        for n, f in enumerate(FILMS): film(at(films[n]), *f[:4])
+        # Where a file doesn't say how many frames it has, llama.cpp picks others than for the same video in a file
+        # that does. blama counts them, so it is compared with that one.
+        twins = [os.path.splitext(f)[0] + '-twin.mp4' for f in films]
+        for f, twin in zip(films, twins): run('ffmpeg', '-v', 'error', '-y', '-i', at(f), '-c', 'copy', at(twin))
         for n, shape in enumerate(SHAPES):
             eyes(at(f'eyes{n}.gguf'), *shape); eyes(at(f'full{n}.gguf'), *shape, full=True)
-            for i in range(len(SIZES)):
+            for i in range(len(SIZES) + len(FILMS)):
+                still = i < len(SIZES)
+                shown = f'{i}.png' if still else films[i - len(SIZES)]
                 def look(*more, file='eyes'):
-                    run(blama, at('text.gguf'), '--mmproj', at(f'{file}{n}.gguf'), '--image', at(f'{i}.png'), '--image-max-tokens', str(MOST), '--dump', at('out'), *more)
+                    run(blama, at('text.gguf'), '--mmproj', at(f'{file}{n}.gguf'), '--image' if still else '--video', at(shown), '--image-max-tokens', str(MOST), '--dump', at('out'), *more)
                     return np.fromfile(at('out'), np.float32).reshape(-1, TEXT)
-                own, name = look(), f'{shape[5].name}{shape[6]} {SIZES[i][0]}x{SIZES[i][1]}'
+                w, h = SIZES[i] if still else FILMS[i - len(SIZES)][:2]
+                own, name = look(), f'{shape[5].name}{shape[6]} {w}x{h}{"" if still else " video"}'
                 if llama:
-                    run(at('seen'), at('text.gguf'), at(f'eyes{n}.gguf'), at(f'{i}.png'), str(MOST), at('out'))
+                    run(at('seen'), at('text.gguf'), at(f'eyes{n}.gguf'), at(shown if still else twins[i - len(SIZES)]), str(MOST), at('out'))
                     far = off(own, np.fromfile(at('out'), np.float32).reshape(-1, TEXT))
-                    check(f'{name}: {len(own)} vectors, off from llama.cpp by', far < (2e-3 if shape[5] == T.F32 else 0.1), f' {far:.1e} of the spread')
+                    # ffmpeg shrinks the frames of a video for blama, and rounds a little differently.
+                    check(f'{name}: {len(own)} vectors, off from llama.cpp by', far < (0.1 if shape[5] != T.F32 else 2e-3 if still else 0.05), f' {far:.1e} of the spread')
                 if options:
                     # The processor rounds vectors to 8 bits before packed weights, and a card doesn't, so it gets full ones.
                     far = off(look(*options), look(file='full'))
@@ -123,6 +141,8 @@ if __name__ == '__main__':
         see = ['--mmproj', at('eyes0.gguf')]
         url = lambda n: 'data:image/png;base64,' + base64.b64encode(open(at(f'{n}.png'), 'rb').read()).decode()
         def talk(port): return [ask(port, url(0)), ask(port, url(0)), ask(port, url(1)), ask(port, 'data:image/png;base64,AAAA'), ask(port, 'https://example.com/a.png'), ask(port, url(1), url(0)), ask(port, url(0), text='\U0010fffe What \U0010fffe1\U0010fffe is this?')]
+        reel = 'data:video/mp4;base64,' + base64.b64encode(open(at(films[0]), 'rb').read()).decode()
+        def watch(port): return [ask(port, reel), ask(port, url(1)), ask(port, reel), ask(port, reel, url(0)), ask(port, 'data:video/mp4;base64,AAAA'), ask(port, 'https://example.com/a.mp4')]
         one, again, other, broken, far, two, odd = served([blama, at('text.gguf'), *see, *options, '--serve'], talk)
         check('API: the same picture is read once', one[0] == 200 and one[:2] == again[:2] and one[2] == 0 and again[2] > 4)
         check('API: another picture is read anew', other[0] == 200 and other[2] < again[2])
@@ -130,17 +150,22 @@ if __name__ == '__main__':
         # The first picture has 4 pieces, the second 30, and each a token before and after.
         check('API: two pictures in one message', two[0] == 200 and one[3] - 6 == other[3] - 32 == two[3] - 38)
         check('API: a mark in the text is no picture', odd[0] == 200 and odd[3] < one[3] + 20)
+        first, _, back, both, broken, _ = served([blama, at('text.gguf'), *see, *options, '--serve'], watch)
+        check('API: a video gives the same reply when it comes back', first[0] == 200 and first[:2] == back[:2])
+        check('API: a video and a picture in one message', both[0] == 200 and both[3] == first[3] + 6)
+        check('API: refuses a damaged video', broken[0] == 400, f' ({broken[1]})')
         blind = served([blama, at('text.gguf'), *options, '--serve'], lambda port: ask(port, url(0)))
         check('API: says how to see', blind[0] == 400 and '--mmproj' in blind[1])
         if llama:
             # Whole replies, as tokens. A picture comes first, as with --image.
             texts = ['What is this?', 'Tell me more, please.']
             mine = [run(blama, at('text.gguf'), *see, '--image', at(f'{n}.png'), '--tokens', '-n', '12', '-p', t, *options).stdout.split(b'greedy')[1].split() for n in range(len(SIZES)) for t in texts]
+            mine += [run(blama, at('text.gguf'), *see, '--video', at(f), '--tokens', '-n', '12', '-p', t, *options).stdout.split(b'greedy')[1].split() for f in films for t in texts]
             def complete(port):
                 marker, out = json.load(urllib.request.urlopen(f'http://127.0.0.1:{port}/props'))['media_marker'], []
-                for n in range(len(SIZES)):
+                for f in [f'{n}.png' for n in range(len(SIZES))] + twins:
                     for t in texts:
-                        body = {'prompt': {'prompt_string': marker + t, 'multimodal_data': [url(n).split(',')[1]]}, 'n_predict': 12, 'temperature': 0, 'return_tokens': True}
+                        body = {'prompt': {'prompt_string': marker + t, 'multimodal_data': [base64.b64encode(open(at(f), 'rb').read()).decode()]}, 'n_predict': 12, 'temperature': 0, 'return_tokens': True}
                         out.append(post(port, '/completion', body)['tokens'])
                 return out
             theirs = served([os.path.join(llama, 'build', 'bin', 'llama-server'), '-m', at('text.gguf'), *see, '--port'], complete)
