@@ -139,8 +139,10 @@ pub fn round_program(cols: u64, rounds: Bytes8) -> Program {
 /// Finds the columns to keep apart: for every block, the one where most vectors have their largest number, and with
 /// `kept` 2 the one where most have the largest of what is left. A group does one block, and a thread looks at one vector:
 /// up to 64 of them, evenly spread. It takes the addresses of the numbers and of `columns`, how many vectors
-/// there are, and the floats from one to the next. vote.comp does the same for Vulkan.
-pub fn vote_program(cols: u64, kept: u64) -> Program {
+/// there are, and the floats from one to the next. vote.comp does the same for Vulkan. With `Bytes8.Worth`, it answers
+/// 256 for a block where fewer than one in `WORTH` of the vectors it looks at agree.
+pub fn vote_program(cols: u64, rounds: Bytes8) -> Program {
+    let kept = rounds.kept()
     assert cols % 256 == 0 && kept > 0 && kept <= 2
     let k = Ptx.new()
     let (from, columns, count, stride) = (k.address(0), k.address(1), k.count(2), k.count(3))
@@ -193,6 +195,10 @@ pub fn vote_program(cols: u64, kept: u64) -> Program {
             for y in v { k.op("max.u32", best, [best, y]) }
         }
         let winner = k.words("sub.s32", [.Num(255), k.words("and.b32", [best, .Num(255)])])
+        if rounds == .Worth {
+            let few = k.asks("setp.lt.u32", [k.words("mul.lo.u32", [k.words("shr.u32", [best, .Num(8)]), .Num(WORTH.to_i64())]), k.words("min.u32", [count, .Num(64)])])
+            winner = k.words("selp.b32", [.Num(256), winner, few])
+        }
         k.only(is_first, "st.global.b32 ${spot_text(to, round.to_i64() * 4)}, ${winner.text()}")
         before = winner
     }

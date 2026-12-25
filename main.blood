@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo show it pictures, use --mmproj FILE.gguf, the picture file that goes with the model. The API then takes them, and --image FILE adds one to the prompt. --image-max-tokens N sets how finely it looks (1024, at most 4096).\nTo use a graphics card, add --gpu, or --cuda to have an NVIDIA one do it through CUDA where it can (new, and not timed yet), or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, which it does by itself for the INT4 Glimmer that Meta trained for that, --round off not to, or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both, --bench-cuda N checks and times what blama has for CUDA so far), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text (with --cuda, its ways to round to 8 bits; --judge-save FILE keeps the 16-bit reading of a start without --cuda, and --judge-with FILE compares those of --cuda with it), --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without), --one-chain to never let it guess several tokens for one place, --log-guesses FILE to note what the drafter weighed for every token (slow, see tools/guesses.py), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, --ctx N to set aside room for a conversation of N tokens, and --remember-all to keep the whole conversation in every layer, which takes up to four times the memory with Glimmer but lets it go back to any earlier point without rereading.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo show it pictures, use --mmproj FILE.gguf, the picture file that goes with the model. The API then takes them, and --image FILE adds one to the prompt. --image-max-tokens N sets how finely it looks (1024, at most 4096).\nTo use a graphics card, add --gpu, or --cuda to have an NVIDIA one do it through CUDA where it can (new, and not timed yet), or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, which it does by itself for the INT4 Glimmer that Meta trained for that, --round off not to, --round worth to have --cuda keep a column apart only where that helps (being tried out), or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both, --bench-cuda N checks and times what blama has for CUDA so far), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text (with --cuda, its ways to round to 8 bits; --judge-save FILE keeps the 16-bit reading of a start without --cuda, and --judge-with FILE compares those of --cuda with it), --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without), --one-chain to never let it guess several tokens for one place, --log-guesses FILE to note what the drafter weighed for every token (slow, see tools/guesses.py), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, --ctx N to set aside room for a conversation of N tokens, and --remember-all to keep the whole conversation in every layer, which takes up to four times the memory with Glimmer but lets it go back to any earlier point without rereading.\n"
 
 struct BadUse { why: str }
 
@@ -55,6 +55,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     let rounded: Vec<u32> = []
     let eight = false
     let asked = false
+    let worth = false
     let again = false
     let bulk: Vec<u32> = []
     let together = false
@@ -123,9 +124,10 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
             asked = true
             rounded = []
             eight = v == "auto"
-            if v == "auto" || v == "off" { continue }
+            worth = v == "worth"
+            if v == "auto" || v == "off" || worth { continue }
             for p in v.split(",") { rounded.push(std.num.parse_u32(p)?) }
-            if rounded.len() != 3 || rounded[0] > 7 || rounded[1] == 0 || rounded[1] > 16 || rounded[2] == 0 || rounded[2] > 4 { fail BadUse { why: "--round needs auto, off or three numbers, such as 6,8,2" } }
+            if rounded.len() != 3 || rounded[0] > 7 || rounded[1] == 0 || rounded[1] > 16 || rounded[2] == 0 || rounded[2] > 4 { fail BadUse { why: "--round needs auto, off, worth (for --cuda) or three numbers, such as 6,8,2" } }
         }
         else if a == "--bulk" {
             // One 0 stands for `auto`.
@@ -173,7 +175,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     if cuda {
         // Whatever keeps it from working, Vulkan may still do.
         let started = std.sys.Clock.now()
-        try { cudas.push(open_cuda(m, d, card ?? 0, room, whole, asked && eight, if gpu_layers is .Some(_) { "only some layers" } else { "" }, drafter)?) }
+        try { cudas.push(open_cuda(m, d, card ?? 0, room, whole, if worth { .Worth } else if asked && eight { .Token } else { .Blocks(1) }, if gpu_layers is .Some(_) { "only some layers" } else { "" }, drafter)?) }
         catch { GpuFailure { what } => std.sys.Stdio.eprintln("blama: no CUDA, so Vulkan: $what"), _ => ? }
         if cudas.len() > 0 { std.sys.Stdio.eprintln("blama: CUDA on ${cudas[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s") }
     }
@@ -319,20 +321,20 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
 
 /// Puts `m` on NVIDIA card `nth` through CUDA. `odd` is something asked for that can't be done there yet, or nothing.
 /// `drafter` is a drafter's file, or nothing.
-priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, fast: bool, odd: str, drafter: str) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks, std.sys.Fs } fails { GpuFailure, std.sys.IoError, Unsupported } {
+priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: Bytes8, odd: str, drafter: str) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks, std.sys.Fs } fails { GpuFailure, std.sys.IoError, Unsupported } {
     if odd != "" { fail GpuFailure { what: "$odd doesn't work through it yet" } }
-    if drafter == "" { return start_cuda(m, d, nth, room, whole, fast, 0)? }
+    if drafter == "" { return start_cuda(m, d, nth, room, whole, rounds, 0)? }
     let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
     defer unmap(move file)
     let r = Drafter.load(file.view_of(), m)?
     if draft_not_for_cuda(r) is .Some(why) { fail GpuFailure { what: "the drafter can't: $why" } }
-    let g = start_cuda(m, d, nth, room, whole, fast, r.cuda_size(m, BATCH))?
+    let g = start_cuda(m, d, nth, room, whole, rounds, r.cuda_size(m, BATCH))?
     let why = try { g.attach(move r, file.view_of(), m, d)?; g.prove_drafter()?; g.warm(m)?; "" } catch { GpuFailure { what } => what }
     if why != "" { g.close()?; fail GpuFailure { what: why } }
     move g
 }
 /// The same without a drafter, but with `beside` bytes left for one.
-priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, fast: bool, beside: u64) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
+priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: Bytes8, beside: u64) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
     let c = Cuda.open(nth)?
     if c.kind < 80 { c.close()?; fail GpuFailure { what: "it takes an RTX 30 or newer" } }
     // Leave a tenth of the card for the screen and other programs.
@@ -341,7 +343,7 @@ priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, fast: bo
         c.close()?
         fail GpuFailure { what: "it takes ${size / 1048576} MB, too much for the card" }
     }
-    let g = CudaModel.open(move c, m, d, BATCH, room, whole, fast)?
+    let g = CudaModel.open(move c, m, d, BATCH, room, whole, rounds)?
     // A driver may take a program and still run it wrong.
     // With a drafter, warming up waits for it.
     let why = try { g.prove(m, d)?; if beside == 0 { g.warm(m)? }; "" } catch { GpuFailure { what } => what }
