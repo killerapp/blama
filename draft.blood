@@ -165,6 +165,8 @@ pub struct Draft {
     base: u64, alone: u64
     kept: Kept
     lay: u64, asks: u64, answers: u64, look: u64, conv: u64, best: (u64, u64)
+    /// Attention in pieces, or no queries to use `look` instead (see recall.blood).
+    recall: Recall
 }
 
 /// Which part of the conversation a drafter remembers: `held` tokens from the conversation's token
@@ -236,6 +238,7 @@ pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails {
         base: g.d.pair(work, fixed)?, alone: g.d.pair(work, work)?,
         lay: g.d.pipeline(LAY_SPV, [0])?, asks: g.d.pipeline(HEADS_SPV, [r.head.to_u32(), 0, 1])?, answers: g.d.pipeline(HEADS_SPV, [r.head.to_u32(), 1, 1])?, look: g.d.pipeline(FOCUS_SPV, [sides])?,
         conv: g.d.pipeline(CONV_SPV, [GROUP.to_u32()])?, best: g.d.best_of(r.top)?,
+        recall: g.d.recall(r.head, r.heads / r.kv_heads, false, FETCHED, CROWD, 16)?,
         r: move r,
     }]
 }
@@ -261,6 +264,7 @@ priv fn Gpu.ready(mut g: Gpu, kind: Kind) needs { Native } fails { GpuFailure } 
         g.many[i] = b
         g.few[i] = c
         g.tiled[i] = d
+        g.slim[i] = slim_shader(mut g.d, kind)?
         if kind == .Q4_K { g.fast = fast_shaders(mut g.d)? }
     }
 }
@@ -414,10 +418,15 @@ pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u6
         // Written after what is remembered, where the next tokens to remember will replace them.
         g.sharpen(on.past, r.kv_heads, p.k, on.k_norm, .Some((p.v, at * kv)), n)
         g.step("drafter: attention")
-        g.d.run(g.draft[0].look, g.base, on.past, [
-            r.head.to_u32(), r.heads.to_u32(), (r.heads / r.kv_heads).to_u32(), kv.to_u32(), at.to_u32(), r.window.to_u32(),
-            p.q.to_u32(), p.mixed.to_u32(), p.look.to_u32(), 0, n.to_u32(),
-        ], r.heads, n)
+        if g.draft[0].recall.asks != 0 {
+            let room = PLACES * r.heads * (DRAFT_ROOM + 2 * PLACES)
+            g.recall(g.draft[0].recall, g.base, on.past, Glance { heads: r.heads, kv_heads: r.kv_heads, head: r.head, start: at, window: r.window, n, block: true, q: p.q, open: 0, dst: p.mixed, parts: p.look, room }, "drafter: attention")
+        } else {
+            g.d.run(g.draft[0].look, g.base, on.past, [
+                r.head.to_u32(), r.heads.to_u32(), (r.heads / r.kv_heads).to_u32(), kv.to_u32(), at.to_u32(), r.window.to_u32(),
+                p.q.to_u32(), p.mixed.to_u32(), p.look.to_u32(), 0, n.to_u32(),
+            ], r.heads, n)
+        }
         g.step("drafter: attention")
         g.mul(o, on.o, p.mixed, p.a, n)
         g.step("drafter: weights")

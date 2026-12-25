@@ -3,14 +3,17 @@ namespace blama
 // Attention for a few new tokens, in two steps. What a layer remembers is cut into pieces, which many
 // workgroups look at side by side (glance.comp), and their findings are then put together
 // (gather.comp). focus.comp leaves a whole conversation to one workgroup for each head, which keeps
-// most of a big card waiting when there is only one new token.
+// most of a big card waiting when there is only one new token. With a round of guesses there are
+// enough queries to do the first step on matrix hardware (glimpse.comp).
 
 /// The two shaders, and how many queries the first takes at once. No queries means that the card or the
-/// model can't do this. `crowd` is how many workgroups of the first to aim for.
+/// model can't do this. `crowd` is how many workgroups of the first to aim for, `fewest` how many pieces to
+/// cut into even if the queries alone make that many, and `grain` the tokens that a workgroup takes at a
+/// time, so that a piece is a multiple of it.
 @derive(Copy)
-pub struct Recall { pub glance: u64, pub gather: u64, pub asks: u64, pub crowd: u64 }
+pub struct Recall { pub glance: u64, pub gather: u64, pub asks: u64, pub crowd: u64, pub fewest: u64, pub grain: u64 }
 
-pub fn Recall.none() -> Recall { Recall { glance: 0, gather: 0, asks: 0, crowd: CROWD } }
+pub fn Recall.none() -> Recall { Recall { glance: 0, gather: 0, asks: 0, crowd: CROWD, fewest: FEWEST, grain: PIECE } }
 
 /// Most queries a workgroup of glance.comp takes.
 priv const MOST_ASKS: u64 = 16
@@ -20,32 +23,53 @@ pub const PIECE: u64 = 16
 pub const FETCHED: u32 = 2
 /// Workgroups to aim for unless told otherwise: enough to keep a big card busy.
 pub const CROWD: u64 = 256
-/// Pieces to cut into even if the queries alone make that many workgroups.
+/// Queries a workgroup of glimpse.comp takes, and remembered tokens it takes at a time.
+pub const GLIMPSED: u64 = 32
+priv const AT_A_TIME: u64 = 64
 priv const FEWEST: u64 = 32
 
 /// The settings of glance.comp and of gather.comp, or none if this can't be. `share` is how many heads
-/// use the same keys, and `group` the most invocations a workgroup may have.
-pub fn recall_settings(head: u64, share: u64, gated: bool, group: u32, fetched: u32 = FETCHED) -> Option<([u32; 3], [u32; 4])> {
+/// use the same keys, and `group` the most invocations a workgroup may have. `asks` is how many queries to take
+/// at once, if not those of one token.
+pub fn recall_settings(head: u64, share: u64, gated: bool, group: u32, fetched: u32 = FETCHED, asks: u64 = 0) -> Option<([u32; 3], [u32; 4])> {
     let lots = (head / 4).to_u32()
     if head % 4 != 0 || lots < 4 || lots > group || share == 0 { return .None }
-    let asks = std.num.min(share, MOST_ASKS).to_u32()
+    let asks = std.num.min(if asks > 0 { asks } else { share }, MOST_ASKS).to_u32()
     let lanes = std.num.max(std.num.min(group, 256) / lots, 1)
     .Some(([lots, asks, fetched], [lots * lanes, lots, asks, if gated { 1 } else { 0 }]))
 }
 
-pub fn Device.recall(mut d: Device, head: u64, share: u64, gated: bool, fetched: u32 = FETCHED, crowd: u64 = CROWD) -> Recall needs { Native } fails { GpuFailure } {
+pub fn Device.recall(mut d: Device, head: u64, share: u64, gated: bool, fetched: u32 = FETCHED, crowd: u64 = CROWD, asks: u64 = 0) -> Recall needs { Native } fails { GpuFailure } {
     if !d.adds { return Recall.none() }
-    let .Some((first, second)) = recall_settings(head, share, gated, d.group, fetched) else { return Recall.none() }
-    Recall { glance: d.pipeline(GLANCE_SPV, first)?, gather: d.pipeline(GATHER_SPV, second)?, asks: first[1].to_u64(), crowd }
+    let .Some((first, second)) = recall_settings(head, share, gated, d.group, fetched, asks) else { return Recall.none() }
+    Recall { glance: d.pipeline(GLANCE_SPV, first)?, gather: d.pipeline(GATHER_SPV, second)?, asks: first[1].to_u64(), crowd, ..Recall.none() }
+}
+
+/// glimpse.comp's settings, or none if the card's tiles don't suit heads of `head` numbers. It uses its
+/// tiles as together.comp does.
+pub fn glimpse_settings(t: TileShape, head: u64) -> Option<[u32; 4]> {
+    let .Some(s) = together_settings(t, 256, head.to_u32(), false) else { return .None }
+    .Some([s[0], s[1], s[2], s[3]])
+}
+
+/// The same two steps, with the first on matrix hardware.
+pub fn Device.glimpse(mut d: Device, head: u64, gated: bool, crowd: u64 = CROWD) -> Recall needs { Native } fails { GpuFailure } {
+    let .Some(tiles) = d.tiles else { return Recall.none() }
+    let .Some(first) = glimpse_settings(tiles, head) else { return Recall.none() }
+    let lots = (head / 4).to_u32()
+    Recall {
+        glance: d.pipeline(GLIMPSE_SPV, first)?, gather: d.pipeline(GATHER_SPV, [std.num.max(256 / lots, 1) * lots, lots, GLIMPSED.to_u32(), if gated { 1 } else { 0 }])?,
+        asks: GLIMPSED, crowd, fewest: 1, grain: AT_A_TIME,
+    }
 }
 
 /// How `seen` remembered tokens are cut up for `rows` lots of queries: tokens in a piece, and pieces.
 /// All pieces together cover every token once. `room` is how many pieces there is space for, and `crowd`
-/// how many workgroups to aim for.
-pub fn cut_up(seen: u64, rows: u64, room: u64, crowd: u64 = CROWD) -> (u64, u64) {
+/// how many workgroups to aim for. See `Recall` for `fewest` and `grain`.
+pub fn cut_up(seen: u64, rows: u64, room: u64, crowd: u64 = CROWD, fewest: u64 = FEWEST, grain: u64 = PIECE) -> (u64, u64) {
     assert seen > 0 && rows > 0 && room > 0
-    let most = std.num.max(std.num.min(std.num.max(crowd / rows, FEWEST), room), 1)
-    let size = std.num.max((seen + most - 1) / most, PIECE)
+    let most = std.num.max(std.num.min(std.num.max(crowd / rows, fewest), room), 1)
+    let size = ((seen + most - 1) / most + grain - 1) / grain * grain
     (size, (seen + size - 1) / size)
 }
 
@@ -61,7 +85,7 @@ pub fn Recall.steps(how: Recall, a: Glance) -> ((u64, u64), [u32; 13]) {
     // From the first token that the first new one sees to the last new one.
     let seen = (if a.window != 0 && a.start >= a.window { a.window - 1 } else { a.start }) + a.n
     let row = rows * how.asks * (a.head + 4)
-    let (size, count) = cut_up(seen, rows, a.room / row, how.crowd)
+    let (size, count) = cut_up(seen, rows, a.room / row, how.crowd, how.fewest, how.grain)
     assert row * count <= a.room
     ((count, rows), [
         a.heads.to_u32(), share.to_u32(), (a.kv_heads * a.head).to_u32(), a.start.to_u32(), a.window.to_u32(), a.q.to_u32(), a.parts.to_u32(), a.n.to_u32(),

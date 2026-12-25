@@ -13,6 +13,7 @@ test "GPU kernels agree with plain arithmetic" {
                 // One full group of vectors and part of another.
                 compare(kind, MANY_SPV, [kind.ggml(), 8, 2, 8], 43, 70, 0.00001, (64, 64), mut seed)?
                 compare(kind, MANY_SPV, [kind.ggml(), 4, 2, 32], 172, 11, 0.00001, (128, 16), mut seed)?
+                for group: u32 in [128u32, 256] { if group <= cards[0].group { compare(kind, SLIM_SPV, slim_settings(kind, group), 43, 11, 0.00001, (16, 16), mut seed)? } }
             }
             if cards[0].adds { for shape in [[32u32, 4u32], FAST_SHAPE] { compare(.Q4_K, FAST_SPV, shape, 43, 3, 0.00001, (4, 1), mut seed)? } }
         }

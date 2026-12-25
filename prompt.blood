@@ -181,6 +181,12 @@ pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) 
     if together {
         if together_settings(tiles, 256, m.shape.head.to_u32(), m.shape.family == .MuseGlimmer) is .Some(settings) {
             g.prompt.together = g.d.pipeline(TOGETHER_SPV, settings)?
+            // Rounds of guesses can do theirs that way too, and so can a drafter.
+            g.glimpse = g.d.glimpse(m.shape.head, m.shape.family == .MuseGlimmer)?
+            if g.draft.len() > 0 {
+                let how = g.d.glimpse(g.draft[0].r.head, false)?
+                if how.asks != 0 { g.draft[0].recall = how }
+            }
         } else { std.sys.Stdio.eprintln("blama: this card can't do --together for this model") }
     }
 }
