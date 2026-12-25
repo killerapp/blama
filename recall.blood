@@ -76,10 +76,46 @@ pub fn cut_up(seen: u64, rows: u64, room: u64, crowd: u64 = CROWD, fewest: u64 =
 /// One layer's attention, and where its numbers are in the working buffer. `room` is how many floats
 /// there are at `parts`.
 @derive(Copy)
-pub struct Glance { pub heads: u64, pub kv_heads: u64, pub head: u64, pub start: u64, pub window: u64, pub n: u64, pub block: bool, pub q: u64, pub open: u64, pub dst: u64, pub parts: u64, pub room: u64 }
+pub struct Glance { pub heads: u64, pub kv_heads: u64, pub head: u64, pub start: u64, pub window: u64, pub n: u64, pub block: bool, pub q: u64, pub open: u64, pub dst: u64, pub parts: u64, pub room: u64, pub sight: Option<Sight> = .None }
+
+/// What each new token sees, as sight.glsl takes it: how far it is from the first one, and which new ones it sees.
+@derive(Copy, Eq)
+pub struct Sight { pub deep: [u32; 2], pub sees: [u32; 8] }
+
+/// `before` has the new token that each one follows, by its place among them; the first follows what is
+/// remembered. Without any, each follows the one before it. With `block`, all of `n` see each other instead.
+pub fn sight_of(before: Vec<u64>, n: u64, block: bool, window: u64) -> Sight {
+    assert n <= 16 && (before.len() == 0 || before.len() == n)
+    let s = Sight { deep: [0, 0], sees: [0, 0, 0, 0, 0, 0, 0, 0] }
+    let deep = depths_of(before, n)
+    for t in 0..n {
+        s.deep[t / 8] |= deep[t].to_u32() << (t % 8 * 4).to_u32()
+        for j in 0..n {
+            // A window hides new tokens too, if it is short enough.
+            let near = window == 0 || deep[j] + window > deep[t]
+            if near && (block || follows(before, t, j)) { s.sees[t / 2] |= 1u32 << (t % 2 * 16 + j).to_u32() }
+        }
+    }
+    s
+}
+
+/// How far each of `n` new tokens is from the first.
+pub fn depths_of(before: Vec<u64>, n: u64) -> Vec<u64> {
+    let deep: Vec<u64> = []
+    for t in 0..n { deep.push(if before.len() == 0 || t == 0 { t } else { deep[before[t]] + 1 }) }
+    deep
+}
+
+/// Whether new token `t` is `j` or comes after it.
+priv fn follows(before: Vec<u64>, t: u64, j: u64) -> bool {
+    if before.len() == 0 { return j <= t }
+    let at = t
+    while at > j { at = before[at] }
+    at == j
+}
 
 /// What both shaders are told, after how many workgroups glance.comp needs: pieces, and lots of queries.
-pub fn Recall.steps(how: Recall, a: Glance) -> ((u64, u64), [u32; 13]) {
+pub fn Recall.steps(how: Recall, a: Glance) -> ((u64, u64), [u32; 22]) {
     let share = a.heads / a.kv_heads
     let rows = (a.n * share + how.asks - 1) / how.asks * a.kv_heads
     // From the first token that the first new one sees to the last new one.
@@ -87,9 +123,11 @@ pub fn Recall.steps(how: Recall, a: Glance) -> ((u64, u64), [u32; 13]) {
     let row = rows * how.asks * (a.head + 4)
     let (size, count) = cut_up(seen, rows, a.room / row, how.crowd, how.fewest, how.grain)
     assert row * count <= a.room
+    let s = a.sight ?? sight_of([], a.n, a.block, a.window)
     ((count, rows), [
         a.heads.to_u32(), share.to_u32(), (a.kv_heads * a.head).to_u32(), a.start.to_u32(), a.window.to_u32(), a.q.to_u32(), a.parts.to_u32(), a.n.to_u32(),
-        size.to_u32(), count.to_u32(), if a.block { 1 } else { 0 }, a.open.to_u32(), a.dst.to_u32(),
+        size.to_u32(), count.to_u32(), a.open.to_u32(), a.dst.to_u32(),
+        s.deep[0], s.deep[1], s.sees[0], s.sees[1], s.sees[2], s.sees[3], s.sees[4], s.sees[5], s.sees[6], s.sees[7],
     ])
 }
 

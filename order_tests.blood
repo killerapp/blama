@@ -26,6 +26,7 @@ priv const PACK: u64 = 14
 priv const BULK: u64 = 15
 priv const TOGETHER: u64 = 16
 /// recall.blood's steps, plus how many queries the first takes at once.
+priv const TIDY: u64 = 31
 priv const GLANCE: u64 = 3000
 priv const GATHER: u64 = 4000
 /// Added for a drafter, whose attention has no gate.
@@ -145,6 +146,12 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
         writes(mut out, on[0], p[3], x * p[0])
         if p[4] != 0 { reads(mut out, on[1], p[5], p[0]) }
         reads(mut out, on[1], p[6], p[0])
+    } else if pipe == TIDY {
+        // From the first place that anything goes to, up to the last that it comes from.
+        for b in [on[2], on[3]] { for t in 0..p[2] {
+            reads(mut out, b, (p[1] + ((p[3 + t / 8] >> (t % 8 * 4)) & 15)) * p[0] * 4, p[0] * 4)
+            writes(mut out, b, (p[1] + t) * p[0] * 4, p[0] * 4)
+        } }
     } else if pipe == LAY {
         reads(mut out, on[0], p[2], p[0])
         for i in 0..p[0] / p[1] { writes(mut out, on[2], p[3] + i * p[4], p[1]) }
@@ -162,8 +169,8 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
         if pipe >= GATHER {
             assert x == heads && y == n
             reads(mut out, on[0], p[6], found)
-            if gated && pipe - GATHER < UNGATED { reads(mut out, on[0], p[11], n * heads * head) }
-            writes(mut out, on[0], p[12], n * heads * head)
+            if gated && pipe - GATHER < UNGATED { reads(mut out, on[0], p[10], n * heads * head) }
+            writes(mut out, on[0], p[11], n * heads * head)
         } else {
             assert x == pieces && y == rows
             // Whole rows of what is remembered, though the last piece may end early.
@@ -404,7 +411,7 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false, even: bool = false) -
         one: Pick.none(), quick: Pick.none(), eight: Pick.none(), twice: Pick.none(), brief: 0, top_one: (LISTS + 1, CHOOSE + 1), top_many: (LISTS + TOPS, CHOOSE + TOPS),
         rounded: [], pack: PACK, split: 0, packed: at.packed, holds: (0, 0, 0), uneven: [], scanned: false, prompt, draft: [],
         norm: NORM, norm_wide: NORM, attend: ATTEND, add: ADD, silu: ADD, finals: FINALS, join: JOIN, asks: ASKS, answers: ANSWERS,
-        recall: Recall { glance: GLANCE + asks, gather: GATHER + asks, asks, ..Recall.none() }, glimpse: Recall.none(), slim: mul.clone(),
+        recall: Recall { glance: GLANCE + asks, gather: GATHER + asks, asks, ..Recall.none() }, glimpse: Recall.none(), slim: mul.clone(), tidy: TIDY,
         lift: Lift { thin: (LOWER, LOWER), lower: (LOWER, LOWER), raise: (RAISE, RAISE) },
     }
 }
@@ -487,6 +494,36 @@ priv fn round_of(n: u64, start: u64, held: u64, without: Option<u64>, way: u64 =
     let _ = g.read(m, Vec.filled(n * s.width, 0.0), start, n, true, [])?
     let _ = g.guess(m, file, 0, start + n - 1, n - 1)?
     plan(g.d, g.stage, s.head, true, without)
+}
+
+/// A round of guesses that branch after `start` tokens, three of which come true, and the next round.
+priv fn branched(start: u64, held: u64, without: Option<u64>) -> Plan needs { Native } fails { GpuFailure } {
+    let s = glimmer(4)
+    let m = hollow(s, false)
+    let g = on_paper(m, 8192)?
+    g.helped(m)?
+    g.brief = 1
+    g.draft[0].kept = Kept { from: start - held, held }
+    g.has_read(start)
+    let file: Vec<u8> = Vec.filled(m.embed.stride(), 0)
+    let _ = g.guess(m, file, 0, start, 5)?
+    g.before = [0, 0, 1, 0, 3, 4]
+    let _ = g.read(m, Vec.filled(6 * s.width, 0.0), start, 6, true, [])?
+    g.before = []
+    g.keep(start, [3, 4, 5])
+    let _ = g.guess(m, file, 0, start + 4, 5)?
+    let _ = g.read(m, Vec.filled(6 * s.width, 0.0), start + 4, 6, true, [])?
+    let moved: u64 = 0
+    for act in g.d.acts { if act is .Run { pipe, .. } { if pipe == TIDY { moved += 1 } } }
+    // Four layers of the model and two of the drafter.
+    assert moved == 6
+    plan(g.d, g.stage, s.head, true, without)
+}
+
+test "guesses that branch are tidied up in time" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        for (start, held) in [(300u64, 300u64), (6000, 5110)] { walk(branched(start, held, .None)?).assert_proved() }
+    } }
 }
 
 /// Muse Glimmer 1.5 30B, with as many of its layers as asked for.
@@ -820,13 +857,15 @@ test "shaders touch only what the proofs say" {
             if glimpse_settings(shape, 64) is .Some(s) {
                 // Four new tokens of 32 heads would take more room than there is. Eight share a key here.
                 let (size, count) = cut_up(74, 1, 100, 4, 1, 64)
-                tried(GLANCE + GLIMPSED, GLIMPSE_SPV, s, [8, 8, 64, 70, 0, 512, 8192, 4, size.to_u32(), count.to_u32(), 0, 4096, 6144], count, 1, head)?
+                tried(GLANCE + GLIMPSED, GLIMPSE_SPV, s, std.slice.to_vec(sighted(sight_of([], 4, false, 0), [8, 8, 64, 70, 0, 512, 8192, 4, size.to_u32(), count.to_u32(), 4096, 6144])), count, 1, head)?
             }
         }
         for l in layouts(cards[0].tiles, cards[0].group) {
             let (code, settings) = l.parts(cards[0].tiles)
             tried(WEIGHTS, code, settings, eleven, (43 + l.rows) / l.rows, (10 + l.vectors) / l.vectors, head)?
         }
+        // Five guesses that came true, from places 1, 2, 4, 5 and 9 after place 71.
+        tried(TIDY, TIDY_SPV, [], [32, 71, 5, 0 | 1 << 4 | 3 << 8 | 4 << 12 | 8 << 16, 0], 1, 1, head)?
         for n: u64 in [1u64, 16, TOPS] {
             tried(LISTS + n, BEST_SPV, [n.to_u32(), 0], [5000, 100, 20000], 2, 3, head)?
             tried(CHOOSE + n, BEST_SPV, [n.to_u32(), 1], [5000, 100, 20000], 1, 3, head)?
@@ -873,13 +912,21 @@ test "shaders touch only what the proofs say" {
             for asks: u64 in [2u64, 4] { for block: u32 in 0..2 {
                 let rows = (3 * 2 + asks - 1) / asks * 2
                 let (size, count) = cut_up(if window == 0 { 73 } else { 11 }, rows, 100)
-                let push: [u32; 13] = [4, 2, 128, 70, window, 512, 8192, 3, size.to_u32(), count.to_u32(), block, 4096, 6144]
+                let push = sighted(sight_of([], 3, block != 0, window.to_u64()), [4, 2, 128, 70, window, 512, 8192, 3, size.to_u32(), count.to_u32(), 4096, 6144])
                 let .Some((first, second)) = recall_settings(64, 2, true, 128) else { return }
                 tried(GLANCE + asks, GLANCE_SPV, [first[0], asks.to_u32(), first[2]], push, count, rows, head)?
                 tried(GATHER + asks, GATHER_SPV, [second[0], second[1], asks.to_u32(), 1], push, 4, 3, head)?
             } }
         }
     } }
+}
+
+/// What glance.comp and gather.comp are told, with what each token sees at the end.
+priv fn sighted(s: Sight, first: [u32; 12]) -> Vec<u32> {
+    let all = first.to_vec()
+    for v in s.deep { all.push(v) }
+    for v in s.sees { all.push(v) }
+    all
 }
 
 /// The same with the largest of every 256 numbers kept apart.

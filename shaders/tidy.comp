@@ -1,0 +1,25 @@
+#version 450
+// Moves what was remembered of guesses that came true next to what they follow. A round may check guesses that
+// branch, and then those that are kept don't lie side by side. An invocation has four numbers of a token's
+// keys and values, for all these tokens, so nobody else writes what it has yet to read.
+layout(local_size_x = 64) in;
+layout(set = 1, binding = 0) buffer Keys { vec4 keys[]; };
+layout(set = 1, binding = 1) buffer Values { vec4 values[]; };
+// The guesses go to `to` and the places after it. The first came from `from` places after `to`, 4 bits for each.
+// There are `count`, up to 15, with `lots` times four numbers in a place.
+layout(push_constant) uniform P { uint lots, to, count; uint from[2]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= lots) return;
+    vec4 k[15], v[15];
+    for (uint t = 0; t < count; t++) {
+        uint at = (to + ((from[t / 8] >> (t % 8 * 4)) & 15)) * lots + i;
+        k[t] = keys[at];
+        v[t] = values[at];
+    }
+    for (uint t = 0; t < count; t++) {
+        keys[(to + t) * lots + i] = k[t];
+        values[(to + t) * lots + i] = v[t];
+    }
+}
