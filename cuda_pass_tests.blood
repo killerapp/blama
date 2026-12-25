@@ -67,10 +67,29 @@ priv fn off_on_average(a: Vec<f32>, b: Vec<f32>) -> f64 needs { std.test.Asserts
     std.f64.sqrt(off / all)
 }
 
+/// Adds a LoRA to every matrix of the layers, large enough to change the scores a lot. Some have 4 numbers between their halves and
+/// some 16.
+priv fn Model.bend_all(mut m: Model) {
+    let seed: u64 = 77
+    for l in 0..m.layers.len() {
+        for part in [Spot.Q, .K, .V, .O, .Up, .Gate, .Down, .AttnGate] {
+            let .Some(t) = m.layers[l].part(part) else { continue }
+            let rank: u64 = if part == .K || part == .Down { 4 } else { 16 }
+            let halves: Vec<Tensor> = []
+            for (rows, cols) in [(rank, t.cols), (t.rows, rank)] {
+                halves.push(Tensor { kind: .F32, at: m.extra.len(), cols, rows })
+                for v in mixed_up(mut seed, rows * cols, 0.4) { put_word(mut m.extra, v.to_bits()) }
+            }
+            m.layers[l].bends.push(Bend { part, a: halves[0], b: halves[1] })
+        }
+    }
+}
+
 /// Glimmer on the paper card beside one on the processor.
 priv struct Pair { m: Model, d: Vec<u8>, g: CudaModel, f: Follower, mem: Memory }
-priv fn Pair.new() -> Pair needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
+priv fn Pair.new(bent: bool = false) -> Pair needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
     let (m, d) = small_glimmer()
+    if bent { m.bend_all() }
     assert not_for_cuda(m, d) is .None
     let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 32, false, false)?
     // Little enough room in layers with a window that what they remember has to move.
@@ -111,6 +130,23 @@ test "a pass on the paper NVIDIA card gives the processor's scores" {
             start += n
         }
         assert p.g.past.forget.kept.from > 0 && p.f.runs > 60
+    } }
+}
+
+test "a pass with a LoRA on the paper NVIDIA card gives the processor's scores" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let p = Pair.new(true)?
+        let plain = small_glimmer().0
+        let other = Memory.new(plain, [])
+        let start: u64 = 0
+        // A prompt whose last token alone gets scores, and a round.
+        for (n, all) in [(18u64, false), (3, true)] {
+            let ids = some_words(start, n)
+            let got = p.on_card(ids, start, all, false)?
+            alike(got, p.m.read(p.d, mut p.mem, ids, all)?)
+            assert off_on_average(got, plain.read(p.d, mut other, ids, all)?) > 0.5
+            start += n
+        }
     } }
 }
 
