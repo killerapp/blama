@@ -88,7 +88,7 @@ pub fn not_for_cuda(m: Model, d: [u8]) -> Option<str> {
     for i in 0..m.layers.len() {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }
-        if y.bends.len() > 0 { return .Some("LoRAs don't run through CUDA yet") }
+        for b in y.bends { if !bends_well(b) { return .Some("the LoRA has a shape that blama's CUDA steps don't do") } }
         let .Some(gate) = y.attn_gate else { return .Some("layer $i has no attention gate") }
         for t in [y.q, y.k, y.v, gate, y.o, y.up, y.gate, y.down] {
             if !joins(d, t) { return .Some("layer $i has weights in another format than Q4_K with even blocks") }
@@ -101,7 +101,7 @@ pub fn not_for_cuda(m: Model, d: [u8]) -> Option<str> {
 /// Bytes of the card a model takes with room for `room` remembered tokens, `most` of them in layers with a window.
 pub fn cuda_size(m: Model, batch: u64, room: u64, most: u64) -> u64 {
     let s = m.shape
-    let sum = spots(s, batch, room).1 * 4 + planes(m.out)
+    let sum = spots(s, batch, room).1 * 4 + planes(m.out) + m.bend_size(batch)
     for i in 0..m.layers.len() {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }

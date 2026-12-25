@@ -24,6 +24,8 @@ pub struct CudaModel {
     lookers: Lookers, weighers: Weighers, steady: Steady
     /// Two places to put numbers for the card, used in turns, and when it is done with each.
     stages: Vec<(Near_, Moment_)>, turn: u64
+    /// For its LoRAs, or none.
+    benders: Vec<Benders>
     /// Its drafter, or none. See cuda_draft.blood.
     pub draft: Vec<CudaDraft> = []
     /// What moves remembered tokens next to each other, and the batch that needs it: its first token, and which of it came true.
@@ -87,7 +89,7 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     }
     let stages: Vec<(Near_, Moment_)> = []
     for _i: u64 in 0..2 { stages.push((c.near(batch * (s.width + s.head) * 4)?, c.moment()?)) }
-    CudaModel { c: Cuda.on_paper(), shape: s, past, room, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, untidy: .None }
+    CudaModel { c: Cuda.on_paper(), shape: s, past, room, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, untidy: .None, benders: c.benders(m, batch)? }
 }
 
 /// The columns and rows of every matrix the weight step works on.
@@ -169,8 +171,12 @@ pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u6
         if g.draft.len() > 0 { g.c.tap(g.draft[0], l, at + p.x * 4, n)? }
         let (on, f, sliding) = (g.layers[l].clone(), g.fixed[l], g.sliding[l])
         let (looked, last) = (at + p.looked * 4, l + 1 == s.layers)
+        let y = m.layers.get_view(l)
+        let .Some(y) = y else { break }
         g.weigh(on.looks, at + p.a * 4, s.width, looked, n)?
         g.c.mark("weights")?
+        let first = on.looks.first.clone()
+        g.c.bend(g.benders, y, [(.Q, looked), (.K, looked + first[1] * 4), (.V, looked + first[2] * 4), (.AttnGate, looked + first[3] * 4)], at + p.a * 4, s.width, row, n)?
         // Where the new tokens' keys and values go in this layer's memory.
         let place = if sliding { rolling } else { start }
         let turned: u64 = if sliding { 1 } else { 0 }
@@ -191,14 +197,17 @@ pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u6
         let (x, a) = (at + (p.x + skip * s.width) * 4, at + (p.a + skip * s.width) * 4)
         g.weigh(on.o, at + (p.mixed + skip * wide) * 4, wide, o, many)?
         g.c.mark("weights")?
+        g.c.bend(g.benders, y, [(.O, o)], at + (p.mixed + skip * wide) * 4, wide, s.width, many)?
         g.c.run(k.join, [o, x, a, f.attn_post, f.ffn], [], many, 1)?
         g.c.mark("adding and norms")?
         g.weigh(on.feeds, a, s.width, fed, many)?
         g.c.mark("weights")?
+        g.c.bend(g.benders, y, [(.Up, fed), (.Gate, fed + s.hidden * 4)], a, s.width, both, many)?
         g.c.run(k.gate, [fed, fed + s.hidden * 4], [both.to_u32()], parts_of(s.hidden), many)?
         g.c.mark("feed-forward gate")?
         g.weigh(on.down, fed, both, o, many)?
         g.c.mark("weights")?
+        g.c.bend(g.benders, y, [(.Down, o)], fed, both, s.width, many)?
         g.c.run(k.join, [o, x, a, f.ffn_post, if last { g.out_norm } else { g.fixed[l + 1].attn }], [], many, 1)?
         g.c.mark("adding and norms")?
     }

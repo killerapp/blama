@@ -355,7 +355,8 @@ priv fn Ptx.beats(mut k: Ptx, x: Val, q: Val, y: Val, r: Val) -> Val {
 
 /// lower.comp, a LoRA's first half: a matrix of `rows` (4 or a multiple of 16) by `cols` floats times vectors. x is a part of
 /// the columns of some rows, `parts` for each 16 rows (or 4), and y four vectors. Takes the matrix, the vectors and where
-/// the results go, then the number of vectors and `parts`. Part p of vector v goes to (p * count + v) * rows.
+/// the results go, then the number of vectors, `parts`, and floats from one vector to the next one. Part p of vector v goes to
+/// (p * count + v) * rows.
 pub fn lower_program(cols: u64, rows: u64) -> Program {
     assert cols % 4 == 0 && (rows == 4 || rows % 16 == 0)
     let threads: u64 = 256
@@ -363,7 +364,7 @@ pub fn lower_program(cols: u64, rows: u64) -> Program {
     let lanes = (threads / tall).to_i64()
     let k = Ptx.new()
     let (a, x, y) = (k.address(0), k.address(1), k.address(2))
-    let (count, parts) = (k.count(3), k.count(4))
+    let (count, parts, stride) = (k.count(3), k.count(4), k.count(5))
     let (me, gx, gy) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
     let stage = k.stage()
     let quarter = (cols / 4).to_i64()
@@ -379,7 +380,7 @@ pub fn lower_program(cols: u64, rows: u64) -> Program {
     let i = k.words("add.s32", [from, lane])
     let row = k.reach(a, k.times(lot, 4, r0), (cols * 4).to_i64())
     let vecs: Vec<Val> = []
-    for v: i64 in 0..4 { vecs.push(k.reach(x, k.words("min.s32", [k.add(v0, .Num(v)), end]), (cols * 4).to_i64())) }
+    for v: i64 in 0..4 { vecs.push(k.reach(x, k.words("mul.lo.s32", [k.words("min.s32", [k.add(v0, .Num(v)), end]), stride]), 4)) }
     let sums: Vec<Val> = []
     for _i: u64 in 0..16 { sums.push(k.reals("mov.f32", [.Float(0.0)])) }
     let done = k.leap(k.asks("setp.lt.s32", [i, stop]), true)
@@ -425,7 +426,7 @@ pub fn lower_program(cols: u64, rows: u64) -> Program {
     let to = k.reach(y, k.times(k.words("mad.lo.s32", [part, count, v]), rows.to_i64(), r), 4)
     k.only(k.asks("setp.lt.s32", [v, count]), "st.global.f32 ${spot_text(to, 0)}, ${sum.text()}")
     k.land(busy)
-    k.done("LoRA, first half", threads, 512, 3, 2)
+    k.done("LoRA, first half", threads, 512, 3, 3)
 }
 
 /// raise.comp, a LoRA's second half: a matrix of `rows` by `cols` floats times what `lower_program` made, added to the

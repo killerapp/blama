@@ -197,15 +197,16 @@ pub fn chosen_right(got: Vec<u32>, width: u64, best: u64, lists: bool) -> bool {
 
 pub fn lower_case(cols: u64, rows: u64, n: u64, parts: u64) -> CudaCase {
     let seed: u64 = 12
-    let (a, x) = (mixed_up(mut seed, cols * rows, 1.0), mixed_up(mut seed, cols * n, 2.0))
+    let stride = cols + 32
+    let (a, x) = (mixed_up(mut seed, cols * rows, 1.0), mixed_up(mut seed, stride * n, 2.0))
     let want: Vec<f32> = []
     for p in 0..parts { for v in 0..n { for r in 0..rows {
         let sum: f64 = 0.0
-        for i in cols / 4 * p / parts * 4..cols / 4 * (p + 1) / parts * 4 { sum += a[r * cols + i].to_f64() * x[v * cols + i].to_f64() }
+        for i in cols / 4 * p / parts * 4..cols / 4 * (p + 1) / parts * 4 { sum += a[r * cols + i].to_f64() * x[v * stride + i].to_f64() }
         want.push(sum.to_f32())
     } } }
     let wants: Vec<(u64, f32)> = [(i, want[i]) for i in 0..want.len()]
-    CudaCase { program: lower_program(cols, rows), given: [.Words(bits_of(a)), .Words(bits_of(x)), .Room(parts * n * rows)], counts: [n.to_u32(), parts.to_u32()], x: std.num.max(rows / 16, 1) * parts, y: (n + 3) / 4, out: 2, want: wants, slack: 1e-4 }
+    CudaCase { program: lower_program(cols, rows), given: [.Words(bits_of(a)), .Words(bits_of(x)), .Room(parts * n * rows)], counts: [n.to_u32(), parts.to_u32(), stride.to_u32()], x: std.num.max(rows / 16, 1) * parts, y: (n + 3) / 4, out: 2, want: wants, slack: 1e-4 }
 }
 pub fn raise_case(cols: u64, rows: u64, n: u64, parts: u64) -> CudaCase {
     let seed: u64 = 13

@@ -41,7 +41,7 @@ On a CPU with AVX-512 VNNI (Intel Ice Lake, AMD Zen 4, or newer), build with `BL
 ./blama model.gguf -p "Hello" --cuda        # through CUDA, on NVIDIA cards
 ```
 
-`--cuda` is new and hasn't run on a real card yet. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. LoRAs don't work through it yet. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan.
+`--cuda` is new and hasn't run on a real card yet. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan.
 
 `--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory; see "Long conversations" below.
 
@@ -221,7 +221,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `ptx.blood`, `cuda.blood`: writing programs for NVIDIA cards, and calling CUDA's driver (only used with `--cuda`)
 - `cuda_model.blood`, `cuda_pass.blood`: a Glimmer's weights and working numbers on such a card, and a whole pass through it
 - `cuda_read.blood`, `cuda_few.blood`, `cuda_round.blood`, `cuda_plan.blood`, `cuda_weigh.blood`: multiplying by its weights there, for many tokens and for a few, rounding vectors to 8 bits for that, and choosing between them. The first two follow ninfer's `fq4_gemm.cu` ([JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows), Apache License 2.0, in `LICENSE-ninfer`), rewritten as PTX and changed
-- `cuda_look.blood`, `cuda_steps.blood`, `cuda_past.blood`: attention there, the small steps between, and what is remembered
+- `cuda_look.blood`, `cuda_steps.blood`, `cuda_past.blood`, `cuda_bend.blood`: attention there, the small steps between, what is remembered, and LoRAs
 - `cuda_draft.blood`, `cuda_half.blood`: the drafter there, and multiplying by its weights in 16 bits
 - `origin.blood`: recognising Meta's INT4 Glimmer by its weights
 - `trial.blood`: asking the card questions with known answers, and timing the variants
