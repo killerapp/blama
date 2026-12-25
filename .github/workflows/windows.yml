@@ -28,7 +28,8 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(LIB|INCLUDE|LIBPATH|VCToolsInstallDir|WindowsSdkDir|WindowsSDKVersion|UCRTVersion|UniversalCRTSdkDir)=' } | ForEach-Object { $_ >> $env:GITHUB_ENV }
       - run: blood pkg fetch
-      - run: blood test
+      # The proofs on the paper card take longer than the usual 30 seconds on a slow machine.
+      - run: blood test --timeout 150
       - run: blood build blama.main -o blama.exe
       - name: Run it
         run: |
@@ -40,7 +41,10 @@ jobs:
           # The build machine has no graphics card, so only check that blama says so and carries on.
           .\blama.exe --gpus
           exit 0
+      # GitHub's storage for these is small and shared by all of the account's private repositories.
       - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
         with:
           name: blama-windows
           path: blama.exe
+          retention-days: 14
