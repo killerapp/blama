@@ -18,23 +18,28 @@ pub struct Ahead {
     /// How many tokens a drafter guesses at once.
     priv count: u64
     priv guess: Vec<u32>
+    /// Which token of the batch each one follows, if guesses branch. The first is the sure token.
+    priv before: Vec<u64>
     /// The likeliest tokens after the sure token and after each guess, as `Gpu.read` answers them, how
-    /// many of each there are, and how many guesses have come true.
-    priv rows: Vec<f32>, priv each: u64, priv hits: u64
+    /// many of each there are, and the places in the batch of the guesses that have come true.
+    priv rows: Vec<f32>, priv each: u64, priv taken: Vec<u64>
+    /// Whether guesses may branch.
+    pub branch: bool = true
     pub tried: u64, pub right: u64
 }
 
 /// What may come next: its likeliest tokens or, where those won't do, the score of every token.
 pub struct After { pub tops: Tops, pub all: Vec<f32> }
 
-pub fn Ahead.new(on: bool, count: u64) -> Ahead { Ahead { on, count, guess: [], rows: [], each: 0, hits: 0, tried: 0, right: 0 } }
+pub fn Ahead.new(on: bool, count: u64) -> Ahead { Ahead { on, count, guess: [], before: [], rows: [], each: 0, taken: [], tried: 0, right: 0 } }
 
 /// What follows `ids`. All but the last of them must have been read. `want` is how many of the
 /// likeliest tokens the choice is made from, or 0 if it takes every score.
 pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, want: u64) -> After needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
     let next = ids[ids.len() - 1]
-    if a.hits < a.guess.len() && a.guess[a.hits] == next {
-        a.hits += 1
+    if a.hit(next) {
+        // Guesses of other branches may lie between those that came true.
+        mem.gpu[0].keep(ids.len() - 1 - a.taken.len(), a.taken)
         a.right += 1
         return a.after(m, mut mem, want)?
     }
@@ -42,12 +47,22 @@ pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32
     // They are always recent enough, since nothing is ever dropped after the last sure token.
     let left = mem.rewind(m, ids.len() - 1)
     assert left + 1 == ids.len()
-    a.hits = 0
+    a.taken = []
+    a.before = []
     a.guess = if !a.on || mem.gpu.len() == 0 { [] }
         else if mem.gpu[0].draft.len() == 0 { repeat_of(ids) }
         else {
             let count = std.num.min(a.count, GUESSES)
-            copy_of(ids, count) ?? mem.gpu[0].guess(m, d, next, ids.len() - 1, count)?
+            if mem.gpu[0].draft[0].noting {
+                // Every token gets guesses, so none is kept to be checked with the ones after it.
+                let _ = mem.gpu[0].guess(m, d, next, ids.len() - 1, count)?
+                []
+            } else if copy_of(ids, count) is .Some(same) { same }
+            else if a.branch && mem.gpu[0].recall.asks != 0 {
+                let (guess, before) = mem.gpu[0].branch(m, d, next, ids.len() - 1, count)?
+                a.before = before
+                guess
+            } else { mem.gpu[0].guess(m, d, next, ids.len() - 1, count)? }
         }
     if mem.gpu.len() == 0 { return After { tops: Tops { ids: [], scores: [] }, all: m.read(d, mut mem, [next], false)? } }
     let batch: Vec<u32> = [next]
@@ -56,18 +71,34 @@ pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32
     // Copying every score back and looking through them takes longer than the card needs to choose.
     a.each = std.num.min(if want == 1 { 1 } else { TOPS }, m.shape.words)
     mem.gpu[0].brief = a.each
+    mem.gpu[0].before = a.before.clone()
     let rows = try m.read(d, mut mem, batch, true)
     mem.gpu[0].brief = 0
+    mem.gpu[0].before = []
     a.rows = rows?
     a.after(m, mut mem, want)?
 }
 
+/// Whether `next` was guessed to follow the last guess that came true. If so, it has come true as well.
+priv fn Ahead.hit(mut a: Ahead, next: u32) -> bool {
+    let last = a.last()
+    for i in 0..a.guess.len() {
+        if a.guess[i] != next || (if a.before.len() > 0 { a.before[i + 1] } else { i }) != last { continue }
+        a.taken.push(i + 1)
+        return true
+    }
+    false
+}
+
+/// The place in the batch of the last token that is sure by now.
+priv fn Ahead.last(a: Ahead) -> u64 { if a.taken.len() > 0 { a.taken[a.taken.len() - 1] } else { 0 } }
+
 /// What follows the last guess that came true. The card still has every score of that batch.
 priv fn Ahead.after(a: Ahead, m: Model, mut mem: Memory, want: u64) -> After needs { Native } fails { GpuFailure } {
     let tops = Tops { ids: [], scores: [] }
-    if want == 0 || (want > a.each && a.each < m.shape.words) { return After { tops, all: mem.gpu[0].row(m, a.hits)? } }
+    if want == 0 || (want > a.each && a.each < m.shape.words) { return After { tops, all: mem.gpu[0].row(m, a.last())? } }
     let size = a.rows.len() / (a.guess.len() + 1)
-    let from = a.hits * size
+    let from = a.last() * size
     for i in 0..a.each { tops.ids.push(a.rows[from + i].to_bits()); tops.scores.push(a.rows[from + size / 2 + i]) }
     After { tops, all: [] }
 }

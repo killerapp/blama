@@ -8,7 +8,7 @@ layout(constant_id = 2) const uint ASKS = 16; // glance.comp's
 layout(constant_id = 3) const bool GATED = false; // multiplies the answer by the sigmoid of `open`
 layout(local_size_x_id = 0) in;
 layout(set = 0, binding = 0) buffer Work4 { vec4 w4[]; };
-layout(push_constant) uniform P { uint heads, share, kw, start, window, q, parts, count, size, pieces, block, open, dst; };
+layout(push_constant) uniform P { uint heads, share, kw, start, window, q, parts, count, size, pieces, open, dst; };
 const uint LANES = GROUP / LOTS; // invocations that share four numbers of the answer
 const uint AT_ONCE = 4; // pieces fetched together
 const float LEAST = -1e38;

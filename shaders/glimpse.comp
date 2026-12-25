@@ -18,8 +18,7 @@ layout(set = 0, binding = 0) buffer Work { float w[]; };
 layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
 layout(set = 1, binding = 0) readonly buffer Keys { vec4 keys[]; };
 layout(set = 1, binding = 1) readonly buffer Values { vec4 values[]; };
-// The same as for glance.comp.
-layout(push_constant) uniform P { uint heads, share, kw, start, window, q, parts_, count, size, pieces, block, open, dst; };
+#include "sight.glsl"
 
 const uint ASKING = 32;
 const uint KEPT = 64;
@@ -37,7 +36,7 @@ shared int spots[EDGE * EDGE];
 // Queries, keys or values, a token after the other.
 shared f16vec4 held[KEPT * HEAD / 4];
 shared float scores[ASKING * KEPT];
-shared float16_t parts[ASKING * KEPT];
+shared float16_t shares[ASKING * KEPT];
 shared float best[GROUP];
 shared float shrink[ASKING];
 
@@ -79,13 +78,13 @@ void main() {
     Scores mix_[BLENDS];
     [[unroll]] for (uint l = 0; l < BLENDS; l++) mix_[l] = Scores(0.0);
 
-    // The piece, and the remembered tokens this query may see: from `my_from` to before `my_end`.
+    // The piece, and what this query sees.
     uint end = start + count;
     uint from = (window != 0 && start >= window ? start + 1 - window : 0) + gl_WorkGroupID.x * size;
     uint last = min(from + size, end) - 1;
-    uint t = start + min((first + row) / share, count - 1);
-    uint my_from = window != 0 && t >= window ? t + 1 - window : 0;
-    uint my_end = first + row >= count * share ? 0 : block != 0 ? end : t + 1;
+    uint t = min((first + row) / share, count - 1);
+    uint low = first + row >= count * share ? start : low_of(t);
+    uint news = first + row >= count * share ? 0 : new_of(t);
     float top = LEAST;
     float sum = 0.0;
     vec4 next[EACH];
@@ -117,7 +116,7 @@ void main() {
         // Every query's best score, among those it may see.
         float most = LEAST;
         [[unroll]] for (uint i = lane; i < KEPT; i += LANES)
-            if (p + i <= last && p + i >= my_from && p + i < my_end) most = max(most, scores[row * KEPT + i]);
+            if (p + i <= last && in_sight(p + i, low, news)) most = max(most, scores[row * KEPT + i]);
         best[me] = most;
         barrier();
         [[unroll]] for (uint i = 0; i < LANES; i++) most = max(most, best[row * LANES + i]);
@@ -127,8 +126,8 @@ void main() {
         if (lane == 0) shrink[row] = less;
         most = 0.0;
         [[unroll]] for (uint i = lane; i < KEPT; i += LANES) {
-            float a = p + i <= last && p + i >= my_from && p + i < my_end ? exp(scores[row * KEPT + i] - top) : 0.0;
-            parts[row * KEPT + i] = float16_t(a);
+            float a = p + i <= last && in_sight(p + i, low, news) ? exp(scores[row * KEPT + i] - top) : 0.0;
+            shares[row * KEPT + i] = float16_t(a);
             most += a;
         }
         // The best scores have all been read once everyone is past this one.
@@ -151,7 +150,7 @@ void main() {
             [[unroll]] for (uint k = 0; k < KEPT / EDGE; k++) {
                 Left a;
                 Right b;
-                coopMatLoad(a, parts, down * EDGE * KEPT + k * EDGE, KEPT, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a, shares, down * EDGE * KEPT + k * EDGE, KEPT, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(b, held, k * EDGE * (HEAD / 4) + tile % DEEPS * EDGE / 4, HEAD / 4, gl_CooperativeMatrixLayoutRowMajor);
                 mix_[l] = coopMatMulAdd(a, b, mix_[l]);
             }
@@ -159,7 +158,7 @@ void main() {
     }
 
     // Four numbers before each blend: its best score and the sum of its shares.
-    uint to = parts_ + (gl_WorkGroupID.y * pieces + gl_WorkGroupID.x) * ASKING * (HEAD + 4);
+    uint to = parts + (gl_WorkGroupID.y * pieces + gl_WorkGroupID.x) * ASKING * (HEAD + 4);
     if (lane == 0) {
         w[to + row * (HEAD + 4)] = top;
         w[to + row * (HEAD + 4) + 1] = sum;
