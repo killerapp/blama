@@ -7,7 +7,7 @@ test "the wide dot product is exact at the extremes" {
 
 /// Every packed format: the fast row kernel must agree with unpacking the row and multiplying.
 test "fast kernels agree with plain arithmetic" (seed: u64, mut random: std.Tape) {
-    for kind in [[Kind.Q8_0, Kind.Q4_0, Kind.Q5_0, Kind.Q4_K, Kind.Q5_K, Kind.Q6_K][random.pick(6)]] {
+    for kind in [[Kind.Q8_0, Kind.Q4_0, Kind.Q4_1, Kind.Q5_0, Kind.Q4_K, Kind.Q5_K, Kind.Q6_K][random.pick(7)]] {
         let cols: u64 = 256
         let t = Tensor { kind, at: 0, cols, rows: 1 }
         let w: Vec<u8> = []
@@ -15,7 +15,7 @@ test "fast kernels agree with plain arithmetic" (seed: u64, mut random: std.Tape
         // Keep every half-precision scale small and finite.
         for b in 0..cols / kind.span() {
             let at = b * kind.size()
-            let spots = match kind { .Q6_K => [at + 209, at + 209], .Q4_K | .Q5_K => [at + 1, at + 3], _ => [at + 1, at + 1] }
+            let spots = match kind { .Q6_K => [at + 209, at + 209], .Q4_1 | .Q4_K | .Q5_K => [at + 1, at + 3], _ => [at + 1, at + 1] }
             for p in spots { w[p] = (w[p] & 3) | 0x2c }
         }
         let x: Vec<f32> = []

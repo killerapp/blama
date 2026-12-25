@@ -139,9 +139,9 @@ priv const MOST_PARTS: u64 = 8
 priv fn Bend.even(b: Bend) -> bool { b.a.kind == .F32 && b.b.kind == .F32 && b.a.cols % 4 == 0 && (b.a.rows == 4 || b.a.rows % 16 == 0) }
 
 pub fn Kind.ggml(k: Kind) -> u32 {
-    match k { .F32 => 0, .F16 => 1, .Q4_0 => 2, .Q5_0 => 6, .Q8_0 => 8, .Q4_K => 12, .Q5_K => 13, .Q6_K => 14, .BF16 => 30 }
+    match k { .F32 => 0, .F16 => 1, .Q4_0 => 2, .Q4_1 => 3, .Q5_0 => 6, .Q8_0 => 8, .Q4_K => 12, .Q5_K => 13, .Q6_K => 14, .BF16 => 30 }
 }
-pub const KINDS: [Kind; 9] = [.F32, .F16, .Q4_0, .Q5_0, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .BF16]
+pub const KINDS: [Kind; 10] = [.F32, .F16, .Q4_0, .Q4_1, .Q5_0, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .BF16]
 
 pub fn Tensor.size(t: Tensor) -> u64 { t.stride() * t.rows }
 

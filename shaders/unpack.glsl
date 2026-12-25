@@ -12,6 +12,7 @@ vec4 bits(uint t, float worth) { return vec4(t & 1, (t >> 1) & 1, (t >> 2) & 1, 
 vec2 scales(uint row, uint c) {
     if (KIND == 8) return vec2(half_at(row + c * 17), 0.0);
     if (KIND == 2) return half_at(row + c * 9) * vec2(1.0, 8.0);
+    if (KIND == 3) return vec2(half_at(row + c * 10), -half_at(row + c * 10 + 1));
     if (KIND == 6) return half_at(row + c * 11) * vec2(1.0, 16.0);
     if (KIND == 12 || KIND == 13) {
         uint b = row / 2 + (c >> 3) * (KIND == 13 ? 44 : 36);
@@ -48,6 +49,7 @@ vec4 four(uint row, uint c, uint j) {
     }
     if (KIND == 8) return signed_(pair(row + c * 17 + 1 + j * 2));
     if (KIND == 2) return nibbles(pair(row + c * 9 + 1 + (j & 3) * 2) >> (j & 4));
+    if (KIND == 3) return nibbles(pair(row + c * 10 + 2 + (j & 3) * 2) >> (j & 4));
     if (KIND == 6) {
         uint b = row + c * 11;
         return nibbles(pair(b + 3 + (j & 3) * 2) >> (j & 4)) + bits(pair(b + 1) >> (j * 4), 16.0);

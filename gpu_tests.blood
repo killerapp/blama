@@ -226,7 +226,7 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
     // Keep every scale small and finite.
     for b in 0..t.size() / kind.size() {
         let at = b * kind.size()
-        let spots = match kind { .F32 => [at + 3, at + 3], .F16 => [at + 1, at + 1], .BF16 => [at + 1, at + 1], .Q6_K => [at + 209, at + 209], .Q4_K | .Q5_K => [at + 1, at + 3], _ => [at + 1, at + 1] }
+        let spots = match kind { .F32 => [at + 3, at + 3], .F16 => [at + 1, at + 1], .BF16 => [at + 1, at + 1], .Q6_K => [at + 209, at + 209], .Q4_1 | .Q4_K | .Q5_K => [at + 1, at + 3], _ => [at + 1, at + 1] }
         for p in spots { w[p] = (w[p] & 3) | 0x2c }
         if kind == .F32 { w[at + 3] = 0x3d }
         if kind == .BF16 { w[at + 1] = 0x3d }
