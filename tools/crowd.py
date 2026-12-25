@@ -1,7 +1,8 @@
 """Times a running blama server, or any other with the same API, while 1, 2 and 4 people ask it something at once.
-Start blama with --at-once 4 for this, since it answers one after the other by default.
 Everyone gets a prompt of their own and the likeliest reply. Prints how fast all of them together and each one alone are answered,
 how long the first word takes, and whether a reply has the same words as when nobody else asks.
+
+Start blama with --at-once 4 for this, since it answers one after the other by default.
 
 usage: python tools/crowd.py PORT [--model NAME] [--tokens 300] [--words 600] [--people 1,2,4] [--save FILE]
 
