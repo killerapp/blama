@@ -290,6 +290,8 @@ pub fn look_program(s: Looks) -> Program {
         }
     }
     k.again(round, k.asks("setp.le.s32", [p, stop]))
+    // The last keys asked for were one piece too many.
+    k.fetched()
 
     // Four numbers before each blend: its best score and the sum of its shares.
     for r in 0..rows {
@@ -412,4 +414,51 @@ pub fn gather_program(s: Looks, lanes: u64) -> Program {
     let writes = k.asks("setp.eq.s32", [lane, .Num(0)])
     k.only(writes, "st.global.v4.f32 ${spot_text(to, 0)}, ${braced(blend)}")
     k.done("putting attention together", lanes * s.head / 4, if lanes > 1 { 64 + s.head / 4 * 128 } else { 0 }, 3, 4)
+}
+
+/// How `n` new tokens look at what a layer remembers: which settings, how many warps' worth put an answer together,
+/// the groups of the first step, and what both are told. `start` is where the new ones are in the layer's memory.
+pub struct Looking { pub asks: u64, pub branching: bool, pub lanes: u64, pub groups: (u64, u64), pub look: Vec<u32>, pub gather: Vec<u32>, pub room: u64 }
+
+/// Plans it. `sight` is for up to 16 tokens that don't just follow each other (see `sight_of`). `stride` is floats from
+/// one token's queries and gates to the next one's, and `out` the same for the answers. `room` is the floats there are for
+/// the findings.
+pub fn looking(s: Looks, start: u64, window: u64, n: u64, sight: Option<Sight>, stride: u64, out: u64, room: u64) -> Looking {
+    let asks: u64 = if n * s.share <= 16 { 16 } else { 32 }
+    let lots = (n * s.share + asks - 1) / asks
+    let rows = lots * s.kv_heads
+    let row = rows * asks * (s.head + 4)
+    assert row <= room
+    let seen = (if window != 0 && start >= window { window - 1 } else { start }) + n
+    let branching = sight is .Some(_)
+    // Enough groups to keep the card busy. A prompt has them without cutting up what is remembered.
+    let (size, pieces) = cut_up(seen, rows, room / row, CROWD, 1, KEPT_)
+    let look: Vec<u32> = [n.to_u32(), start.to_u32(), window.to_u32(), size.to_u32(), pieces.to_u32(), stride.to_u32(), lots.to_u32()]
+    if sight is .Some(see) { for x in see.deep { look.push(x) }; for x in see.sees { look.push(x) } }
+    Looking { asks, branching, lanes: if pieces == 1 { 1 } else { 8 }, groups: (pieces, rows), look, gather: [pieces.to_u32(), lots.to_u32(), stride.to_u32(), out.to_u32()], room: row * pieces }
+}
+
+/// Attention's programs on the card, for a model or a drafter.
+pub struct Lookers { priv s: Looks, priv kernels: Vec<(u64, bool, Kernel)>, priv gathers: Vec<(u64, u64, Kernel)> }
+
+/// Has them compiled. `s.asks` and `s.branching` don't matter here.
+pub fn Cuda.lookers(mut c: Cuda, s: Looks) -> Lookers needs { Cudas } fails { GpuFailure } {
+    let all = Lookers { s, kernels: [], gathers: [] }
+    for asks: u64 in [16, 32] {
+        for branching in [false, true] { all.kernels.push((asks, branching, c.load(look_program(Looks { asks, branching, ..s }))?)) }
+        for lanes: u64 in [1, 8] { all.gathers.push((asks, lanes, c.load(gather_program(Looks { asks, ..s }, lanes))?)) }
+    }
+    all
+}
+
+/// Attention for `n` new tokens, from `queries` and `gates` to `answers`, all of them addresses. See `looking` for the rest.
+/// `parts` is `room` floats of working room.
+pub fn Cuda.look(mut c: Cuda, all: Lookers, queries: u64, gates: u64, answers: u64, keys: Span_, values: Span_, parts: u64, room: u64, start: u64, window: u64, n: u64, sight: Option<Sight>, stride: u64, out: u64) needs { Cudas } fails { GpuFailure } {
+    let how = looking(all.s, start, window, n, sight, stride, out, room)
+    for (asks, branching, kernel) in all.kernels {
+        if asks == how.asks && branching == how.branching { c.run(kernel, [queries, keys.at, values.at, parts], how.look, how.groups.0, how.groups.1)? }
+    }
+    for (asks, lanes, kernel) in all.gathers {
+        if asks == how.asks && lanes == how.lanes { c.run(kernel, [parts, gates, answers], how.gather, all.s.kv_heads * all.s.share, n)? }
+    }
 }
