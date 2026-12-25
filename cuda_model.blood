@@ -75,9 +75,9 @@ pub fn spots(s: Shape, batch: u64, room: u64) -> (Spots, u64) {
     next += batch * (most / 4 + (most / 256 + 1) * 3)
     let tops = next; next += SCORED * TOPS * 2
     let lists = next; next += SCORED * lists_size(s.words, TOPS)
-    // For attention's parts: for a long batch a head and four more numbers per token and head, and for a short one
-    // up to a score for every remembered token, as in `places`.
-    let look = next; next += std.num.max(batch * s.heads * (s.head + 4), std.num.max(16777216, s.heads * room))
+    // What `Cuda.look` finds in its first step: a head and four more numbers for every query of every piece. A prompt
+    // has one piece. Fewer queries have as many as make `CROWD` groups, of up to 32 queries each.
+    let look = next; next += std.num.max(batch * s.heads + s.kv_heads * 32, CROWD * 32) * (s.head + 4)
     (Spots { x, a, looked, mixed, fed, o, angles, scores, packed, tops, lists, look }, next)
 }
 

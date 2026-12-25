@@ -1,0 +1,173 @@
+namespace blama
+
+/// The paper card for a whole pass: does what `Cuda.on_paper` noted, with the programs as they are.
+priv struct Follower { memory: PtxCard, cards: Vec<PtxCard>, runs: u64 }
+
+priv fn Follower.new() -> Follower fails { Fault } { Follower { memory: PtxCard.new(sum_program().text)?, cards: [], runs: 0 } }
+
+/// Catches up with what `c` was told since the last time.
+priv fn Follower.follow(mut f: Follower, mut c: Cuda) fails { Fault } {
+    while f.cards.len() < c.paper[0].programs.len() { f.cards.push(PtxCard.new(c.paper[0].programs[f.cards.len()].text)?) }
+    let did: Vec<Did> = []
+    std.mem.swap(mut did, mut c.paper[0].did)
+    for what in did {
+        match what {
+            .Drop(s) => f.memory.forget(s.at),
+            .Room(s) => f.memory.room_at(s.at, s.size),
+            .Give { at, words } => f.memory.put(at, words)?,
+            .Copy { from, to, size } => f.memory.carry(from, to, size)?,
+            .Run { program, addresses, counts, x, y } => {
+                let p = c.paper[0].programs[program].clone()
+                let given = addresses.clone()
+                for v in counts { given.push(v.to_u64()) }
+                f.memory.trade(mut f.cards[program])
+                f.cards[program].launch((x, y, 1), (p.threads, 1, 1), p.shared, given)?
+                f.memory.trade(mut f.cards[program])
+                f.runs += 1
+            },
+        }
+    }
+}
+
+/// The next of a row of matrices, each after the last. `at` counts blocks.
+priv fn next(mut at: u64, rows: u64, cols: u64) -> Tensor {
+    let t = Tensor { kind: .Q4_K, at: at * 144, cols, rows }
+    at += rows * cols / 256
+    t
+}
+
+/// A Glimmer of three layers with random weights, and a window of 9 tokens in the first and last.
+priv fn small_glimmer() -> (Model, Vec<u8>) {
+    let (width, hidden, words, seed): (u64, u64, u64, u64) = (256, 512, 512, 21)
+    let d = even_weights(8192 * 144, mut seed)
+    seed = 21
+    let at: u64 = 0
+    let shape = Shape { family: .MuseGlimmer, layers: 3, width, hidden, heads: 4, kv_heads: 2, head: 128, words, train_ctx: 8192, eps: 1e-5, window: 9, logit_scale: 0.5, logit_cap: 30.0 }
+    let layers: Vec<Layer> = []
+    for i: u64 in 0..3 {
+        at = i * 100
+        layers.push(Layer {
+            bends: [], q: next(mut at, 512, width), k: next(mut at, 256, width), v: next(mut at, 256, width), o: next(mut at, width, 512),
+            up: next(mut at, hidden, width), gate: next(mut at, hidden, width), down: next(mut at, width, hidden), attn_gate: .Some(next(mut at, 512, width)),
+            attn_norm: mixed_up(mut seed, width, 1.0), ffn_norm: mixed_up(mut seed, width, 1.0), attn_post: mixed_up(mut seed, width, 1.0), ffn_post: mixed_up(mut seed, width, 1.0),
+            q_norm: mixed_up(mut seed, 128, 1.5), k_norm: mixed_up(mut seed, 128, 1.5), sliding: i != 1,
+        })
+    }
+    let vocab = Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], stops: Set.new(), bos: .None, space_first: false, whole_words: false }
+    let turn: Vec<f32> = []
+    for i in 0..64u64 { turn.push(std.f32.pow(10000.0, -(i.to_f32()) / 64.0)) }
+    (Model { shape, vocab, embed: Tensor { kind: .Q4_K, at: 0, cols: width, rows: words }, out: Tensor { kind: .Q4_K, at: 5000 * 144, cols: width, rows: words }, out_norm: mixed_up(mut seed, width, 1.0), layers, turn, calls_tools: false, extra: [] }, d)
+}
+
+/// How large the difference between `a` and `b` is next to `b`.
+priv fn off_on_average(a: Vec<f32>, b: Vec<f32>) -> f64 needs { std.test.Asserts } {
+    assert a.len() == b.len()
+    let (off, all): (f64, f64) = (0.0, 0.0)
+    for i in 0..a.len() { let (x, y) = (a[i].to_f64(), b[i].to_f64()); off += (x - y) * (x - y); all += y * y }
+    std.f64.sqrt(off / all)
+}
+
+/// Glimmer on the paper card beside one on the processor.
+priv struct Pair { m: Model, d: Vec<u8>, g: CudaModel, f: Follower, mem: Memory }
+priv fn Pair.new() -> Pair needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
+    let (m, d) = small_glimmer()
+    assert not_for_cuda(m, d) is .None
+    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 32, false, false)?
+    // Little enough room in layers with a window that what they remember has to move.
+    g.past.forget.most = 40
+    let f = Follower.new()?
+    f.follow(mut g.c)?
+    // The weight step may read past the last vector, and mustn't care what is there.
+    f.memory.put(g.work.at + g.spots.packed * 4, Vec.filled(g.spots.tops - g.spots.packed, 0x5a5a5a5au32))?
+    let mem = Memory.new(m, [])
+    Pair { m: move m, d: move d, g: move g, f: move f, mem: move mem }
+}
+priv fn Pair.on_card(mut p: Pair, ids: Vec<u32>, start: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas } fails { Fault, GpuFailure } {
+    let x: Vec<f32> = []
+    p.m.embed_all(p.d, ids, mut x)
+    let _ = p.g.read(p.m, x, start, ids.len(), all, more)?
+    p.f.follow(mut p.g.c)?
+    if more { return [] }
+    p.f.memory.floats(p.g.work.at + p.g.spots.scores * 4, (if all { ids.len() } else { 1 }) * 512)?
+}
+priv fn some_words(from: u64, n: u64) -> Vec<u32> { [((from + i) * 37 % 512).to_u32() for i in 0..n] }
+/// Scores differ because the processor rounds vectors in another way.
+priv fn alike(got: Vec<f32>, want: Vec<f32>) needs { std.test.Asserts } {
+    let off = off_on_average(got, want)
+    dbg("off by $off")
+    assert off < 0.06
+}
+
+test "a pass on the paper NVIDIA card gives the processor's scores" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let p = Pair.new()?
+        let start: u64 = 0
+        // A prompt in two parts, one token, and then some for which there is only room after what is remembered has moved.
+        for (n, more) in [(20u64, true), (13, false), (1, false), (4, false), (6, false)] {
+            let ids = some_words(start, n)
+            let got = p.on_card(ids, start, n == 6, more)?
+            let want = p.m.read(p.d, mut p.mem, ids, n == 6)?
+            if !more { alike(got, want) }
+            start += n
+        }
+        assert p.g.past.forget.kept.from > 0 && p.f.runs > 60
+    } }
+}
+
+test "guesses that branch and the likeliest tokens on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let p = Pair.new()?
+        let first = some_words(0, 11)
+        let _ = p.on_card(first, 0, false, true)?
+        let _ = p.m.read(p.d, mut p.mem, first, false)?
+        // 1 and 3 both follow 0, 2 follows 1 and 4 follows 3.
+        let ids = some_words(100, 5)
+        p.g.before = [0, 0, 1, 0, 3]
+        p.g.brief = 3
+        let got = p.on_card(ids, 11, true, false)?
+        for way in [[0u64, 1, 2], [0, 3, 4]] {
+            let some: Vec<u32> = [ids[t] for t in way]
+            let want = p.m.read(p.d, mut p.mem, some, true)?
+            for i in 0..3 { alike(std.slice.to_vec(got[way[i] * 512..(way[i] + 1) * 512]), std.slice.to_vec(want[i * 512..(i + 1) * 512])) }
+            // A token further on, scores are nowhere near.
+            assert off_on_average(std.slice.to_vec(got[way[1] * 512..(way[1] + 1) * 512]), std.slice.to_vec(want[2 * 512..3 * 512])) > 0.2
+            assert p.mem.rewind(p.m, 11) == 11
+        }
+        let tops = p.f.memory.floats(p.g.work.at + p.g.spots.tops * 4, 5 * TOPS * 2)?
+        for t: u64 in 0..5 {
+            for i in 0..TOPS {
+                let (place, score) = (tops[t * TOPS * 2 + i].to_bits().to_u64(), tops[t * TOPS * 2 + TOPS + i])
+                assert got[t * 512 + place] == score
+                let better: u64 = 0
+                for j in 0..512u64 { if got[t * 512 + j] > score { better += 1 } }
+                assert better <= i
+            }
+        }
+    } }
+}
+
+test "a pass on a real NVIDIA card gives the processor's scores" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let c = Cuda.open(0) catch { GpuFailure { .. } => return }
+        let (m, d) = small_glimmer()
+        let g = CudaModel.open(move c, m, d, 128, 32, false, false)?
+        let mem = Memory.new(m, [])
+        let start: u64 = 0
+        // Enough batches that both stages are used again, and that what is remembered moves.
+        for (n, more) in [(128u64, true), (128, true), (77, false), (1, false), (16, false), (100, true), (20, false), (1, false), (30, false)] {
+            let ids = some_words(start, n)
+            let x: Vec<f32> = []
+            m.embed_all(d, ids, mut x)
+            let got = g.read(m, x, start, n, n == 16, more)?
+            let want = m.read(d, mut mem, ids, n == 16)?
+            if !more { alike(got, want) }
+            start += n
+        }
+        assert g.past.forget.kept.from > 0
+        g.c.time_steps()?
+        let _ = g.read(m, Vec.filled(256, 0.5), start, 1, false, false)?
+        g.c.add_up()?
+        assert g.c.spent.len() >= 6
+        g.close()?
+    } }
+}

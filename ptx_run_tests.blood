@@ -1382,3 +1382,26 @@ test "tiles on the paper NVIDIA card" {
         assert turned[t.to_u64()] == b | (b + 8) << 16
     }
 }
+
+/// Room for `n` bytes at an address of the caller's choosing, with nothing known in it.
+pub fn PtxCard.room_at(mut c: PtxCard, at: u64, n: u64) {
+    c.next = at
+    let _ = c.room(n)
+}
+/// Puts words where there is room already.
+pub fn PtxCard.put(mut c: PtxCard, at: u64, words: [u32]) fails { Fault } {
+    let (a, i) = c.find(at, words.len() * 4)?
+    for k in 0..words.len() { for j: u64 in 0..4 { c.areas[a].bytes[i + k * 4 + j] = (words[k] >> (j * 8).to_u32()).to_u8(); c.areas[a].known[i + k * 4 + j] = true } }
+}
+/// Gives two cards each other's memory, so that several programs can work on the same.
+pub fn PtxCard.trade(mut a: PtxCard, mut b: PtxCard) { std.mem.swap(mut a.areas, mut b.areas) }
+/// Takes the room at `at` away.
+pub fn PtxCard.forget(mut c: PtxCard, at: u64) {
+    for i in 0..c.areas.len() { if c.areas[i].base == at { c.areas[i] = Area { base: 0, bytes: [], known: [], by: [], when: [] } } }
+}
+/// Copies bytes, and with them whether anybody wrote them.
+pub fn PtxCard.carry(mut c: PtxCard, from: u64, to: u64, size: u64) fails { Fault } {
+    let ((a, i), (b, j)) = (c.find(from, size)?, c.find(to, size)?)
+    if a == b && i < j + size && j < i + size { broken<()>("a copy onto itself")? }
+    for k in 0..size { c.areas[b].bytes[j + k] = c.areas[a].bytes[i + k]; c.areas[b].known[j + k] = c.areas[a].known[i + k] }
+}
