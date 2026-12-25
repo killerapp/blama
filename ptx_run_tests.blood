@@ -1296,17 +1296,21 @@ priv fn small_run(body: str, threads: u64) -> Vec<u32> fails { Fault } {
 /// What it complains about, or nothing.
 priv fn small_fault(body: str, threads: u64) -> str { try { let _ = small_run(body, threads)?; "" } catch { Fault { what } => what } }
 
-test "the paper NVIDIA card adds up as ptx.blood's example says" {
-    let p = sum_program()
-    let c = PtxCard.new(p.text)?
-    let x: Vec<f32> = []
-    for i in 0..640 { x.push(i.to_f32()) }
-    let from = c.give_floats(x)
-    let to = c.room(20)
-    c.launch((5, 1, 1), (p.threads, 1, 1), p.shared, [from, to, 128])?
-    let sums = c.floats(to, 5)?
-    for i in 0..5 { assert sums[i] == (128 * 128 * i + 8128).to_f32() }
+/// Runs a case as `--bench-cuda` does, but here.
+pub fn CudaCase.on_paper(t: CudaCase) needs { std.test.Asserts } fails { Fault } {
+    let c = PtxCard.new(t.program.text)?
+    let given: Vec<u64> = []
+    for g in t.given { given.push(match g { .Words(w) => c.give_words(w), .Room(n) => c.room(n * 4) }) }
+    let answers = given[t.out]
+    for v in t.counts { given.push(v.to_u64()) }
+    c.launch((t.x, t.y, 1), (t.program.threads, 1, 1), t.program.shared, given)?
+    let most: u64 = 0
+    for (i, _) in t.want { most = std.num.max(most, i + 1) }
+    let why = t.wrong(c.floats(answers, most)?)
+    if why is .Some(w) { dbg("${t.program.name}: $w") }
+    assert why is .None
 }
+test "what --bench-cuda runs is right on the paper NVIDIA card" { for t in cuda_cases() { t.on_paper()? } }
 
 test "the paper NVIDIA card notices what a real one lets pass" {
     let put = "st.shared.u32 [%r2], %r0;"
