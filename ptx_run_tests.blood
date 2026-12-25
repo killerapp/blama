@@ -1304,9 +1304,7 @@ pub fn CudaCase.on_paper(t: CudaCase) needs { std.test.Asserts } fails { Fault }
     let answers = given[t.out]
     for v in t.counts { given.push(v.to_u64()) }
     c.launch((t.x, t.y, 1), (t.program.threads, 1, 1), t.program.shared, given)?
-    let most: u64 = 0
-    for (i, _) in t.want { most = std.num.max(most, i + 1) }
-    let why = t.wrong(c.floats(answers, most)?)
+    let why = t.wrong(t.answers(c.floats(answers, t.words_wanted())?))
     if why is .Some(w) { dbg("${t.program.name}: $w") }
     assert why is .None
 }

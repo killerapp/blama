@@ -97,6 +97,20 @@ pub fn heads_case(s: Heading, heads: u64, n: u64) -> CudaCase {
     CudaCase { program: heads_program(s), given: [.Words(bits_of(x)), .Words(bits_of(by)), .Words(bits_of(turn))], counts: [stride.to_u32()], x: heads, y: n, out: 0, want, slack: 3e-6 }
 }
 
+/// Keys, or with `second` their values, on the way to what a layer remembers, in 16 bits.
+pub fn keep_case(s: Heading, heads: u64, n: u64, second: bool) -> CudaCase {
+    let seed: u64 = 14
+    let (own, stride) = (heads * s.head, heads * s.head + 64)
+    let (x, v, by, turn) = (mixed_up(mut seed, stride * n, 3.0), mixed_up(mut seed, stride * n, 3.0), mixed_up(mut seed, s.head, 2.0), some_turns(s.head, n))
+    let want: Vec<(u64, f32)> = []
+    for t in 0..n {
+        let made = if second { v[t * stride..t * stride + own].to_vec() } else { plain_heads(s, x[t * stride..t * stride + own], by, turn[t * s.head..(t + 1) * s.head]) }
+        for i in 0..own { want.push((t * own + i, made[i])) }
+    }
+    // 16 bits keep 11 digits, so a number is off by at most a 2,048th of itself.
+    CudaCase { program: heads_program(s), given: [.Words(bits_of(x)), .Words(bits_of(by)), .Words(bits_of(turn)), .Words(bits_of(v)), .Room(own * n / 2), .Room(own * n / 2)], counts: [stride.to_u32()], x: heads, y: n, out: if second { 5 } else { 4 }, want, slack: 5e-4, halves: true }
+}
+
 pub fn swish_case(width: u64, n: u64) -> CudaCase {
     let seed: u64 = 8
     let stride = width * 2
@@ -214,6 +228,7 @@ pub fn step_cases() -> Vec<CudaCase> {
     [
         norm_case(6656, 2), norm_case(96, 3), join_case(6656, 1, true, true), join_case(6656, 1, true, false), join_case(128, 3, false, true),
         heads_case(h, 3, 2), heads_case(Heading { apart: true, ..h }, 2, 2), heads_case(Heading { turned: false, ..h }, 2, 1), heads_case(Heading { head: 32, scaled: false, ..h }, 2, 2),
+        keep_case(Heading { keep: true, ..h }, 2, 3, false), keep_case(Heading { keep: true, ..h }, 2, 3, true),
         swish_case(1248, 2), finals_case(1184, 2),
         lists_case(9000, 1), lists_case(5000, 40), choose_case(9000, 1), choose_case(9000, 40),
         lower_case(1664, 16, 5, 2), lower_case(1664, 4, 3, 3), lower_case(256, 32, 1, 1), raise_case(16, 128, 5, 2), raise_case(4, 96, 18, 1), raise_case(32, 64, 1, 1),

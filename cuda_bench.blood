@@ -16,8 +16,28 @@ pub struct CudaCase {
     pub out: u64, pub want: Vec<(u64, f32)>, pub slack: f32
     /// Billions of weights it multiplies, or 0 where that says nothing.
     pub weights: f64 = 0.0
+    /// Whether the answers have 16 bits, two to a word.
+    pub halves: bool = false
 }
 pub enum Given { Words(Vec<u32>), Room(u64) }
+
+/// How many words of the buffer with the answers hold those that `want` names.
+pub fn CudaCase.words_wanted(c: CudaCase) -> u64 {
+    let most: u64 = 0
+    for (i, _) in c.want { most = std.num.max(most, i + 1) }
+    if c.halves { (most + 1) / 2 } else { most }
+}
+/// The answers in what was read as floats.
+pub fn CudaCase.answers(c: CudaCase, move read: Vec<f32>) -> Vec<f32> {
+    if !c.halves { return read }
+    let out: Vec<f32> = []
+    for v in read {
+        let w = v.to_bits()
+        out.push(std.f16.from_bits((w & 0xffff).to_u16()).to_f32())
+        out.push(std.f16.from_bits((w >> 16).to_u16()).to_f32())
+    }
+    out
+}
 
 /// What is wrong with the answers `got`, or nothing.
 pub fn CudaCase.wrong(c: CudaCase, got: [f32]) -> Option<str> {
@@ -72,7 +92,7 @@ priv fn Cuda.try_case(mut c: Cuda, t: CudaCase, times: u64) -> u64 needs { std.s
             .Room(n) => {
                 let s = c.span(n * 4)?
                 // What is no number shows an answer that nobody wrote.
-                c.fill(s, 0, 0x7fc00000, n)?
+                c.fill(s, 0, 0x7fc07fc0, n)?
                 s
             }
         }
@@ -80,6 +100,7 @@ priv fn Cuda.try_case(mut c: Cuda, t: CudaCase, times: u64) -> u64 needs { std.s
         at.push(s.at)
     }
     let best: u64 = 0
+    let got: Vec<f32> = []
     for i in 0..times {
         c.spent.clear()
         c.time_steps()?
@@ -88,10 +109,9 @@ priv fn Cuda.try_case(mut c: Cuda, t: CudaCase, times: u64) -> u64 needs { std.s
         c.add_up()?
         let took = c.spent[0].1
         if i == 0 || took < best { best = took }
+        // Only the first run starts from the case's own numbers: some programs change them where they lie.
+        if i == 0 { got = t.answers(c.read_f32(spans[t.out], 0, t.words_wanted())?) }
     }
-    let most: u64 = 0
-    for (i, _) in t.want { most = std.num.max(most, i + 1) }
-    let got = c.read_f32(spans[t.out], 0, most)?
     for s in spans { c.drop_span(s)? }
     let used = kernel.registers
     c.unload(kernel)?
