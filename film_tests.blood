@@ -1,0 +1,46 @@
+namespace blama
+
+@overflow(wrap)
+priv fn stir(h: u64, x: u64) -> u64 { (h ^ x) * 1099511628211 }
+
+test "a video's frames are the ones llama.cpp picks" {
+    assert pick_frames(0, 30.0, 600) == [] && pick_frames(1, 30.0, 600) == [0] && pick_frames(5, 30.0, 600) == [0, 4]
+    assert pick_frames(95, 30.0, 600) == [0, 18, 37, 56, 75, 94]
+    assert pick_frames(100000, 25.0, 600).len() == 600 && pick_frames(100000, 25.0, 96).len() == 96
+    // A copy of its code gave this sum for the same 2,145 videos.
+    let h: u64 = 1469598103934665603
+    let frames: u64 = 1
+    while frames <= 3000 {
+        for rate in [8.0f64, 24.0, 30.0, 60.0, 30000.0 / 1001.0] { for x in pick_frames(frames, rate, 600) { h = stir(h, x) } }
+        frames += 7
+    }
+    assert h == 14940903357550979599
+}
+
+test "every pair of frames gets the time of its first one" {
+    assert pair_times([0, 18, 37, 56, 75, 94], 30.0) == ["0.0", "1.2", "2.5"]
+    assert pair_times([0], 30.0) == ["0.0"]
+}
+
+test "ffprobe's answer is read, with pixels that aren't square and films on their side" {
+    let r = read_reel("width=720\nheight=576\nsample_aspect_ratio=16:15\nr_frame_rate=30000/1001\nnb_frames=N/A\nrotation=-90\n")
+    assert r.w == 576 && r.h == 768 && r.frames == 0 && (r.rate - 29.97).abs() < 0.001
+    // Windows ends lines its own way.
+    let r = read_reel("width=720\r\nheight=576\r\nsample_aspect_ratio=N/A\r\nr_frame_rate=25/1\r\nnb_frames=50\r\n")
+    assert r.w == 720 && r.h == 576 && r.frames == 50 && r.rate == 25.0
+}
+
+test "frames are paired, and a last one alone is its own partner" {
+    let mark = std.crypto.sha256([1])
+    // Frames of 2 by 2 patches with one pixel each.
+    let raw: Vec<u8> = [(i / 12).to_u8() for i in 0..36]
+    let p = pairs(raw, 2, 2, 1, false, mark)
+    assert p.len() == 2 && p[0].rgb[0] == 0 && p[0].rgb[12] == 1 && p[1].rgb[0] == 2 && p[1].rgb[12] == 2
+    assert p[0].mark != p[1].mark && p[0].pair && p[0].tokens() == 1
+}
+
+test "averaged patches make a quarter of the tokens" {
+    let p = Shown { wide: 8, high: 4, rgb: [], pair: true, pooled: true, mark: [0; 32] }
+    assert p.tokens() == 2
+    assert plain_fours(4, 2) == [0, 1, 4, 5, 2, 3, 6, 7]
+}

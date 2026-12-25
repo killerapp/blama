@@ -10,6 +10,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 |---|---|
 | Model families | `llama` (Llama-style models such as SmolLM2), `muse-glimmer` (Muse Glimmer 1.0 and 1.5) |
 | Pictures | with Muse Glimmer and its picture file (`--mmproj`), over the API and with `--image`: PNG, JPEG, GIF, WebP and BMP |
+| Videos | with the same picture file, over the API and with `--video`: what ffmpeg reads, without the sound |
 | Number formats | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q4_K, Q5_K, Q6_K |
 | Tokenizers | SentencePiece, GPT-2, SmolLM, and the o200k-style splitter Glimmer uses |
 | Graphics cards | any with Vulkan 1.1 and 16-bit storage, for every number format above. Layers that don't fit stay on the CPU |
@@ -20,7 +21,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 
 ## What doesn't
 
-Video, pictures that a request only links to, JSON-only replies (`response_format`), mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
+Sound (Glimmer can't hear), pictures and videos that a request only links to, JSON-only replies (`response_format`), mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
 
 ## Use
 
@@ -60,6 +61,20 @@ Measured once on an RTX 4090 with Meta's INT4 Glimmer, from asking about a new p
 The card's memory peaked at 19.4 GB for blama with its drafter and 19.3 for llama.cpp without one at 1,024 tokens, and at 19.8 and 20.3 at 4,096, about 1.9 of it other programs. blama answered all six questions right. llama.cpp's answers can't be compared: it was still thinking when it reached the 300 tokens it was given.
 
 A picture that comes back in the next request, as in any longer chat, isn't looked at again. blama knows it by its contents and keeps the last 512 MB of what it saw.
+
+### Videos
+
+```sh
+./blama model.gguf --mmproj mmproj.gguf --video clip.mp4 -p "What happens here?" --gpu
+```
+
+Chat requests may hold videos as `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}`, or as `input_video` with a `url` or `data`, as llama-server takes them. ffmpeg 5.1 or newer has to be installed, with `ffmpeg` and `ffprobe` in the `PATH`. blama hands them the video in a folder for temporary files, which it removes afterwards, and lets them open files of common video formats only, no playlists.
+
+What the model gets is what llama.cpp and Meta's own processor give it: two frames for every second, 600 at most and then further apart, in pairs with the time written before each. A pair takes up to 256 tokens with Glimmer 1.5, so a minute of widescreen video takes about 15,000, and `--ctx 32768` holds about two minutes. `--image-max-tokens` doesn't change that. If a file doesn't say how many frames it has, as most MKV and WebM files don't, blama counts them; llama.cpp picks slightly different frames then.
+
+On a card, pairs are looked at together, as many as have as many patches as the largest picture: one with the usual 1,024 tokens for a picture, and four with `--image-max-tokens 4096`. The weights then cross to the card once for all four. A video that comes back in the next request isn't unpacked or looked at again, while what blama saw of it is among the 512 MB it keeps, about 20,000 tokens. The server answers nothing else while ffmpeg works, which took 2.4 seconds for a minute of 1080p on four processor cores. How fast a graphics card looks at videos hasn't been measured yet.
+
+Audio isn't possible: Glimmer has no part that hears, and Meta's page for it says so. Requests with `input_audio` are refused.
 
 ### On a graphics card
 
@@ -257,7 +272,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 
 `tools/compare.py` writes small random models in every format, then compares whole-model scores with the same weights unpacked, and a LoRA with the same LoRA already added to the weights: `pip install gguf numpy`, then `python tools/compare.py ./blama --card 0`.
 
-`tools/pictures.py` writes small random models with Glimmer's picture part, and compares what the processor and a card make of pictures: `python tools/pictures.py ./blama --card 0`. With `--llama FOLDER`, it also compares both that and whole replies with a build of llama.cpp. It needs `pillow` too.
+`tools/pictures.py` writes small random models with Glimmer's picture part, and compares what the processor and a card make of pictures and videos: `python tools/pictures.py ./blama --card 0`. With `--llama FOLDER`, it also compares both that and whole replies with a build of llama.cpp. It needs `pillow` and ffmpeg too.
 
 `tools/forget.py` holds a long conversation with a small random model through the server, changes earlier parts of it, and wants the replies of a server that has just started.
 
@@ -270,6 +285,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `model.blood`: loading, the transformer itself, choosing tokens
 - `eyes.blood`: loading Glimmer's picture part, preparing pictures, and looking at them on the processor
 - `gaze.blood`: looking at them on a graphics card
+- `film.blood`: taking videos apart with ffmpeg
 - `gpu.blood`: the transformer on a graphics card
 - `forget.blood`: what layers that only look back so far may forget, and going back to earlier text
 - `guess.blood`: guessing tokens ahead
