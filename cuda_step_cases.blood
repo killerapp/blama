@@ -1,0 +1,221 @@
+namespace blama
+
+// The programs of cuda_steps.blood with numbers to work on and the answers plain sums give, for `cuda_cases`.
+
+/// `n` numbers between -`size` and `size` that look random, and are the same every time.
+priv fn mixed_up(mut seed: u64, n: u64, size: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _i in 0..n {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff
+        out.push(((seed >> 8) % 20001).to_f32() / 10000.0 * size - size)
+    }
+    out
+}
+priv fn bits_of(x: Vec<f32>) -> Vec<u32> { [v.to_bits() for v in x] }
+/// Answers to check: about `few` of `all`, spread out, with the last.
+priv fn some_of(all: Vec<f32>, few: u64) -> Vec<(u64, f32)> {
+    let step = all.len() / few | 1
+    let out: Vec<(u64, f32)> = []
+    let i: u64 = 0
+    while i < all.len() { out.push((i, all[i])); i += step }
+    out.push((all.len() - 1, all[all.len() - 1]))
+    out
+}
+/// What scales `x` to unit root-mean-square.
+priv fn unit_of(x: [f32], eps: f64) -> f64 {
+    let sum: f64 = 0.0
+    for v in x { sum += v.to_f64() * v.to_f64() }
+    1.0 / std.f64.sqrt(sum / x.len().to_f64() + eps)
+}
+
+pub fn norm_case(width: u64, n: u64) -> CudaCase {
+    let seed: u64 = 5
+    let (x, by) = (mixed_up(mut seed, width * n, 3.0), mixed_up(mut seed, width, 2.0))
+    let want: Vec<f32> = []
+    for t in 0..n {
+        let k = unit_of(x[t * width..(t + 1) * width], 1e-5)
+        for i in 0..width { want.push((x[t * width + i].to_f64() * k * by[i].to_f64()).to_f32()) }
+    }
+    CudaCase { program: norm_program(width, 1e-5), given: [.Words(bits_of(x)), .Room(width * n), .Words(bits_of(by))], counts: [], x: n, y: 1, out: 1, want: some_of(want, 200), slack: 2e-6 }
+}
+
+/// `next` checks what goes on to the next step, and otherwise the running vectors.
+pub fn join_case(width: u64, n: u64, scaled: bool, next: bool) -> CudaCase {
+    let seed: u64 = 6
+    let (made, x) = (mixed_up(mut seed, width * n, 3.0), mixed_up(mut seed, width * n, 5.0))
+    let (after, before) = (mixed_up(mut seed, width, 2.0), mixed_up(mut seed, width, 2.0))
+    let (sums, scaled_): (Vec<f32>, Vec<f32>) = ([], [])
+    for t in 0..n {
+        let k = unit_of(made[t * width..(t + 1) * width], 1e-8)
+        for i in 0..width {
+            let add = made[t * width + i].to_f64()
+            if scaled { add *= k * after[i].to_f64() }
+            sums.push((x[t * width + i].to_f64() + add).to_f32())
+        }
+        let k = unit_of(sums[t * width..(t + 1) * width], 1e-5)
+        for i in 0..width { scaled_.push((sums[t * width + i].to_f64() * k * before[i].to_f64()).to_f32()) }
+    }
+    CudaCase {
+        program: join_program(width, scaled, 1e-8, 1e-5), given: [.Words(bits_of(made)), .Words(bits_of(x)), .Room(width * n), .Words(bits_of(after)), .Words(bits_of(before))],
+        counts: [], x: n, y: 1, out: if next { 2 } else { 1 }, want: some_of(if next { scaled_ } else { sums }, 200), slack: 3e-6,
+    }
+}
+
+/// What heads.comp makes of one token's heads at `x`, in `turn` and by fixed numbers `by`.
+pub fn plain_heads(s: Heading, x: [f32], by: Vec<f32>, turn: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for h in 0..x.len() / s.head {
+        let v: Vec<f64> = []
+        let k = if s.scaled { unit_of(x[h * s.head..(h + 1) * s.head], s.eps.to_f64()) } else { 1.0 }
+        for i in 0..s.head { v.push(x[h * s.head + i].to_f64() * k * (if s.scaled { by[i].to_f64() } else { 1.0 })) }
+        for i in 0..s.head {
+            let pair = if s.apart { i % (s.head / 2) } else { i / 2 }
+            let (a, b, first) = if s.apart { (pair, pair + s.head / 2, i < s.head / 2) } else { (pair * 2, pair * 2 + 1, i % 2 == 0) }
+            let (sin, cos) = (turn[pair * 2].to_f64(), turn[pair * 2 + 1].to_f64())
+            out.push((if !s.turned { v[i] } else if first { v[a] * cos - v[b] * sin } else { v[a] * sin + v[b] * cos }).to_f32())
+        }
+    }
+    out
+}
+/// The angles of `n` tokens from a made-up place on.
+pub fn some_turns(head: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for t in 0..n { for i in 0..head / 2 { let (sin, cos) = std.f32.sin_cos((t + 77).to_f32() / (i + 1).to_f32()); out.push(sin); out.push(cos) } }
+    out
+}
+/// Queries, whose tokens lie `heads * head + 64` floats apart.
+pub fn heads_case(s: Heading, heads: u64, n: u64) -> CudaCase {
+    let seed: u64 = 7
+    let stride = heads * s.head + 64
+    let (x, by, turn) = (mixed_up(mut seed, stride * n, 3.0), mixed_up(mut seed, s.head, 2.0), some_turns(s.head, n))
+    let want: Vec<(u64, f32)> = []
+    for t in 0..n {
+        let made = plain_heads(s, x[t * stride..t * stride + heads * s.head], by, turn[t * s.head..(t + 1) * s.head])
+        for i in 0..64 { want.push((t * stride + heads * s.head + i, x[t * stride + heads * s.head + i])) }
+        for i in 0..made.len() { want.push((t * stride + i, made[i])) }
+    }
+    CudaCase { program: heads_program(s), given: [.Words(bits_of(x)), .Words(bits_of(by)), .Words(bits_of(turn))], counts: [stride.to_u32()], x: heads, y: n, out: 0, want, slack: 3e-6 }
+}
+
+pub fn swish_case(width: u64, n: u64) -> CudaCase {
+    let seed: u64 = 8
+    let stride = width * 2
+    let (up, gate) = (mixed_up(mut seed, stride * n, 3.0), mixed_up(mut seed, stride * n, 30.0))
+    gate[0] = -200.0
+    let want = up.clone()
+    for t in 0..n { for i in t * stride..t * stride + width {
+        let z = gate[i].to_f64()
+        want[i] = (up[i].to_f64() * z / (1.0 + std.f64.exp(-z))).to_f32()
+    } }
+    CudaCase { program: swish_program(width), given: [.Words(bits_of(up)), .Words(bits_of(gate))], counts: [stride.to_u32()], x: parts_of(width), y: n, out: 0, want: some_of(want, 300), slack: 3e-6 }
+}
+
+pub fn finals_case(width: u64, n: u64) -> CudaCase {
+    let seed: u64 = 9
+    let x = mixed_up(mut seed, width * n, 250.0)
+    let want: Vec<f32> = [(std.f64.tanh(v.to_f64() * 0.196 / 20.0) * 20.0).to_f32() for v in x]
+    CudaCase { program: finals_program(width, 0.196, 20.0), given: [.Words(bits_of(x))], counts: [], x: parts_of(width), y: n, out: 0, want: some_of(want, 300), slack: 5e-6 }
+}
+
+/// The highest `best` of `x[from..to]`, by place. Equals go by place too.
+priv fn plain_best(x: Vec<f32>, from: u64, to: u64, best: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while out.len() < std.num.min(best, to - from) {
+        let top: Option<u64> = .None
+        for i in from..to { if !out.contains(i) && (top is .None || x[i] > x[top ?? 0]) { top = .Some(i) } }
+        out.push(top ?? 0)
+    }
+    out
+}
+/// Scores with many equals among them, of 2 vectors.
+priv fn scores_for(width: u64) -> Vec<f32> {
+    let seed: u64 = 10
+    let x = mixed_up(mut seed, width * 2, 300.0)
+    for i in 0..x.len() { x[i] = x[i].round() }
+    x
+}
+/// The first step of choosing, and the second, which begins with what the first should give.
+pub fn lists_case(width: u64, best: u64) -> CudaCase {
+    let x = scores_for(width)
+    let parts = (width + BEST_PART - 1) / BEST_PART
+    CudaCase { program: best_program(width, best, false), given: [.Words(bits_of(x)), .Room(parts * 2 * best * 2)], counts: [], x: parts, y: 2, out: 1, want: lists_of(x, width, best), slack: 0.0 }
+}
+/// Places are answers too. Read as floats they are tiny, so they are compared by `chosen_right`, and here only their scores.
+priv fn lists_of(x: Vec<f32>, width: u64, best: u64) -> Vec<(u64, f32)> {
+    let parts = (width + BEST_PART - 1) / BEST_PART
+    let want: Vec<(u64, f32)> = []
+    for v: u64 in 0..2 { for p in 0..parts {
+        let these = plain_best(x, v * width + p * BEST_PART, v * width + std.num.min((p + 1) * BEST_PART, width), best)
+        for i in 0..these.len() { want.push(((v * parts + p) * best * 2 + best + i, x[these[i]])) }
+    } }
+    want
+}
+pub fn choose_case(width: u64, best: u64) -> CudaCase {
+    let x = scores_for(width)
+    let parts = (width + BEST_PART - 1) / BEST_PART
+    let lists: Vec<u32> = Vec.filled(parts * 2 * best * 2, 0xffffffff)
+    let want: Vec<(u64, f32)> = []
+    for v: u64 in 0..2 {
+        for p in 0..parts {
+            let these = plain_best(x, v * width + p * BEST_PART, v * width + std.num.min((p + 1) * BEST_PART, width), best)
+            for i in 0..these.len() {
+                let at = (v * parts + p) * best * 2 + i
+                lists[at] = (these[i] - v * width).to_u32()
+                lists[at + best] = x[these[i]].to_bits()
+            }
+        }
+        let all = plain_best(x, v * width, (v + 1) * width, best)
+        for i in 0..all.len() { want.push((v * best * 2 + best + i, x[all[i]])) }
+    }
+    CudaCase { program: best_program(width, best, true), given: [.Words(lists), .Room(best * 4)], counts: [], x: 1, y: 2, out: 1, want, slack: 0.0 }
+}
+/// Whether the places in `got`, from `lists_case` or `choose_case`, are the right ones, in vectors of `width`.
+pub fn chosen_right(got: Vec<u32>, width: u64, best: u64, lists: bool) -> bool {
+    let x = scores_for(width)
+    let parts = if lists { (width + BEST_PART - 1) / BEST_PART } else { 1 }
+    for v: u64 in 0..2 { for p in 0..parts {
+        let (from, to) = if lists { (v * width + p * BEST_PART, v * width + std.num.min((p + 1) * BEST_PART, width)) } else { (v * width, (v + 1) * width) }
+        let these = plain_best(x, from, to, best)
+        for i in 0..these.len() { if got[(v * parts + p) * best * 2 + i].to_u64() != these[i] - v * width { return false } }
+    } }
+    true
+}
+
+pub fn lower_case(cols: u64, rows: u64, n: u64, parts: u64) -> CudaCase {
+    let seed: u64 = 12
+    let (a, x) = (mixed_up(mut seed, cols * rows, 1.0), mixed_up(mut seed, cols * n, 2.0))
+    let want: Vec<f32> = []
+    for p in 0..parts { for v in 0..n { for r in 0..rows {
+        let sum: f64 = 0.0
+        for i in cols / 4 * p / parts * 4..cols / 4 * (p + 1) / parts * 4 { sum += a[r * cols + i].to_f64() * x[v * cols + i].to_f64() }
+        want.push(sum.to_f32())
+    } } }
+    let wants: Vec<(u64, f32)> = [(i, want[i]) for i in 0..want.len()]
+    CudaCase { program: lower_program(cols, rows), given: [.Words(bits_of(a)), .Words(bits_of(x)), .Room(parts * n * rows)], counts: [n.to_u32(), parts.to_u32()], x: std.num.max(rows / 16, 1) * parts, y: (n + 3) / 4, out: 2, want: wants, slack: 1e-4 }
+}
+pub fn raise_case(cols: u64, rows: u64, n: u64, parts: u64) -> CudaCase {
+    let seed: u64 = 13
+    let stride = rows + 32
+    let (a, x, y) = (mixed_up(mut seed, cols * rows, 1.0), mixed_up(mut seed, cols * n * parts, 2.0), mixed_up(mut seed, stride * n, 4.0))
+    let want: Vec<f32> = y.clone()
+    for v in 0..n { for r in 0..rows {
+        let sum = y[v * stride + r].to_f64()
+        for p in 0..parts { for i in 0..cols { sum += a[r * cols + i].to_f64() * x[(p * n + v) * cols + i].to_f64() } }
+        want[v * stride + r] = sum.to_f32()
+    } }
+    CudaCase { program: raise_program(cols, rows), given: [.Words(bits_of(a)), .Words(bits_of(x)), .Words(bits_of(y))], counts: [n.to_u32(), parts.to_u32(), stride.to_u32()], x: (rows + 63) / 64, y: (n + 15) / 16, out: 2, want: some_of(want, 400), slack: 1e-5 }
+}
+
+pub fn a_heading() -> Heading { Heading { head: 128, keep: false, scaled: true, turned: true, apart: false, eps: 1e-5 } }
+
+/// Every step with small numbers, for the paper card and for a real one.
+pub fn step_cases() -> Vec<CudaCase> {
+    let h = a_heading()
+    [
+        norm_case(6656, 2), norm_case(96, 3), join_case(6656, 1, true, true), join_case(6656, 1, true, false), join_case(128, 3, false, true),
+        heads_case(h, 3, 2), heads_case(Heading { apart: true, ..h }, 2, 2), heads_case(Heading { turned: false, ..h }, 2, 1), heads_case(Heading { head: 32, scaled: false, ..h }, 2, 2),
+        swish_case(1248, 2), finals_case(1184, 2),
+        lists_case(9000, 1), lists_case(5000, 40), choose_case(9000, 1), choose_case(9000, 40),
+        lower_case(1664, 16, 5, 2), lower_case(1664, 4, 3, 3), lower_case(256, 32, 1, 1), raise_case(16, 128, 5, 2), raise_case(4, 96, 18, 1), raise_case(32, 64, 1, 1),
+    ]
+}
