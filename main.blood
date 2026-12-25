@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk auto, fine or GROUP,ROWS,VECTORS to read prompts with 8-bit matrix hardware, --together to do their attention on matrix hardware (--bench-prompts N times both), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text, --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once, --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, and --ctx N to set aside room for a conversation of N tokens.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo use a graphics card, add --gpu, or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text, --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, and --ctx N to set aside room for a conversation of N tokens.\n"
 
 struct BadUse { why: str }
 
@@ -53,8 +53,9 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     let again = false
     let bulk: Vec<u32> = []
     let together = false
+    let careful = true
     let drafter = ""
-    let guesses: u64 = 7
+    let guesses: Option<u64> = .None
     let judged: Vec<str> = []
     let layout = "auto"
     let gpu_layers: Option<u64> = .None
@@ -70,7 +71,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         if a == "--profile" { gpu = true; profile = true; continue }
         if a == "--no-guess" { guess = false; continue }
         if a == "--gpu" { gpu = true; continue }
-        if a == "--together" { together = true; continue }
+        if a == "--together" { together = true; careful = false; continue }
         if a == "--try-again" { again = true; continue }
         if a == "--gpus" {
             let n: u64 = 0
@@ -109,13 +110,15 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         }
         else if a == "--bulk" {
             // One 0 stands for `auto`.
+            careful = false
+            if v == "off" { continue }
             if v == "auto" { bulk = std.slice.to_vec(BULK_AUTO); continue }
             if v == "fine" { bulk = std.slice.to_vec(BULK_FINE); continue }
             for p in v.split(",") { bulk.push(std.num.parse_u32(p)?) }
             if bulk.len() != 3 || bulk[0] == 0 || bulk[0] > 1024 || bulk[1] == 0 || bulk[1] > 256 || bulk[2] == 0 || bulk[2] > 256 { fail BadUse { why: "--bulk needs three numbers, such as 256,64,128" } }
         }
         else if a == "--layout" { layout = v }
-        else if a == "--guesses" { guesses = std.num.parse_u64(v)? }
+        else if a == "--guesses" { guesses = .Some(std.num.parse_u64(v)?) }
         else if a == "--lora" { lora = v }
         else if a == "--lora-scale" { lora_scale = std.num.parse_f64(v)?.to_f32() }
         else if a == "--bench" { bench_card(std.num.parse_u64(v)?)?; return .None }
@@ -124,6 +127,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         else { fail BadUse { why: "unknown option $a" } }
     }
     if path == "" || (prompt == "" && port == 0 && judged.len() == 0) { fail BadUse { why: "a model and a prompt are needed" } }
+    // A drafter's guesses cost little more to check when there are many.
+    let guesses = guesses ?? (if drafter != "" { FEW - 1 } else { 7 })
     if taste.top_k == 0 { fail BadUse { why: "--top-k must be at least 1" } }
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer unmap(move map)
@@ -150,7 +155,9 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
             layout: if layout == "auto" { .None } else { .Some(std.num.parse_u64(layout)?) }, n: if guess { std.num.min(guesses, FEW - 1) + 1 } else { 0 },
             eight, again, loud: profile, notes: notes_folder(),
         })?
-        if bulk.len() > 0 || together { gpus[0].hurry(m, d, bulk, together)? }
+        // Nobody has to ask for the steps that make prompts fast without changing what the model makes of them.
+        if careful && gpus[0].can_hurry(m) { gpus[0].hurry(m, d, std.slice.to_vec(BULK_FINE), true)? }
+        else if bulk.len() > 0 || together { gpus[0].hurry(m, d, bulk, together)? }
         gpus[0].warm(m)?
         gpus[0].size_up(m, profile)?
         if profile { std.sys.Stdio.eprintln("blama: ${tenth((std.sys.Clock.now() - before).to_f64() / 1e9)} s of checks and warming up in all") }
