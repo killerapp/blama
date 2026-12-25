@@ -347,29 +347,32 @@ pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, m: Model, whole: [u8], weigh
     many
 }
 
-/// After a round read at `start` with branching guesses: puts what is remembered of those at `taken`, which came true one after the other,
-/// side by side. Places count from the batch's first token, which isn't among them. This must happen before anything else
-/// is read or guessed.
+/// Puts what is remembered of the guesses at `taken` in the batch read at `start` side by side, as `CudaModel.tidy_up` does for
+/// the model.
 pub fn Cuda.settle(mut c: Cuda, a: CudaDraft, start: u64, taken: Vec<u64>) needs { Cudas } fails { GpuFailure } {
-    if in_line(taken) { return }
     let .Some(at) = a.kept.place(start) else { return }
     c.tidy(a.tidy, a.past, a.r.kv_heads * a.r.head * 2, at, taken)?
-}
-/// Whether the guesses that came true were read one right after the other from the start, so that nothing has to move.
-pub fn in_line(taken: Vec<u64>) -> bool {
-    for i in 0..taken.len() { if taken[i] != i + 1 { return false } }
-    true
 }
 
 /// Puts a drafter next to its model. `d` is its file and `whole` the model's.
 pub fn CudaModel.attach(mut g: CudaModel, move r: Drafter, d: [u8], m: Model, whole: [u8]) needs { Cudas } fails { GpuFailure } {
+    g.c.use_here()?
     let a = g.c.attach(move r, d, m, whole, g.batch)?
     g.draft = [move a]
 }
+/// Tries the drafter's steps on this card, as `CudaModel.prove` does the model's. Fails if one is wrong.
+pub fn CudaModel.prove_drafter(mut g: CudaModel) needs { Cudas } fails { GpuFailure } {
+    for t in draft_cases() { let _ = g.c.try_case(t, 1)? }
+    g.c.stop_timing()
+}
 /// Like `Gpu.guess` and `Gpu.branch`.
 pub fn CudaModel.guess(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Cudas } fails { GpuFailure } {
+    g.c.use_here()?
+    g.tidy_up()?
     g.c.guess(mut g.draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
 }
 pub fn CudaModel.branch(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Cudas } fails { GpuFailure } {
+    g.c.use_here()?
+    g.tidy_up()?
     g.c.branch(mut g.draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
 }

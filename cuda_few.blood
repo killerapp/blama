@@ -88,26 +88,30 @@ priv fn Few.load_columns(mut r: Few, block: Val) {
 
 /// Multiplies a block and adds it to the results.
 priv fn Few.sum(mut r: Few, h: Held) {
-    let sums: Vec<[Val; 4]> = []
-    for _n in 0..r.s.wide { sums.push(four(mut r.k)) }
+    let apart = h.apart
+    for i in 0..r.rounds.kept() { for row: u64 in 0..2 { apart[i][row] = r.k.words("and.b32", [r.k.words("shr.u32", [h.apart[i][row], h.up[i]]), .Num(15)]) } }
+    // The sums begin with what the columns kept apart lack. Adding that at the end would hold more registers than there are.
+    let (sums, was): (Vec<[Val; 4]>, Vec<[Val; 4]>) = ([], [])
+    for n in 0..r.s.wide {
+        sums.push(four(mut r.k))
+        let from = [r.none, r.none, r.none, r.none]
+        for row: u64 in 0..2 { for v: u64 in 0..2 { for i in 0..r.rounds.kept() {
+            let lacks = r.k.words("bfe.s32", [h.about[n].lacks[v][0], .Num(16 * i.to_i64()), .Num(16)])
+            from[row * 2 + v] = r.k.words("mad24.lo.s32", [apart[i][row], lacks, from[row * 2 + v]])
+        } } }
+        was.push(from)
+    }
     for half: u64 in 0..2 { for j: u64 in 0..4 {
         let a = r.k.part(h.a[half][0][j], h.a[half][1][j])
         for n in 0..r.s.wide {
             let b = h.b[n][half][j / 2]
-            r.k.tensor(sums[n], a, [b[j % 2 * 2], b[j % 2 * 2 + 1]], if half + j == 0 { [r.none, r.none, r.none, r.none] } else { sums[n] })
+            r.k.tensor(sums[n], a, [b[j % 2 * 2], b[j % 2 * 2 + 1]], if half + j == 0 { was[n] } else { sums[n] })
         }
     } }
     let less = [r.k.reals("neg.f32", [h.less[0]]), r.k.reals("neg.f32", [h.less[1]])]
-    let apart = h.apart
-    for i in 0..r.rounds.kept() { for row: u64 in 0..2 { apart[i][row] = r.k.words("and.b32", [r.k.words("shr.u32", [h.apart[i][row], h.up[i]]), .Num(15)]) } }
-    for n in 0..r.s.wide {
-        let e = h.about[n]
-        if r.rounds.kept() > 0 { for v: u64 in 0..2 {
-            let both = e.lacks[v][0]
-            for i in 0..r.rounds.kept() { e.lacks[v][i] = r.k.words("bfe.s32", [both, .Num(16 * i.to_i64()), .Num(16)]) }
-        } }
-        r.k.add_up(r.rounds, r.f[n], sums[n], e, h.scale, less, apart)
-    }
+    // Nothing is left to add for the columns kept apart, whose scales are those of their block.
+    let rounds: Bytes8 = if r.rounds == .Token { .Token } else { .Blocks(0) }
+    for n in 0..r.s.wide { r.k.add_up(rounds, r.f[n], sums[n], h.about[n], h.scale, less, apart) }
 }
 
 /// The weight step for `cols` columns with groups that make `s`. It takes the same addresses as `read_program`, and

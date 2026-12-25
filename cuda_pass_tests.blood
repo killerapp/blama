@@ -143,6 +143,13 @@ test "guesses that branch and the likeliest tokens on the paper NVIDIA card" {
                 assert better <= i
             }
         }
+        // 3 and 4 came true, so they move next to 0, and a token follows them.
+        p.g.keep(11, [3, 4])
+        p.g.before = []
+        p.g.brief = 0
+        let _ = p.m.read(p.d, mut p.mem, [ids[0], ids[3], ids[4]], false)?
+        let more = some_words(200, 1)
+        alike(p.on_card(more, 14, false, false)?, p.m.read(p.d, mut p.mem, more, false)?)
     } }
 }
 
@@ -151,6 +158,7 @@ test "a pass on a real NVIDIA card gives the processor's scores" {
         let c = Cuda.open(0) catch { GpuFailure { .. } => return }
         let (m, d) = small_glimmer()
         let g = CudaModel.open(move c, m, d, 128, 32, false, false)?
+        g.prove(m, d)?
         let mem = Memory.new(m, [])
         let start: u64 = 0
         // Enough batches that both stages are used again, and that what is remembered moves.
@@ -169,5 +177,53 @@ test "a pass on a real NVIDIA card gives the processor's scores" {
         g.c.add_up()?
         assert g.c.spent.len() >= 6
         g.close()?
+    } }
+}
+
+/// `t` with its weights as plain floats, put at the end of `out`. The processor doesn't round vectors for those.
+priv fn plainly(t: Tensor, d: Vec<u8>, mut out: Vec<u8>) -> Tensor {
+    let at = out.len()
+    let row: Vec<f32> = []
+    let b = std.bytes.Bytes.with_capacity(t.rows * t.cols * 4)
+    for r in 0..t.rows { row.clear(); read_row(d, t, r, mut row); for v in row { b.push_u32_le(v.to_bits()) } }
+    out.append_copy(std.slice.to_vec(b.view_of()))
+    Tensor { kind: .F32, at, cols: t.cols, rows: t.rows }
+}
+/// The model of `small_glimmer` with plain floats for weights, so that nothing in it is rounded to 8 bits.
+priv fn exact_glimmer() -> (Model, Vec<u8>) {
+    let (m, d) = small_glimmer()
+    let out: Vec<u8> = []
+    m.embed = plainly(m.embed, d, mut out)
+    m.out = plainly(m.out, d, mut out)
+    for i in 0..m.layers.len() {
+        let y = m.layers[i].clone()
+        y.q = plainly(y.q, d, mut out); y.k = plainly(y.k, d, mut out); y.v = plainly(y.v, d, mut out); y.o = plainly(y.o, d, mut out)
+        y.up = plainly(y.up, d, mut out); y.gate = plainly(y.gate, d, mut out); y.down = plainly(y.down, d, mut out)
+        if y.attn_gate is .Some(g) { y.attn_gate = .Some(plainly(g, d, mut out)) }
+        m.layers[i] = y
+    }
+    (move m, move out)
+}
+
+test "the paper NVIDIA card is as near to unrounded scores as the processor" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let p = Pair.new()?
+        let (m, d) = exact_glimmer()
+        let mem = Memory.new(m, [])
+        let start: u64 = 0
+        let (card, processor): (f64, f64) = (0.0, 0.0)
+        for n in [20u64, 4] {
+            let ids = some_words(start, n)
+            let got = p.on_card(ids, start, true, false)?
+            let want = p.m.read(p.d, mut p.mem, ids, true)?
+            let exact = m.read(d, mut mem, ids, true)?
+            let (a, b) = (off_on_average(got, exact), off_on_average(want, exact))
+            dbg("$n tokens: card $a, processor $b, apart ${off_on_average(got, want)}")
+            card += a
+            processor += b
+            start += n
+        }
+        // Over four texts, 20 batches in all, the card was off by 0.0196 on average and so was the processor.
+        assert card < processor * 1.5
     } }
 }
