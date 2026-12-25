@@ -1,0 +1,25 @@
+namespace blama
+
+/// Feeds `parts` through `cut` one by one, as a reply's tokens come.
+priv fn told(stops: Vec<str>, parts: Vec<str>) -> (str, str, bool) {
+    let out = ""
+    let tail = ""
+    for p in parts {
+        tail.push(p)
+        if cut(stops, mut tail, mut out) { return (out, tail, true) }
+    }
+    (out, tail, false)
+}
+
+test "a stop text ends the answer, also when it comes in pieces" {
+    assert told(["END"], ["one E", "N", "D two"]) == ("one ", "", true)
+    assert told(["\n\n", "stop"], ["a\n", "b st", "op\n\n"]) == ("a\nb ", "", true)
+    assert told(["é!"], ["caf", "é", "! x"]) == ("caf", "", true)
+}
+
+test "the start of a stop text is held back only while it can become one" {
+    assert told(["END"], ["one EN"]) == ("one ", "EN", false)
+    assert told(["END"], ["one EN", "T"]) == ("one ENT", "", false)
+    assert told(["aab"], ["aa", "aa"]) == ("aa", "aa", false)
+    assert told(["aab"], ["aa", "a", "b!"]) == ("a", "", true)
+}

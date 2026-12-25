@@ -106,7 +106,7 @@ models:
     cmd: C:\path\to\blama.exe C:\path\to\model.gguf --serve ${PORT} --gpu
 ```
 
-`/health` answers once the model is loaded, which is what llama-swap waits for. Replies are written one at a time. A request that starts like the last one only reads the part that differs.
+`-m FILE` names the model too, as in llama-server. `/health` answers once the model is loaded, which is what llama-swap waits for. Replies are written one at a time. A request that starts like the last one only reads the part that differs. `temperature`, `top_p`, `top_k` (40 at most), `seed`, `stop` and the token limits are used; other options, such as `min_p` and the penalties, are ignored.
 
 ### Tool calls
 
@@ -114,7 +114,7 @@ Send `tools`, and optionally `tool_choice` and `parallel_tool_calls`, to `/v1/ch
 
 ### Thinking
 
-Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` sets how much, and a request can choose for itself with `reasoning_effort`. blama starts at `low`, while Glimmer 1.5's own template starts at `xhigh`. A reply ends after 8,192 tokens unless the request sets `max_tokens`.
+Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` sets how much, and a request can choose for itself with `reasoning_effort`, where `minimal` and `none` also mean `low`. blama starts at `low`, while Glimmer 1.5's own template starts at `xhigh`. A reply ends after 8,192 tokens unless the request sets `max_tokens`.
 
 ## Windows
 
