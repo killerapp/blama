@@ -29,3 +29,12 @@ test "the texts of the weight step in 16 bits" {
         std.sys.write_text("$to/tidy.ptx", tidy_program(512).text)?
     }
 }
+
+test "the paper NVIDIA card adds up 16-bit products as a 4090 does" {
+    // What a 4090 answered on 2026-12-25, in the build e85fd4e. Rounding to the nearest would give -0.0898285.
+    let t = half_cases()[0].clone()
+    let (card, at) = t.run_on_paper()?
+    assert card.floats(at[t.out] + 591 * 4, 1)?[0] == -0.08967018
+    // That is what the bounds are for: far more than this answer is off, far less than one product.
+    for b in t.bounds { assert b > 0.0001 && b < 0.02 }
+}

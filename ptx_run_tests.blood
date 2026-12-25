@@ -1261,8 +1261,9 @@ priv fn PtxCard.multiply(mut c: PtxCard, s: PtxStep, first: u64) fails { Fault }
             for e in 0..each { right[t / 4 * deep + at + e] = tile_number(v >> (e * size * 8), s.t3) }
         }
     }
+    let wide = real && !packed
     let sums: [f64; 128] = [0.0; 128]
-    for r in 0..16 { for q in 0..8 { let x = 0.0; for k in 0..deep { x += left[r * deep + k] * right[q * deep + k] }; sums[r * 8 + q] = x } }
+    if !wide { for r in 0..16 { for q in 0..8 { let x = 0.0; for k in 0..deep { x += left[r * deep + k] * right[q * deep + k] }; sums[r * 8 + q] = x } } }
     for t in 0..32 {
         for h in 0..2 {
             let row = t / 4 + h * 8
@@ -1275,12 +1276,35 @@ priv fn PtxCard.multiply(mut c: PtxCard, s: PtxStep, first: u64) fails { Fault }
             }
             for e in 0..2 {
                 let old = c.value(c.args[c0 + h * 2 + e], first + t, 32)?
-                let sum = sums[row * 8 + t % 4 * 2 + e]
-                let v = if real { real_bits(sum + real_of(old, TF32), TF32) } else { low_bits(sum.to_i64().to_u64().wrapping_add(old), 32) }
+                let q = t % 4 * 2 + e
+                let sum = sums[row * 8 + q]
+                let v = if wide { real_bits(add_as_tensor_cores(real_of(old, TF32), left[row * deep..(row + 1) * deep], right[q * deep..(q + 1) * deep]), TF32) } else { low_bits(sum.to_i64().to_u64().wrapping_add(old), 32) }
                 c.keep(c.args[s.from + h * 2 + e], first + t, v, TB32)?
             }
         }
     }
+}
+/// The power of 2 that `v` starts with, far below all others for 0.
+priv fn first_bit(v: f64) -> i64 { if v == 0.0 { -1000 } else { (v.to_bits() >> 52 & 2047).to_i64() - 1023 } }
+priv fn two_to(e: i64) -> f64 { std.f64.from_bits((e + 1023).to_u64() << 52) }
+/// Adds the products of `a` and `b` to `c` the way a 4090 does, to the last bit: 8 at a time, in line with the largest,
+/// and without what is below 24 bits after its first one or doesn't fit into a float. See `tensor_bound`.
+priv fn add_as_tensor_cores(c: f64, a: [f64], b: [f64]) -> f64 {
+    let sum = c
+    let i: u64 = 0
+    while i < a.len() {
+        let top = first_bit(sum)
+        for j in i..i + 8 { if a[j] != 0.0 && b[j] != 0.0 { top = std.num.max(top, first_bit(a[j]) + first_bit(b[j])) } }
+        i += 8
+        if top == -1000 { continue }
+        let unit = two_to(top - 24)
+        let all = (sum / unit).trunc()
+        for j in i - 8..i { all += (a[j] * b[j] / unit).trunc() }
+        all *= unit
+        let place = two_to(first_bit(all) - 23)
+        sum = if all == 0.0 { 0.0 } else { (all / place).trunc() * place }
+    }
+    sum
 }
 priv fn tile_number(v: u64, t: u64) -> f64 { if is_real(t) { real_of(low_bits(v, 16), t) } else { whole_of(low_bits(v, 8), t).to_f64() } }
 

@@ -38,7 +38,7 @@ priv fn CudaCase.on_paper_quietly(t: CudaCase) -> str fails { Fault } {
     }
     t.wrong(t.answers(move got)) ?? ""
 }
-priv fn CudaCase.run_on_paper(t: CudaCase) -> (PtxCard, Vec<u64>) fails { Fault } {
+pub fn CudaCase.run_on_paper(t: CudaCase) -> (PtxCard, Vec<u64>) fails { Fault } {
     let card = PtxCard.new(t.program.text)?
     let at: Vec<u64> = []
     for g in t.given { at.push(match g { .Words(w) => card.give_words(w), .Room(n) => card.room(n * 4) }) }

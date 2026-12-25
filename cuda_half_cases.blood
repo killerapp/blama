@@ -20,6 +20,26 @@ priv fn made_matrix(kind: Kind, cols: u64, rows: u64, mut seed: u64) -> Vec<u32>
     out
 }
 
+/// How far off a sum of these products may be when tensor cores add them up in 32 bits, 8 at a time. An RTX 40 (and, going by
+/// "Accurate Models of NVIDIA Tensor Cores", arXiv 2512.07004, an RTX 30) lines up the 8 products and the sum so far with
+/// the largest of the nine, drops what is below 24 bits after its first one, adds them, and drops what
+/// doesn't fit into a float. It never rounds up, so errors pile up instead of cancelling out.
+fn tensor_bound(products: [f64]) -> f64 {
+    let (sum, off): (f64, f64) = (0.0, 0.0)
+    let (line, float): (f64, f64) = (1.0 / 16777216.0, 1.0 / 8388608.0)
+    let i: u64 = 0
+    while i < products.len() {
+        let most = sum.abs() + off
+        for p in products[i..i + 8] { most = std.num.max(most, p.abs()); sum += p }
+        // Nine numbers lose less than one place each.
+        off += 9.0 * line * most
+        off += float * (sum.abs() + off)
+        i += 8
+    }
+    // The known answer is a float too.
+    off + sum.abs() * line
+}
+
 /// Checks `few` answers, spread out.
 pub fn half_case(s: Halving, rows: u64, n: u64, few: u64) -> CudaCase {
     let seed: u64 = 21
@@ -31,18 +51,20 @@ pub fn half_case(s: Halving, rows: u64, n: u64, few: u64) -> CudaCase {
     for i in 0..x.len() / 2 { packed.push(x[i * 2].to_f16().to_bits().to_u32() | x[i * 2 + 1].to_f16().to_bits().to_u32() << 16) }
     let stride = rows + 12
     let want: Vec<(u64, f32)> = []
-    let row: Vec<f32> = []
+    let (row, bounds, products): (Vec<f32>, Vec<f64>, Vec<f64>) = ([], [], [])
     for c in 0..few {
         let (r, v) = if few >= rows * n { (c % rows, c / rows % n) } else { (c * 37 % rows, c * 5 % n) }
         row.clear()
         read_row(bytes, Tensor { kind: s.kind, at: 0, cols: s.cols, rows }, r, mut row)
         let sum: f64 = 0.0
-        for i in 0..s.cols { sum += row[i].to_f16().to_f64() * x[v * s.cols + i].to_f64() }
+        products.clear()
+        for i in 0..s.cols { let p = row[i].to_f16().to_f64() * x[v * s.cols + i].to_f64(); products.push(p); sum += p }
+        bounds.push(tensor_bound(products))
         want.push((v * stride + r, sum.to_f32()))
     }
     CudaCase {
         program: half_program(s), given: [.Words(d), .Words(packed), .Room(n * stride)], counts: [rows.to_u32(), n.to_u32(), stride.to_u32()],
-        x: (rows + s.tall - 1) / s.tall, y: (n + s.wide - 1) / s.wide, out: 2, want, slack: 1e-4, weights: (rows * s.cols * n).to_f64() / 1000000000.0,
+        x: (rows + s.tall - 1) / s.tall, y: (n + s.wide - 1) / s.wide, out: 2, want, slack: 0.0, bounds, weights: (rows * s.cols * n).to_f64() / 1000000000.0,
     }
 }
 pub fn half_cases() -> Vec<CudaCase> {
