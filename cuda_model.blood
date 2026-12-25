@@ -86,13 +86,13 @@ pub fn spots(s: Shape, batch: u64, room: u64) -> (Spots, u64) {
     let fed = next; next += batch * s.hidden * 2
     let o = next; next += batch * s.width
     let angles = next; next += batch * s.head
-    let scores = next; next += SCORED * s.words
+    let scores = next; next += ABREAST * s.words
     // Vectors rounded to 8 bits, and three words for every 256 of their numbers.
     let packed = next
     let most = std.num.max(std.num.max(s.width, s.hidden), all)
     next += batch * (most / 4 + (most / 256 + 1) * 3)
-    let tops = next; next += SCORED * TOPS * 2
-    let lists = next; next += SCORED * lists_size(s.words, TOPS)
+    let tops = next; next += ABREAST * TOPS * 2
+    let lists = next; next += ABREAST * lists_size(s.words, TOPS)
     // What `Cuda.look` finds in its first step: a head and four more numbers for every query of every piece. A prompt
     // has one piece. Fewer queries have as many as make `CROWD` groups, of up to 32 queries each.
     let look = next; next += std.num.max(batch * s.heads + s.kv_heads * 32, CROWD * 32) * (s.head + 4)

@@ -448,6 +448,25 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, 
     scores
 }
 
+/// Reads the next tokens of several conversations in one go: `bunches` says whose each part of `tokens` is, one after the other. Answers
+/// the likeliest `brief` tokens after every one of them, as `CudaModel.read` does. Only an NVIDIA card can do that. The conversation it
+/// is at stays the same.
+pub fn Model.read_together(m: Model, d: [u8], mut mem: Memory, tokens: [u32], bunches: Vec<Bunch>, brief: u64) -> Vec<f32> needs { Native, CudaCall } fails { GpuFailure } {
+    let x: Vec<f32> = []
+    if !mem.cuda[0].knows(m, tokens) { m.embed_all(d, tokens, mut x) }
+    let now = mem.who()
+    for b in bunches {
+        mem.turn_to(b.who)
+        assert mem.len == b.start
+        mem.len = b.start + b.n
+    }
+    mem.turn_to(now)
+    mem.cuda[0].brief = brief
+    let rows = try mem.cuda[0].read_together(m, d, x, if x.len() > 0 { tokens[0..0] } else { tokens }, bunches)
+    mem.cuda[0].brief = 0
+    rows?
+}
+
 /// Reads a whole prompt a few tokens at a time and answers the scores for what comes next.
 pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     let scores: Vec<f32> = []
