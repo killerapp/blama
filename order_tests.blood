@@ -28,6 +28,10 @@ priv const TOGETHER: u64 = 16
 /// recall.blood's steps, plus how many queries the first takes at once.
 priv const GLANCE: u64 = 3000
 priv const GATHER: u64 = 4000
+/// Added for a drafter, whose attention has no gate.
+priv const UNGATED: u64 = 500
+/// For `round_of`: with attention on matrix hardware.
+priv const TILES: u64 = 5000
 priv const SWISH: u64 = 17
 /// stream.comp and mend.comp for tiles of 128 rows by 64 vectors.
 priv const STREAM: u64 = 18
@@ -131,14 +135,14 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
         for i in 0..p[0] / p[1] { reads(mut out, on[0], p[5] + i * p[6], shares) }
         writes(mut out, on[0], p[3], p[0])
     } else if pipe >= GLANCE {
-        let asks = if pipe >= GATHER { pipe - GATHER } else { pipe - GLANCE }
+        let asks = if pipe >= GATHER { (pipe - GATHER) % UNGATED } else { pipe - GLANCE }
         let (heads, share, start, window, n, pieces) = (p[0], p[1], p[3], p[4], p[7], p[9])
         let rows = (n * share + asks - 1) / asks * (heads / share)
         let found = rows * pieces * asks * (head + 4)
         if pipe >= GATHER {
             assert x == heads && y == n
             reads(mut out, on[0], p[6], found)
-            if gated { reads(mut out, on[0], p[11], n * heads * head) }
+            if gated && pipe - GATHER < UNGATED { reads(mut out, on[0], p[11], n * heads * head) }
             writes(mut out, on[0], p[12], n * heads * head)
         } else {
             assert x == pieces && y == rows
@@ -376,7 +380,7 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false, even: bool = false) -
         one: Pick.none(), quick: Pick.none(), eight: Pick.none(), twice: Pick.none(), brief: 0, top_one: (LISTS + 1, CHOOSE + 1), top_many: (LISTS + TOPS, CHOOSE + TOPS),
         rounded: [], pack: PACK, split: 0, packed: at.packed, holds: (0, 0, 0), uneven: [], scanned: false, prompt, draft: [],
         norm: NORM, norm_wide: NORM, attend: ATTEND, add: ADD, silu: ADD, finals: FINALS, join: JOIN, asks: ASKS, answers: ANSWERS,
-        recall: Recall { glance: GLANCE + asks, gather: GATHER + asks, asks, crowd: CROWD },
+        recall: Recall { glance: GLANCE + asks, gather: GATHER + asks, asks, ..Recall.none() }, glimpse: Recall.none(), slim: mul.clone(),
     }
 }
 
@@ -422,7 +426,7 @@ priv fn Gpu.helped(mut g: Gpu, m: Model) needs { Native } fails { GpuFailure } {
     g.draft = [Draft {
         layers: placed, fuse: weights(mut g.d)?, fuse_norm: span(mut norms, width), out_norm: span(mut norms, width), gate: weights(mut g.d)?, at, work,
         kept: Kept { from: 0, held: 0 }, base: g.d.pair(work, fixed)?, alone: g.d.pair(work, work)?,
-        lay: LAY, asks: ASKS, answers: ANSWERS, look: LOOK, conv: BLEND, best: (LISTS + r.top, CHOOSE + r.top), r: move r,
+        lay: LAY, asks: ASKS, answers: ANSWERS, look: LOOK, conv: BLEND, best: (LISTS + r.top, CHOOSE + r.top), recall: Recall { glance: GLANCE + 16, gather: GATHER + UNGATED + 16, asks: 16, ..Recall.none() }, r: move r,
     }]
 }
 
@@ -435,10 +439,14 @@ priv fn round_of(n: u64, start: u64, held: u64, without: Option<u64>, way: u64 =
     let g = on_paper(m, std.num.max(ROOM, start + n))?
     g.helped(m)?
     g.brief = 1
-    if way != 0 {
+    if way != 0 && way != TILES {
         let l = Option.Some(Placing { pipe: way, rows: 32, vectors: if way == ROUND { 16 } else { 8 }, whole: false })
         g.split = CUT
         if way == ROUND { g.eight = Pick { tall: l, short: l } } else { g.twice = Pick { tall: l, short: l } }
+    }
+    if way == TILES {
+        g.glimpse = Recall { glance: GLANCE + GLIMPSED, gather: GATHER + GLIMPSED, asks: GLIMPSED, crowd: CROWD, fewest: 1, grain: 64 }
+        g.draft[0].recall = Recall { gather: GATHER + UNGATED + GLIMPSED, ..g.glimpse }
     }
     g.draft[0].kept = Kept { from: start - held, held }
     let file: Vec<u8> = Vec.filled(m.embed.stride(), 0)
@@ -582,6 +590,8 @@ test "the same for rounds of guesses, of every size" {
         for n in 2..=16u64 { walk(round_of(n, 789, 789, .None)?).assert_proved() }
         // Here the drafter has no room left, and moves what it still needs to the front.
         for n in [2u64, 9, 16] { walk(round_of(n, 9000, DRAFT_ROOM - 1, .None)?).assert_proved() }
+        // With attention on matrix hardware.
+        for n in 2..=16u64 { walk(round_of(n, 789, 789, .None, TILES)?).assert_proved() }
     } }
 }
 
@@ -696,6 +706,15 @@ test "shaders touch only what the proofs say" {
             }
             for window: u32 in [0u32, 9] {
                 if together_settings(shape, 256, 64, true) is .Some(s) { tried(TOGETHER, TOGETHER_SPV, s, [64, 4, 2, 128, 10, window, 512, 12288, 0, 0, 0, 20992, 33], 4, 2, head)? }
+            }
+        }
+        // Halves of ones, so that no weight is infinite.
+        tried(WEIGHTS, SLIM_SPV, slim_settings(.Q4_K, 128), eleven, 3, 1, head)?
+        if cards[0].tiles is .Some(shape) {
+            if glimpse_settings(shape, 64) is .Some(s) {
+                // Four new tokens of 32 heads would take more room than there is. Eight share a key here.
+                let (size, count) = cut_up(74, 1, 100, 4, 1, 64)
+                tried(GLANCE + GLIMPSED, GLIMPSE_SPV, s, [8, 8, 64, 70, 0, 512, 8192, 4, size.to_u32(), count.to_u32(), 0, 4096, 6144], count, 1, head)?
             }
         }
         for l in layouts(cards[0].tiles, cards[0].group) {

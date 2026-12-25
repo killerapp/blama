@@ -94,6 +94,10 @@ pub struct Gpu {
     priv join: u64, priv asks: u64, priv answers: u64
     /// Attention for up to `FEW` new tokens (see recall.blood).
     pub recall: Recall
+    /// The same on matrix hardware, for enough of them. Only with `--together`.
+    pub glimpse: Recall
+    /// For each of `KINDS`: a few vectors together, for matrices with few rows.
+    priv slim: Vec<u64>
 }
 
 pub fn Kind.ggml(k: Kind) -> u32 {
@@ -255,6 +259,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     let many: Vec<u64> = Vec.filled(KINDS.len(), 0)
     let few: Vec<u64> = Vec.filled(KINDS.len(), 0)
     let tiled: Vec<u64> = Vec.filled(KINDS.len(), 0)
+    let slim: Vec<u64> = Vec.filled(KINDS.len(), 0)
     let fast: u64 = 0
     for i in 0..KINDS.len() {
         let kind = KINDS[i]
@@ -267,6 +272,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         }
         if used {
             let (a, b, c, d) = mul_shaders(mut dev, kind)?
+            slim[i] = slim_shader(mut dev, kind)?
             muls[i] = a
             many[i] = b
             few[i] = c
@@ -289,7 +295,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         attend: if s.head == 32 || s.head == 64 || s.head == 128 || s.head == 256 { dev.pipeline(FOCUS_SPV, [head / 32, gated])? } else { dev.pipeline(ATTEND_SPV, [gated])? },
         join: dev.pipeline(JOIN_SPV, [if s.width >= 1024 { wide } else { 64 }, if s.width % 4 == 0 && s.head % 4 == 0 { 1 } else { 0 }])?, asks: dev.pipeline(HEADS_SPV, [head, 0])?, answers: dev.pipeline(HEADS_SPV, [head, 1])?,
         add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, finals: dev.pipeline(EACH_SPV, [2])?,
-        recall: dev.recall(s.head, s.heads / s.kv_heads, s.family == .MuseGlimmer)?,
+        recall: dev.recall(s.head, s.heads / s.kv_heads, s.family == .MuseGlimmer)?, glimpse: Recall.none(), slim,
         d: dev, draft: [],
     }
 }
@@ -302,6 +308,17 @@ priv fn mul_shaders(mut dev: Device, kind: Kind) -> (u64, u64, u64, u64) needs {
         match dev.tiles { .Some(shape) => dev.pipeline(TENSOR_SPV, tile_settings(kind, shape))?, .None => 0 },
     )
 }
+
+/// From this many rows on, a matrix keeps a big card busy however its rows are shared out.
+priv const SLIM: u64 = 4096
+/// Rows a workgroup of slim.comp takes.
+priv const SLIM_ROWS: u64 = 16
+
+/// slim.comp for one format. Not for Q4_K, whose shaders are picked by timing them.
+pub fn slim_shader(mut dev: Device, kind: Kind) -> u64 needs { Native } fails { GpuFailure } {
+    if kind == .Q4_K { 0 } else { dev.pipeline(SLIM_SPV, slim_settings(kind, dev.group))? }
+}
+pub fn slim_settings(kind: Kind, group: u32) -> [u32; 3] { [kind.ggml(), if group >= 256 { 256 } else { 128 }, SLIM_ROWS.to_u32()] }
 
 /// best.comp's two steps, for the `n` highest.
 pub fn Device.best_of(mut dev: Device, n: u64) -> (u64, u64) needs { Native } fails { GpuFailure } {
@@ -439,6 +456,7 @@ pub fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { 
         g.d.run(l.pipe, g.base, set, push, (t.rows + l.rows - 1) / l.rows, (n + l.vectors - 1) / l.vectors)
         return
     }
+    if even && n >= MANY && n <= FEW && t.rows < SLIM && g.slim[k] != 0 { g.d.run(g.slim[k], g.base, set, push, (t.rows + SLIM_ROWS - 1) / SLIM_ROWS, 1); return }
     // Whole tiles are written at once, which needs results that start on 16 bytes.
     if even && n >= MANY && g.tiled[k] != 0 && t.rows % 4 == 0 && y % 4 == 0 { g.d.run(g.tiled[k], g.base, set, push, (t.rows + 63) / 64, (n + 63) / 64) }
     else if even && n >= MANY && n <= FEW && g.few[k] != 0 { g.d.run(g.few[k], g.base, set, push, (t.rows + 127) / 128, 1) }
@@ -588,7 +606,8 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
             t = n
         }
         if g.recall.asks != 0 && n <= FEW {
-            g.recall(g.recall, g.base, on.past, Glance { heads: s.heads, kv_heads: s.kv_heads, head: s.head, start, window, n, block: false, q: p.q, open: p.open, dst: p.mixed, parts: p.look, room: p.looks }, "attention")
+            let how = if g.glimpse.asks != 0 && n * (s.heads / s.kv_heads) >= GLIMPSED { g.glimpse } else { g.recall }
+            g.recall(how, g.base, on.past, Glance { heads: s.heads, kv_heads: s.kv_heads, head: s.head, start, window, n, block: false, q: p.q, open: p.open, dst: p.mixed, parts: p.look, room: p.looks }, "attention")
             g.step("attention")
             t = n
         }
