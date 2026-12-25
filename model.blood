@@ -232,14 +232,15 @@ priv fn Model.times(m: Model, d: [u8], y: Layer, part: Spot, t: Tensor, x: [f32]
 ///
 /// Layers that run on a GPU keep their part there. Room on a GPU is for one conversation, so a
 /// `Memory` that has a GPU is rewound and used again, not replaced. `gpu` holds one GPU or none, and so does `cuda`, which has all
-/// layers on an NVIDIA card. Only one of them is ever there.
-pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>>, pub gpu: Vec<Gpu>, pub cuda: Vec<CudaModel> }
+/// layers on an NVIDIA card. Only one of them is ever there. Next to `cuda` there may be `looker`, a GPU that only looks
+/// at pictures.
+pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>>, pub gpu: Vec<Gpu>, pub cuda: Vec<CudaModel>, pub looker: Vec<Gpu> }
 
 pub fn Memory.new(m: Model, move gpu: Vec<Gpu>) -> Memory {
     let keys: Vec<Vec<f32>> = []
     let values: Vec<Vec<f32>> = []
     for _i in 0..m.shape.layers { keys.push([]); values.push([]) }
-    Memory { len: 0, keys, values, gpu: move gpu, cuda: [] }
+    Memory { len: 0, keys, values, gpu: move gpu, cuda: [], looker: [] }
 }
 
 /// Whether a card does the last layers, and so answers with the likeliest tokens.

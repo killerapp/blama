@@ -70,7 +70,7 @@ A picture that comes back in the next request, as in any longer chat, isn't look
 ./blama model.gguf -p "Hello" --cuda        # through CUDA, on NVIDIA cards
 ```
 
-`--cuda` is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan. Pictures are looked at by the processor with it, which is slow.
+`--cuda` is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan. Pictures still go through Vulkan on the same card, which takes about 700 MB next to CUDA with `--image-max-tokens 4096` and about 230 with the usual 1,024. Where Vulkan can't, or that doesn't fit, blama says so and the processor looks at them, which is slow. This hasn't been tried on a real card yet.
 
 It has been timed once on an RTX 4090, on 25 December 2026, with Glimmer 1.5 and its drafter. Tokens a second, one run each:
 

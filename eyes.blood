@@ -467,5 +467,6 @@ pub fn Eyes.fetch(e: Eyes, url: str) -> Shown fails { BadChat } {
 
 /// What the language model sees of a picture, on the card if it is ready for that. `d` is the picture file.
 pub fn Memory.see(mut mem: Memory, e: Eyes, d: [u8], p: Shown) -> Vec<f32> needs { std.tasks.Tasks, Native } fails { GpuFailure } {
-    if mem.gpu.len() > 0 && mem.gpu[0].gaze.len() > 0 { mem.gpu[0].see(e, d, p)? } else { e.see(d, p) }
+    if mem.looker.len() > 0 { mem.looker[0].see(e, d, p)? }
+    else if mem.gpu.len() > 0 && mem.gpu[0].gaze.len() > 0 { mem.gpu[0].see(e, d, p)? } else { e.see(d, p) }
 }

@@ -178,7 +178,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         if cudas.len() > 0 { std.sys.Stdio.eprintln("blama: CUDA on ${cudas[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s") }
     }
     if drafter != "" && !gpu { fail BadUse { why: "--drafter needs --gpu or --cuda" } }
-    // What it takes to look at pictures on the card. Through CUDA, blama can't yet, so the processor does.
+    // What it takes to look at pictures on the card. Next to CUDA, see `beside_cuda`.
     let on_card = gpu && cudas.len() == 0 && (if eyes is .Some(e) { e.even() } else { false })
     let (least, beside): (u64, u64) = if eyes is .Some(e) && on_card { e.room() } else { (0, 0) }
     if drafter != "" && cudas.len() == 0 {
@@ -217,6 +217,10 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     }
     let mem = Memory.new(m, move gpus)
     std.mem.swap(mut mem.cuda, mut cudas)
+    if eyes is .Some(e) && mem.cuda.len() > 0 {
+        try { mem.looker.push(beside_cuda(mem.cuda[0].c, e, seen.view_of())?); std.sys.Stdio.eprintln("blama: the card looks at pictures through Vulkan") }
+        catch { GpuFailure { what } => std.sys.Stdio.eprintln("blama: the processor looks at pictures, which is slow, since Vulkan can't: $what") }
+    }
     if judged.len() > 0 {
         let texts: Vec<(str, str)> = []
         for f in judged { texts.push((f.clone(), std.sys.Fs.read_text(f)?)) }
@@ -347,6 +351,15 @@ priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, fast: bo
     let why = try { g.prove(m, d)?; if beside == 0 { g.warm(m)? }; "" } catch { GpuFailure { what } => what }
     if why != "" { g.close()?; fail GpuFailure { what: why } }
     move g
+}
+
+/// Vulkan on the card that `c` is, only to look at pictures. `d` is the picture file.
+priv fn beside_cuda(c: Cuda, e: Eyes, d: [u8]) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
+    let (floats, more) = e.room()
+    let size = floats * 4 + more
+    // On Windows, a card that is too full doesn't refuse, but gets very slow.
+    if c.held + size > c.memory / 10 * 9 { fail GpuFailure { what: "it takes ${size / 1048576} MB, more than CUDA leaves of the card" } }
+    Gpu.only_pictures(e, d, c.name)?
 }
 
 /// Today's date here, or in Greenwich when the computer doesn't know where it is.

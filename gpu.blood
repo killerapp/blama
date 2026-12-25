@@ -346,6 +346,31 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     }
 }
 
+/// A GPU with none of a language model on it, only for looking at pictures while CUDA does the rest: the card that is
+/// called `name`. Of several that are, the first.
+pub fn Gpu.only_pictures(e: Eyes, d: [u8], name: str) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
+    if !e.even() { fail GpuFailure { what: "its shaders can't do this picture file's shape" } }
+    let v = Vulkan.open()?
+    let cards = v.cards()?
+    let at: u64 = 0
+    while at < cards.len() && cards[at].name != name { at += 1 }
+    let c = cards.get_view(at)
+    let .Some(c) = c else { fail GpuFailure { what: "it knows no $name" } }
+    let dev = v.device(c, GAZE_SETS.to_u32())?
+    let work = dev.buffer(e.room().0 * 4, false)?
+    let g = Gpu {
+        d: dev, work, fixed: work, stage: work, base: 0, first: 0, layers: [], bends: [], out: 0, out_norm: 0, room: 0, forget: Forget.new(0, true), slots: [],
+        at: Places { x: 0, a: 0, q: 0, k: 0, v: 0, mixed: 0, open: 0, up: 0, gate: 0, o: 0, angles: 0, scores: 0, small: 0, more: 0, look: 0, looks: 0, packed: 0, tops: 0, lists: 0 },
+        muls: [], many: [], few: [], tiled: [], slim: [], fast: 0, one: Pick.none(), quick: Pick.none(), eight: Pick.none(), twice: Pick.none(), top_one: (0, 0), top_many: (0, 0), brief: 0,
+        rounded: [], pack: 0, split: 0, packed: 0, holds: (0, 0, 0), uneven: [], scanned: true, prompt: Prompt.none(), draft: [], recall: Recall.none(), glimpse: Recall.none(), lift: Lift.none(),
+        norm: 0, norm_wide: 0, attend: 0, add: 0, silu: 0, finals: 0, join: 0, asks: 0, answers: 0,
+    }
+    let why = try { g.watch_pictures(e, d)?; "" } catch { GpuFailure { what } => what }
+    // Nearly all that it took.
+    if why != "" { g.d.drop_buffer(work); fail GpuFailure { what: why } }
+    g
+}
+
 /// The shaders that multiply matrices of one format: by one vector, by many, by a few, and by many on
 /// matrix hardware (0 without it).
 priv fn mul_shaders(mut dev: Device, kind: Kind) -> (u64, u64, u64, u64) needs { Native } fails { GpuFailure } {

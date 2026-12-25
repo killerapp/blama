@@ -44,6 +44,8 @@ pub struct Cuda {
     pub version: u64
     /// All of its memory in bytes, how many cores it has, and how much a group can share.
     pub memory: u64, pub cores: u64, pub shared: u64
+    /// How many bytes of it are set aside.
+    pub held: u64
     /// Its generation, such as 89 for a 4090.
     pub kind: u64
     /// Moments noted by `mark`, with what each is the end of. The events are used again after `add_up`.
@@ -72,7 +74,7 @@ pub fn Cuda.on_paper() -> Cuda {
         unload: 0, pin: 0, unpin: 0, put_later: 0, take_later: 0, wait: 0, let_go: 0,
     }
     Cuda {
-        nest: Nest { base: 0, used: 0 }, call: none, context: 0, dev: 0, name: "paper", version: 0, memory: 24 << 30, cores: 128, shared: 101376, kind: 89,
+        nest: Nest { base: 0, used: 0 }, call: none, context: 0, dev: 0, name: "paper", version: 0, memory: 24 << 30, held: 0, cores: 128, shared: 101376, kind: 89,
         events: [], names: [], timing: false, spent: [], paper: [Jotter { programs: [], did: [], next: 1 << 20 }],
     }
 }
@@ -157,7 +159,7 @@ pub fn Cuda.open(nth: u64) -> Cuda needs { Cudas } fails { GpuFailure } {
     }
     cuda_check(CudaCall.of_device(cuda_fun(lib, c"cuDevicePrimaryCtxRetain")?, out, dev), "opening the card")?
     let c = Cuda {
-        nest, call, context: peek<u64>(out), dev, name: std.text.from_utf8_lossy(name), version, memory, cores: facts[0], shared: facts[1], kind: facts[2] * 10 + facts[3],
+        nest, call, context: peek<u64>(out), dev, name: std.text.from_utf8_lossy(name), version, memory, held: 0, cores: facts[0], shared: facts[1], kind: facts[2] * 10 + facts[3],
         events: [], names: [], timing: false, spent: [], paper: [],
     }
     c.use_here()?
@@ -176,16 +178,18 @@ pub fn Cuda.close(move c: Cuda) needs { Cudas } fails { GpuFailure } {
 }
 
 pub fn Cuda.span(mut c: Cuda, size: u64) -> Span_ needs { Cudas } fails { GpuFailure } {
-    if c.paper.len() > 0 { return c.paper[0].room(size) }
+    if c.paper.len() > 0 { c.held += size; return c.paper[0].room(size) }
     let out = c.nest.put<u64>(0)
     cuda_check(CudaCall.c2(c.call.alloc, out, std.num.max(size, 16)), "setting aside $size bytes on the card")?
+    c.held += size
     Span_ { at: peek<u64>(out), size }
 }
 /// Waits for the card first, since it may still use that memory.
 pub fn Cuda.drop_span(mut c: Cuda, s: Span_) needs { Cudas } fails { GpuFailure } {
-    if c.noted(.Drop(s)) { return }
+    if c.noted(.Drop(s)) { c.held -= s.size; return }
     c.finish()?
     cuda_check(CudaCall.c1(c.call.free, s.at), "giving memory back")?
+    c.held -= s.size
 }
 
 /// Copies between this computer and the card, `at` bytes into `s`, after what the card was told to do before. When
