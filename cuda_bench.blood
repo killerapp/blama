@@ -47,7 +47,11 @@ pub fn sum_case(each: u64, groups: u64) -> CudaCase {
 }
 
 /// Small cases with every answer known. The first is the simplest: if it fails, nothing else will tell more.
-pub fn cuda_cases() -> Vec<CudaCase> { [sum_case(128, 5), sum_case(4096, 200)] }
+pub fn cuda_cases() -> Vec<CudaCase> {
+    let all: Vec<CudaCase> = [sum_case(128, 5), sum_case(4096, 200)]
+    weigh_cases(mut all)
+    all
+}
 
 /// Runs a case `times` times and answers the quickest run in nanoseconds, or what went wrong.
 priv fn Cuda.try_case(mut c: Cuda, t: CudaCase, times: u64) -> u64 needs { std.sys.Stdio, Cudas } fails { GpuFailure } {

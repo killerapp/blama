@@ -36,7 +36,7 @@ priv fn Sample.tried(s: Sample, parts: [Launch], rounds: Bytes8) -> f64 fails { 
             for r in p.from..p.to { all[v * s.rows + r] = some[r - p.from] }
         }
     }
-    s.off(all, rounds, 1)
+    farthest(all, s.right(rounds))
 }
 
 test "reading multiplies right in every shape, with every rounding" {
