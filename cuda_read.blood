@@ -98,9 +98,9 @@ priv fn four(mut k: Ptx) -> [Val; 4] { [k.word(), k.word(), k.word(), k.word()] 
 
 /// Starts copy `nth` of block `block` to the half of shared memory that begins at `half`. With `after`, not before
 /// that is known.
-priv fn Reading.copy(mut r: Reading, nth: i64, block: Val, half: i64, after: Option<Val>) {
+priv fn Reading.fetch(mut r: Reading, nth: i64, block: Val, half: i64, after: Option<Val>) {
     let threads = r.t.threads().to_i64()
-    let (first, bytes, from, to, plane, step, near) = if nth < r.copies_a() {
+    let (first, bytes, from, to, plane, step, near): (i64, i64, Val, Val, Val, i64, i64) = if nth < r.copies_a() {
         (nth, 128, r.from_a, r.to_a, r.weights, threads / 8 * r.blocks * 128, half + nth * threads / 8 * 128)
     } else {
         let n = nth - r.copies_a()
@@ -251,7 +251,7 @@ priv fn Reading.pass(mut r: Reading, m: u64, e: Extra) {
         }
         if m + 1 == r.t.tall && e.next is .Some(_) && j % 2 == 1 { r.load_b(j / 2, e.next_b) }
         if e.copy is .Some(first) && j.to_i64() < r.each() && first + j.to_i64() < r.copies() {
-            r.copy(first + j.to_i64(), e.block, e.half, .Some(r.sums[m * r.t.wide + r.t.wide - 1][0]))
+            r.fetch(first + j.to_i64(), e.block, e.half, .Some(r.sums[m * r.t.wide + r.t.wide - 1][0]))
         }
     }
     if e.next is .Some(_) { for row: u64 in 0..2 { for i: u64 in 0..4 { r.k.op("mov.b32", r.now_a[row][i], [next[row][i]]) } } }
@@ -367,9 +367,9 @@ pub fn read_program(cols: u64, rounds: Bytes8, t: Group) -> Program {
         r.k.only(on, "st.shared.b32 ${spot_text(at, 2 * r.held + r.words + i * threads * 4)}, 0")
     }
     r.copy_words(.Num(0), 0)
-    for i in 0..r.copies() { r.copy(i, .Num(0), 0, .None) }
+    for i in 0..r.copies() { r.fetch(i, .Num(0), 0, .None) }
     r.k.line("cp.async.commit_group")
-    if blocks > 1 { for i in 0..std.num.min(r.early(), r.copies()) { r.copy(i, .Num(1), r.held, .None) } }
+    if blocks > 1 { for i in 0..std.num.min(r.early(), r.copies()) { r.fetch(i, .Num(1), r.held, .None) } }
     r.k.line("cp.async.commit_group")
     r.load_columns(.Num(0))
     r.k.line("cp.async.wait_group 1")
