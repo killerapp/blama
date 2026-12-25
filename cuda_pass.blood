@@ -297,6 +297,13 @@ pub fn CudaModel.prove(mut g: CudaModel, m: Model, d: [u8]) needs { Cudas, std.t
     }
 }
 
+/// Reads a batch of made-up tokens and then a single one, as `Gpu.warm` does. `prove` only uses the first layer, so this is the
+/// first time that the card touches all weights, and a card that has been idle is slow at first. Nothing remembers
+/// these tokens.
+pub fn CudaModel.warm(mut g: CudaModel, m: Model) needs { Cudas } fails { GpuFailure } {
+    for n in [std.num.min(g.batch, g.room), 1u64] { let _ = g.read(m, Vec.filled(n * m.shape.width, 0.01), 0, n, false, false)? }
+}
+
 /// Multiplies `j`, which is made of `parts`, by `n` made-up vectors, and compares the first and last rows of each part
 /// for the first and last vector.
 priv fn CudaModel.check_weights(mut g: CudaModel, d: [u8], j: Joined, parts: [Tensor], x: u64, stride: u64, y: u64, n: u64, mut seed: u64) needs { Cudas, std.tasks.Tasks } fails { GpuFailure } {

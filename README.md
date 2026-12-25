@@ -70,7 +70,20 @@ A picture that comes back in the next request, as in any longer chat, isn't look
 ./blama model.gguf -p "Hello" --cuda        # through CUDA, on NVIDIA cards
 ```
 
-`--cuda` is new and hasn't run on a real card yet. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan.
+`--cuda` is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan. Pictures are looked at by the processor with it, which is slow.
+
+It has been timed once on an RTX 4090, on 25 December 2026, with Glimmer 1.5 and its drafter. Tokens a second, one run each:
+
+| prompt | reading, `--cuda` | reading, `--gpu` | writing, `--cuda` | writing, `--gpu` |
+|---|---|---|---|---|
+| 195 tokens, code | 622 | 2,740* | 177 | 172* |
+| 790 tokens | 4,474 | 3,689 | 293 | 268 |
+| 3,959 tokens | 5,070 | 3,782 | 143 | 139 |
+| 11,694 tokens | 4,869 | 3,553 to 3,572* | 226 | 217 to 241* |
+
+\* from an earlier build on the same day. Without the drafter, `--cuda` read these at 3,451, 4,741, 5,455 and 5,227 tokens a second. The card's memory peaked at 18.4 GB with the drafter, against 19.0 with `--gpu`, about 1.8 of it other programs.
+
+The 622 was the first prompt ever read that way, and nearly every step in it was slow, not just one. Why isn't known. That build began with only the first layer's weights tried, so blama now also reads a batch of made-up tokens before the first prompt, as it does with `--gpu`. Whether that cures it hasn't been measured.
 
 `--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory; see "Long conversations" below.
 
@@ -129,6 +142,18 @@ blama MODEL.gguf --cuda --judge FILE --judge-with FILE.notes
 ```
 
 The texts, `--ctx` and the model must be the same both times. The file has the tokens of the texts in it.
+
+On an RTX 4090, 8,192 tokens came out like this against 16 bits, whose surprise was 1.0675:
+
+| rounding | surprise | same first choice |
+|---|---|---|
+| CUDA, two columns apart | +0.0008, give or take 0.0007 | 98.6% |
+| CUDA, one column apart | +0.0015, give or take 0.0009 | 98.6% |
+| CUDA, one scale a token | +0.0363, give or take 0.0043 | 93.1% |
+| Vulkan, reading prompts | +0.0016, give or take 0.0007 | 98.8% |
+| Vulkan, checking guesses | +0.0025, give or take 0.0012 | 97.8% |
+
+One scale a token is what Meta names for this file, and its weight steps are about 13% faster, but it costs some twenty times as much. `--cuda` uses it only where `--round auto` asks for it.
 
 What rounding costs was also measured without a card, by rounding the same way inside llama.cpp on a processor, with Glimmer 30B in Q4_K_XL and 3,328 tokens of a story, code, a README and a tutorial. The model's surprise is in nats a token, where lower is better:
 

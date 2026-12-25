@@ -282,3 +282,18 @@ test "the paper NVIDIA card is as near to unrounded scores as the processor" {
         assert card < processor * 1.5
     } }
 }
+
+test "nothing of warming up is left on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let p = Pair.new()?
+        p.g.warm(p.m)?
+        p.f.follow(mut p.g.c)?
+        let start: u64 = 0
+        for n in [5u64, 1] {
+            let ids = some_words(start, n)
+            let got = p.on_card(ids, start, false, false)?
+            alike(got, p.m.read(p.d, mut p.mem, ids, false)?)
+            start += n
+        }
+    } }
+}
