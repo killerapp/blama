@@ -30,12 +30,13 @@ pub fn cases_right(cases: Vec<CudaCase>, first: u64) -> bool {
 }
 priv fn CudaCase.on_paper_quietly(t: CudaCase) -> str fails { Fault } {
     let (card, at) = t.run_on_paper()?
-    let most: u64 = 0
-    for (i, _) in t.want { most = std.num.max(most, i + 1) }
     // Only the answers that count have to be there.
-    let got: Vec<f32> = Vec.filled(most, 0.0)
-    for (i, _) in t.want { got[i] = card.floats(at[t.out] + i * 4, 1)?[0] }
-    t.wrong(got) ?? ""
+    let got: Vec<f32> = Vec.filled(t.words_wanted(), 0.0)
+    for (i, _) in t.want {
+        let w = if t.halves { i / 2 } else { i }
+        got[w] = card.floats(at[t.out] + w * 4, 1)?[0]
+    }
+    t.wrong(t.answers(move got)) ?? ""
 }
 priv fn CudaCase.run_on_paper(t: CudaCase) -> (PtxCard, Vec<u64>) fails { Fault } {
     let card = PtxCard.new(t.program.text)?
