@@ -24,7 +24,8 @@ pub struct Tool { pub name: str, pub about: str, pub takes: std.json.Value }
 pub enum Effort { Low, Medium, High, Xhigh }
 
 pub fn Effort.named(s: str) -> Option<Effort> {
-    if s == "low" { .Some(.Low) } else if s == "medium" { .Some(.Medium) } else if s == "high" { .Some(.High) } else if s == "xhigh" { .Some(.Xhigh) } else { .None }
+    // Glimmer always thinks a little, so asking for less gets the least there is.
+    if s == "low" || s == "minimal" || s == "none" { .Some(.Low) } else if s == "medium" { .Some(.Medium) } else if s == "high" { .Some(.High) } else if s == "xhigh" { .Some(.Xhigh) } else { .None }
 }
 
 /// The names each of Glimmer's versions was trained on.

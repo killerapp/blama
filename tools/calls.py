@@ -107,6 +107,16 @@ def main(blama, template):
         with Server(blama, model) as s: assert s.chat(tools=[TIME]) == (''.join(broken), '', [], 'stop')
         print('calls: an unreadable call comes back as text')
 
+        recite(model, [*message('user', 'one', ' two', ' three', first=True), EOT])
+        with Server(blama, model) as s:
+            for stop, said, why in ((' three', 'one two', 'stop'), (['x', 'o t'], 'one tw', 'stop'), (['two!', 'threes'], 'one two three', 'stop'), (None, 'one two three', 'stop')):
+                assert s.chat(stop=stop) == (said, '', [], why), stop
+            # What llama-server's clients send for "no limit", "any seed" and "every token".
+            assert s.chat(max_tokens=-1, seed=-1, top_k=0, temperature=0, reasoning_effort='none')[0] == 'one two three'
+            code, text = s.post('/v1/chat/completions', {'messages': [{'role': 'user', 'content': 'hi'}], 'stop': [1]})
+            assert code == 400 and json.loads(text)['error']['message'], text
+        print('calls: stop texts end a reply')
+
         # It would rather write to a tool that doesn't exist: place 2 is after " to=".
         reply = [' to', '=', 'get_mail', MESSAGE, 'x', EOT, 'user', MESSAGE, 'Hello!', EOT, 'get_', 'time', MESSAGE, *call('get_time'), EOT]
         recite(model, reply, {2: 6})

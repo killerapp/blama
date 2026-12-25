@@ -86,7 +86,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
         if i >= args.len() { fail BadUse { why: "$a needs a value" } }
         let v = args[i].clone()
         i += 1
-        if a == "-p" { prompt = v }
+        if a == "-m" || a == "--model" { path = v }
+        else if a == "-p" { prompt = v }
         else if a == "-f" { prompt = std.sys.Fs.read_text(v)? }
         else if a == "-n" { limit = std.num.parse_u64(v)? }
         else if a == "-t" { taste.heat = std.num.parse_f64(v)?.to_f32() }
