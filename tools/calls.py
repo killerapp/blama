@@ -5,7 +5,7 @@ usage: python tools/calls.py BLAMA [--template muse-glimmer-1.5.jinja]
 With --template (llama.cpp has the file in models/templates), blama's prompts are also compared with
 what that chat template makes. Needs: pip install gguf numpy jinja2
 """
-import json, os, re, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import json, os, re, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 import numpy as np
 from gguf import GGUFWriter
 
@@ -116,6 +116,21 @@ def main(blama, template):
             code, text = s.post('/v1/chat/completions', {'messages': [{'role': 'user', 'content': 'hi'}], 'stop': [1]})
             assert code == 400 and json.loads(text)['error']['message'], text
         print('calls: stop texts end a reply')
+
+        # A streamed reply that waits behind another one with a long prompt.
+        with Server(blama, model) as s:
+            ask = lambda text: s.post('/v1/chat/completions', {'messages': [{'role': 'user', 'content': text}], 'stream': True})[1]
+            before = threading.Thread(target=ask, args=('long ' * 12000,))
+            before.start()
+            time.sleep(0.1)
+            start = time.time()
+            events = [json.loads(line.removeprefix('data: ')) for line in ask('hi').split('\n\n')[:-2]]
+            waited = (time.time() - start) * 1000
+            before.join()
+            read = events[-1]['timings']['prompt_ms']
+            assert waited > 300, f'the first reply took only {waited:.0f} ms, too short to prove anything'
+            assert read < waited / 4, f'{read:.0f} ms of reading reported, of {waited:.0f} that were mostly waiting'
+        print('calls: waiting for another reply does not count as reading')
 
         # It would rather write to a tool that doesn't exist: place 2 is after " to=".
         reply = [' to', '=', 'get_mail', MESSAGE, 'x', EOT, 'user', MESSAGE, 'Hello!', EOT, 'get_', 'time', MESSAGE, *call('get_time'), EOT]
