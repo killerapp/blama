@@ -41,7 +41,7 @@ On a CPU with AVX-512 VNNI (Intel Ice Lake, AMD Zen 4, or newer), build with `BL
 ./blama model.gguf -p "Hello" --cuda        # through CUDA, on NVIDIA cards
 ```
 
-`--cuda` is new and hasn't run on a real card yet. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. LoRAs, `--drafter` and `--judge` don't work through it yet. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan.
+`--cuda` is new and hasn't run on a real card yet. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. LoRAs and `--drafter` don't work through it yet. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan.
 
 `--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory; see "Long conversations" below.
 
@@ -91,6 +91,15 @@ A round takes the same time either way. At 11,694 tokens the ranges overlap (241
 `--log-guesses FILE` notes what a drafter weighed for every token it writes: the 16 likeliest tokens at each place, their scores, and how well they go after each other. It checks no guesses meanwhile, so it is slow. `tools/guesses.py` plays rounds on such notes, to see what other ways of using the guesses would be worth.
 
 `--judge FILE` measures what that rounding does to the text. It reads the file in 16 bits, then again with each 8-bit step that `--round`, `--bulk` and `--together` turn on, and compares how surprising the model finds every next token, how far apart the chances it gives are, and how often its first choice stays the same. That says more than two replies side by side, where one near tie can word the rest differently. Give it several times for several texts; `--ctx N` sets how many tokens of each to read, 2,048 unless you say otherwise.
+
+CUDA always rounds to 8 bits, so with `--cuda` this compares its three ways to do that: a scale for every 256 numbers with two columns or one kept apart, and one scale a token. To compare them with 16 bits too, read the same texts through Vulkan first and keep that in a file:
+
+```
+blama MODEL.gguf --judge FILE --judge-save FILE.notes
+blama MODEL.gguf --cuda --judge FILE --judge-with FILE.notes
+```
+
+The texts, `--ctx` and the model must be the same both times. The file has the tokens of the texts in it.
 
 What rounding costs was also measured without a card, by rounding the same way inside llama.cpp on a processor, with Glimmer 30B in Q4_K_XL and 3,328 tokens of a story, code, a README and a tutorial. The model's surprise is in nats a token, where lower is better:
 
