@@ -165,6 +165,8 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 
 `tools/compare.py` writes small random models in every format, then compares whole-model scores with the same weights unpacked, and a LoRA with the same LoRA already added to the weights: `pip install gguf numpy`, then `python tools/compare.py ./blama --card 0`.
 
+`tools/forget.py` holds a long conversation with a small random model through the server, changes earlier parts of it, and wants the replies of a server that has just started.
+
 `tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming and refusals. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
 
 ## Files

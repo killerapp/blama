@@ -705,6 +705,24 @@ test "the same when layers with a window run out of room" {
     } }
 }
 
+/// What the README says long conversations take, in MB, from the buffers that Glimmer's layers get as they grow.
+test "a long conversation takes a fraction of the memory" {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        for (n, whole, some) in [(4096u64, 416u64, 416u64), (8192, 832, 598), (32768, 3328, 1222), (131072, 13312, 3718)] {
+            for all in [true, false] {
+                let m = hollow(glimmer(52), false)
+                let g = on_paper(m, ROOM)?
+                if all { g.forget = Forget.new(m.shape.window, true) }
+                g.has_read(n - 1)
+                let _ = g.read(m, Vec.filled(m.shape.width, 0.0), n - 1, 1, false, [])?
+                let size: u64 = 0
+                for y in g.layers { size += y.keys.size + y.values.size }
+                assert size == (if all { whole } else { some }) * 1048576
+            }
+        }
+    } }
+}
+
 /// Also shows that the proofs above would notice a missing wait.
 test "every wait is needed" {
     provide { std.Unsafe } { provide { Sys, Call } {

@@ -533,6 +533,7 @@ pub fn Device.buffer(mut d: Device, size: u64, shared: bool) -> Buffer needs { N
 }
 
 pub fn Device.drop_buffer(d: Device, b: Buffer) needs { Native } {
+    if d.dry { return }
     Call.v3(d.call.end_buf, d.dev, b.buf, 0)
     Call.v3(d.call.free, d.dev, b.mem, 0)
 }
