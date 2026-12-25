@@ -166,6 +166,21 @@ test "the 8-bit step for whole prompts with a number apart agrees with plain ari
     }
 }
 
+test "the 8-bit step for whole prompts with one column apart agrees with plain arithmetic" {
+    let seed: u64 = 15
+    provide { std.Unsafe } {
+        provide { Sys, Call } {
+            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+            if cards.len() == 0 { return }
+            let .Some(tiles) = cards[0].tiles else { return }
+            for (shape, n) in [((256u32, 64u32, 64u32), 85u64), ((128, 64, 32), 23)] {
+                let .Some(settings) = stream_settings(tiles, shape.0, shape.1, shape.2, true, true) else { continue }
+                compare(.Q4_K, STREAM_SPV, settings, 107, n, 0.00001, (shape.1.to_u64(), shape.2.to_u64()), mut seed)?
+            }
+        }
+    }
+}
+
 test "blocks with one scale are told from others" {
     let w: Vec<u8> = Vec.filled(288, 0)
     let t = Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 1 }
@@ -196,6 +211,8 @@ priv fn pick(mut seed: u64, n: u64) -> u64 {
     (seed >> 11) % n
 }
 
+priv fn column_for(block: u64) -> u64 { 37 + block * 150 }
+
 priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, slack: f64, group: (u64, u64), mut seed: u64) needs { Native } fails { GpuFailure } {
     let v = Vulkan.open()?
     let cards = v.cards()?
@@ -216,11 +233,16 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
     }
     // stream.comp is run with the largest numbers kept apart here, and otherwise compared with bulk.comp.
     let fine = code == STREAM_SPV
+    let joint = fine && settings[7] == 2
     let bulk = code == BULK_SPV || fine
     let bytes = bulk || code == BYTES_SPV || code == ROUND_SPV
     if bytes { even_out(mut w) }
     let x: Vec<f32> = []
     for _i in 0..t.cols * n { x.push((pick(mut seed, 2001).to_i64() - 1000).to_f32() / 250.0) }
+
+    // For a column to be kept apart for all vectors, most have a number there that stands far out, and the
+    // others have it elsewhere.
+    if joint { for i in 0..n { for b in 0..t.cols / 256 { x[i * t.cols + b * 256 + (if i % 5 == 3 { i } else { column_for(b) })] = 55.5 + i.to_f32() } } }
 
     let stage = dev.buffer(1048576, true)?
     let weights = dev.buffer(padded(t.size()), false)?
@@ -240,8 +262,13 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
     let set = dev.pair(weights, weights)?
     let mul = dev.pipeline(code, settings)?
     if bytes {
-        let pack = dev.pipeline(PACK_SPV, [if fine { 1 } else { 0 }])?
-        dev.run(pack, base, 0, [t.cols.to_u32(), 0, packed.to_u32(), n.to_u32(), padded.to_u32()], t.cols / 256, padded)
+        let pack = dev.pipeline(PACK_SPV, [if joint { 2 } else if fine { 1 } else { 0 }])?
+        let push: [u32; 5] = [t.cols.to_u32(), 0, packed.to_u32(), n.to_u32(), padded.to_u32()]
+        if joint {
+            dev.run(dev.pipeline(VOTE_SPV, [])?, base, 0, push, t.cols / 256, 1)
+            dev.settle()
+        }
+        dev.run(pack, base, 0, push, t.cols / 256, padded)
         dev.hand_over()
         dev.carry(work, packed * 4, stage, 0, packed_words * 4)
         dev.finish()?
@@ -258,6 +285,7 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
                 let near = q.to_f64() * step.to_f64()
                 if fine {
                     let word = held[padded * (t.cols / 4 + t.cols / 256 * 2) + b].to_bits()
+                    assert !joint || (word & 255).to_u64() == column_for(b % (t.cols / 256))
                     if i.to_u32() == word & 255 { near += std.f32.from_bits(word & 0xffffff00).to_f64() }
                 }
                 total += near

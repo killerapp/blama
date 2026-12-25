@@ -50,6 +50,9 @@ priv const LOWER: u64 = 26
 priv const RAISE: u64 = 27
 /// swish.comp that keeps the full numbers too.
 priv const KEEP_SWISH: u64 = 28
+/// vote.comp, and pack.comp that keeps the column it chose apart.
+priv const VOTE: u64 = 29
+priv const JOINT_PACK: u64 = 30
 
 /// Numbers `from .. to` of a buffer, which are read, written or both.
 @derive(Copy)
@@ -66,7 +69,7 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
     for v in push { p.push(v.to_u64()) }
     let out: Vec<Touch> = []
     // What is kept with every 256 rounded numbers.
-    let kept: u64 = if pipe == FINE_PACK || pipe == FINE_SWISH || pipe == KEEP_SWISH || pipe == FINE_STREAM { 3 } else { 2 }
+    let kept: u64 = if pipe == FINE_PACK || pipe == JOINT_PACK || pipe == FINE_SWISH || pipe == KEEP_SWISH || pipe == FINE_STREAM { 3 } else { 2 }
     if pipe == WEIGHTS {
         reads(mut out, on[2], 0, p[1] * p[2] / 2)
         reads(mut out, on[0], p[3], p[5] * p[0])
@@ -84,7 +87,11 @@ priv fn touches(pipe: u64, push: Vec<u32>, x: u64, y: u64, on: [u64; 4], head: u
         both(mut out, on[0], p[8], y * heads * last)
         writes(mut out, on[0], p[7] + at, n)
         if gated && pipe == ATTEND { reads(mut out, on[0], p[11] + at, n) }
-    } else if pipe == PACK || pipe == FINE_PACK {
+    } else if pipe == VOTE {
+        reads(mut out, on[0], p[1], p[3] * p[0])
+        writes(mut out, on[0], p[2] + p[4] * (p[0] / 4 + p[0] / 256 * 3), p[0] / 256)
+    } else if pipe == PACK || pipe == FINE_PACK || pipe == JOINT_PACK {
+        if pipe == JOINT_PACK { reads(mut out, on[0], p[2] + p[4] * (p[0] / 4 + p[0] / 256 * 3), p[0] / 256) }
         reads(mut out, on[0], p[1], p[3] * p[0])
         writes(mut out, on[0], p[2], p[4] * (p[0] / 4 + p[0] / 256 * kept))
     } else if pipe == CUT {
@@ -382,9 +389,11 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false, even: bool = false) -
             // With the largest numbers kept apart. The other way touches the same but less of it.
             prompt.fine = true
             prompt.pack = FINE_PACK
+            prompt.pack_joint = JOINT_PACK
+            prompt.vote = VOTE
             prompt.swish = FINE_SWISH
             prompt.swish_keep = KEEP_SWISH
-            prompt.shapes = [Shaped { pipe: FINE_STREAM, mend: MEND, tall: 128, wide: 64, beside: 1, rate: 1.0 }]
+            prompt.shapes = [Shaped { pipe: FINE_STREAM, mend: MEND, tall: 128, wide: 64, beside: 1, rate: 1.0, joint: FINE_STREAM }]
         }
     }
     let asks = std.num.min(s.heads / s.kv_heads, 16)
@@ -543,7 +552,10 @@ test "the same for batches that follow each other without a break, with stream.c
         for (s, lora, sizes, start) in [(glimmer(4), false, [512u64, 278u64, 0], 0u64), (glimmer(4), false, [512, 512, 33], 3000), (glimmer(2), true, [512, 100, 0], 0), (smol(), false, [512, 40, 0], 0)] {
             let (g, begun) = in_a_row(s, lora, if sizes[2] == 0 { [sizes[0], sizes[1]] } else { sizes.to_vec() }, start)?
             // Every kind of step is in there, or this would show little.
-            for pipe in if lora { [FINE_STREAM, MEND, KEEP_SWISH] } else { [FINE_STREAM, MEND, TOGETHER] } {
+            let steps: Vec<u64> = [FINE_STREAM, MEND, if lora { KEEP_SWISH } else { TOGETHER }]
+            // Smol's width is no multiple of 256.
+            if s.width % 256 == 0 { steps.append_copy([VOTE, JOINT_PACK, FINE_PACK]) }
+            for pipe in steps {
                 let found = false
                 for act in g.d.acts { if act is .Run { pipe: p, .. } { if p == pipe { found = true } } }
                 assert found
@@ -799,6 +811,7 @@ test "shaders that keep a number apart touch only what the proofs say" {
         let head: u64 = 64
         tried(FINE_PACK, PACK_SPV, [1], [512, 64, 24576, 11, 16], 2, 16, head)?
         tried(FINE_SWISH, SWISH_SPV, [1], [512, 64, 24576, 11, 16, 6400], 2, 16, head)?
+        tried(VOTE, VOTE_SPV, [], [512, 64, 24576, 11, 16], 2, 1, head)?
         tried(KEEP_SWISH, SWISH_SPV, [1, 1], [512, 64, 24576, 11, 16, 6400], 2, 16, head)?
         let .Some(shape) = cards[0].tiles else { return }
         let .Some(s) = stream_settings(shape, 128, 128, 64, true) else { return }

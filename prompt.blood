@@ -19,6 +19,8 @@ pub struct Prompt {
     pub fine: bool = false
     /// pack.comp that way, or 0 to use the same one as rounds of guesses.
     pub pack: u64 = 0
+    /// pack.comp that keeps the same column of all vectors apart, and vote.comp, which chooses it; or 0.
+    pub pack_joint: u64 = 0, pub vote: u64 = 0
     /// How many cores share the work.
     pub cores: u64 = CORES
     /// The feed-forward gate that also rounds, or 0.
@@ -32,9 +34,10 @@ pub struct Prompt {
 }
 
 /// stream.comp and mend.comp for workgroups that make `tall` rows by `wide` vectors. `rate` says how fast
-/// it multiplies, in no particular unit, and `beside` how many workgroups fit on a core together.
+/// it multiplies, in no particular unit, and `beside` how many workgroups fit on a core together. `joint` is
+/// stream.comp for vectors that all have the same column kept apart, or 0.
 @derive(Copy)
-pub struct Shaped { pub pipe: u64, pub mend: u64, pub tall: u64, pub wide: u64, pub beside: u64, pub rate: f64 }
+pub struct Shaped { pub pipe: u64, pub mend: u64, pub tall: u64, pub wide: u64, pub beside: u64, pub rate: f64, pub joint: u64 = 0 }
 
 /// Workgroups are shared out by `groups`; `whole` says that each makes one tile, so nothing needs mending.
 @derive(Copy)
@@ -134,10 +137,10 @@ pub const BULK_AUTO: [u32; 1] = [0]
 pub const BULK_FINE: [u32; 1] = [1]
 
 /// stream.comp's settings, or none if the card can't. What is kept apart has to fit too if `fine`.
-pub fn stream_settings(t: TileShape, group: u32, tall: u32, wide: u32, fine: bool) -> Option<[u32; 8]> {
+pub fn stream_settings(t: TileShape, group: u32, tall: u32, wide: u32, fine: bool, joint: bool = false) -> Option<[u32; 8]> {
     let .Some(s) = bulk_settings(t, group, tall, wide) else { return .None }
     if fine && taken(t, tall, wide, fine) > t.shared { return .None }
-    .Some([s[0], s[1], s[2], s[3], s[4], s[5], s[6], if fine { 1 } else { 0 }])
+    .Some([s[0], s[1], s[2], s[3], s[4], s[5], s[6], if joint { 2 } else if fine { 1 } else { 0 }])
 }
 
 /// The shared memory that takes, in bytes.
@@ -171,13 +174,18 @@ pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) 
             g.prompt.shapes.push(Shaped {
                 pipe: g.d.pipeline(STREAM_SPV, settings)?, mend: g.d.pipeline(MEND_SPV, [tall, wide])?,
                 tall: tall.to_u64(), wide: wide.to_u64(), beside, rate: rate_of(settings),
+                joint: match stream_settings(tiles, group, tall, wide, true, true) { .Some(s) if g.prompt.fine => g.d.pipeline(STREAM_SPV, s)?, _ => 0 },
             })
         }
         if g.prompt.shapes.len() == 0 { std.sys.Stdio.eprintln("blama: this card can't do --bulk") } else {
             if tiles.cores > 0 { g.prompt.cores = tiles.cores.to_u64() }
             if g.pack == 0 { g.pack = g.d.pipeline(PACK_SPV, [0])? }
             let fine: u32 = if g.prompt.fine { 1 } else { 0 }
-            if g.prompt.fine { g.prompt.pack = g.d.pipeline(PACK_SPV, [fine])? }
+            if g.prompt.fine {
+                g.prompt.pack = g.d.pipeline(PACK_SPV, [fine])?
+                g.prompt.pack_joint = g.d.pipeline(PACK_SPV, [2])?
+                g.prompt.vote = g.d.pipeline(VOTE_SPV, [])?
+            }
             g.prompt.swish = g.d.pipeline(SWISH_SPV, [fine, 0])?
             g.prompt.swish_keep = g.d.pipeline(SWISH_SPV, [fine, 1])?
             g.find_flat(m, d)?
@@ -225,21 +233,37 @@ pub fn Gpu.mul_bulk(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) -> 
     if !g.bulks(t, set, x) { return false }
     let padded = (n + 15) / 16 * 16
     if g.holds != (x, n, t.cols) {
-        g.d.run(g.packer(), g.base, 0, [t.cols.to_u32(), x.to_u32(), g.packed.to_u32(), n.to_u32(), padded.to_u32()], t.cols / 256, padded)
-        g.d.settle()
+        g.round_off(x, t.cols, n, padded, g.joint(x))
         g.holds = (x, n, t.cols)
     }
     if g.prompt.shapes.len() > 0 {
         // What mend.comp adds waits where attention keeps its scores. Those are done with by now.
         let room = g.at.looks - g.prompt.spare
         let .Some(way) = share_out(g.prompt.shapes, g.prompt.cores, t.rows, t.cols / 256, n, room) else { return false }
-        g.stream(way, t, set, y, n)
+        g.stream(way, t, set, y, n, g.joint(x))
         return true
     }
     let (pipe, tall, wide) = if n <= TAIL && g.prompt.tail != 0 { (g.prompt.tail, TAIL_SHAPE.1.to_u64(), TAIL_SHAPE.2.to_u64()) } else { (g.prompt.bulk, g.prompt.tall, g.prompt.wide) }
     g.d.run(pipe, g.base, set, [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), g.packed.to_u32(), y.to_u32(), n.to_u32(), padded.to_u32()],
         (t.rows + tall - 1) / tall, (n + wide - 1) / wide)
     true
+}
+
+/// Whether the vectors at `x` get the same column kept apart, which is quicker to multiply with. What goes into
+/// attention and into the feed-forward step does: in Glimmer, 87 to 93% of the numbers there that stand far out
+/// of their block are in one column. Of those that come out of attention it is 83%, and of those that `down`
+/// takes 40%, so these keep the largest number of each vector.
+priv fn Gpu.joint(g: Gpu, x: u64) -> bool { g.prompt.pack_joint != 0 && x >= g.at.a && x < g.at.q }
+
+/// Rounds the vectors at `x` for stream.comp or bulk.comp, and waits for that.
+priv fn Gpu.round_off(mut g: Gpu, x: u64, cols: u64, n: u64, padded: u64, joint: bool) needs { Native } {
+    let push: [u32; 5] = [cols.to_u32(), x.to_u32(), g.packed.to_u32(), n.to_u32(), padded.to_u32()]
+    if joint {
+        g.d.run(g.prompt.vote, g.base, 0, push, cols / 256, 1)
+        g.d.settle()
+    }
+    g.d.run(if joint { g.prompt.pack_joint } else { g.packer() }, g.base, 0, push, cols / 256, padded)
+    g.d.settle()
 }
 
 /// What rounds the vectors of a prompt.
@@ -251,11 +275,11 @@ priv fn Gpu.bulks(g: Gpu, t: Tensor, set: u64, x: u64) -> bool {
 }
 
 /// Runs stream.comp on the vectors that `pack` left, shared out as `way` says.
-priv fn Gpu.stream(mut g: Gpu, way: Share, t: Tensor, set: u64, y: u64, n: u64) needs { Native } {
+priv fn Gpu.stream(mut g: Gpu, way: Share, t: Tensor, set: u64, y: u64, n: u64, joint: bool = false) needs { Native } {
     let s = g.prompt.shapes[way.shape]
     let carry = g.at.look + g.prompt.spare
     let tiles = (t.rows + s.tall - 1) / s.tall * ((n + s.wide - 1) / s.wide)
-    g.d.run(s.pipe, g.base, set, [
+    g.d.run(if joint { s.joint } else { s.pipe }, g.base, set, [
         t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), g.packed.to_u32(), y.to_u32(), n.to_u32(), ((n + 15) / 16 * 16).to_u32(),
         way.groups.to_u32(), carry.to_u32(),
     ], way.groups, 1)
@@ -334,15 +358,16 @@ pub fn Gpu.size_up(mut g: Gpu, m: Model, loud: bool) needs { Native, std.sys.Std
         // The second way stops inside tiles, unless a tile has only one block.
         let ways: Vec<Share> = [Share { shape: i, groups: tiles, whole: true, cost: 0.0 }]
         for groups in [some, tiles + 1] { if groups * s.tall * s.wide <= g.at.looks { ways.push(Share { shape: i, groups, whole: false, cost: 0.0 }) } }
+        let tries: Vec<(Share, bool)> = []
+        for way in ways { tries.push((way, false)); if s.joint != 0 { tries.push((way, true)) } }
         let off: f64 = 0.0
-        for way in ways {
+        for (way, joint) in tries {
             let none: Vec<f32> = Vec.filled(n * t.rows, 0.0)
             g.stage.write_f32(0, none)
             g.d.carry(g.stage, 0, g.work, out * 4, none.len() * 4)
             g.d.hand_over()
-            g.d.run(g.packer(), g.base, 0, [t.cols.to_u32(), src.to_u32(), g.packed.to_u32(), n.to_u32(), n.to_u32()], blocks, n)
-            g.d.settle()
-            g.stream(way, t, sets[0], out, n)
+            g.round_off(src, t.cols, n, n, joint)
+            g.stream(way, t, sets[0], out, n, joint)
             g.mend()
             let got = g.fetch(out, n * t.rows)?
             for k in 0..n / 16 { off = std.num.max(off, apart(std.slice.to_vec(got[k * good.len()..(k + 1) * good.len()]), good)) }
