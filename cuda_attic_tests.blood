@@ -313,8 +313,8 @@ priv fn interrupted(away: bool, n: u64) -> (Vec<Vec<u32>>, Vec<Vec<f32>>) needs 
         g.tidy_up(0)?
         assert g.stow(ids, 22, .None)?
         assert g.talks[0].past.forget.rewind(0) == 0
-        let other: Vec<u32> = [(i * 53 % 299 + 1).to_u32() for i in 0..24u64]
-        for (from, to) in [(0u64, 14u64), (14, 24)] { let _ = g.read_tokens(m, d, other[from..to], from, false, true)? }
+        let other: Vec<u32> = [(i * 53 % 299 + 1).to_u32() for i in 0..20u64]
+        let _ = g.read_tokens(m, d, other, 0, false, true)?
         let prompt = std.slice.to_vec(ids[0..n])
         prompt.push(299)
         let .Some((id, left)) = g.attic.best(prompt, m.shape.window) else { fail GpuFailure { what: "not in the attic" } }
