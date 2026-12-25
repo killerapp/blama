@@ -1,0 +1,100 @@
+namespace blama
+
+// What the layers of a model remember, on an NVIDIA card: keys and values in 16 bits. The bookkeeping is that of
+// forget.blood. Here are the copies it asks for, and the step that puts guesses that came true side by side.
+
+/// `layers` are the keys and values of the layers with a window, and `each` how many bytes a token's keys take, as many as its
+/// values.
+pub struct CudaPast { pub forget: Forget, pub layers: Vec<(Span_, Span_)>, priv each: u64, priv window: u64, priv slots: Vec<Near_> }
+
+/// For batches of up to `batch` tokens. `forget.most` says how many tokens the layers' memory needs room for at most.
+pub fn CudaPast.new(window: u64, each: u64, batch: u64, whole: bool) -> CudaPast {
+    let forget = Forget.new(window, whole)
+    // Room for the window twice and for two batches, so that what moves never overlaps where it goes.
+    if forget.most != std.u64.MAX { forget.most = 2 * window + 2 * batch }
+    CudaPast { forget, layers: [], each, window, slots: [] }
+}
+
+/// Gets these layers ready for `n` tokens from the conversation's token `start` on, and answers where in their memory those
+/// go. Everything on the card happens in order, so nothing waits here.
+pub fn Cuda.make_way(mut c: Cuda, mut p: CudaPast, start: u64, n: u64) -> u64 needs { Cudas } fails { GpuFailure } {
+    if p.layers.len() == 0 {
+        p.forget.kept = Kept { from: 0, held: start + n }
+        return start
+    }
+    let span = p.forget.span() * p.each
+    if p.forget.back is .Some((slot, count)) {
+        for j in 0..p.layers.len() {
+            let (keys, values) = p.layers[j]
+            c.bring(p.slots[slot], j * 2 * span, keys, 0, count * p.each)?
+            c.bring(p.slots[slot], (j * 2 + 1) * span, values, 0, count * p.each)?
+        }
+        p.forget.back = .None
+    }
+    let room = p.layers[0].0.size / p.each
+    let (berth, saves) = p.forget.take(start, n, room)
+    for s in saves {
+        while p.slots.len() <= s.slot { p.slots.push(c.near(p.layers.len() * 2 * span)?) }
+        for j in 0..p.layers.len() {
+            let (keys, values) = p.layers[j]
+            c.keep(keys, s.from * p.each, p.slots[s.slot], j * 2 * span, s.count * p.each)?
+            c.keep(values, s.from * p.each, p.slots[s.slot], (j * 2 + 1) * span, s.count * p.each)?
+        }
+    }
+    if berth.moved is .Some(from) {
+        for (keys, values) in p.layers { c.slide(keys, values, from, p.window, p.each)? }
+    }
+    berth.at
+}
+
+/// Moves `count` tokens of `each` bytes from place `from` to the front.
+pub fn Cuda.slide(mut c: Cuda, keys: Span_, values: Span_, from: u64, count: u64, each: u64) needs { Cudas } fails { GpuFailure } {
+    assert from >= count
+    c.carry(keys, from * each, keys, 0, count * each)?
+    c.carry(values, from * each, values, 0, count * each)?
+}
+
+/// Room for `size` bytes that begins with all of `old`, which is given back.
+pub fn Cuda.widen(mut c: Cuda, old: Span_, size: u64) -> Span_ needs { Cudas } fails { GpuFailure } {
+    let new = c.span(size)?
+    c.carry(old, 0, new, 0, old.size)?
+    c.drop_span(old)?
+    new
+}
+
+/// Most guesses of a round.
+priv const MOVED: u64 = 15
+
+/// tidy.comp: moves what was remembered of guesses that came true next to what they follow. There is one group, with a
+/// thread for every 8 bytes of a token's keys, which are `each` bytes. Takes the places of the first guess that came true in
+/// keys and in values, where it will be. Then how many there are, and where each comes from: how many places after that,
+/// 4 bits for each, in two words.
+pub fn tidy_program(each: u64) -> Program {
+    assert each % 8 == 0 && each / 8 <= 1024
+    let k = Ptx.new()
+    let (keys, values) = (k.address(0), k.address(1))
+    let (count, early, late) = (k.count(2), k.count(3), k.count(4))
+    let me = k.given("%tid.x")
+    // A thread reads all of its part before it writes any, and nobody else touches that.
+    let found: Vec<(Val, Val, Val)> = []
+    for base in [keys, values] {
+        let at = k.reach(base, me, 8)
+        for t in 0..MOVED {
+            let from = k.words("and.b32", [k.words("shr.u32", [if t < 8 { early } else { late }, .Num((t % 8 * 4).to_i64())]), .Num(15)])
+            let there = k.asks("setp.gt.s32", [count, .Num(t.to_i64())])
+            let x = k.long()
+            let place = k.reach(at, from, each.to_i64())
+            k.only(there, "ld.global.b64 ${x.text()}, ${spot_text(place, 0)}")
+            found.push((x, k.longs("add.s64", [at, .Num((t * each).to_i64())]), there))
+        }
+    }
+    for (x, to, there) in found { k.only(there, "st.global.b64 ${spot_text(to, 0)}, ${x.text()}") }
+    k.done("tidying up", each / 8, 0, 2, 3)
+}
+
+/// Runs it for memories where the batch with those guesses begins at place `at`. `taken` has their places in the batch.
+pub fn Cuda.tidy(mut c: Cuda, tidy: Kernel, layers: Vec<(Span_, Span_)>, each: u64, at: u64, taken: Vec<u64>) needs { Cudas } fails { GpuFailure } {
+    let from: [u32; 2] = [0, 0]
+    for i in 0..taken.len() { from[i / 8] |= (taken[i] - 1).to_u32() << (i % 8 * 4).to_u32() }
+    for (keys, values) in layers { c.run(tidy, [keys.at + (at + 1) * each, values.at + (at + 1) * each], [taken.len().to_u32(), from[0], from[1]], 1, 1)? }
+}
