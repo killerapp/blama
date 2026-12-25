@@ -150,23 +150,30 @@ test "a pass with a LoRA on the paper NVIDIA card gives the processor's scores" 
     } }
 }
 
-test "every way of rounding gives the processor's scores on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
-        let p = Pair.new()?
-        let ids = some_words(0, 12)
-        let want = p.m.read(p.d, mut p.mem, ids, true)?
-        let seen: Vec<Vec<f32>> = []
-        let ways: Vec<Weighers> = []
-        for rounds in [Bytes8.Blocks(2), .Blocks(1), .Worth, .Token] {
-            p.g.round_by(rounds)?
-            ways.push(p.g.its_weighers())
-            seen.push(p.on_card(ids, 0, true, false)?)
-            alike(seen[seen.len() - 1], want)
-        }
-        assert seen[0] != seen[1] && seen[1] != seen[2]
-        p.g.use_weighers(ways[0])
-        assert p.on_card(ids, 0, true, false)? == seen[0]
-    } }
+/// Reads the same with each of `rounds`, and goes back to the first.
+priv fn round_each(rounds: [Bytes8]) needs { Cudas, Call, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { Fault, GpuFailure } {
+    let p = Pair.new()?
+    let ids = some_words(0, 12)
+    let want = p.m.read(p.d, mut p.mem, ids, true)?
+    let seen: Vec<Vec<f32>> = []
+    let ways: Vec<Weighers> = []
+    for r in rounds {
+        p.g.round_by(r)?
+        ways.push(p.g.its_weighers())
+        seen.push(p.on_card(ids, 0, true, false)?)
+        alike(seen[seen.len() - 1], want)
+    }
+    assert seen[0] != seen[1]
+    p.g.use_weighers(ways[0])
+    assert p.on_card(ids, 0, true, false)? == seen[0]
+}
+
+test "two columns apart or one give the processor's scores on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } { round_each([.Blocks(2), .Blocks(1)])? } }
+}
+
+test "a column apart where it helps or one scale a token give the processor's scores on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } { round_each([.Worth, .Token])? } }
 }
 
 test "guesses that branch and the likeliest tokens on the paper NVIDIA card" {
