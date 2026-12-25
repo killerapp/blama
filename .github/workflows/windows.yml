@@ -33,10 +33,12 @@ jobs:
       - run: blood build blama.main -o blama.exe
       - name: Run it
         run: |
-          pip install gguf numpy
+          pip install gguf numpy pillow
           python tools/compare.py .\blama.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python tools/calls.py .\blama.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools/pictures.py .\blama.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
           # The build machine has no graphics card, so only check that blama says so and carries on.
           .\blama.exe --gpus

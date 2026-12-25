@@ -371,8 +371,8 @@ priv const KEPT_NUMBERS: u64 = 134217728
 
 /// What is known of one picture. `vectors` is empty until it was looked at, and again once it's too old.
 pub struct Page { pub mark: [u8; 32], pub vectors: Vec<f32> = [], pub used: u64 = 0 }
-/// The pictures seen so far.
-pub struct Album { pub pages: Vec<Page> = [], pub clock: u64 = 0 }
+/// The pictures seen so far. `most` is how many numbers it keeps.
+pub struct Album { pub pages: Vec<Page> = [], pub clock: u64 = 0, pub most: u64 = KEPT_NUMBERS }
 
 /// The number of a picture, the same one each time.
 pub fn Album.page(mut a: Album, p: Shown) -> u64 fails { BadChat } {
@@ -408,7 +408,7 @@ pub fn Album.keep(mut a: Album, page: u64, move vectors: Vec<f32>) {
             all += a.pages[i].vectors.len()
             if a.pages[i].vectors.len() > 0 && a.pages[i].used < a.pages[oldest].used { oldest = i }
         }
-        if all <= KEPT_NUMBERS || oldest == page { return }
+        if all <= a.most || oldest == page { return }
         a.pages[oldest].vectors = []
     }
 }
@@ -465,5 +465,7 @@ pub fn Eyes.fetch(e: Eyes, url: str) -> Shown fails { BadChat } {
     e.show(bytes[0..n])?
 }
 
-/// What the language model sees of a picture. `d` is the picture file.
-pub fn Memory.see(mut mem: Memory, e: Eyes, d: [u8], p: Shown) -> Vec<f32> needs { std.tasks.Tasks, Native } fails { GpuFailure } { e.see(d, p) }
+/// What the language model sees of a picture, on the card if it is ready for that. `d` is the picture file.
+pub fn Memory.see(mut mem: Memory, e: Eyes, d: [u8], p: Shown) -> Vec<f32> needs { std.tasks.Tasks, Native } fails { GpuFailure } {
+    if mem.gpu.len() > 0 && mem.gpu[0].gaze.len() > 0 { mem.gpu[0].see(e, d, p)? } else { e.see(d, p) }
+}

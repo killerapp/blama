@@ -159,18 +159,22 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native } fails { 
     defer unmap(move seen)
     let eyes: Option<Eyes> = if sight == "" { .None } else { .Some(Eyes.load(seen.view_of(), m, most_seen)?) }
     let gpus: Vec<Gpu> = []
+    // What it takes to look at pictures on the card.
+    let on_card = gpu && (if eyes is .Some(e) { e.even() } else { false })
+    let (least, beside): (u64, u64) = if eyes is .Some(e) && on_card { e.room() } else { (0, 0) }
     if drafter != "" {
         if !gpu { fail BadUse { why: "--drafter needs --gpu" } }
         let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
         defer unmap(move more)
         let r = Drafter.load(more.view_of(), m)?
-        let g = Gpu.open(m, d, gpu_layers, card, room, r.size(), rounded, whole)?
+        let g = Gpu.open(m, d, gpu_layers, card, room, r.size() + beside, rounded, whole, least)?
         g.attach(move r, more.view_of())?
         gpus.push(move g)
     } else if gpu {
-        let g = Gpu.open(m, d, gpu_layers, card, room, 0, rounded, whole)?
+        let g = Gpu.open(m, d, gpu_layers, card, room, beside, rounded, whole, least)?
         gpus.push(move g)
     }
+    if eyes is .Some(e) && on_card { gpus[0].watch_pictures(e, seen.view_of())? }
     if gpus.len() > 0 {
         let before = std.sys.Clock.now()
         // Rounding is part of how these weights were trained, so nobody has to ask for it either.

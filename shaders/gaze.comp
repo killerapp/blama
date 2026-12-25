@@ -1,0 +1,154 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+// Does what stare.comp does, for one head of ASKING patches at once, on hardware that multiplies small matrices
+// whole. It goes through the window KEPT patches at a time, as glimpse.comp goes through what is remembered.
+layout(constant_id = 0) const uint GROUP = 256; // invocations in a workgroup
+layout(constant_id = 1) const uint HEAD = 64; // a head's numbers; a multiple of 16
+layout(constant_id = 2) const uint EDGE = 16;
+layout(constant_id = 3) const uint SUB = 32; // invocations in a subgroup
+layout(constant_id = 4) const uint ASKING = 32; // 32 or 64
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer Work { float w[]; };
+layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
+layout(push_constant) uniform P { uint width, q, k, v, dst, from, count; };
+
+const uint KEPT = 64;
+const uint LOTS = HEAD / 4;
+const uint SUBS = GROUP / SUB;
+const uint HELD = EDGE * EDGE / SUB; // numbers of a tile one invocation holds
+const uint DEEPS = HEAD / EDGE; // tiles from one end of a head to the other
+const uint DOWNS = ASKING / EDGE;
+// Tiles of the scores, and of the blend, that a subgroup makes.
+const uint LOOKS = (DOWNS * (KEPT / EDGE) + SUBS - 1) / SUBS;
+const uint BLENDS = (DOWNS * DEEPS + SUBS - 1) / SUBS;
+const uint EACH = KEPT * LOTS / GROUP; // lots of four numbers one invocation fetches
+const uint LANES = GROUP / ASKING; // invocations that share a query's scores
+const float LEAST = -1e38;
+shared int spots[EDGE * EDGE];
+// Queries, keys or values, a patch after the other.
+shared f16vec4 held[KEPT * LOTS];
+shared float scores[ASKING * KEPT];
+shared float16_t shares[ASKING * KEPT];
+shared float best[GROUP];
+shared float shrink[ASKING];
+
+#define Scores coopmat<float, gl_ScopeSubgroup, EDGE, EDGE, gl_MatrixUseAccumulator>
+#define Left coopmat<float16_t, gl_ScopeSubgroup, EDGE, EDGE, gl_MatrixUseA>
+#define Right coopmat<float16_t, gl_ScopeSubgroup, EDGE, EDGE, gl_MatrixUseB>
+
+// 65504 is the most 16 bits hold.
+f16vec4 small(vec4 v) { return f16vec4(clamp(v, -65504.0, 65504.0)); }
+
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint sub = gl_SubgroupID;
+    uint first = gl_WorkGroupID.x * ASKING;
+    // Where this head begins in each vector, in lots of four.
+    uint g = gl_WorkGroupID.y * LOTS;
+    uint wide = width / 4;
+    uint row = me / LANES;
+    uint lane = me % LANES;
+    [[unroll]] for (uint i = me; i < EDGE * EDGE; i += GROUP) spots[i] = int(i);
+    // Past the last patch, it is done again and not written.
+    [[unroll]] for (uint i = me; i < ASKING * LOTS; i += GROUP)
+        held[i] = small(w4[q / 4 + (from + min(first + i / LOTS, count - 1)) * wide + g + i % LOTS] / sqrt(float(HEAD)));
+    barrier();
+    coopmat<int, gl_ScopeSubgroup, EDGE, EDGE, gl_MatrixUseAccumulator> where;
+    coopMatLoad(where, spots, 0, EDGE, gl_CooperativeMatrixLayoutRowMajor);
+    Left asked[LOOKS * DEEPS];
+    [[unroll]] for (uint l = 0; l < LOOKS; l++) {
+        uint tile = (sub * LOOKS + l) % (DOWNS * (KEPT / EDGE));
+        [[unroll]] for (uint c = 0; c < DEEPS; c++)
+            coopMatLoad(asked[l * DEEPS + c], held, tile / (KEPT / EDGE) * EDGE * LOTS + c * EDGE / 4, LOTS, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    Scores mix_[BLENDS];
+    [[unroll]] for (uint l = 0; l < BLENDS; l++) mix_[l] = Scores(0.0);
+
+    float top = LEAST;
+    float sum = 0.0;
+    vec4 next[EACH];
+    [[unroll]] for (uint i = 0; i < EACH; i++) {
+        uint at = me + i * GROUP;
+        next[i] = w4[k / 4 + (from + min(at / LOTS, count - 1)) * wide + g + at % LOTS];
+    }
+    for (uint p = 0; p < count; p += KEPT) {
+        barrier();
+        [[unroll]] for (uint i = 0; i < EACH; i++) held[me + i * GROUP] = small(next[i]);
+        // The values are asked for now, and needed after the scores.
+        [[unroll]] for (uint i = 0; i < EACH; i++) {
+            uint at = me + i * GROUP;
+            next[i] = w4[v / 4 + (from + min(p + at / LOTS, count - 1)) * wide + g + at % LOTS];
+        }
+        barrier();
+        [[unroll]] for (uint l = 0; l < LOOKS; l++) {
+            uint tile = sub * LOOKS + l;
+            uint across = tile % (KEPT / EDGE);
+            Scores s = Scores(0.0);
+            [[unroll]] for (uint c = 0; c < DEEPS; c++) {
+                Right b;
+                coopMatLoad(b, held, across * EDGE * LOTS + c * EDGE / 4, LOTS, gl_CooperativeMatrixLayoutColumnMajor);
+                s = coopMatMulAdd(asked[l * DEEPS + c], b, s);
+            }
+            if (tile < DOWNS * (KEPT / EDGE)) coopMatStore(s, scores, tile / (KEPT / EDGE) * EDGE * KEPT + across * EDGE, KEPT, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+        float most = LEAST;
+        [[unroll]] for (uint i = lane; i < KEPT; i += LANES) if (p + i < count) most = max(most, scores[row * KEPT + i]);
+        best[me] = most;
+        barrier();
+        [[unroll]] for (uint i = 0; i < LANES; i++) most = max(most, best[row * LANES + i]);
+        float before = top;
+        top = max(top, most);
+        float less = exp(before - top);
+        if (lane == 0) shrink[row] = less;
+        most = 0.0;
+        [[unroll]] for (uint i = lane; i < KEPT; i += LANES) {
+            float a = p + i < count ? exp(scores[row * KEPT + i] - top) : 0.0;
+            shares[row * KEPT + i] = float16_t(a);
+            most += a;
+        }
+        // The best scores have all been read once everyone is past this one.
+        barrier();
+        best[me] = most;
+        [[unroll]] for (uint i = 0; i < EACH; i++) held[me + i * GROUP] = small(next[i]);
+        if (p + KEPT < count) {
+            [[unroll]] for (uint i = 0; i < EACH; i++) {
+                uint at = me + i * GROUP;
+                next[i] = w4[k / 4 + (from + min(p + KEPT + at / LOTS, count - 1)) * wide + g + at % LOTS];
+            }
+        }
+        barrier();
+        sum *= less;
+        [[unroll]] for (uint i = 0; i < LANES; i++) sum += best[row * LANES + i];
+        [[unroll]] for (uint l = 0; l < BLENDS; l++) {
+            uint tile = (sub * BLENDS + l) % (DOWNS * DEEPS);
+            uint down = tile / DEEPS;
+            [[unroll]] for (uint e = 0; e < HELD; e++) mix_[l][e] *= shrink[down * EDGE + uint(where[e]) / EDGE];
+            [[unroll]] for (uint c = 0; c < KEPT / EDGE; c++) {
+                Left a;
+                Right b;
+                coopMatLoad(a, shares, down * EDGE * KEPT + c * EDGE, KEPT, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, held, c * EDGE * LOTS + tile % DEEPS * EDGE / 4, LOTS, gl_CooperativeMatrixLayoutRowMajor);
+                mix_[l] = coopMatMulAdd(a, b, mix_[l]);
+            }
+        }
+    }
+
+    barrier();
+    if (lane == 0) shrink[row] = 1.0 / sum;
+    barrier();
+    [[unroll]] for (uint l = 0; l < BLENDS; l++) {
+        uint tile = sub * BLENDS + l;
+        if (tile >= DOWNS * DEEPS) break;
+        [[unroll]] for (uint e = 0; e < HELD; e++) {
+            uint spot = uint(where[e]);
+            uint r = tile / DEEPS * EDGE + spot / EDGE;
+            if (first + r < count) w[dst + ((from + first + r) * wide + g) * 4 + tile % DEEPS * EDGE + spot % EDGE] = mix_[l][e] * shrink[r];
+        }
+    }
+}

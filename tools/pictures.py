@@ -10,6 +10,7 @@ import base64, json, os, socket, subprocess, sys, tempfile, time, urllib.error, 
 import numpy as np
 from PIL import Image
 from gguf import GGMLQuantizationType as T, GGUFWriter
+from gguf.quants import dequantize
 from compare import tensor, write
 
 SPECIAL = ['<|start|>', '<|message|>', '<|eot|>', '<|eom|>', '<|image_start|>', '<|image_end|>']
@@ -24,7 +25,8 @@ def half(a):
     # BF16 is the upper half of a 32-bit float.
     return (a.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16).view(np.uint8)
 
-def eyes(path, W, H, heads, layers, side, t, version, seed=3):
+def eyes(path, W, H, heads, layers, side, t, version, full=False, seed=3):
+    # With `full`, the same weights, unpacked.
     rng = np.random.default_rng(seed)
     w = GGUFWriter(path, 'clip')
     w.add_bool('clip.has_vision_encoder', True); w.add_string('clip.vision.projector_type', 'muse-glimmer' + version)
@@ -36,10 +38,12 @@ def eyes(path, W, H, heads, layers, side, t, version, seed=3):
     def norm(name): w.add_tensor(name + '.weight', (1 + 0.2 * rng.standard_normal(W)).astype(np.float32)); plain(name + '.bias', W, size=0.1)
     def mat(name, rows, cols, t):
         a = tensor(rng, rows, cols, t)
-        w.add_tensor(name + '.weight', a, raw_dtype=None if t == T.F32 else t); plain(name + '.bias', rows, size=0.1)
+        if full and t != T.F32: a = dequantize(a, t).astype(np.float32)
+        w.add_tensor(name + '.weight', a, raw_dtype=None if a.dtype == np.float32 else t); plain(name + '.bias', rows, size=0.1)
     def join(name, rows, cols):
-        a = rng.standard_normal((rows, cols)) / np.sqrt(cols) * 1.5
-        w.add_tensor(name + '.weight', a.astype(np.float32) if t == T.F32 else half(a), raw_dtype=None if t == T.F32 else T.BF16)
+        a = half(rng.standard_normal((rows, cols)) / np.sqrt(cols) * 1.5)
+        if full or t == T.F32: w.add_tensor(name + '.weight', dequantize(a, T.BF16).astype(np.float32))
+        else: w.add_tensor(name + '.weight', a, raw_dtype=T.BF16)
     for more in ('', '.1'): plain('v.patch_embd.weight' + more, W, 3, 14, 14, size=0.05)
     plain('v.position_embd.weight', side * side, W); norm('v.pre_ln'); norm('v.post_ln')
     fine = T.F32 if t == T.F32 else T.Q8_0
@@ -67,12 +71,12 @@ def post(port, path, body):
     r = urllib.request.Request(f'http://127.0.0.1:{port}{path}', json.dumps(body).encode(), {'Content-Type': 'application/json'})
     return json.load(urllib.request.urlopen(r))
 
-def ask(port, url, text='What is this?'):
-    body = {'messages': [{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': url}}, {'type': 'text', 'text': text}]}], 'max_tokens': 12, 'temperature': 0}
+def ask(port, *urls, text='What is this?'):
+    body = {'messages': [{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': u}} for u in urls] + [{'type': 'text', 'text': text}]}], 'max_tokens': 12, 'temperature': 0}
     try: a = post(port, '/v1/chat/completions', body)
-    except urllib.error.HTTPError as e: return e.code, json.load(e)['error']['message'], 0
+    except urllib.error.HTTPError as e: return e.code, json.load(e)['error']['message'], 0, 0
     m = a['choices'][0]['message']
-    return 200, (m.get('reasoning_content') or '') + (m['content'] or ''), a['timings']['cache_n']
+    return 200, (m.get('reasoning_content') or '') + (m['content'] or ''), a['timings']['cache_n'], a['usage']['prompt_tokens']
 
 def served(command, use):
     with socket.socket() as s: s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
@@ -101,10 +105,10 @@ if __name__ == '__main__':
                 '-L' + lib, '-lmtmd', '-lllama', '-lggml', '-lggml-base', '-Wl,-rpath,' + lib)
         for n, (w, h) in enumerate(SIZES): picture(at(f'{n}.png'), w, h, n)
         for n, shape in enumerate(SHAPES):
-            eyes(at(f'eyes{n}.gguf'), *shape)
+            eyes(at(f'eyes{n}.gguf'), *shape); eyes(at(f'full{n}.gguf'), *shape, full=True)
             for i in range(len(SIZES)):
-                def look(*more):
-                    run(blama, at('text.gguf'), '--mmproj', at(f'eyes{n}.gguf'), '--image', at(f'{i}.png'), '--image-max-tokens', str(MOST), '--dump', at('out'), *more)
+                def look(*more, file='eyes'):
+                    run(blama, at('text.gguf'), '--mmproj', at(f'{file}{n}.gguf'), '--image', at(f'{i}.png'), '--image-max-tokens', str(MOST), '--dump', at('out'), *more)
                     return np.fromfile(at('out'), np.float32).reshape(-1, TEXT)
                 own, name = look(), f'{shape[5].name}{shape[6]} {SIZES[i][0]}x{SIZES[i][1]}'
                 if llama:
@@ -112,17 +116,20 @@ if __name__ == '__main__':
                     far = off(own, np.fromfile(at('out'), np.float32).reshape(-1, TEXT))
                     check(f'{name}: {len(own)} vectors, off from llama.cpp by', far < (2e-3 if shape[5] == T.F32 else 0.1), f' {far:.1e} of the spread')
                 if options:
-                    # The processor rounds vectors to 8 bits before packed weights, and a card doesn't.
-                    far = off(look(*options), own)
-                    check(f'{name}: {len(own)} vectors, off from the processor by', far < (5e-3 if shape[5] == T.F32 else 0.1), f' {far:.1e} of the spread')
+                    # The processor rounds vectors to 8 bits before packed weights, and a card doesn't, so it gets full ones.
+                    far = off(look(*options), look(file='full'))
+                    check(f'{name}: {len(own)} vectors, off from the processor by', far < 5e-3, f' {far:.1e} of the spread')
         # The same reply over the API, without looking at the picture twice.
         see = ['--mmproj', at('eyes0.gguf')]
         url = lambda n: 'data:image/png;base64,' + base64.b64encode(open(at(f'{n}.png'), 'rb').read()).decode()
-        def talk(port): return [ask(port, url(0)), ask(port, url(0)), ask(port, url(1)), ask(port, 'data:image/png;base64,AAAA'), ask(port, 'https://example.com/a.png')]
-        one, again, other, broken, far = served([blama, at('text.gguf'), *see, *options, '--serve'], talk)
+        def talk(port): return [ask(port, url(0)), ask(port, url(0)), ask(port, url(1)), ask(port, 'data:image/png;base64,AAAA'), ask(port, 'https://example.com/a.png'), ask(port, url(1), url(0)), ask(port, url(0), text='\U0010fffe What \U0010fffe1\U0010fffe is this?')]
+        one, again, other, broken, far, two, odd = served([blama, at('text.gguf'), *see, *options, '--serve'], talk)
         check('API: the same picture is read once', one[0] == 200 and one[:2] == again[:2] and one[2] == 0 and again[2] > 4)
         check('API: another picture is read anew', other[0] == 200 and other[2] < again[2])
         check('API: refuses damaged and distant pictures', broken[0] == far[0] == 400, f' ({broken[1]}; {far[1]})')
+        # The first picture has 4 pieces, the second 30, and each a token before and after.
+        check('API: two pictures in one message', two[0] == 200 and one[3] - 6 == other[3] - 32 == two[3] - 38)
+        check('API: a mark in the text is no picture', odd[0] == 200 and odd[3] < one[3] + 20)
         blind = served([blama, at('text.gguf'), *options, '--serve'], lambda port: ask(port, url(0)))
         check('API: says how to see', blind[0] == 400 and '--mmproj' in blind[1])
         if llama:

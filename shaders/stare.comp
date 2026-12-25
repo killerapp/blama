@@ -1,0 +1,50 @@
+#version 450
+// Attention between patches of a picture, where every one of a window sees all others. A workgroup answers for
+// one head of one patch. Each invocation blends its own share of the window, scaled by the best score it has met.
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint HEAD = 64; // a head's numbers; a multiple of 4
+layout(set = 0, binding = 0) buffer Work { float w[]; };
+layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
+// The window is `count` patches from `from` on.
+layout(push_constant) uniform P { uint width, q, k, v, dst, from, count; };
+const uint LOTS = HEAD / 4;
+shared vec4 part[32 * LOTS];
+shared float tops[32];
+shared float sums[32];
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint at = gl_WorkGroupID.y * HEAD;
+    uint mine = ((from + gl_WorkGroupID.x) * width + at) / 4;
+    vec4 ask[LOTS];
+    vec4 mix_[LOTS];
+    for (uint i = 0; i < LOTS; i++) { ask[i] = w4[q / 4 + mine + i] / sqrt(float(HEAD)); mix_[i] = vec4(0.0); }
+    float top = -1e38;
+    float sum = 0.0;
+    for (uint p = me; p < count; p += 32) {
+        uint there = ((from + p) * width + at) / 4;
+        float s = 0.0;
+        for (uint i = 0; i < LOTS; i++) s += dot(ask[i], w4[k / 4 + there + i]);
+        if (s > top) {
+            float less = exp(top - s);
+            sum *= less;
+            for (uint i = 0; i < LOTS; i++) mix_[i] *= less;
+            top = s;
+        }
+        float a = exp(s - top);
+        sum += a;
+        for (uint i = 0; i < LOTS; i++) mix_[i] += a * w4[v / 4 + there + i];
+    }
+    tops[me] = top;
+    sums[me] = sum;
+    for (uint i = 0; i < LOTS; i++) part[me * LOTS + i] = mix_[i];
+    barrier();
+    for (uint j = 0; j < 32; j++) top = max(top, tops[j]);
+    sum = 0.0;
+    for (uint j = 0; j < 32; j++) sum += sums[j] * exp(tops[j] - top);
+    for (uint i = me; i < LOTS; i += 32) {
+        vec4 all = vec4(0.0);
+        for (uint j = 0; j < 32; j++) all += part[j * LOTS + i] * exp(tops[j] - top);
+        all /= sum;
+        for (uint c = 0; c < 4; c++) w[dst + mine * 4 + i * 4 + c] = all[c];
+    }
+}

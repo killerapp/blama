@@ -91,6 +91,8 @@ pub struct Gpu {
     priv prompt: Prompt
     /// Glimmer's drafter, if one is loaded.
     pub draft: Vec<Draft>
+    /// What looks at pictures, if a picture file is loaded.
+    pub gaze: Vec<Gaze> = []
     /// Which new token each one follows, for the next `read` of guesses that branch (see `sight_of`), or none.
     pub before: Vec<u64> = []
     /// Guesses that came true and don't lie side by side yet, and tidy.comp, which moves them.
@@ -219,8 +221,8 @@ pub fn gpu_list() -> Vec<Graphics> needs { Native } fails { GpuFailure } {
 /// how many remembered tokens to make space for at first, and `spare` how many bytes to leave free for
 /// a drafter. `rounded` is for `Gpu.tune`: with bytes.comp's way, subgroups and tiles in it, that lets the card
 /// round vectors to 8 bits to check guesses. Empty, it never does. With `whole`, every layer remembers the whole
-/// conversation, also those that can't look back that far.
-pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room: u64, spare: u64, rounded: Vec<u32>, whole: bool = false) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
+/// conversation, also those that can't look back that far. The working buffer gets room for at least `least` numbers.
+pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room: u64, spare: u64, rounded: Vec<u32>, whole: bool = false, least: u64 = 0) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
     let s = m.shape
     let v = Vulkan.open()?
     let cards = v.cards()?
@@ -237,7 +239,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
 
     let kv = s.kv_heads * s.head
     let forget = Forget.new(s.window, whole)
-    let (_, floats) = places(m, room)
+    let floats = std.num.max(places(m, room).1, least)
     let count: u64 = match layers {
         .Some(n) => std.num.min(n, s.layers),
         .None => {
@@ -257,7 +259,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
     }
     let adjusted: u64 = 0
     for y in m.layers { adjusted += y.bends.len() }
-    let dev = v.device(c, (s.layers * 9 + adjusted * 2 + 3 + DRAFT_SETS).to_u32())?
+    let dev = v.device(c, (s.layers * 9 + adjusted * 2 + 3 + DRAFT_SETS + GAZE_SETS).to_u32())?
 
     let norms: Vec<f32> = []
     let out_norm = tuck(mut norms, m.out_norm)
