@@ -185,7 +185,7 @@ pub fn Ptx.add_up(mut k: Ptx, rounds: Bytes8, f: [Val; 4], sums: [Val; 4], about
     for row: u64 in 0..2 { for v: u64 in 0..2 {
         let (sum, to) = (sums[row * 2 + v], f[row * 2 + v])
         // NVIDIA's assembler has to widen numbers for a 24-bit multiplication first, so this takes a 32-bit one. Doing this for
-        // all tiles at once takes fewer loads, but was up to 37% slower on a 4090: the tensor cores had to wait.
+        // all tiles at once takes fewer loads, but was up to 45% slower on a 4090: the tensor cores had to wait.
         for c in 0..rounds.kept() { sum = k.words("mad.lo.s32", [apart[c][row], about.lacks[v][c], sum]) }
         let x = k.reals("cvt.rn.f32.s32", [sum])
         if rounds != .Token { x = k.reals("mul.rn.f32", [x, about.scale[v]]) }
