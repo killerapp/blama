@@ -444,9 +444,9 @@ pub struct Lookers { priv s: Looks, priv kernels: Vec<(u64, bool, Kernel)>, priv
 /// Has them compiled. `s.asks` and `s.branching` don't matter here.
 pub fn Cuda.lookers(mut c: Cuda, s: Looks) -> Lookers needs { Cudas } fails { GpuFailure } {
     let all = Lookers { s, kernels: [], gathers: [] }
-    for asks: u64 in [16, 32] {
+    for asks: u64 in [16u64, 32] {
         for branching in [false, true] { all.kernels.push((asks, branching, c.load(look_program(Looks { asks, branching, ..s }))?)) }
-        for lanes: u64 in [1, 8] { all.gathers.push((asks, lanes, c.load(gather_program(Looks { asks, ..s }, lanes))?)) }
+        for lanes: u64 in [1u64, 8] { all.gathers.push((asks, lanes, c.load(gather_program(Looks { asks, ..s }, lanes))?)) }
     }
     all
 }
