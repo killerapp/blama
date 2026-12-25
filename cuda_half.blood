@@ -209,8 +209,8 @@ priv struct HalfPart { kind: Kind, at: u64, rows: u64, first: u64, stride: u64 }
 pub struct Halvers { priv many: Vec<(Halving, Kernel)>, priv rounds: Vec<(u64, Kernel)> }
 pub fn Halvers.new() -> Halvers { Halvers { many: [], rounds: [] } }
 
-/// How many rows a group should make: many need fewer reads of the vectors, but all cores should have some. The numbers are a
-/// guess until --bench-cuda has run `long_half_cases` on a card.
+/// How many rows a group should make: many need fewer reads of the vectors, but all cores should have some. On a 4090,
+/// 64 was best for 19,968 rows of Q4_K and 16 for 1,664 rows of BF16 (see `long_half_cases`). What lies between is a guess.
 priv fn tall_for(rows: u64) -> u64 { if rows >= 64 * 128 { 64 } else if rows >= 32 * 128 { 32 } else { 16 } }
 priv fn wide_for(n: u64) -> u64 { if n > 16 { 32 } else { 16 } }
 
