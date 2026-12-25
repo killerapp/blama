@@ -30,11 +30,16 @@ pub struct StreamOptions { pub include_usage: Option<bool> = .None }
 @derive(std.Json)
 pub struct Ask {
     pub messages: Vec<Heard>
-    pub max_tokens: Option<u64> = .None
-    pub max_completion_tokens: Option<u64> = .None
+    /// Below 0 means no limit but the usual one, as in llama-server.
+    pub max_tokens: Option<i64> = .None
+    pub max_completion_tokens: Option<i64> = .None
     pub temperature: Option<f64> = .None
     pub top_p: Option<f64> = .None
-    pub seed: Option<u64> = .None
+    pub top_k: Option<i64> = .None
+    /// Below 0 means a different one each time.
+    pub seed: Option<i64> = .None
+    /// Text that ends the reply and isn't part of it: a string, or a list of them.
+    pub stop: std.json.Value = .Null
     pub stream: Option<bool> = .None
     pub stream_options: Option<StreamOptions> = .None
     pub tools: Option<Vec<Offered>> = .None
@@ -58,7 +63,7 @@ pub struct Timings {
     pub predicted_n: u64, pub predicted_ms: f64, pub predicted_per_second: f64
 }
 @derive(std.Json)
-pub struct Answer { pub id: str, pub object: str, pub model: str, pub choices: Vec<Choice>, pub usage: Usage, pub timings: Timings }
+pub struct Answer { pub id: str, pub object: str, pub created: u64, pub model: str, pub choices: Vec<Choice>, pub usage: Usage, pub timings: Timings }
 @derive(std.Json)
 pub struct Card { pub id: str, pub object: str }
 @derive(std.Json)
@@ -79,6 +84,10 @@ pub struct Reply {
     /// Bytes of a character that isn't complete yet.
     priv held: std.bytes.Bytes
     priv began: u64, priv ready: u64
+    /// The texts that end it, and the end of the answer that may be the start of one.
+    priv stops: Vec<str>, priv tail: str
+    /// When it was asked for, in seconds since 1970.
+    priv stamp: u64
     /// Why it ended, or nothing while it goes on.
     pub why: str
     priv tools: Vec<Tool>
@@ -180,17 +189,59 @@ priv fn read_request(m: Model, ask: Ask, usual: Effort, today: str) -> Request f
 /// Tokens a reply may have when the request doesn't say.
 priv const LONGEST: u64 = 8192
 
-pub fn Reply.new(m: Model, ask: Ask, usual: Effort, now: u64, today: str) -> Reply fails { BadChat } {
+/// The texts of a request's `stop`.
+priv fn stops_of(v: std.json.Value) -> Vec<str> fails { BadChat } {
+    let out: Vec<str> = []
+    match v {
+        .Null => (),
+        .Str { value } => out.push(value.clone()),
+        .List { items } => for n in 0..items.len() {
+            let i = items.get(n)
+            if i is .Str { value } { out.push(value.clone()) } else { fail BadChat { why: "stop can hold text only" } }
+        }
+        _ => fail BadChat { why: "stop must be text, or a list of texts" },
+    }
+    out.filter { s => s != "" }
+}
+
+/// Moves what can be told of `tail` to the end of `out`. True once one of `stops` is there: that one
+/// and all after it is left out. Until then, an end that may become one stays in `tail`.
+pub fn cut(stops: Vec<str>, mut tail: str, mut out: str) -> bool {
+    let n = tail.len()
+    let keep = n
+    for i in 0..n {
+        for s in stops {
+            let k: u64 = 0
+            while k < s.len() && i + k < n && tail.byte(i + k) == s.byte(k) { k += 1 }
+            if k == s.len() { out.push(tail[0..i]); tail = ""; return true }
+            if i + k == n { keep = std.num.min(keep, i) }
+        }
+    }
+    let rest = tail[keep..n].clone()
+    out.push(tail[0..keep])
+    tail = rest
+    false
+}
+
+priv fn room(n: i64) -> u64 { if n < 0 { LONGEST } else { n.to_u64() } }
+
+/// `now` counts nanoseconds from any start, `stamp` seconds from 1970.
+pub fn Reply.new(m: Model, ask: Ask, usual: Effort, now: u64, stamp: u64, today: str) -> Reply fails { BadChat } {
     let q = read_request(m, ask, usual, today)?
     let ids = m.vocab.encode(q.prompt, true)
     if ids.len() == 0 { fail BadChat { why: "the messages are empty" } }
-    let taste = Taste { heat: (ask.temperature ?? 0.0).to_f32(), top_p: (ask.top_p ?? 0.95).to_f32(), seed: ask.seed ?? 1 }
+    // The card hands back the likeliest `TOPS` tokens, so that is the most to choose from.
+    let k = ask.top_k ?? 0
+    let top_k = if k <= 0 { TOPS } else { std.num.min(k.to_u64(), TOPS) }
+    let s = ask.seed ?? 1
+    let seed = if s < 0 { random_step(now) } else { s.to_u64() }
+    let taste = Taste { heat: (ask.temperature ?? 0.0).to_f32(), top_p: (ask.top_p ?? 0.95).to_f32(), top_k, seed }
     let usage = if ask.stream_options is .Some(o) { o.include_usage ?? false } else { false }
     let names: Vec<str> = []
     for t in q.tools { names.push(t.name.clone()) }
     Reply {
-        asked: ids.len(), ids, at: 0, reused: 0, limit: ask.max_completion_tokens ?? ask.max_tokens ?? LONGEST, made: 0, key: std.sync.next_unique_id(),
-        taste, ear: Listener.new(m, true, names, q.must), next: After { tops: Tops { ids: [], scores: [] }, all: [] }, ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, why: "", usage,
+        asked: ids.len(), ids, at: 0, reused: 0, limit: room(ask.max_completion_tokens ?? ask.max_tokens ?? -1), made: 0, key: std.sync.next_unique_id(),
+        taste, ear: Listener.new(m, true, names, q.must), next: After { tops: Tops { ids: [], scores: [] }, all: [] }, ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, stops: stops_of(ask.stop)?, tail: "", stamp, why: "", usage,
         tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true, call: "", calls: [], told: 0,
     }
 }
@@ -227,8 +278,25 @@ priv fn whole(b: [u8]) -> u64 {
     n
 }
 
-/// Reads some tokens, or writes one. New text is appended to `out`.
+/// Reads some tokens, or writes one. New text is appended to `out`. An answer ends at a stop text.
 pub fn Reply.step(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
+    if r.stops.is_empty() { return r.advance(mut s, d, mut out)? }
+    let bit = ""
+    let made = r.made
+    let part = r.advance(mut s, d, mut bit)?
+    // It was only reading, maybe again because another reply came between.
+    if r.made == made && r.why == "" { return part }
+    if part == .Answer {
+        r.tail.push(bit)
+        if cut(r.stops, mut r.tail, mut out) { r.why = "stop"; return .Answer }
+        if r.why == "" { return .Answer }
+    } else { out.push(bit) }
+    // A label ends the message, so what was held back is no stop text after all.
+    if r.tail != "" && bit == "" || part == .Answer { out.push(r.tail); r.tail = ""; return .Answer }
+    part
+}
+
+priv fn Reply.advance(mut r: Reply, mut s: Seat, d: [u8], mut out: str) -> Part needs { std.tasks.Tasks, std.sys.Clock, Native } fails { GpuFailure } {
     // Another reply has used the memory since, so find out what is left of this one.
     if s.owner != r.key { s.owner = r.key; r.at = 0; r.ahead = Ahead.new(s.guess, s.guesses) }
     if r.at < r.ids.len() {
@@ -321,12 +389,12 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.
             2 => {
                 let ask = try std.json.decode_bytes<Ask>(req.body_bytes())
                 match ask {
-                    .Err(_) => http.Response.error_json(400, "invalid_request", UNREADABLE),
+                    .Err(_) => refusal(400, "invalid_request", UNREADABLE),
                     .Ok(ask) => {
                         let live = ask.stream ?? false
-                        let reply = std.sync.Shared.with_mutex(desk, { mut k => try Reply.new(k.seat.model, ask, k.seat.effort, std.sys.Clock.now(), today()) })
+                        let reply = std.sync.Shared.with_mutex(desk, { mut k => try Reply.new(k.seat.model, ask, k.seat.effort, std.sys.Clock.now(), seconds(), today()) })
                         if reply is .Err(BadChat { why }) {
-                            http.Response.error_json(400, "invalid_request", why)
+                            refusal(400, "invalid_request", why)
                         } else if live {
                             let .Ok(reply) = move reply else { return .Respond }
                             std.sync.Shared.with_mutex(desk, { mut k => k.open.push(Open { id, reply: move reply, greeted: false }) })
@@ -334,8 +402,8 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.
                         } else {
                             let .Ok(reply) = move reply else { return .Respond }
                             try { http.Response.json(200, whole_reply(desk, move reply, path)?) } catch {
-                                GpuFailure { what } => { std.sys.Stdio.eprintln("blama: GPU: $what"); http.Response.error_json(500, "gpu", what) }
-                                std.sys.IoError { path: p, .. } => http.Response.error_json(500, "model_file", "can't read $p")
+                                GpuFailure { what } => { std.sys.Stdio.eprintln("blama: GPU: $what"); refusal(500, "gpu", what) }
+                                std.sys.IoError { path: p, .. } => refusal(500, "model_file", "can't read $p")
                             }
                         }
                     }
@@ -345,10 +413,10 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.
             3 => {
                 let ask = try std.json.decode_bytes<Ask>(req.body_bytes())
                 match ask {
-                    .Err(_) => http.Response.error_json(400, "invalid_request", UNREADABLE),
+                    .Err(_) => refusal(400, "invalid_request", UNREADABLE),
                     .Ok(ask) => {
                         let q = std.sync.Shared.with_mutex(desk, { k => try read_request(k.seat.model, ask, k.seat.effort, today()) })
-                        match q { .Ok(q) => http.Response.json(200, Laid { prompt: q.prompt.clone() }), .Err(BadChat { why }) => http.Response.error_json(400, "invalid_request", why) }
+                        match q { .Ok(q) => http.Response.json(200, Laid { prompt: q.prompt.clone() }), .Err(BadChat { why }) => refusal(400, "invalid_request", why) }
                     }
                 }
             }
@@ -392,15 +460,24 @@ priv fn whole_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>, move r: Reply, 
         }
     })
     Answer {
-        id: "chatcmpl-blama", object: "chat.completion", model: model_name(path),
+        id: "chatcmpl-blama", object: "chat.completion", created: r.stamp, model: model_name(path),
         choices: [Choice { index: 0, message: Said { role: "assistant", content: if answer == "" && r.calls.len() > 0 { .None } else { .Some(answer) }, reasoning_content: thought, tool_calls: r.calls.clone() }, finish_reason: r.why.clone() }],
         usage: r.usage_of(), timings: r.timings(std.sys.Clock.now()),
     }
 }
 
+/// An error in the shape OpenAI's clients read.
+@derive(std.Json)
+priv struct Refusal { priv error: Trouble }
+@derive(std.Json)
+priv struct Trouble { priv code: u64, priv message: str, @std.Json(rename: "type") priv kind: str }
+priv fn refusal(code: u16, kind: str, why: str) -> http.Response { http.Response.json(code, Refusal { error: Trouble { code: code.to_u64(), message: why.clone(), kind: kind.clone() } }) }
+
+priv fn seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000000).to_u64() }
+
 /// One event of a streamed reply. `rest` is JSON that goes after the choices.
-priv fn event(model: str, choices: str, rest: str) -> str {
-    "data: {\"id\":\"chatcmpl-blama\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":${std.json.encode(model)},\"choices\":$choices$rest}\n\n"
+priv fn event(stamp: u64, model: str, choices: str, rest: str) -> str {
+    "data: {\"id\":\"chatcmpl-blama\",\"object\":\"chat.completion.chunk\",\"created\":$stamp,\"model\":${std.json.encode(model)},\"choices\":$choices$rest}\n\n"
 }
 
 /// Moves the oldest streamed reply, if there is one, on by one step. Answers its connection, the
@@ -410,26 +487,27 @@ priv fn Desk.work(mut k: Desk, d: [u8], model: str) -> Option<(http.ConnId, str,
     let id = k.open[0].id
     let first = !k.open[0].greeted
     k.open[0].greeted = true
+    let stamp = k.open[0].reply.stamp
     let bit = ""
     let part = k.open[0].reply.step(mut k.seat, d, mut bit)?
     let out = ""
-    if first { out.push(event(model, "[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]", "")) }
+    if first { out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]", "")) }
     if bit != "" {
         let name = if part == .Thought { "reasoning_content" } else { "content" }
-        out.push(event(model, "[{\"index\":0,\"delta\":{\"$name\":${std.json.encode(bit)}},\"finish_reason\":null}]", ""))
+        out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"$name\":${std.json.encode(bit)}},\"finish_reason\":null}]", ""))
     }
     // A call is sent whole, because its arguments are JSON only once all of them are there.
     while k.open[0].reply.told < k.open[0].reply.calls.len() {
         let n = k.open[0].reply.told
         let call = std.json.encode(k.open[0].reply.calls[n])
-        out.push(event(model, "[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":$n,${call[1..call.len()]}]},\"finish_reason\":null}]", ""))
+        out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":$n,${call[1..call.len()]}]},\"finish_reason\":null}]", ""))
         k.open[0].reply.told = n + 1
     }
     let why = k.open[0].reply.why.clone()
     if why == "" { return .Some((id, out, false)) }
     let timings = std.json.encode(k.open[0].reply.timings(std.sys.Clock.now()))
-    out.push(event(model, "[{\"index\":0,\"delta\":{},\"finish_reason\":\"$why\"}]", ",\"timings\":$timings"))
-    if k.open[0].reply.usage { out.push(event(model, "[]", ",\"usage\":${std.json.encode(k.open[0].reply.usage_of())}")) }
+    out.push(event(stamp, model, "[{\"index\":0,\"delta\":{},\"finish_reason\":\"$why\"}]", ",\"timings\":$timings"))
+    if k.open[0].reply.usage { out.push(event(stamp, model, "[]", ",\"usage\":${std.json.encode(k.open[0].reply.usage_of())}")) }
     out.push("data: [DONE]\n\n")
     .Some((id, out, true))
 }
