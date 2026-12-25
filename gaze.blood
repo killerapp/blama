@@ -30,7 +30,7 @@ pub struct Gaze {
     priv norms: Vec<EyeNorms>, priv first: u64, priv last: u64
     /// The shaders for the formats of the weights, and whether they are for matrix hardware.
     priv muls: Vec<(Kind, u64)>, priv many: u64
-    priv level: u64, priv add: u64, priv gelu: u64, priv more: u64, priv turn: u64, priv join: u64
+    priv level: u64, priv add: u64, priv gelu: u64, priv more: u64, priv turn: u64, priv join: u64, priv pool: u64
     /// Attention, and how many patches a workgroup answers for.
     priv look: u64, priv asks: u64
 }
@@ -40,14 +40,14 @@ priv struct EyeNorms { attn: u64, ffn: u64, q: u64, k: u64, v: u64, o: u64, up: 
 
 priv fn Eyes.sights(e: Eyes) -> (Sights, u64) {
     // Enough for the questions that `ask_pictures` puts to the card, too.
-    let n = std.num.max(e.most, 64) * 4
+    let n = std.num.max(e.patches(), 256)
     let one = n * e.width
     // The last three matrices write one after the other from `q` on.
-    let ends = e.most * (e.joins[0].rows + e.joins[1].rows + e.joins[2].rows)
+    let ends = n / 4 * (e.joins[0].rows + e.joins[1].rows + e.joins[2].rows)
     let up = one * 2 + std.num.max(one * 4, std.num.max(ends, n * e.cell))
     let angles = up + PORTION * e.hidden
     let fours = angles + n * e.head
-    (Sights { x: 0, a: one, q: one * 2, k: one * 3, v: one * 4, mixed: one * 5, up, angles, fours }, fours + n)
+    (Sights { x: 0, a: one, q: one * 2, k: one * 3, v: one * 4, mixed: one * 5, up, angles, fours }, fours + n * 2)
 }
 
 priv fn EyeLayer.parts(y: EyeLayer) -> [Tensor; 6] { [y.q, y.k, y.v, y.o, y.up, y.down] }
@@ -90,8 +90,8 @@ pub fn Gpu.watch_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.
     let (places, size) = e.slots()
     let (_, floats) = e.sights()
     assert e.even() && g.work.size >= floats * 4
-    let n = std.num.max(e.most, 64) * 4
-    let stage = g.d.buffer(std.num.max(std.num.max(size * 2, n * (e.width + e.cell + e.head + 1) * 4), n / 4 * e.joins[2].rows * 4), true)?
+    let n = std.num.max(e.patches(), 256)
+    let stage = g.d.buffer(std.num.max(std.num.max(size * 2, n * (e.width + e.cell + e.head + 2) * 4), n / 4 * e.joins[2].rows * 4), true)?
     let fixed = g.d.buffer(e.fixed_size() * 4, false)?
     let cells = g.d.buffer(e.cells.len() * 4, false)?
     let slot = g.d.buffer(size, false)?
@@ -133,7 +133,7 @@ pub fn Gpu.watch_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.
     g.gaze = [Gaze {
         base: g.d.pair(g.work, fixed)?, cells: g.d.pair(cells, cells)?, parts, whole: g.d.pair(slot, slot)?, fixed, slot, stage, places, lot: size, norms, first, last,
         muls, many: g.d.pipeline(MANY_SPV, [Kind.F32.ggml(), 8, 2, 8])?, level: g.d.pipeline(LEVEL_SPV, [wide])?,
-        add: g.d.pipeline(NUDGE_SPV, [0])?, gelu: g.d.pipeline(NUDGE_SPV, [1])?, more: g.d.pipeline(NUDGE_SPV, [2])?, turn: g.d.pipeline(NUDGE_SPV, [3])?, join: g.d.pipeline(NUDGE_SPV, [4])?,
+        add: g.d.pipeline(NUDGE_SPV, [0])?, gelu: g.d.pipeline(NUDGE_SPV, [1])?, more: g.d.pipeline(NUDGE_SPV, [2])?, turn: g.d.pipeline(NUDGE_SPV, [3])?, join: g.d.pipeline(NUDGE_SPV, [4])?, pool: g.d.pipeline(NUDGE_SPV, [5])?,
         look, asks,
     }]
     if g.d.tiles is .Some(_) { g.ask_pictures(e, d)? }
@@ -251,11 +251,38 @@ priv fn Gpu.bring(mut g: Gpu, d: [u8], turn: u64, weights: [(Tensor, u64)]) need
     g.d.hand_over()
 }
 
-/// What the language model sees of a picture, as `Eyes.see` answers it. `d` is the picture file.
-pub fn Gpu.see(mut g: Gpu, e: Eyes, d: [u8], p: Shown) -> Vec<f32> needs { std.tasks.Tasks, Native } fails { GpuFailure } {
-    let o = Walk.of(p.wide, p.high, e.side)
-    let (n, w) = (o.at.len(), e.width)
-    assert n <= e.most * 4
+/// How many of `many`, from the first on, are looked at in one go. The weights cross to the card once for all of
+/// them, so that small ones cost less together.
+pub fn Eyes.together(e: Eyes, many: Vec<Shown>) -> u64 {
+    let (n, all): (u64, u64) = (0, 0)
+    while n < many.len() && (n == 0 || all + many[n].wide * many[n].high <= e.patches()) { all += many[n].wide * many[n].high; n += 1 }
+    n
+}
+
+/// What the language model sees of a few pictures, as `Eyes.see` answers it for each. `d` is the picture file.
+pub fn Gpu.see(mut g: Gpu, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Native } fails { GpuFailure } {
+    let out: Vec<Vec<f32>> = []
+    while out.len() < many.len() {
+        let rest = many.slice(out.len(), many.len())
+        for v in move g.see_some(e, d, rest.slice(0, e.together(rest)))? { out.push(move v) }
+    }
+    out
+}
+
+priv fn Gpu.see_some(mut g: Gpu, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Native } fails { GpuFailure } {
+    let w = e.width
+    let walks: Vec<Walk> = [Walk.of(p.wide, p.high, e.side) for p in many]
+    // Where the patches of each picture begin, and where the windows of all of them end.
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let (n, tokens): (u64, u64) = (0, 0)
+    for i in 0..many.len() {
+        starts.push(n)
+        for end in walks[i].ends { ends.push(n + end) }
+        n += walks[i].at.len()
+        tokens += many[i].tokens()
+    }
+    assert n <= std.num.max(e.patches(), 256)
     let (s, _) = e.sights()
     // An earlier read may have left the card at work, and `grow` may have replaced the working buffer.
     g.d.finish()?
@@ -263,15 +290,29 @@ pub fn Gpu.see(mut g: Gpu, e: Eyes, d: [u8], p: Shown) -> Vec<f32> needs { std.t
     g.d.repair(g.gaze[0].base, g.work, g.gaze[0].fixed)
     let stage = g.gaze[0].stage
 
-    let places: Vec<f32> = Vec.filled(n * w, 0.0)
-    let blends = e.blends(p, o)
-    std.tasks.par_for_chunks_mut(mut places.items.slice_mut(0, n * w), w) { t, mut out => for (spot, k) in blends[t] { axpy(mut out, k, e.spots[spot * w..(spot + 1) * w]) } }
+    let blends: Vec<[(u64, f32); 4]> = []
+    let pixels: Vec<f32> = Vec.with_capacity(n * e.cell)
     let angles: Vec<f32> = Vec.with_capacity(n * e.head)
     let turns = e.turns()
-    for (a, b) in o.at { for at in [a + 1, b + 1] { for by in turns { let (sin, cos) = std.f32.sin_cos(at.to_f32() * by); angles.push(sin); angles.push(cos) } } }
-    let fours: Vec<f32> = [i.to_f32() for i in o.fours(p.wide, p.high)]
+    for i in 0..many.len() {
+        blends.append_copy(e.blends(many[i], walks[i]))
+        pixels.append_copy(e.pixels(many[i], walks[i]))
+        for (a, b) in walks[i].at { for at in [a + 1, b + 1] { for by in turns { let (sin, cos) = std.f32.sin_cos(at.to_f32() * by); angles.push(sin); angles.push(cos) } } }
+    }
+    let places: Vec<f32> = Vec.filled(n * w, 0.0)
+    std.tasks.par_for_chunks_mut(mut places.items.slice_mut(0, n * w), w) { t, mut out => for (spot, k) in blends[t] { axpy(mut out, k, e.spots[spot * w..(spot + 1) * w]) } }
+    // Which patches are averaged, and which are joined. Averaged ones lie at `s.q` by then.
+    let fours: Vec<f32> = []
+    let spread: Vec<(u64, u64)> = []
+    for i in 0..many.len() {
+        let p = many[i]
+        let first = fours.len()
+        for k in walks[i].fours(p.wide, p.high) { fours.push((starts[i] + k).to_f32()) }
+        spread.push((first, fours.len()))
+        if p.pooled { for k in plain_fours(p.wide / 2, p.high / 2) { fours.push(k.to_f32()) } }
+    }
     let done: u64 = 0
-    for (numbers, to) in [(places, s.x), (e.pixels(p, o), s.q), (angles, s.angles), (fours, s.fours)] {
+    for (numbers, to) in [(places.view_of(), s.x), (pixels.view_of(), s.q), (angles.view_of(), s.angles), (fours.view_of(), s.fours)] {
         stage.write_f32(done, numbers)
         g.d.carry(stage, done, g.work, to * 4, numbers.len() * 4)
         done += numbers.len() * 4
@@ -306,8 +347,8 @@ pub fn Gpu.see(mut g: Gpu, e: Eyes, d: [u8], p: Shown) -> Vec<f32> needs { std.t
         g.d.mark("picture queries and keys")
         g.d.settle()
         let from: u64 = 0
-        let ends: Vec<u64> = if e.sees_all(l) { [n] } else { o.ends.clone() }
-        for end in ends {
+        let own: Vec<u64> = if e.sees_all(l) { [if i + 1 < starts.len() { starts[i + 1] } else { n } for i in 0..starts.len()] } else { ends.clone() }
+        for end in own {
             g.d.run(g.gaze[0].look, g.gaze[0].base, 0, [w.to_u32(), s.q.to_u32(), s.k.to_u32(), s.v.to_u32(), s.mixed.to_u32(), from.to_u32(), (end - from).to_u32()], (end - from + g.gaze[0].asks - 1) / g.gaze[0].asks, e.heads)
             from = end
         }
@@ -342,26 +383,42 @@ pub fn Gpu.see(mut g: Gpu, e: Eyes, d: [u8], p: Shown) -> Vec<f32> needs { std.t
     g.d.settle()
     g.level(e, s.x, s.x, g.gaze[0].last, n)
     g.d.settle()
-    g.nudge(g.gaze[0].join, n * w, w, s.a, s.x, .None, 0, s.fours)
+    let at: u64 = 0
+    for i in 0..many.len() {
+        let size = many[i].tokens() * 4 * w
+        if many[i].pooled {
+            g.nudge(g.gaze[0].pool, size, w, s.q + at, s.x, .None, 0, s.fours + spread[i].0)
+            g.d.settle()
+            g.nudge(g.gaze[0].join, size, w, s.a + at, s.q + at, .None, 0, s.fours + spread[i].1)
+        } else { g.nudge(g.gaze[0].join, size, w, s.a + at, s.x, .None, 0, s.fours + spread[i].0) }
+        at += size
+    }
     let (from, to) = (s.a, s.q)
     for i: u64 in 0..3 {
         let t = e.joins[i]
         g.bring(d, e.layers.len() + i, [(t, 0)])
-        g.gaze_mul(t, g.gaze[0].whole, from, to, n / 4)
+        g.gaze_mul(t, g.gaze[0].whole, from, to, tokens)
         g.d.mark("picture weights")
         g.d.settle()
         if i == 2 { break }
-        g.nudge(g.gaze[0].gelu, n / 4 * t.rows, t.rows, to, 0, .None)
+        g.nudge(g.gaze[0].gelu, tokens * t.rows, t.rows, to, 0, .None)
         g.d.send()?
         from = to
-        to += n / 4 * t.rows
+        to += tokens * t.rows
     }
-    let size = n / 4 * e.joins[2].rows
+    let size = tokens * e.joins[2].rows
     // The stage may still hold what the last two steps copy from.
     g.d.finish()?
     g.d.carry(g.work, to * 4, stage, 0, size * 4)
     g.d.finish()?
-    let out: Vec<f32> = Vec.filled(size, 0.0)
-    stage.read_f32(0, mut out.items.slice_mut(0, size))
+    let out: Vec<Vec<f32>> = []
+    let from: u64 = 0
+    for p in many {
+        let size = p.tokens() * e.joins[2].rows
+        let one: Vec<f32> = Vec.filled(size, 0.0)
+        stage.read_f32(from * 4, mut one.items.slice_mut(0, size))
+        out.push(one)
+        from += size
+    }
     out
 }

@@ -121,8 +121,8 @@ pub struct Reply {
     /// The prompt's `asked` tokens, then the `made` ones written so far. The model has read `at` of
     /// them.
     ids: Vec<u32>, at: u64, asked: u64, priv made: u64, priv limit: u64, priv reused: u64
-    /// Its pictures, and where they are in the prompt.
-    priv shown: Vec<Shown>, priv looks: Vec<Framed>
+    /// Its pictures and videos, and where they are in the prompt.
+    priv scenes: Vec<Scene>, priv looks: Vec<Framed>
     /// Tells replies apart, and which of the model's conversations it has, once there is one for it.
     priv key: u64, place: Option<u64>
     priv taste: Taste, priv ear: Listener, next: After, ahead: Ahead
@@ -143,39 +143,51 @@ pub struct Reply {
     priv usage: bool
 }
 
-/// The text of a message, with marks for its pictures, whose addresses go to `urls`. Nothing when it holds
-/// something else.
-priv fn words(v: std.json.Value, mut urls: Vec<str>) -> Option<str> {
+/// A picture or video of a request: a `data:` address, or bare base64.
+pub struct Sent { pub text: str, pub film: bool, pub bare: bool = false }
+
+/// The text of a message, with marks for its pictures and videos, which go to `sent`.
+priv fn words(v: std.json.Value, mut sent: Vec<Sent>) -> str fails { BadChat } {
     match v {
-        .Null => .Some(""),
-        .Str { value } => .Some(value.clone()),
+        .Null => "",
+        .Str { value } => value.clone(),
         .List { items } => {
             let all = ""
             for n in 0..items.len() {
                 let i = items.get(n)
-                let kind = i.get("type") ?? std.json.Value.Null
-                let text = i.get("text") ?? std.json.Value.Null
-                let place = i.get("image_url") ?? std.json.Value.Null
-                let url = if place is .Str { .. } { place } else { place.get("url") ?? std.json.Value.Null }
-                if kind is .Str { value: k } && k == "text" && text is .Str { value: t } { all.push(t) }
-                else if kind is .Str { value: k } && k == "image_url" && url is .Str { value: u } { all.push(picture_mark(urls.len())); urls.push(u.clone()) }
-                else { return .None }
+                let .Str { value: kind } = i.get("type") ?? std.json.Value.Null else { fail BadChat { why: MIXED } }
+                if kind == "text" {
+                    let .Str { value: t } = i.get("text") ?? std.json.Value.Null else { fail BadChat { why: MIXED } }
+                    all.push(t)
+                    continue
+                }
+                if kind == "input_audio" || kind == "audio_url" { fail BadChat { why: "this model can't hear: it takes text, pictures and videos" } }
+                if kind != "image_url" && kind != "video_url" && kind != "input_video" { fail BadChat { why: MIXED } }
+                // OpenAI's form for pictures, {"url": ...}, the address alone, or llama-server's {"data": ...}.
+                let place = i.get(kind) ?? std.json.Value.Null
+                let film = kind != "image_url"
+                all.push(picture_mark(sent.len()))
+                if place is .Str { value: u } { sent.push(Sent { text: u.clone(), film }); continue }
+                if (place.get("url") ?? std.json.Value.Null) is .Str { value: u } { sent.push(Sent { text: u.clone(), film }); continue }
+                let .Str { value: u } = place.get("data") ?? std.json.Value.Null else { fail BadChat { why: MIXED } }
+                sent.push(Sent { text: u.clone(), film, bare: !u.starts_with("data:") })
             }
-            .Some(all)
+            all
         }
-        _ => .None,
+        _ => fail BadChat { why: MIXED },
     }
 }
+priv const MIXED: str = "messages can hold text, pictures and videos only"
 
-/// A conversation ready for a model. `urls` are the addresses of its pictures, which have marks in the prompt.
-priv struct Request { priv prompt: str, priv tools: Vec<Tool>, priv must: bool, priv urls: Vec<str> }
+/// A conversation ready for a model. `sent` are its pictures and videos, which have marks in the prompt.
+priv struct Request { priv prompt: str, priv tools: Vec<Tool>, priv must: bool, priv sent: Vec<Sent> }
 
 priv fn read_request(m: Model, ask: Ask, usual: Effort, today: str) -> Request fails { BadChat } {
     let turns: Vec<Turn> = []
     let names: Map<str, str> = Map.new()
-    let urls: Vec<str> = []
+    let sent: Vec<Sent> = []
     for h in ask.messages {
-        let .Some(content) = words(h.content, mut urls) else { fail BadChat { why: "messages can hold text and pictures only" } }
+        let content = words(h.content, mut sent)?
         let calls: Vec<ToolCall> = []
         if h.tool_calls is .Some(list) {
             for c in list {
@@ -234,7 +246,7 @@ priv fn read_request(m: Model, ask: Ask, usual: Effort, today: str) -> Request f
         let .Some(e) = Effort.named(word) else { fail BadChat { why: "reasoning_effort can be low, medium, high or xhigh, not $word" } }
         effort = e
     }
-    Request { prompt: chat_prompt(m, turns, tools, effort, today)?, tools, must, urls }
+    Request { prompt: chat_prompt(m, turns, tools, effort, today)?, tools, must, sent }
 }
 
 /// Tokens a reply may have when the request doesn't say.
@@ -277,14 +289,18 @@ pub fn cut(stops: Vec<str>, mut tail: str, mut out: str) -> bool {
 priv fn room(n: i64) -> u64 { if n < 0 { LONGEST } else { n.to_u64() } }
 
 /// `now` counts nanoseconds from any start, `stamp` seconds from 1970.
-pub fn Reply.new(mut s: Seat, ask: Ask, now: u64, stamp: u64, today: str) -> Reply fails { BadChat } {
+pub fn Reply.new(mut s: Seat, ask: Ask, now: u64, stamp: u64, today: str) -> Reply needs { std.sys.Process, std.sys.Fs } fails { BadChat } {
     let q = read_request(s.model, ask, s.effort, today)?
-    let shown: Vec<Shown> = []
-    if q.urls.len() > 0 {
+    let scenes: Vec<Scene> = []
+    if q.sent.len() > 0 {
         let .Some(e) = s.eyes else { fail BadChat { why: "this server can't see pictures: start it with --mmproj and the model's picture file" } }
-        for u in q.urls { shown.push(e.fetch(u)?) }
+        for u in q.sent {
+            let what = if u.film { "video" } else { "image" }
+            let file = if u.bare { unpack_base64(u.text, what)? } else { unpack_url(u.text, what)? }
+            scenes.push(if u.film { e.film(mut s.model, move file)? } else { Scene { shown: [e.show(file)?] } })
+        }
     }
-    let (ids, looks) = s.model.encode(q.prompt, shown)?
+    let (ids, looks) = s.model.encode(q.prompt, scenes)?
     if ids.len() == 0 { fail BadChat { why: "the messages are empty" } }
     // The card hands back the likeliest `TOPS` tokens, so that is the most to choose from.
     let k = ask.top_k ?? 0
@@ -297,14 +313,14 @@ pub fn Reply.new(mut s: Seat, ask: Ask, now: u64, stamp: u64, today: str) -> Rep
     for t in q.tools { names.push(t.name.clone()) }
     let plain = Reply.plain(s.model, ids, room(ask.max_completion_tokens ?? ask.max_tokens ?? -1), now)
     Reply {
-        shown, looks, taste, ear: Listener.new(s.model, true, names, q.must), stops: stops_of(ask.stop)?, stamp, usage, tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true,
+        scenes, looks, taste, ear: Listener.new(s.model, true, names, q.must), stops: stops_of(ask.stop)?, stamp, usage, tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true,
         ..move plain
     }
 }
 /// One that goes on from the tokens `ids`, for up to `limit` more, and takes the likeliest each time. Nothing in it is a label.
 pub fn Reply.plain(m: Model, ids: Vec<u32>, limit: u64, now: u64) -> Reply {
     Reply {
-        asked: ids.len(), ids: ids.clone(), shown: [], looks: [], at: 0, reused: 0, limit, made: 0, key: std.sync.next_unique_id(), place: .None,
+        asked: ids.len(), ids: ids.clone(), scenes: [], looks: [], at: 0, reused: 0, limit, made: 0, key: std.sync.next_unique_id(), place: .None,
         taste: Taste {}, ear: Listener.new(m, false, [], false), next: After { tops: Tops { ids: [], scores: [] }, all: [] }, ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, stops: [], tail: "", stamp: 0, why: "", usage: false,
         tools: [], many: true, call: "", calls: [], told: 0,
     }
@@ -388,15 +404,17 @@ priv fn Reply.has_read(mut r: Reply, mut s: Seat, to: u64) needs { std.sys.Clock
 }
 
 /// Reads up to `most` tokens of its prompt, or looks at a picture that is in them. `sight` is the picture file, if there is one.
-priv fn Reply.read_on(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], most: u64) needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+priv fn Reply.read_on(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], most: u64) needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall, std.sys.Process, std.sys.Fs } fails { GpuFailure } {
     s.mem.turn_to(r.place ?? 0)
     let stride = std.num.min(s.mem.stride(), most)
     let to = std.num.min(r.at + stride, r.ids.len())
     // Tokens that come right after these must have their vectors too.
-    for g in r.looks {
-        if g.at >= to + stride || g.at + r.shown[g.shown].tokens() <= r.at || s.model.pictures.has(g.page) { continue }
+    for i in 0..r.looks.len() {
+        let g = r.looks[i]
+        if g.at >= to + stride || g.at + g.tokens <= r.at || s.model.pictures.has(g.page) { continue }
         let .Some(e) = s.eyes else { break }
-        s.model.pictures.keep(g.page, s.mem.see(e, sight, r.shown[g.shown])?)
+        let now = e.gather(mut s.model.pictures, r.looks, i, r.scenes)
+        s.model.look_at(mut s.mem, e, sight, now, mut r.scenes) catch { BadChat { why } => fail GpuFailure { what: why }, _ => ? }
         return
     }
     r.next = After { tops: Tops { ids: [], scores: [] }, all: s.model.read(d, mut s.mem, r.ids[r.at..to], false, std.slice.to_vec(r.ids[to..std.num.min(to + stride, r.ids.len())]))? }
@@ -501,7 +519,7 @@ pub struct Sending { pub id: http.ConnId, pub live: bool, pub bytes: str, pub la
 
 /// The part of the OpenAI chat API that local chat apps need, and llama-server's health check.
 /// Replies are written between requests, by `serve_chat`.
-pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native, CudaCall } {
+pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native, CudaCall, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
         b.add(.Get, "/v1/models", 1)?
@@ -630,7 +648,7 @@ priv const BESIDE: u64 = 512
 
 /// Moves all replies on by one step, each in a place of its own as far as there are any, and answers what to send. If it fails, `busy`
 /// says for whom.
-pub fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Vec<Sending> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
+pub fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Vec<Sending> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall, std.sys.Process, std.sys.Fs } fails { GpuFailure } {
     k.busy = []
     // First come, first served.
     for i in 0..k.open.len() {
@@ -756,7 +774,7 @@ pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight:
     defer { std.sys.Net.close(move listener) ?? () }
     std.sys.Net.set_nonblocking(listener, true)?
     let t = http.SocketTransport { listener: listener.borrow().raw_fd() }
-    // Long conversations make long requests, and pictures come inside them.
+    // Long conversations make long requests, and pictures and videos come inside them.
     let r = http.Reactor.open(http.Config { max_body: 268435456 }, t.listener, 256)?
     defer r.close_sockets(t)
     std.sys.Stdio.eprintln("blama: chat API at http://127.0.0.1:$port/v1 (Ctrl-C to stop)")

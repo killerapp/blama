@@ -37,10 +37,10 @@ test "guesses stop before a picture" {
 
 test "the album knows a picture again, and lets go of the oldest" {
     let a = Album {}
-    let one = Shown { wide: 2, high: 2, rgb: [1, 2, 3] }
-    let two = Shown { wide: 2, high: 2, rgb: [1, 2, 4] }
+    let one = Shown.still(2, 2, [1, 2, 3])
+    let two = Shown.still(2, 2, [1, 2, 4])
     // The same bytes in another shape are another picture.
-    let three = Shown { wide: 1, high: 4, rgb: [1, 2, 3] }
+    let three = Shown.still(1, 4, [1, 2, 3])
     assert a.page(one)? == 0 && a.page(two)? == 1 && a.page(three)? == 2 && a.page(one)? == 0
     assert picture_ids(2, 3) == [0x80002000, 0x80002001, 0x80002002]
     a.most = 5
