@@ -21,7 +21,7 @@ test "every workgroup shape shares its tiles out fully" {
 
 /// Attention for many tokens at once, against the same sums done one by one here. Does nothing on a card
 /// without matrix hardware.
-test "attention for 32 tokens agrees with plain arithmetic" {
+test "attention for many tokens at once agrees with plain arithmetic" {
     let seed: u64 = 21
     provide { std.Unsafe } { provide { Sys, Call } {
         let cards = gpu_list() catch { GpuFailure { .. } => [] }
@@ -29,8 +29,11 @@ test "attention for 32 tokens agrees with plain arithmetic" {
         let .Some(tiles) = cards[0].tiles else { return }
         // New tokens, remembered ones, window, numbers in a head, and whether there's a gate.
         for (n, start, window, head, gated) in [(40u64, 0u64, 0u64, 64u64, false), (33, 150, 0, 128, true), (64, 150, 90, 64, true), (70, 5, 9, 128, false)] {
-            let .Some(settings) = together_settings(tiles, if cards[0].group >= 256 { 256 } else { 128 }, head.to_u32(), gated) else { continue }
-            look_back(settings, n, start, window, head, mut seed)?
+            for (group, asks, _each) in LOOKERS {
+                if group > cards[0].group { continue }
+                let .Some(settings) = together_settings(tiles, group, head.to_u32(), gated, asks) else { continue }
+                look_back(settings, n, start, window, head, mut seed)?
+            }
         }
     } }
 }
@@ -65,7 +68,7 @@ priv fn look_back(settings: [u32], n: u64, start: u64, window: u64, head: u64, m
     let pipe = d.pipeline(TOGETHER_SPV, settings)?
     d.run(pipe, base, past, [
         head.to_u32(), heads.to_u32(), share.to_u32(), kw.to_u32(), start.to_u32(), window.to_u32(), 0, (n * all * 2).to_u32(), 0, 0, 0, (n * all).to_u32(), n.to_u32(),
-    ], heads, (n + ASKING - 1) / ASKING)
+    ], heads, (n + settings[5].to_u64() - 1) / settings[5].to_u64())
     d.hand_over()
     d.carry(work, n * all * 8, stage, 0, n * all * 4)
     d.finish()?
