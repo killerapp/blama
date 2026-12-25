@@ -1,0 +1,18 @@
+namespace blama
+
+/// Glimmer's sizes, for NVIDIA's own assembler to look at where `BLAMA_PTX` names a folder.
+test "the small steps' texts" {
+    provide { std.sys.Host } {
+        let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
+        let h = Heading { head: 128, keep: false, scaled: true, turned: true, apart: false, eps: 1e-5 }
+        let n: u64 = 0
+        for p in [
+            norm_program(6656, 1e-5), join_program(6656, true, 1e-8, 1e-5), join_program(6656, false, 1e-8, 1e-5), heads_program(h), heads_program(Heading { keep: true, ..h }), heads_program(Heading { keep: true, apart: true, ..h }),
+            swish_program(19968), finals_program(202048, 0.196, 20.0), best_program(202048, 1, false), best_program(202048, 40, false), best_program(202048, 40, true),
+            lower_program(6656, 16), lower_program(6656, 4), raise_program(16, 4096), raise_program(4, 256),
+        ] {
+            std.sys.write_text("$to/steps-$n.ptx", p.text)?
+            n += 1
+        }
+    }
+}

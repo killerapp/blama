@@ -1,0 +1,483 @@
+namespace blama
+
+// The small steps of a pass on NVIDIA cards: norms, adding up, positions, gates, final scores, the likeliest tokens and
+// LoRAs. They do what the Vulkan shaders do that are named with each. Every address points at the first number a step
+// uses, and counts say how many floats further the next token's are.
+
+/// Marks a place further on to jump to. `land` says where it is.
+pub fn Ptx.leap(mut k: Ptx, on: Val, unless: bool) -> u64 {
+    k.labels += 1
+    k.line("@${if unless { "!" } else { "" }}${on.text()} bra past${k.labels}")
+    k.labels
+}
+pub fn Ptx.land(mut k: Ptx, place: u64) { k.code.push("past$place:\n") }
+
+/// The most threads, up to 256, that can share `lots` things evenly.
+priv fn even_threads(lots: u64) -> u64 {
+    let n: u64 = 1
+    while n < 256 && lots % (n * 2) == 0 { n *= 2 }
+    n
+}
+
+/// The sum of what all `threads` have in `x`, for everyone. Uses 32 bytes of shared memory at `off`, which nobody may use
+/// for anything else since the last time everyone met.
+priv fn Ptx.total(mut k: Ptx, x: Val, me: Val, stage: Val, threads: u64, off: i64) -> Val {
+    let bits: Vec<i64> = []
+    let bit: u64 = 1
+    while bit < std.num.min(threads, 32) { bits.push(bit.to_i64()); bit *= 2 }
+    let sum = k.pool("add.rn.f32", x, bits)
+    if threads <= 32 { return sum }
+    let lane = k.words("and.b32", [me, .Num(31)])
+    let mine = k.times(k.words("shr.u32", [me, .Num(5)]), 4, stage)
+    k.only(k.asks("setp.eq.s32", [lane, .Num(0)]), "st.shared.f32 ${spot_text(mine, off)}, ${sum.text()}")
+    k.meet()
+    let all = k.real()
+    k.load("ld.shared.f32", all, stage, off)
+    for i in 1..threads / 32 {
+        let y = k.real()
+        k.load("ld.shared.f32", y, stage, off + (i * 4).to_i64())
+        all = k.reals("add.rn.f32", [all, y])
+    }
+    all
+}
+
+/// 1 / the root-mean-square of `width` numbers whose squares add up to `sum`.
+priv fn Ptx.unit(mut k: Ptx, sum: Val, width: u64, eps: f32) -> Val {
+    let mean = k.reals("div.rn.f32", [sum, .Float(width.to_f32())])
+    k.reals("div.rn.f32", [.Float(1.0), k.reals("sqrt.rn.f32", [k.reals("add.rn.f32", [mean, .Float(eps)])])])
+}
+priv fn Ptx.squares(mut k: Ptx, sum: Val, v: [Val; 4]) { for x in v { k.op("fma.rn.f32", sum, [x, x, sum]) } }
+
+/// norm.comp: scales each vector to unit root-mean-square and then by fixed numbers. x is the vector. Takes the vectors,
+/// where they go (which may be the same place) and the fixed numbers. Vectors lie side by side.
+pub fn norm_program(width: u64, eps: f32) -> Program {
+    assert width % 4 == 0
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (src, dst, by) = (k.address(0), k.address(1), k.address(2))
+    let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    let stage = k.stage()
+    let at = k.times(t, width.to_i64(), k.times(me, 4, .Num(0)))
+    let from = k.reach(src, at, 4)
+    let sum = k.reals("mov.f32", [.Float(0.0)])
+    let all: Vec<[Val; 4]> = []
+    for i in 0..width / 4 / threads { all.push(k.load4(from, (i * threads * 16).to_i64())) }
+    for v in all { k.squares(sum, v) }
+    let scale = k.unit(k.total(sum, me, stage, threads, 0), width, eps)
+    let to = k.reach(dst, at, 4)
+    let weights = k.reach(by, me, 16)
+    for i in 0..all.len() {
+        let off = (i * threads * 16).to_i64()
+        let w = k.load4(weights, off)
+        for e in 0..4 { w[e] = k.reals("mul.rn.f32", [k.reals("mul.rn.f32", [all[i][e], scale]), w[e]]) }
+        k.store4(to, off, w)
+    }
+    k.done("norms", threads, 32, 3, 0)
+}
+
+/// join.comp: adds what a step made to the running vectors, `scaled` first if so, and writes the new ones, scaled for the
+/// next step. x is the vector. Takes what was made, the running vectors, where the scaled ones go, the fixed numbers
+/// for what is added (not used unless `scaled`) and those for the next step.
+pub fn join_program(width: u64, scaled: bool, after_eps: f32, before_eps: f32) -> Program {
+    assert width % 4 == 0
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (made, x, dst, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
+    let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    let stage = k.stage()
+    let at = k.times(t, width.to_i64(), k.times(me, 4, .Num(0)))
+    let (from, running, to) = (k.reach(made, at, 4), k.reach(x, at, 4), k.reach(dst, at, 4))
+    let count = width / 4 / threads
+    let (adds, sums): (Vec<[Val; 4]>, Vec<[Val; 4]>) = ([], [])
+    for i in 0..count {
+        let off = (i * threads * 16).to_i64()
+        adds.push(k.load4(from, off))
+        sums.push(k.load4(running, off))
+    }
+    if scaled {
+        let sum = k.reals("mov.f32", [.Float(0.0)])
+        for v in adds { k.squares(sum, v) }
+        let scale = k.unit(k.total(sum, me, stage, threads, 0), width, after_eps)
+        let weights = k.reach(after, me, 16)
+        for i in 0..count {
+            let w = k.load4(weights, (i * threads * 16).to_i64())
+            for e in 0..4 { adds[i][e] = k.reals("mul.rn.f32", [adds[i][e], k.reals("mul.rn.f32", [scale, w[e]])]) }
+        }
+    }
+    let sum = k.reals("mov.f32", [.Float(0.0)])
+    for i in 0..count {
+        for e in 0..4 { sums[i][e] = k.reals("add.rn.f32", [sums[i][e], adds[i][e]]) }
+        k.store4(running, (i * threads * 16).to_i64(), sums[i])
+        k.squares(sum, sums[i])
+    }
+    let scale = k.unit(k.total(sum, me, stage, threads, 32), width, before_eps)
+    let weights = k.reach(before, me, 16)
+    for i in 0..count {
+        let off = (i * threads * 16).to_i64()
+        let w = k.load4(weights, off)
+        for e in 0..4 { w[e] = k.reals("mul.rn.f32", [k.reals("mul.rn.f32", [sums[i][e], scale]), w[e]]) }
+        k.store4(to, off, w)
+    }
+    k.done("adding and norms", threads, 64, 5, 0)
+}
+
+/// What heads.comp is told when it is built. `keep` is for keys, which go to what a layer remembers, with their values;
+/// queries stay where they are. `turned` turns pairs of numbers by their angles: neighbours, or with `apart`
+/// numbers half a head from each other. `scaled` scales heads to unit root-mean-square and by fixed numbers.
+@derive(Copy, Eq)
+pub struct Heading { pub head: u64, pub keep: bool, pub scaled: bool, pub turned: bool, pub apart: bool, pub eps: f32 }
+
+/// heads.comp: gets queries, or keys and values, ready for attention. x is the head, y the token. Takes the heads, the
+/// fixed numbers and the angles (sine and cosine, `head` for each token). With `keep`, then the values, and
+/// where the keys and the values go, which get 16 bits. After those, floats from one token's heads to the next one's.
+pub fn heads_program(s: Heading) -> Program {
+    assert s.head % 8 == 0 && s.head / 4 <= 256
+    let threads = s.head / 4
+    let k = Ptx.new()
+    let (src, by, angles) = (k.address(0), k.address(1), k.address(2))
+    let many: u64 = if s.keep { 6 } else { 3 }
+    let stride = k.count(many)
+    let (me, h, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let stage = k.stage()
+    let start = k.words("mad.lo.s32", [t, stride, k.times(h, s.head.to_i64(), .Num(0))])
+    // Every thread has two whole pairs, so that nobody needs another's numbers: four in a row, or two and the two
+    // half a head on.
+    let (each, further): (i64, i64) = if s.apart { (2, (s.head / 2).to_i64()) } else { (4, 2) }
+    let mine = k.times(me, each, .Num(0))
+    let from = k.reach(src, k.add(start, mine), 4)
+    let v = k.pairs(from, further)
+    if s.scaled {
+        let sum = k.reals("mov.f32", [.Float(0.0)])
+        k.squares(sum, v)
+        let scale = k.unit(k.total(sum, me, stage, threads, 0), s.head, s.eps)
+        let w = k.pairs(k.reach(by, mine, 4), further)
+        for e in 0..4 { v[e] = k.reals("mul.rn.f32", [k.reals("mul.rn.f32", [v[e], scale]), w[e]]) }
+    }
+    if s.turned {
+        // This thread's pairs are number me * 2 and the next.
+        let turn = k.load4(k.reach(angles, k.times(t, s.head.to_i64(), k.times(me, 4, .Num(0))), 4), 0)
+        for pair in 0..2 {
+            let (a, b) = if s.apart { (pair, pair + 2) } else { (pair * 2, pair * 2 + 1) }
+            let (sin, cos) = (turn[pair * 2], turn[pair * 2 + 1])
+            let p = k.reals("sub.rn.f32", [k.reals("mul.rn.f32", [v[a], cos]), k.reals("mul.rn.f32", [v[b], sin])])
+            let q = k.reals("add.rn.f32", [k.reals("mul.rn.f32", [v[a], sin]), k.reals("mul.rn.f32", [v[b], cos])])
+            v[a] = p
+            v[b] = q
+        }
+    }
+    if s.keep {
+        let (values, keys_to, values_to) = (k.address(3), k.address(4), k.address(5))
+        // What is remembered lies side by side: as many heads as there are groups across.
+        let across = k.given("%nctaid.x")
+        let place = k.add(k.times(k.words("mad.lo.s32", [t, across, h]), s.head.to_i64(), .Num(0)), mine)
+        let w = k.pairs(k.reach(values, k.add(start, mine), 4), further)
+        for (what, to) in [(v, keys_to), (w, values_to)] {
+            let small = [k.small(what[0]), k.small(what[1]), k.small(what[2]), k.small(what[3])]
+            let at = k.reach(to, place, 2)
+            k.line("st.global.v2.b16 ${spot_text(at, 0)}, ${braced(small[0..2])}")
+            k.line("st.global.v2.b16 ${spot_text(at, further * 2)}, ${braced(small[2..4])}")
+        }
+    } else {
+        k.line("st.global.v2.f32 ${spot_text(from, 0)}, ${braced(v[0..2])}")
+        k.line("st.global.v2.f32 ${spot_text(from, further * 4)}, ${braced(v[2..4])}")
+    }
+    k.done("queries and keys", threads, 32, many, 1)
+}
+/// Two floats at `base` and two `further` floats on.
+priv fn Ptx.pairs(mut k: Ptx, base: Val, further: i64) -> [Val; 4] {
+    let v = [k.real(), k.real(), k.real(), k.real()]
+    k.line("ld.global.v2.f32 ${braced(v[0..2])}, ${spot_text(base, 0)}")
+    k.line("ld.global.v2.f32 ${braced(v[2..4])}, ${spot_text(base, further * 4)}")
+    v
+}
+
+/// each.comp's feed-forward gate (SiLU): multiplies `width` numbers of each token by z / (1 + e to the -z), with z the
+/// gate's. x is a part of the vector (see `parts_of`), y the token. Takes the numbers, the gates, and floats from one
+/// token to the next.
+pub fn swish_program(width: u64) -> Program {
+    assert width % 4 == 0
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (up, gate, stride) = (k.address(0), k.address(1), k.count(2))
+    let (me, x, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let at = k.words("mad.lo.s32", [t, stride, k.times(k.times(x, threads.to_i64(), me), 4, .Num(0))])
+    let to = k.reach(up, at, 4)
+    let (v, z) = (k.load4(to, 0), k.load4(k.reach(gate, at, 4), 0))
+    for e in 0..4 { v[e] = k.reals("mul.rn.f32", [v[e], k.reals("mul.rn.f32", [z[e], k.sigmoid(z[e])])]) }
+    k.store4(to, 0, v)
+    k.done("feed-forward gate", threads, 0, 2, 1)
+}
+
+/// How many groups a vector of `width` numbers takes in steps that do four numbers a thread.
+pub fn parts_of(width: u64) -> u64 { width / 4 / even_threads(width / 4) }
+
+/// each.comp's final scores: scales `width` scores of each token, and bends them so that none is beyond `cap`. x is a part
+/// of the vector, y the token. Takes the scores.
+pub fn finals_program(width: u64, scale: f32, cap: f32) -> Program {
+    assert width % 4 == 0
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let scores = k.address(0)
+    let (me, x, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let to = k.reach(scores, k.times(t, width.to_i64(), k.times(k.times(x, threads.to_i64(), me), 4, .Num(0))), 4)
+    let v = k.load4(to, 0)
+    for e in 0..4 {
+        v[e] = k.reals("mul.rn.f32", [v[e], .Float(scale)])
+        if cap > 0.0 {
+            // tanh y = 1 - 2 / (1 + e to the 2y). PTX has one of its own, but a coarse one.
+            let y = k.reals("div.rn.f32", [v[e], .Float(cap)])
+            y = k.reals("min.f32", [k.reals("max.f32", [y, .Float(-20.0)]), .Float(20.0)])
+            let all = k.reals("add.rn.f32", [k.exp(k.reals("add.rn.f32", [y, y])), .Float(1.0)])
+            let tanh = k.reals("sub.rn.f32", [.Float(1.0), k.reals("div.rn.f32", [.Float(2.0), all])])
+            v[e] = k.reals("mul.rn.f32", [tanh, .Float(cap)])
+        }
+    }
+    k.store4(to, 0, v)
+    k.done("final scores", threads, 0, 1, 0)
+}
+
+/// best.comp: finds the `best` highest of each vector's `width` numbers, highest first and the earlier of equals:
+/// writes their places, then the numbers. First every `BEST_PART` numbers get a list of their own: x is the part, y the
+/// vector. Then, with `lists`, those lists of a vector are made one: y is the vector. Takes the numbers or
+/// lists, and where the lists go.
+pub fn best_program(width: u64, best: u64, lists: bool) -> Program {
+    let threads: u64 = 64
+    let parts = (width + BEST_PART - 1) / BEST_PART
+    let k = Ptx.new()
+    let (src, dst) = (k.address(0), k.address(1))
+    let (me, part, v) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let stage = k.stage()
+    let most = best.to_i64()
+    // Everyone keeps a list in shared memory: `best` pairs of a number and its place, highest first.
+    let mine = k.times(me, most * 8, stage)
+    let last = k.add(mine, .Num((most - 1) * 8))
+    let at = k.words("mov.b32", [mine])
+    let none = k.words("mov.b32", [.Num(-1)])
+    let empty = k.reals("mov.f32", [.Float(LEAST_)])
+    let round = k.label()
+    k.store("st.shared.f32", at, 0, empty)
+    k.store("st.shared.b32", at, 4, none)
+    k.op("add.s32", at, [at, .Num(8)])
+    k.again(round, k.asks("setp.le.s32", [at, last]))
+    // The lowest of the list.
+    let (low, low_at) = (k.reals("mov.f32", [empty]), k.words("mov.b32", [none]))
+    let i = k.words("mov.b32", [k.times(if lists { .Num(0) } else { part }, BEST_PART.to_i64(), me)])
+    let end = if lists { k.words("mov.b32", [.Num((parts * best).to_i64())]) } else { k.words("min.s32", [k.times(part, BEST_PART.to_i64(), .Num(BEST_PART.to_i64())), .Num(width.to_i64())]) }
+    let base = k.reach(src, v, (if lists { parts * best * 8 } else { width * 4 }).to_i64())
+    let done = k.leap(k.asks("setp.lt.s32", [i, end]), true)
+    let round = k.label()
+    // Several at a time, so that they are waited for together.
+    let found: Vec<(Val, Val, Val)> = []
+    for j: u64 in 0..8 {
+        let n = k.add(i, .Num((j * threads).to_i64()))
+        let there = k.asks("setp.lt.s32", [n, end])
+        let safe = k.words("selp.b32", [n, i, there])
+        let x = k.real()
+        if lists {
+            let q = k.word()
+            let one = k.words("mad.lo.s32", [k.words("div.u32", [safe, .Num(most)]), .Num(most), safe])
+            let from = k.reach(base, one, 4)
+            k.load("ld.global.b32", q, from, 0)
+            k.load("ld.global.f32", x, from, most * 4)
+            found.push((x, q, there))
+        } else {
+            k.load("ld.global.f32", x, k.reach(base, safe, 4), 0)
+            found.push((x, n, there))
+        }
+    }
+    for (x, q, there) in found {
+        let better = k.asks("and.pred", [k.beats(x, q, low, low_at), there])
+        let skip = k.leap(better, true)
+        // Those it beats move down by one.
+        let to = k.words("mov.b32", [last])
+        let round = k.label()
+        let stop = k.leap(k.asks("setp.gt.s32", [to, mine]), true)
+        let (y, r) = (k.real(), k.word())
+        k.load("ld.shared.f32", y, to, -8)
+        k.load("ld.shared.b32", r, to, -4)
+        let beaten = k.leap(k.beats(x, q, y, r), true)
+        k.store("st.shared.f32", to, 0, y)
+        k.store("st.shared.b32", to, 4, r)
+        k.op("add.s32", to, [to, .Num(-8)])
+        k.line("bra again$round")
+        k.land(stop)
+        k.land(beaten)
+        k.store("st.shared.f32", to, 0, x)
+        k.store("st.shared.b32", to, 4, q)
+        k.load("ld.shared.f32", low, last, 0)
+        k.load("ld.shared.b32", low_at, last, 4)
+        k.land(skip)
+    }
+    k.op("add.s32", i, [i, .Num((8 * threads).to_i64())])
+    k.again(round, k.asks("setp.lt.s32", [i, end]))
+    k.land(done)
+    k.meet()
+    // Everyone counts how many of all lists are above each of its own. Its own come highest first, so once one is too
+    // low, so are the rest.
+    let list = if lists { v } else { k.times(v, parts.to_i64(), part) }
+    let out = k.reach(dst, list, most * 8)
+    let whole = k.words("add.s32", [stage, .Num((threads * best * 8).to_i64())])
+    k.op("mov.b32", at, [mine])
+    let each = k.label()
+    let (x, q) = (k.real(), k.word())
+    k.load("ld.shared.f32", x, at, 0)
+    k.load("ld.shared.b32", q, at, 4)
+    // Places nothing was found for aren't answers.
+    let blank = k.leap(k.asks("setp.eq.s32", [q, .Num(-1)]), false)
+    let rank = k.words("mov.b32", [.Num(0)])
+    let other = k.words("mov.b32", [stage])
+    let round = k.label()
+    let (y, r) = (k.real(), k.word())
+    k.load("ld.shared.f32", y, other, 0)
+    k.load("ld.shared.b32", r, other, 4)
+    k.only(k.beats(y, r, x, q), "add.s32 ${rank.text()}, ${rank.text()}, 1")
+    k.op("add.s32", other, [other, .Num(8)])
+    let more = k.asks("setp.lt.s32", [other, whole])
+    k.again(round, k.asks("and.pred", [more, k.asks("setp.lt.s32", [rank, .Num(most)])]))
+    let over = k.leap(k.asks("setp.lt.s32", [rank, .Num(most)]), true)
+    let to = k.reach(out, rank, 4)
+    k.store("st.global.b32", to, 0, q)
+    k.store("st.global.f32", to, most * 4, x)
+    k.op("add.s32", at, [at, .Num(8)])
+    k.again(each, k.asks("setp.le.s32", [at, last]))
+    k.land(blank)
+    k.land(over)
+    k.done("choosing", threads, threads * best * 8, 2, 0)
+}
+/// Numbers of a vector that one group of `best_program` looks through. gpu.blood's CHUNK.
+pub const BEST_PART: u64 = 4096
+
+/// Whether score `x` at place `q` comes before `y` at `r`.
+priv fn Ptx.beats(mut k: Ptx, x: Val, q: Val, y: Val, r: Val) -> Val {
+    let same = k.asks("and.pred", [k.asks("setp.eq.f32", [x, y]), k.asks("setp.lt.u32", [q, r])])
+    k.asks("or.pred", [k.asks("setp.gt.f32", [x, y]), same])
+}
+
+/// lower.comp, a LoRA's first half: a matrix of `rows` (4 or a multiple of 16) by `cols` floats times vectors. x is a part of
+/// the columns of some rows, `parts` for each 16 rows (or 4), and y four vectors. Takes the matrix, the vectors and where
+/// the results go, then the number of vectors and `parts`. Part p of vector v goes to (p * count + v) * rows.
+pub fn lower_program(cols: u64, rows: u64) -> Program {
+    assert cols % 4 == 0 && (rows == 4 || rows % 16 == 0)
+    let threads: u64 = 256
+    let tall = if rows == 4 { 1u64 } else { 4 }
+    let lanes = (threads / tall).to_i64()
+    let k = Ptx.new()
+    let (a, x, y) = (k.address(0), k.address(1), k.address(2))
+    let (count, parts) = (k.count(3), k.count(4))
+    let (me, gx, gy) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let stage = k.stage()
+    let quarter = (cols / 4).to_i64()
+    let part = k.words("rem.u32", [gx, parts])
+    let r0 = k.times(k.words("div.u32", [gx, parts]), (tall * 4).to_i64(), .Num(0))
+    let v0 = k.words("shl.b32", [gy, .Num(2)])
+    let end = k.words("sub.s32", [count, .Num(1)])
+    // A warp's threads have neighbouring columns of the same rows.
+    let lot = k.words("div.u32", [me, .Num(lanes)])
+    let lane = k.words("rem.u32", [me, .Num(lanes)])
+    let from = k.words("div.u32", [k.times(part, quarter, .Num(0)), parts])
+    let stop = k.words("div.u32", [k.times(part, quarter, .Num(quarter)), parts])
+    let i = k.words("add.s32", [from, lane])
+    let row = k.reach(a, k.times(lot, 4, r0), (cols * 4).to_i64())
+    let vecs: Vec<Val> = []
+    for v: i64 in 0..4 { vecs.push(k.reach(x, k.words("min.s32", [k.add(v0, .Num(v)), end]), (cols * 4).to_i64())) }
+    let sums: Vec<Val> = []
+    for _i: u64 in 0..16 { sums.push(k.reals("mov.f32", [.Float(0.0)])) }
+    let done = k.leap(k.asks("setp.lt.s32", [i, stop]), true)
+    let round = k.label()
+    let loaded: Vec<([Val; 4], [[Val; 4]; 4], [[Val; 4]; 4])> = []
+    for j: i64 in 0..2 {
+        let n = k.add(i, .Num(j * lanes))
+        let there = k.asks("setp.lt.s32", [n, stop])
+        let safe = k.words("selp.b32", [n, i, there])
+        let on = k.longs("mul.wide.u32", [safe, .Num(16)])
+        let ws = [k.load4(k.longs("add.s64", [row, on]), 0), k.load4(k.longs("add.s64", [row, on]), (cols * 4).to_i64()), k.load4(k.longs("add.s64", [row, on]), (cols * 8).to_i64()), k.load4(k.longs("add.s64", [row, on]), (cols * 12).to_i64())]
+        let xs = [k.load4(k.longs("add.s64", [vecs[0], on]), 0), k.load4(k.longs("add.s64", [vecs[1], on]), 0), k.load4(k.longs("add.s64", [vecs[2], on]), 0), k.load4(k.longs("add.s64", [vecs[3], on]), 0)]
+        // Past the end, everything counts for nothing.
+        for r in 0..4 { for e in 0..4 { if j > 0 { ws[r][e] = k.reals("selp.f32", [ws[r][e], .Float(0.0), there]) } } }
+        loaded.push(([there, there, there, there], ws, xs))
+    }
+    for (_, ws, xs) in loaded {
+        for v in 0..4 { for r in 0..4 { for e in 0..4 { k.op("fma.rn.f32", sums[v * 4 + r], [ws[r][e], xs[v][e], sums[v * 4 + r]]) } } }
+    }
+    k.op("add.s32", i, [i, .Num(2 * lanes)])
+    k.again(round, k.asks("setp.lt.s32", [i, stop]))
+    k.land(done)
+    // Each warp adds up its threads', and then the first warp of the rows those of the others.
+    let warp = k.words("shr.u32", [me, .Num(5)])
+    let head = k.asks("setp.eq.s32", [k.words("and.b32", [me, .Num(31)]), .Num(0)])
+    let mine = k.times(warp, 64, stage)
+    for n in 0..16 {
+        let sum = k.pool("add.rn.f32", sums[n], [1, 2, 4, 8, 16])
+        k.only(head, "st.shared.f32 ${spot_text(mine, (n * 4).to_i64())}, ${sum.text()}")
+    }
+    k.meet()
+    // Thread t of a lot has vector t / 4 and row t % 4.
+    let busy = k.leap(k.asks("setp.lt.s32", [lane, .Num(16)]), true)
+    let near = k.times(lot, lanes / 32 * 64, k.times(lane, 4, stage))
+    let sum = k.reals("mov.f32", [.Float(0.0)])
+    for w in 0..lanes / 32 {
+        let z = k.real()
+        k.load("ld.shared.f32", z, near, w * 64)
+        k.op("add.rn.f32", sum, [sum, z])
+    }
+    let v = k.words("add.s32", [v0, k.words("shr.u32", [lane, .Num(2)])])
+    let r = k.words("add.s32", [k.times(lot, 4, r0), k.words("and.b32", [lane, .Num(3)])])
+    let to = k.reach(y, k.times(k.words("mad.lo.s32", [part, count, v]), rows.to_i64(), r), 4)
+    k.only(k.asks("setp.lt.s32", [v, count]), "st.global.f32 ${spot_text(to, 0)}, ${sum.text()}")
+    k.land(busy)
+    k.done("LoRA, first half", threads, 512, 3, 2)
+}
+
+/// raise.comp, a LoRA's second half: a matrix of `rows` by `cols` floats times what `lower_program` made, added to the
+/// result of the matrix that is adjusted. x is 64 rows, y 16 vectors. Takes the matrix, the first half's results and the
+/// numbers to add to. Then the number of vectors, `parts`, and floats from one vector's numbers to the next one's.
+pub fn raise_program(cols: u64, rows: u64) -> Program {
+    assert cols % 4 == 0 && rows % 4 == 0
+    let k = Ptx.new()
+    let (a, x, y) = (k.address(0), k.address(1), k.address(2))
+    let (count, parts, stride) = (k.count(3), k.count(4), k.count(5))
+    let (me, gx, gy) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let r0 = k.times(gx, 64, k.times(k.words("and.b32", [me, .Num(15)]), 4, .Num(0)))
+    let v0 = k.times(gy, 16, k.times(k.words("shr.u32", [me, .Num(4)]), 4, .Num(0)))
+    let inside = k.asks("and.pred", [k.asks("setp.lt.s32", [r0, .Num(rows.to_i64())]), k.asks("setp.lt.s32", [v0, count])])
+    let out = k.leap(inside, true)
+    let end = k.words("sub.s32", [count, .Num(1)])
+    let row = k.reach(a, r0, (cols * 4).to_i64())
+    let vecs: Vec<Val> = []
+    for v: i64 in 0..4 { vecs.push(k.reach(x, k.words("min.s32", [k.add(v0, .Num(v)), end]), (cols * 4).to_i64())) }
+    // From one part of a vector to the next.
+    let apart = k.longs("mul.wide.u32", [count, .Num((cols * 4).to_i64())])
+    let sums: Vec<Val> = []
+    for _i: u64 in 0..16 { sums.push(k.reals("mov.f32", [.Float(0.0)])) }
+    let p = k.words("mov.b32", [.Num(0)])
+    let round = k.label()
+    // The weights are read again for each part. There are few, and by then they are near.
+    let at: u64 = 0
+    while at < cols / 4 {
+        let some = std.num.min(cols / 4 - at, 4)
+        let loaded: Vec<([[Val; 4]; 4], [[Val; 4]; 4])> = []
+        for j in at..at + some {
+            let off = (j * 16).to_i64()
+            let step = (cols * 4).to_i64()
+            loaded.push(([k.load4(row, off), k.load4(row, off + step), k.load4(row, off + step * 2), k.load4(row, off + step * 3)], [k.load4(vecs[0], off), k.load4(vecs[1], off), k.load4(vecs[2], off), k.load4(vecs[3], off)]))
+        }
+        for (ws, xs) in loaded {
+            for v in 0..4 { for r in 0..4 { for e in 0..4 { k.op("fma.rn.f32", sums[v * 4 + r], [ws[r][e], xs[v][e], sums[v * 4 + r]]) } } }
+        }
+        at += some
+    }
+    for v in vecs { k.op("add.s64", v, [v, apart]) }
+    k.op("add.s32", p, [p, .Num(1)])
+    k.again(round, k.asks("setp.lt.s32", [p, parts]))
+    for v: u64 in 0..4 {
+        let n = k.add(v0, .Num(v.to_i64()))
+        let skip = k.leap(k.asks("setp.lt.s32", [n, count]), true)
+        let to = k.reach(y, k.words("mad.lo.s32", [n, stride, r0]), 4)
+        let z = k.load4(to, 0)
+        for r in 0..4 { z[r] = k.reals("add.rn.f32", [z[r], sums[v * 4 + r]]) }
+        k.store4(to, 0, z)
+        k.land(skip)
+    }
+    k.land(out)
+    k.done("LoRA, second half", 64, 0, 3, 3)
+}

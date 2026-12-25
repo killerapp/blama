@@ -1,0 +1,14 @@
+namespace blama
+
+test "attention's text" {
+    provide { std.sys.Host } {
+        let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
+        for asks in [16u64, 32] {
+            for branching in [false, true] {
+                let s = Looks { head: 128, kv_heads: 2, share: 16, asks, branching, gated: true }
+                std.sys.write_text("$to/look-$asks-$branching.ptx", look_program(s).text)?
+                for lanes in [1u64, 8] { std.sys.write_text("$to/gather-$asks-$lanes.ptx", gather_program(s, lanes).text)? }
+            }
+        }
+    }
+}
