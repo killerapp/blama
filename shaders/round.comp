@@ -31,7 +31,6 @@ layout(set = 1, binding = 0) readonly buffer Blocks { uvec4 d[]; };
 // split.comp wrote, for WIDE vectors.
 layout(push_constant) uniform P { uint cols, rows, stride, x, y, count; };
 
-const bool GATHER = LANES != 1 || JOIN; // whether results meet in shared memory
 const uint MADE = JOIN ? WIDE / 2 : WIDE;
 const uint SUBS = GROUP / SUB / LANES; // subgroups in a lane
 const uint ACROSS = (TALL / EDGE) * (WIDE / EDGE) / SUBS / DOWN;
@@ -49,7 +48,9 @@ shared uint weights[2 * ROWS * 32]; // a block of every row, two weights a byte
 shared uint vectors[2 * VECS * 64]; // the same 256 columns of every vector
 shared vec2 scales[2 * ROWS];
 shared vec2 about[2 * VECS]; // the step of every vector's block, and the block's sum
-shared float part[GATHER ? ROWS * WIDE : 1];
+// Results meet here even when there is one lane and nothing to add. Written straight to `w`, they came out wrong on an
+// RTX 4090, though the specifications allow it.
+shared float part[ROWS * WIDE];
 
 #define Sums coopmat<int, gl_ScopeSubgroup, EDGE, EDGE, gl_MatrixUseAccumulator>
 #define Weights(T) coopmat<T, gl_ScopeSubgroup, EDGE, DEEP, gl_MatrixUseA>
@@ -186,24 +187,20 @@ void main() {
             [[unroll]] for (uint j = 0; j < ACROSS; j++) {
                 uint r = (top + i) * EDGE + spot / EDGE;
                 uint v = (left + j) * EDGE + spot % EDGE;
-                float mine = total[(i * ACROSS + j) * HELD + e];
-                if (GATHER) part[(lane * TALL + r) * WIDE + v] = mine;
-                else if (r0 + r < rows && v < count) w[y + v * rows + r0 + r] = mine;
+                part[(lane * TALL + r) * WIDE + v] = total[(i * ACROSS + j) * HELD + e];
             }
         }
     }
-    if (GATHER) {
-        barrier();
-        [[unroll]] for (uint i = me; i < TALL * MADE; i += GROUP) {
-            uint at = i / MADE * WIDE + i % MADE;
-            float sum = 0.0;
-            [[unroll]] for (uint l = 0; l < LANES; l++) {
-                sum += part[l * TALL * WIDE + at];
-                if (JOIN) sum += part[l * TALL * WIDE + at + MADE];
-            }
-            uint r = r0 + i / MADE;
-            uint v = i % MADE;
-            if (r < rows && v < count) w[y + v * rows + r] = sum;
+    barrier();
+    [[unroll]] for (uint i = me; i < TALL * MADE; i += GROUP) {
+        uint at = i / MADE * WIDE + i % MADE;
+        float sum = 0.0;
+        [[unroll]] for (uint l = 0; l < LANES; l++) {
+            sum += part[l * TALL * WIDE + at];
+            if (JOIN) sum += part[l * TALL * WIDE + at + MADE];
         }
+        uint r = r0 + i / MADE;
+        uint v = i % MADE;
+        if (r < rows && v < count) w[y + v * rows + r] = sum;
     }
 }

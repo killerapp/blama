@@ -27,7 +27,11 @@ priv struct Races { lapse: Lapse, families: [u64; 3] }
 priv fn tag_of(i: u64) -> str { "way,$i" }
 priv fn three_tags() -> Vec<str> { [tag_of(0), tag_of(1), tag_of(2)] }
 
-priv fn paper_notes(bad: Vec<str>, trying: str) -> Notes { Notes { path: "", key: "a card", bad: bad.clone(), picks: [], trying: trying.clone() } }
+priv fn paper_notes(bad: Vec<str>, trying: str) -> Notes {
+    let all: Vec<(str, str)> = []
+    for b in bad { all.push(("few-tall", b.clone())) }
+    Notes { path: "", key: "a card", bad: all, picks: [], trying: trying.clone() }
+}
 
 priv fn fault(what: str, why: str) -> verify.FailureId { verify.FailureId.invariant(what, verify.FailureKind.Custom(why.clone())) }
 
@@ -64,7 +68,7 @@ impl verify.Model<Course, Told> for Races {
             let left = paper_notes(t.bad, if m.lapse == .NoNotes || (m.lapse == .LateNotes && vet) { "" } else { tag_of(i) })
             let read = paper_notes([], "")
             read.take(left.text())
-            t.bad = read.bad.clone()
+            t.bad = read.bad_for("few-tall")
             t.race = new_race(m, t.bad)
             t.starts += 1
             return .Some(t)
@@ -115,7 +119,9 @@ test "notes come back as they were written, for the same card only" {
     n.picks = [("one-tall", "one,64,4", 12345), ("few-short", "-", 0)]
     let back = paper_notes([], "")
     back.take(n.text())
-    assert back.bad == ["bytes,0,4,1", "one,32,4", "round,64,32,1"]
+    assert back.bad_for("few-tall") == ["bytes,0,4,1", "one,32,4", "round,64,32,1"]
+    // Wrong for one kind of step says nothing of another. Bringing the computer down does.
+    assert back.bad_for("few-short") == ["round,64,32,1"]
     assert back.picks == n.picks
     assert back.picked("one-tall") == .Some(("one,64,4", 12345))
     let other = Notes { path: "", key: "a card with a new driver", bad: [], picks: [], trying: "" }
@@ -139,14 +145,25 @@ test "answers must fit, and nothing else may be written" {
     let right: Vec<f32> = [1.0, -2.0, 3.0, -4.0]
     let good: Vec<f32> = Vec.filled(EDGE * 2 + 8, UNTOUCHED)
     for i in 0..8 { good[EDGE + i] = right[i % 4] }
-    assert fits(good, right, 8)
+    assert how_far(good, right, 8, 2) == 0.0
     for i in 0..good.len() {
         for wrong in [std.f32.NAN, 0.0f32, good[i] + 0.1] {
             let g = good.clone()
             g[i] = wrong
-            assert !fits(g, right, 8)
+            assert how_far(g, right, 8, 2) > SLACK
         }
     }
     // Too few.
-    assert !fits(good, right, 9)
+    assert how_far(good, right, 9, 2) > SLACK
+}
+
+test "a row of large weights may be off by more, and one of small weights by less" {
+    // Two rows, of which the first is a thousand times larger, and off by a thousandth of itself.
+    let right: Vec<f32> = [1000.0, 1.0, -1000.0, -1.0]
+    let good: Vec<f32> = Vec.filled(EDGE * 2 + 4, UNTOUCHED)
+    for i in 0..4 { good[EDGE + i] = right[i] }
+    good[EDGE] = 1001.0
+    assert how_far(good, right, 4, 2) <= SLACK
+    good[EDGE] = 1010.0
+    assert how_far(good, right, 4, 2) > SLACK
 }
