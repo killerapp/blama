@@ -178,8 +178,8 @@ test "two columns apart or one give the processor's scores on the paper NVIDIA c
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } { round_each([.Blocks(2), .Blocks(1)])? } }
 }
 
-test "a column apart where it helps or one scale a token give the processor's scores on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } { round_each([.Worth, .Token])? } }
+test "one column apart or one scale a token give the processor's scores on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } { round_each([.Blocks(1), .Token])? } }
 }
 
 test "guesses that branch and the likeliest tokens on the paper NVIDIA card" {

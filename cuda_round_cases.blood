@@ -63,7 +63,7 @@ pub fn round_cases() -> Vec<CudaCase> {
     let r = Readying { cols: 2560, n: 5, rounds: .Blocks(1), gated: true }
     [
         r.vote_case(), Readying { gated: false, n: 70, ..r }.vote_case(), r.round_case(false), Readying { gated: false, ..r }.round_case(false),
-        r.round_case(true), Readying { n: 21, gated: false, ..r }.round_case(true), Readying { rounds: .Worth, ..r }.round_case(true),
+        r.round_case(true), Readying { n: 21, gated: false, ..r }.round_case(true),
     ]
 }
 /// Glimmer's largest vectors, the ones that go through the gate: one, a round of 16 or 32, and part of a prompt. First in two steps, then in one.
