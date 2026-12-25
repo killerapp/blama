@@ -27,7 +27,7 @@ test "a LoRA's two steps agree with plain arithmetic" {
         let cards = v.cards()?
         let card = cards.get_view(0)
         let .Some(card) = card else { return }
-        let d = v.device(card, 4)?
+        let d = v.device(card, 18)?
         let lift = d.lift()?
         let seed: u64 = 21
         // Columns, rows, numbers in between, vectors and parts.
