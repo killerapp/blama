@@ -19,8 +19,6 @@ pub fn Sheet.shares(s: Sheet) -> u64 { if s.parts > 1 { s.down * s.parts * s.wid
 /// All that a warp needs of one block.
 priv struct Held {
     a: [[[Val; 4]; 2]; 2], b: Vec<[[[Val; 4]; 2]; 2]>, scale: [Val; 2], less: [Val; 2], about: Vec<About>
-    /// What the columns kept apart lack for each two vectors, 16 bits each.
-    lacks: Vec<[Val; 2]>
     /// The bytes with its rows' weights in each column kept apart, and how far up in them those are.
     apart: [[Val; 2]; 2], up: [Val; 2]
 }
@@ -50,20 +48,18 @@ priv fn Few.load(mut r: Few, block: Val, after: Val) -> Held {
         less[row] = two[1]
     }
     for i in 0..r.rounds.kept() {
-        // Where no column is kept apart, any will do, since then it lacks nothing.
-        let c = if r.rounds == .Worth { r.k.words("min.u32", [r.coming[i], .Num(255)]) } else { r.coming[i] }
+        let c = r.coming[i]
         let byte = r.k.words("add.s32", [r.k.words("shl.b32", [r.k.words("shr.u32", [c, .Num(6)]), .Num(5)]), r.k.words("and.b32", [c, .Num(31)])])
         let at = r.k.reach(r.whole, r.k.times(block, 128, byte), 1)
         for row: u64 in 0..2 { apart[i][row] = r.k.word(); r.k.load("ld.global.nc.u8", apart[i][row], at, row.to_i64() * 1024 * r.blocks) }
     }
-    let (b, about, lacks): (Vec<[[[Val; 4]; 2]; 2]>, Vec<About>, Vec<[Val; 2]>) = ([], [], [])
+    let (b, about): (Vec<[[[Val; 4]; 2]; 2]>, Vec<About>) = ([], [])
     let at_apart = if r.rounds.kept() > 0 { r.k.reach(r.apart, block, 4) } else { r.apart }
     for n in 0..r.s.wide {
         let to = [[four(mut r.k), four(mut r.k)], [four(mut r.k), four(mut r.k)]]
         for half: u64 in 0..2 { for part: u64 in 0..2 { r.k.line("ld.global.nc.v4.b32 ${braced(to[half][part])}, ${spot_text(at_b, n.to_i64() * 2048 * r.blocks + (half * 128 + part * 16).to_i64())}") } }
         b.push(to)
-        let e = About { scale: [.Num(0), .Num(0)], sum: [.Num(0), .Num(0)] }
-        let lack: [Val; 2] = [.Num(0), .Num(0)]
+        let e = About { scale: [.Num(0), .Num(0)], sum: [.Num(0), .Num(0)], lacks: [[.Num(0), .Num(0)], [.Num(0), .Num(0)]] }
         for v: u64 in 0..2 {
             let on = (n * 8 + v).to_i64() * r.blocks
             e.sum[v] = r.k.real()
@@ -71,16 +67,15 @@ priv fn Few.load(mut r: Few, block: Val, after: Val) -> Held {
                 e.scale[v] = r.k.real()
                 r.k.line("ld.global.nc.v2.f32 ${braced([e.scale[v], e.sum[v]])}, ${spot_text(at_about, on * 8)}")
             }
-            if r.rounds.kept() > 0 { lack[v] = r.k.word(); r.k.load("ld.global.nc.b32", lack[v], at_apart, on * 4) }
+            if r.rounds.kept() > 0 { e.lacks[v][0] = r.k.word(); r.k.load("ld.global.nc.b32", e.lacks[v][0], at_apart, on * 4) }
         }
         about.push(e)
-        lacks.push(lack)
     }
     let up: [Val; 2] = [.Num(0), .Num(0)]
     for i in 0..r.rounds.kept() { up[i] = r.k.words("and.b32", [r.k.words("shr.u32", [r.coming[i], .Num(3)]), .Num(4)]) }
     r.load_columns(after)
     // Nothing here uses what was just asked for, which would make the warp wait.
-    Held { a, b, scale, less, about, lacks, apart, up }
+    Held { a, b, scale, less, about, apart, up }
 }
 
 priv fn Few.load_columns(mut r: Few, block: Val) {
@@ -101,8 +96,8 @@ priv fn Few.sum(mut r: Few, h: Held) {
         sums.push(four(mut r.k))
         let from = [r.none, r.none, r.none, r.none]
         for row: u64 in 0..2 { for v: u64 in 0..2 { for i in 0..r.rounds.kept() {
-            let lacks = r.k.words("bfe.s32", [h.lacks[n][v], .Num(16 * i.to_i64()), .Num(16)])
-            from[row * 2 + v] = r.k.words("mad.lo.s32", [apart[i][row], lacks, from[row * 2 + v]])
+            let lacks = r.k.words("bfe.s32", [h.about[n].lacks[v][0], .Num(16 * i.to_i64()), .Num(16)])
+            from[row * 2 + v] = r.k.words("mad24.lo.s32", [apart[i][row], lacks, from[row * 2 + v]])
         } } }
         was.push(from)
     }
@@ -114,7 +109,9 @@ priv fn Few.sum(mut r: Few, h: Held) {
         }
     } }
     let less = [r.k.reals("neg.f32", [h.less[0]]), r.k.reals("neg.f32", [h.less[1]])]
-    for n in 0..r.s.wide { r.k.add_up(r.rounds, r.f[n], sums[n], h.about[n], h.scale, less) }
+    // Nothing is left to add for the columns kept apart, whose scales are those of their block.
+    let rounds: Bytes8 = if r.rounds == .Token { .Token } else { .Blocks(0) }
+    for n in 0..r.s.wide { r.k.add_up(rounds, r.f[n], sums[n], h.about[n], h.scale, less, apart) }
 }
 
 /// The weight step for `cols` columns with groups that make `s`. It takes the same addresses as `read_program`, and
@@ -204,7 +201,7 @@ priv fn Few.reload(mut r: Few, to: Held, block: Val) {
         for n in 0..r.s.wide {
             moves.push((to.about[n].sum[i], new.about[n].sum[i]))
             if r.rounds != .Token { moves.push((to.about[n].scale[i], new.about[n].scale[i])) }
-            if r.rounds.kept() > 0 { moves.push((to.lacks[n][i], new.lacks[n][i])) }
+            if r.rounds.kept() > 0 { moves.push((to.about[n].lacks[i][0], new.about[n].lacks[i][0])) }
         }
     }
     for c in 0..r.rounds.kept() { moves.push((to.up[c], new.up[c])) }
