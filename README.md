@@ -65,6 +65,8 @@ Vectors are rounded to 8 bits in one of two ways. With `--bulk fine`, the one bl
 
 `--bench-prompts N` times both on card N next to the steps they replace, and says whether their answers are right. `stream_tests.blood`, `bulk_tests.blood` and `together_tests.blood` run the compiled shaders with the 4090's matrix sizes on the card made of Blood code.
 
+`--log-guesses FILE` notes what a drafter weighed for every token it writes: the 16 likeliest tokens at each place, their scores, and how well they go after each other. It checks no guesses meanwhile, so it is slow. `tools/guesses.py` plays rounds on such notes, to see what other ways of using the guesses would be worth.
+
 `--judge FILE` measures what that rounding does to the text. It reads the file in 16 bits, then again with each 8-bit step that `--round`, `--bulk` and `--together` turn on, and compares how surprising the model finds every next token, how far apart the chances it gives are, and how often its first choice stays the same. That says more than two replies side by side, where one near tie can word the rest differently. Give it several times for several texts; `--ctx N` sets how many tokens of each to read, 2,048 unless you say otherwise.
 
 What rounding costs was also measured without a card, by rounding the same way inside llama.cpp on a processor, with Glimmer 30B in Q4_K_XL and 3,328 tokens of a story, code, a README and a tutorial. The model's surprise is in nats a token, where lower is better:

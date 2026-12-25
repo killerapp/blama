@@ -167,6 +167,8 @@ pub struct Draft {
     lay: u64, asks: u64, answers: u64, look: u64, conv: u64, best: (u64, u64)
     /// Attention in pieces, or no queries to use `look` instead (see recall.blood).
     recall: Recall
+    /// For `--log-guesses`: whether to note what was weighed for every guess, and the notes.
+    pub noting: bool = false, pub notes: Vec<u8> = []
 }
 
 /// Which part of the conversation a drafter remembers: `held` tokens from the conversation's token
@@ -471,8 +473,46 @@ pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u6
     g.d.finish()?
     let found: Vec<f32> = Vec.filled(size, 0.0)
     g.stage.read_f32(0, mut found.items.slice_mut(0, size))
-    g.draft[0].r.choose(found, last, many)
+    let chosen = g.draft[0].r.choose(found, last, many)
+    if g.draft[0].noting {
+        let line = g.draft[0].r.weighed(found, last, start, chosen)
+        g.draft[0].notes.append_copy(line)
+    }
+    chosen
 }
+
+/// What `choose` weighed, as 32-bit words: the place of the sure token, that token, the number of guesses and
+/// the guesses. Then for each place its 16 likeliest tokens and their scores, and how well each of them goes
+/// after every one of the place before (at the first, after the sure token).
+priv fn Drafter.weighed(r: Drafter, found: Vec<f32>, last: u32, start: u64, chosen: Vec<u32>) -> Vec<u8> {
+    let rank = r.gate.rows
+    let out: Vec<u8> = []
+    for v in [start.to_u32(), last, chosen.len().to_u32()] { put_word(mut out, v) }
+    for v in chosen { put_word(mut out, v) }
+    let earlier: Vec<u32> = [last]
+    let (way, to): (Vec<f32>, Vec<f32>) = ([], [])
+    for i in 0..chosen.len() {
+        let these: Vec<u32> = []
+        for c in 0..r.top { these.push(found[i * r.top * 2 + c].to_bits()) }
+        for c in 0..r.top * 2 { put_word(mut out, found[i * r.top * 2 + c].to_bits()) }
+        to.clear()
+        for id in these { read_row(r.pairs, r.after, id.to_u64(), mut to) }
+        for before in earlier {
+            way.clear()
+            read_row(r.pairs, r.before, before.to_u64(), mut way)
+            for c in 0..r.top {
+                let sum: f32 = 0.0
+                for j in 0..rank { sum += way[j] * found[PLACES * r.top * 2 + i * rank + j] * to[c * rank + j] }
+                put_word(mut out, sum.to_bits())
+            }
+        }
+        earlier = these
+    }
+    out
+}
+
+/// Adds the four bytes of `v`, lowest first.
+pub fn put_word(mut out: Vec<u8>, v: u32) { for k: u32 in 0..4 { out.push(((v >> (k * 8)) & 255).to_u8()) } }
 
 @derive(Copy)
 priv struct DraftShape { block: u64, mask: u32, width: u64, hidden: u64, heads: u64, kv_heads: u64, head: u64, window: u64, eps: f32, top: u64 }

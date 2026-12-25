@@ -47,7 +47,11 @@ pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32
         else if mem.gpu[0].draft.len() == 0 { repeat_of(ids) }
         else {
             let count = std.num.min(a.count, GUESSES)
-            copy_of(ids, count) ?? mem.gpu[0].guess(m, d, next, ids.len() - 1, count)?
+            if mem.gpu[0].draft[0].noting {
+                // Every token gets guesses, so none is kept to be checked with the ones after it.
+                let _ = mem.gpu[0].guess(m, d, next, ids.len() - 1, count)?
+                []
+            } else { copy_of(ids, count) ?? mem.gpu[0].guess(m, d, next, ids.len() - 1, count)? }
         }
     if mem.gpu.len() == 0 { return After { tops: Tops { ids: [], scores: [] }, all: m.read(d, mut mem, [next], false)? } }
     let batch: Vec<u32> = [next]
