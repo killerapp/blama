@@ -28,7 +28,7 @@ priv fn cuda_off_by(c: Case) -> f64 fails { Fault } {
         laid[t * stride + c.heads * c.head + 64 + i] = open[t * c.heads * c.head + i]
     } }
     let s = Looks { head: c.head, kv_heads: c.kv_heads, share, asks: 0, branching: false, gated: c.gated }
-    let sight: Option<Sight> = if c.block || c.branches { .Some(sight_of(c.before(), c.n, c.block, c.window)) } else { .None }
+    let sight: Option<Outlook> = if c.block || c.branches { .Some(sights_of(c.before(), c.n, c.block, c.window)) } else { .None }
     let how = looking(s, c.start, c.window, c.n, sight, stride, c.heads * c.head, c.room)
     assert how.room <= c.room
     let s = Looks { asks: how.asks, branching: how.branching, ..s }
@@ -70,6 +70,17 @@ priv fn looks_right(cases: [Case]) -> bool {
     right
 }
 
+test "what 32 tokens see is what 16 do, and more" {
+    let before: Vec<u64> = [0, 0, 0, 1, 3, 4, 2, 6]
+    let (small, large) = (sight_of(before, 8, false, 3), sights_of(before, 8, false, 3))
+    for t: u64 in 0..8 { assert large.sees[t] == small.sees[t / 2] >> (t % 2 * 16).to_u32() & 65535 }
+    assert large.deep[0] == small.deep[0]
+    for t: u64 in 8..32 { before.push(t % 5 + 1) }
+    let all = sights_of(before, 32, false, 0)
+    // 31 follows 2, which follows the first.
+    assert all.sees[31] == 1u32 << 31 | 0b101 && all.deep[3] >> 28 == 2
+}
+
 test "one token's attention on the paper NVIDIA card is that of the plain sums" {
     let one = cuda_case()
     // The very first token, a window that begins inside a piece, and all in one piece or two, which take several rounds.
@@ -80,6 +91,8 @@ test "a round's attention on the paper NVIDIA card is that of the plain sums" {
     let one = cuda_case()
     // The window hides some of the new tokens' oldest.
     assert looks_right([Case { heads: 8, n: 5, start: 90, window: 64, ..one }, Case { heads: 32, n: 3, ..one }, Case { heads: 8, n: 9, start: 150, room: 16896, branches: true, ..one }, Case { heads: 8, n: 9, start: 150, window: 70, branches: true, ..one }])
+    // Up to 32 tokens, which needn't fill their groups, with memory that ends inside a piece.
+    assert looks_right([Case { heads: 8, n: 32, start: 150, window: 70, branches: true, ..one }, Case { heads: 8, n: 29, start: 33, branches: true, ..one }, Case { heads: 32, n: 32, start: 40, room: 200000, branches: true, ..one }])
 }
 
 test "attention without a gate, and a prompt's, on the paper NVIDIA card are those of the plain sums" {

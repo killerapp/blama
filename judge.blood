@@ -41,7 +41,7 @@ priv fn note(scores: [f32], next: Option<u32>, ids: [f32], mut out: [f32]) {
     }
 }
 
-/// Reads `ids` from the start, `batch` at a time, and answers notes on each. `like` holds an earlier
+/// Reads `ids` from the start, `batch` at a time (at most `SCORED`, but for CUDA), and answers notes on each. `like` holds an earlier
 /// reading's, to keep the same tokens, or nothing.
 pub fn Model.sit(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, batch: u64, like: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     let _ = mem.rewind(m, 0)
@@ -52,11 +52,18 @@ pub fn Model.sit(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, batch: u64, 
         let to = std.num.min(at + batch, ids.len())
         let from = at
         let scores = m.read(d, mut mem, ids[from..to], true)?
-        std.tasks.par_for_chunks_mut(mut notes.items.slice_mut(from * NOTE, to * NOTE), NOTE) { i, mut out =>
-            let t = from + i
-            let next: Option<u32> = if t + 1 < ids.len() { .Some(ids[t + 1]) } else { .None }
-            let kept = if like.len() > 0 { like[t * NOTE + 2..t * NOTE + 2 + KEPT] } else { like[0..0] }
-            note(scores[i * words..(i + 1) * words], next, kept, mut out)
+        // Those of a large batch come in parts.
+        let done = from
+        while done < to {
+            if done > from { scores = mem.cuda[0].scores_of(done - from, std.num.min(SCORED, to - done))? }
+            let (start, end) = (done, done + scores.len() / words)
+            std.tasks.par_for_chunks_mut(mut notes.items.slice_mut(start * NOTE, end * NOTE), NOTE) { i, mut out =>
+                let t = start + i
+                let next: Option<u32> = if t + 1 < ids.len() { .Some(ids[t + 1]) } else { .None }
+                let kept = if like.len() > 0 { like[t * NOTE + 2..t * NOTE + 2 + KEPT] } else { like[0..0] }
+                note(scores[i * words..(i + 1) * words], next, kept, mut out)
+            }
+            done = end
         }
         at = to
     }
@@ -155,7 +162,7 @@ pub fn unpack_sat(d: [u8], mark: u64) -> Vec<Sat> fails { GpuFailure } {
 }
 
 /// The ways of rounding that `judge_cuda` compares, from the finest on.
-priv const WAYS: [(Bytes8, str); 3] = [(.Blocks(2), "2 columns apart"), (.Blocks(1), "1 column apart"), (.Token, "one scale a token")]
+priv const WAYS: [(Bytes8, str); 4] = [(.Blocks(2), "2 columns apart"), (.Blocks(1), "1 column apart"), (.Worth, "1 column apart where it helps"), (.Token, "one scale a token")]
 
 /// Reads each text through CUDA with every way of rounding to 8 bits, and prints how the readings compare with each
 /// other, and with the 16-bit ones in `plain` if there are any. Takes at most `most` tokens of a text.
@@ -188,7 +195,22 @@ pub fn judge_cuda(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, mo
             if like.len() > 0 { std.sys.Stdio.eprintln("blama:   ${WAYS[i].1}, after 16 bits: ${weigh(like, notes).line()}") }
             else if i == 0 { std.sys.Stdio.eprintln("blama:   ${WAYS[0].1}: surprise ${places_of(weigh(notes, notes).before, 4)}") }
             for j in 0..i { std.sys.Stdio.eprintln("blama:   ${WAYS[i].1}, after ${WAYS[j].1}: ${weigh(read[j], notes).line()}") }
+            // A column is chosen once for a whole batch, so a prompt's large ones may do worse.
+            let large = m.sit(d, mut mem, ids, mem.stride(), if like.len() > 0 { like } else { read.get(0) ?? notes })?
+            std.sys.Stdio.eprintln("blama:   the same ${mem.stride()} at a time, after ${if like.len() > 0 { "16 bits" } else { WAYS[0].1 }}: ${weigh(if like.len() > 0 { like } else { read.get(0) ?? notes }, large).line()}")
             read.push(notes)
+            if WAYS[i].0 != .Worth { continue }
+            // How often that is, in batches as large as a prompt's. Fetching the columns makes this reading slow.
+            let _ = mem.rewind(m, 0)
+            mem.cuda[0].kept = Vec.filled(MATRICES.len(), (0, 0))
+            let _ = m.read_all(d, mut mem, ids)?
+            let line = "blama:   blocks with a column apart then, ${mem.stride()} tokens at a time:"
+            for j in 0..MATRICES.len() {
+                let (some, blocks) = mem.cuda[0].kept[j]
+                line.push("${if j > 0 { "," } else { "" }} ${MATRICES[j]} ${places_of(some.to_f64() * 100.0 / std.num.max(blocks, 1).to_f64(), 1)}%")
+            }
+            mem.cuda[0].kept = []
+            std.sys.Stdio.eprintln(line)
         }
     }
     mem.cuda[0].use_weighers(first)

@@ -39,6 +39,24 @@ pub fn norm_case(width: u64, n: u64) -> CudaCase {
     CudaCase { program: norm_program(width, 1e-5), given: [.Words(bits_of(x)), .Room(width * n), .Words(bits_of(by))], counts: [], x: n, y: 1, out: 1, want: some_of(want, 200), slack: 2e-6 }
 }
 
+/// Rows whose blocks have eight parts that all differ in scale.
+pub fn rows_case(width: u64, n: u64) -> CudaCase {
+    let (seed, d): (u64, Vec<u8>) = (15, [])
+    for _b in 0..width / 256 * n {
+        seed = random_step(seed)
+        put_word(mut d, (0.01 + (seed >> 9 & 7).to_f32() / 1000.0).to_f16().to_bits().to_u32() | (0.02 + (seed >> 14 & 7).to_f32() / 500.0).to_f16().to_bits().to_u32() << 16)
+        for _i: u64 in 0..35 { seed = random_step(seed); put_word(mut d, (seed >> 7 & 0xffffffff).to_u32()) }
+    }
+    let want: Vec<f32> = []
+    for t in 0..n {
+        let x: Vec<f32> = []
+        read_row(d, Tensor { kind: .Q4_K, at: 0, cols: width, rows: n }, t, mut x)
+        let k = unit_of(x, 1e-5)
+        for v in x { want.push((v.to_f64() * k).to_f32()) }
+    }
+    CudaCase { program: rows_program(width, 1e-5), given: [.Words([word(d, i * 4) for i in 0..d.len() / 4]), .Room(width * n)], counts: [], x: n, y: 1, out: 1, want: some_of(want, if n < 8 { want.len() } else { 2000 }), slack: 3e-6 }
+}
+
 /// `next` checks what goes on to the next step, and otherwise the running vectors.
 pub fn join_case(width: u64, n: u64, scaled: bool, next: bool) -> CudaCase {
     let seed: u64 = 6
@@ -227,7 +245,7 @@ pub fn a_heading() -> Heading { Heading { head: 128, keep: false, scaled: true, 
 pub fn step_cases() -> Vec<CudaCase> {
     let h = a_heading()
     [
-        norm_case(6656, 2), norm_case(96, 3), join_case(6656, 1, true, true), join_case(6656, 1, true, false), join_case(128, 3, false, true),
+        norm_case(6656, 2), norm_case(96, 3), rows_case(6656, 2), rows_case(512, 3), join_case(6656, 1, true, true), join_case(6656, 1, true, false), join_case(128, 3, false, true),
         heads_case(h, 3, 2), heads_case(Heading { apart: true, ..h }, 2, 2), heads_case(Heading { turned: false, ..h }, 2, 1), heads_case(Heading { head: 32, scaled: false, ..h }, 2, 2),
         keep_case(Heading { keep: true, ..h }, 2, 3, false), keep_case(Heading { keep: true, ..h }, 2, 3, true),
         swish_case(1248, 2), finals_case(1184, 2),
@@ -236,5 +254,5 @@ pub fn step_cases() -> Vec<CudaCase> {
     ]
 }
 
-/// Choosing among as many tokens as Glimmer knows, for a real card.
-pub fn long_step_cases() -> Vec<CudaCase> { [lists_case(202048, 40), choose_case(202048, 40), lists_case(202048, 16), choose_case(202048, 16)] }
+/// Choosing among as many tokens as Glimmer knows, the gate by itself, and unpacking tokens, for a real card.
+pub fn long_step_cases() -> Vec<CudaCase> { [swish_case(19968, 1), swish_case(19968, 16), swish_case(19968, 512), rows_case(6656, 1), rows_case(6656, 16), rows_case(6656, 512), lists_case(202048, 40), choose_case(202048, 40), lists_case(202048, 16), choose_case(202048, 16)] }

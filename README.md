@@ -70,7 +70,7 @@ A picture that comes back in the next request, as in any longer chat, isn't look
 ./blama model.gguf -p "Hello" --cuda        # through CUDA, on NVIDIA cards
 ```
 
-`--cuda` is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan. Pictures are looked at by the processor with it, which is slow.
+`--cuda` is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan. Pictures still go through Vulkan on the same card, which takes about 700 MB next to CUDA with `--image-max-tokens 4096` and about 230 with the usual 1,024. Where Vulkan can't, or that doesn't fit, blama says so and the processor looks at them, which is slow. This hasn't been tried on a real card yet.
 
 It has been timed once on an RTX 4090, on 25 December 2026, with Glimmer 1.5 and its drafter. Tokens a second, one run each:
 
@@ -83,7 +83,9 @@ It has been timed once on an RTX 4090, on 25 December 2026, with Glimmer 1.5 and
 
 \* from an earlier build on the same day. Without the drafter, `--cuda` read these at 3,451, 4,741, 5,455 and 5,227 tokens a second. The card's memory peaked at 18.4 GB with the drafter, against 19.0 with `--gpu`, about 1.8 of it other programs.
 
-The 622 was the first prompt ever read that way, and nearly every step in it was slow, not just one. Why isn't known. That build began with only the first layer's weights tried, so blama now also reads a batch of made-up tokens before the first prompt, as it does with `--gpu`. Whether that cures it hasn't been measured.
+Newer than those numbers, and not timed yet: rounding, voting for the columns to keep apart and the feed-forward gate are one step for up to 64 tokens instead of three, tokens go to the card as rows of the file (4 bits a number) and are unpacked there, and prompts are read 1,024 tokens at a time.
+
+The 622 was the first prompt ever read that way, and nearly every step in it was slow, not just one. Why isn't known. That build began with only the first layer's weights tried, so blama now also reads a batch of made-up tokens before the first prompt, as it does with `--gpu`. Whether that cures it hasn't been measured. It also reads prompts 1,024 tokens at a time since then instead of 512, where the card has room, because that leaves fewer of an RTX 4090's cores without work. That hasn't been timed either.
 
 `--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory; see "Long conversations" below.
 
@@ -134,7 +136,7 @@ A round takes the same time either way. At 11,694 tokens the ranges overlap (241
 
 `--judge FILE` measures what that rounding does to the text. It reads the file in 16 bits, then again with each 8-bit step that `--round`, `--bulk` and `--together` turn on, and compares how surprising the model finds every next token, how far apart the chances it gives are, and how often its first choice stays the same. That says more than two replies side by side, where one near tie can word the rest differently. Give it several times for several texts; `--ctx N` sets how many tokens of each to read, 2,048 unless you say otherwise.
 
-CUDA always rounds to 8 bits, so with `--cuda` this compares its three ways to do that: a scale for every 256 numbers with two columns or one kept apart, and one scale a token. To compare them with 16 bits too, read the same texts through Vulkan first and keep that in a file:
+CUDA always rounds to 8 bits, so with `--cuda` this compares its four ways to do that: a scale for every 256 numbers with two columns, one, or one only where it helps kept apart, and one scale a token. To compare them with 16 bits too, read the same texts through Vulkan first and keep that in a file:
 
 ```
 blama MODEL.gguf --judge FILE --judge-save FILE.notes
@@ -142,6 +144,8 @@ blama MODEL.gguf --cuda --judge FILE --judge-with FILE.notes
 ```
 
 The texts, `--ctx` and the model must be the same both times. The file has the tokens of the texts in it.
+
+Each way is read twice: 32 tokens at a time, like the 16-bit reading, and in batches as large as a prompt's. A column is chosen once for a whole batch, so the second is what a prompt gets. The table below is from before that, 32 at a time only.
 
 On an RTX 4090, 8,192 tokens came out like this against 16 bits, whose surprise was 1.0675:
 
@@ -153,7 +157,9 @@ On an RTX 4090, 8,192 tokens came out like this against 16 bits, whose surprise 
 | Vulkan, reading prompts | +0.0016, give or take 0.0007 | 98.8% |
 | Vulkan, checking guesses | +0.0025, give or take 0.0012 | 97.8% |
 
-One scale a token is what Meta names for this file, and its weight steps are about 13% faster, but it costs some twenty times as much. `--cuda` uses it only where `--round auto` asks for it.
+One scale a token is what Meta names for this file, and its weight steps are about 13% faster, but it costs some twenty times as much. So `--cuda` uses it only with `--round token`. `--round auto` and `--round off` change nothing there: CUDA rounds as in the second row either way.
+
+A column apart makes the weight steps about 10% slower than none. `--round worth` with `--cuda` keeps one apart only in blocks where at least a quarter of the tokens looked at have their largest number in the same column. `--judge` compares that too, and says in how many blocks it does so. It is new and hasn't run on a card yet.
 
 What rounding costs was also measured without a card, by rounding the same way inside llama.cpp on a processor, with Glimmer 30B in Q4_K_XL and 3,328 tokens of a story, code, a README and a tutorial. The model's surprise is in nats a token, where lower is better:
 
@@ -173,7 +179,7 @@ What rounding costs was also measured without a card, by rounding the same way i
 
 So none is clearly worse than 16 bits on these texts, but `--bulk fine` moves the model's choices about a quarter as far as `--bulk auto`. The file was Unsloth's, not Meta's.
 
-With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, through CUDA too with `--cuda`, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens are guessed at once, up to 15: that many with a drafter, and 7 without, unless you say otherwise. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models). Where the last 32 tokens have come up before in the same order, blama copies what followed then instead of asking the drafter, which saves the drafter's share of the round.
+With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, through CUDA too with `--cuda`, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens are guessed at once, up to 15: that many with a drafter, and 7 without, unless you say otherwise. With `--cuda` and a drafter it can be 31. The drafter still looks 15 places ahead, and blama takes more than 15 branching guesses only in rounds where the chances of the others add up to more than their time, taken as 8% of a round. That share is an estimate, and `--guesses 31` hasn't run on a card yet, so 15 stays the default. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models). Where the last 32 tokens have come up before in the same order, blama copies what followed then instead of asking the drafter, which saves the drafter's share of the round.
 
 When it starts, blama reads a batch of made-up tokens, so that the card is awake and its shaders ready before the first prompt. While the card reads one batch of a long prompt, the processor prepares the next, and only the last batch gets scores.
 
