@@ -1,12 +1,12 @@
 namespace blama
 
 /// The paper card for a whole pass: does what `Cuda.on_paper` noted, with the programs as they are.
-priv struct Follower { memory: PtxCard, cards: Vec<PtxCard>, runs: u64 }
+pub struct Follower { pub memory: PtxCard, cards: Vec<PtxCard>, pub runs: u64 }
 
-priv fn Follower.new() -> Follower fails { Fault } { Follower { memory: PtxCard.new(sum_program().text)?, cards: [], runs: 0 } }
+pub fn Follower.new() -> Follower fails { Fault } { Follower { memory: PtxCard.new(sum_program().text)?, cards: [], runs: 0 } }
 
 /// Catches up with what `c` was told since the last time.
-priv fn Follower.follow(mut f: Follower, mut c: Cuda) fails { Fault } {
+pub fn Follower.follow(mut f: Follower, mut c: Cuda) fails { Fault } {
     while f.cards.len() < c.paper[0].programs.len() { f.cards.push(PtxCard.new(c.paper[0].programs[f.cards.len()].text)?) }
     let did: Vec<Did> = []
     std.mem.swap(mut did, mut c.paper[0].did)
