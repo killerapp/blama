@@ -178,7 +178,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     if cuda {
         // Whatever keeps it from working, Vulkan may still do.
         let started = std.sys.Clock.now()
-        try { cudas.push(open_cuda(m, d, card ?? 0, room, whole, rounds, if gpu_layers is .Some(_) { "only some layers" } else { "" }, drafter)?) }
+        try { cudas.push(open_cuda(m, d, card ?? 0, room, whole, rounds, if gpu_layers is .Some(_) { "only some layers" } else { "" }, drafter, if eyes is .Some(e) { let (floats, more) = e.room(); floats * 4 + more } else { 0 })?) }
         catch { GpuFailure { what } => std.sys.Stdio.eprintln("blama: no CUDA, so Vulkan: $what"), _ => ? }
         if cudas.len() > 0 { std.sys.Stdio.eprintln("blama: CUDA on ${cudas[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s, reading ${cudas[0].batch} tokens at a time") }
     }
@@ -327,27 +327,29 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
 }
 
 /// Puts `m` on NVIDIA card `nth` through CUDA. `odd` is something asked for that can't be done there yet, or nothing.
-/// `drafter` is a drafter's file, or nothing.
-priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: Bytes8, odd: str, drafter: str) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks, std.sys.Fs } fails { GpuFailure, std.sys.IoError, Unsupported } {
+/// `drafter` is a drafter's file, or nothing, and `sight` how many bytes looking at pictures would like.
+priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: Bytes8, odd: str, drafter: str, sight: u64) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks, std.sys.Fs } fails { GpuFailure, std.sys.IoError, Unsupported } {
     if odd != "" { fail GpuFailure { what: "$odd doesn't work through it yet" } }
-    if drafter == "" { return start_cuda(m, d, nth, room, whole, rounds, [0, 0])? }
+    if drafter == "" { return start_cuda(m, d, nth, room, whole, rounds, [0, 0], sight)? }
     let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
     defer unmap(move file)
     let r = Drafter.load(file.view_of(), m)?
     if draft_not_for_cuda(r) is .Some(why) { fail GpuFailure { what: "the drafter can't: $why" } }
-    let g = start_cuda(m, d, nth, room, whole, rounds, [r.cuda_size(m, CUDA_BATCHES[0]), r.cuda_size(m, CUDA_BATCHES[1])])?
+    let g = start_cuda(m, d, nth, room, whole, rounds, [r.cuda_size(m, CUDA_BATCHES[0]), r.cuda_size(m, CUDA_BATCHES[1])], sight)?
     let why = try { g.attach(move r, file.view_of(), m, d)?; g.prove_drafter()?; g.warm(m)?; "" } catch { GpuFailure { what } => what }
     if why != "" { g.close()?; fail GpuFailure { what: why } }
     move g
 }
 /// The same without a drafter, but with `beside` bytes left for one, for each of `CUDA_BATCHES`.
-priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: Bytes8, beside: [u64; 2]) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
+priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: Bytes8, beside: [u64; 2], sight: u64) -> CudaModel needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
     let c = Cuda.open(nth)?
     if c.kind < 80 { c.close()?; fail GpuFailure { what: "it takes an RTX 30 or newer" } }
     let sizes: [u64; 2] = [0, 0]
     for i in 0..sizes.len() {
         sizes[i] = cuda_size(m, CUDA_BATCHES[i], room, if whole { std.u64.MAX } else { 2 * m.shape.window + 2 * CUDA_BATCHES[i] }) + beside[i]
     }
+    // Pictures win over larger batches, but not over CUDA.
+    sizes[0] += sight
     let batch = batch_that_fits(sizes, c.memory, c.spare) ?? 0
     if batch == 0 {
         c.close()?
