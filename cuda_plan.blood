@@ -1,0 +1,183 @@
+namespace blama
+
+// Which of the weight steps for NVIDIA cards to start, and samples with known answers to check them with.
+
+/// A program of cuda_few.blood or cuda_read.blood.
+@derive(Copy, Eq)
+pub enum Weigh { Few(Sheet), Read(Group) }
+
+pub fn Weigh.program(w: Weigh, cols: u64, rounds: Bytes8) -> Program {
+    match w { .Few(s) => few_program(cols, rounds, s), .Read(g) => read_program(cols, rounds, g) }
+}
+
+/// `x` by `y` groups of a program, for rows `from` to `to`.
+@derive(Copy)
+pub struct Launch { pub weigh: Weigh, pub from: u64, pub to: u64, pub x: u64, pub y: u64 }
+
+/// The counts that a program takes. All take the same addresses: weights, scales, vectors, about, apart, columns, results.
+pub fn Launch.counts(p: Launch, rows: u64, count: u64) -> Vec<u32> {
+    match p.weigh { .Few(_) => [rows.to_u32(), count.to_u32()], .Read(_) => [rows.to_u32(), p.from.to_u32(), p.to.to_u32(), count.to_u32()] }
+}
+
+/// How many vectors there has to be room for in a batch of `count`. A group reads all it could make results of, though
+/// what is in the others doesn't matter.
+pub fn padded_vectors(count: u64) -> u64 { std.num.max((count + 31) / 32 * 32, 128) }
+
+/// For a card whose groups can't share as much as `LARGE` takes.
+pub const MIDDLE: Group = Group { tall: 4, wide: 2, down: 2, across: 4 }
+
+priv fn reading(g: Group, from: u64, to: u64, count: u64) -> Launch {
+    Launch { weigh: .Read(g), from, to, x: (count + g.vectors() - 1) / g.vectors(), y: (to - from + g.rows() - 1) / g.rows() }
+}
+
+/// What to start, one after the other, to multiply `rows` rows, at least 16, by `count` vectors, on a card with so many `cores`
+/// whose groups can share `shared` bytes. The shapes and where they change are those ninfer's authors timed on an
+/// RTX 4090 (docs/maintainer/muse-int4-linear.md there); with blama's programs nothing is timed yet.
+pub fn weigh_plan(rows: u64, count: u64, cores: u64, shared: u64, rounds: Bytes8) -> Vec<Launch> {
+    assert rows >= 16 && count > 0
+    if count < 200 || rows < 64 {
+        let s = if count <= 8 { Sheet { wide: 1, down: 1, parts: 8 } } else if count <= 16 { Sheet { wide: 2, down: 1, parts: 8 } }
+            else if count <= 32 { Sheet { wide: 4, down: 1, parts: 4 } } else if rows >= 2048 { Sheet { wide: 4, down: 8, parts: 1 } } else { Sheet { wide: 4, down: 4, parts: 1 } }
+        return [Launch { weigh: .Few(s), from: 0, to: rows, x: (count + s.vectors() - 1) / s.vectors(), y: (rows + s.rows() - 1) / s.rows() }]
+    }
+    let big = if LARGE.shares(rounds) <= shared { LARGE } else { MIDDLE }
+    let one = reading(big, 0, rows, count)
+    let groups = one.x * one.y
+    // A core does one large group at a time. With few of them, small ones keep more cores busy.
+    if rows < big.rows() || groups * 2 <= cores { return [reading(SMALL, 0, rows, count)] }
+    // The last round of groups would leave at least half of the cores idle, so its rows are done in small ones.
+    let over = groups % cores
+    if groups > cores && over != 0 && over * 2 <= cores && over % one.x == 0 {
+        let head = (one.y - over / one.x) * big.rows()
+        if rows - head >= SMALL.rows() { return [reading(big, 0, head, count), reading(SMALL, head, rows, count)] }
+    }
+    [one]
+}
+
+/// The processor's version of `split_program`: the two planes of `t`.
+pub fn split_weights(d: [u8], t: Tensor) -> (Vec<u8>, Vec<f32>) {
+    let (weights, scales): (Vec<u8>, Vec<f32>) = ([], [])
+    for b in 0..t.size() / 144 {
+        let at = t.at + b * 144
+        weights.append_copy(std.slice.to_vec(d[at + 16..at + 144]))
+        scales.push(half(d, at) * (word(d, at + 4) & 63).to_f32())
+        scales.push(half(d, at + 2) * (word(d, at + 8) & 63).to_f32())
+    }
+    (weights, scales)
+}
+
+/// Rounded vectors, as `round_program` leaves them.
+pub struct Rounded { pub vectors: Vec<u8>, pub about: Vec<f32>, pub apart: Vec<u32>, pub columns: Vec<u32> }
+
+/// The processor's version of `vote_program` and `round_program`, for vectors of `cols` numbers in `x`.
+pub fn round_vectors(x: [f32], cols: u64, rounds: Bytes8) -> Rounded {
+    let (count, blocks, kept) = (x.len() / cols, cols / 256, rounds.kept())
+    let columns: Vec<u32> = []
+    for b in 0..blocks { for i in 0..kept {
+        let votes: Vec<u64> = Vec.filled(256, 0)
+        for s in 0..std.num.min(count, 64) {
+            let v = if count <= 64 { s } else { s * count / 64 }
+            let (top, place): (f32, Option<u64>) = (0.0, .None)
+            for c in 0..256u64 {
+                let size = x[v * cols + b * 256 + c].abs()
+                if size > top && (i == 0 || columns[b * kept] != c.to_u32()) { top = size; place = .Some(c) }
+            }
+            if place is .Some(c) { votes[c] += 1 }
+        }
+        let best: u64 = 0
+        for c in 0..256u64 { if votes[c] > votes[best] { best = c } }
+        columns.push(best.to_u32())
+    } }
+    let r = Rounded { vectors: Vec.filled(count * cols, 0), about: [], apart: [], columns }
+    for v in 0..count {
+        let whole: f32 = 0.0
+        for c in 0..cols { whole = std.num.max(whole, x[v * cols + c].abs()) }
+        if rounds == .Token { r.apart.push((whole / 127.0).to_bits()) }
+        for b in 0..blocks {
+            let top: f32 = 0.0
+            for c in 0..256u64 {
+                let own = false
+                for i in 0..kept { if r.columns[b * kept + i] == c.to_u32() { own = true } }
+                if !own { top = std.num.max(top, x[v * cols + b * 256 + c].abs()) }
+            }
+            let step = if rounds == .Token { whole / 127.0 } else { top / 127.0 }
+            let by: f32 = if step == 0.0 { 1.0 } else { step }
+            let (sum, lacks): (i64, [i64; 2]) = (0, [0, 0])
+            for c in 0..256u64 {
+                let limit: f32 = if kept > 0 { 32767.0 } else { 127.0 }
+                let n = std.num.max(std.num.min((x[v * cols + b * 256 + c] / by).round_ties_even(), limit), -limit).to_i64()
+                let small = std.num.max(std.num.min(n, 127), -127)
+                r.vectors[v * cols + b * 256 + place_of(c)] = (small & 255).to_u8()
+                sum += n
+                for i in 0..kept { if r.columns[b * kept + i] == c.to_u32() { lacks[i] = n - small; break } }
+            }
+            if rounds == .Token { r.about.push(sum.to_f32()) } else { r.about.push(step); r.about.push(sum.to_f32() * step) }
+            if kept > 0 { r.apart.push((lacks[0] & 65535).to_u32() | (lacks[1] & 65535).to_u32() << 16) }
+        }
+    }
+    r
+}
+
+/// A weight step to try: weights as in a model file, vectors as floats, both also as the programs want them, and room for
+/// `padded` vectors.
+pub struct Sample { pub rows: u64, pub cols: u64, pub count: u64, pub padded: u64, pub file: Vec<u8>, pub x: Vec<f32>, pub weights: Vec<u8>, pub scales: Vec<f32>, pub rounded: Rounded }
+
+/// Random weights and vectors. As in Glimmer, some columns stand far out in all vectors.
+pub fn weigh_sample(rows: u64, cols: u64, count: u64, rounds: Bytes8, seed: u64) -> Sample {
+    let s = seed
+    let file = even_weights(rows * cols / 256 * 144, mut s)
+    let x: Vec<f32> = []
+    for _v in 0..count { for c in 0..cols {
+        s = random_step(s)
+        let one = ((s >> 40) % 20001).to_f32() / 10000.0 - 1.0
+        x.push(if c % 256 == c / 256 * 37 % 256 { one * 40.0 } else if c % 256 == 201 { 9.0 + one } else { one })
+    } }
+    let padded = padded_vectors(count)
+    let all = x.clone()
+    for _i in 0..(padded - count) * cols { all.push(0.0) }
+    // The vectors that only fill up have no say in which columns are kept apart, so those are found first.
+    let rounded = round_vectors(x, cols, rounds)
+    let filler = round_vectors(all[count * cols..], cols, rounds)
+    rounded.vectors.append_copy(filler.vectors)
+    rounded.about.append_copy(filler.about)
+    rounded.apart.append_copy(filler.apart)
+    let (weights, scales) = split_weights(file, Tensor { kind: .Q4_K, at: 0, cols, rows })
+    Sample { rows, cols, count, padded, file, x, weights, scales, rounded }
+}
+
+/// How far `got`, the results of a weight step, are from what blama's processor path makes of the same weights and the rounded
+/// vectors, for every `skip`th row, compared to the largest result.
+pub fn Sample.off(s: Sample, got: [f32], rounds: Bytes8, skip: u64) -> f64 {
+    let (far, size) = (0.0f64, 0.0f64)
+    let (blocks, kept) = (s.cols / 256, rounds.kept())
+    let (t, row): (Tensor, Vec<f32>) = (Tensor { kind: .Q4_K, at: 0, cols: s.cols, rows: s.rows }, [])
+    // The rounded vectors in full size again.
+    let y: Vec<f64> = []
+    for v in 0..s.count { for c in 0..s.cols {
+        let b = c / 256
+        let byte = s.rounded.vectors[v * s.cols + b * 256 + place_of(c % 256)].to_i64()
+        let n = if byte > 127 { byte - 256 } else { byte }
+        for i in 0..kept { if s.rounded.columns[b * kept + i].to_u64() == c % 256 {
+            let two = (s.rounded.apart[v * blocks + b] >> (16 * i.to_u32()) & 65535).to_i64()
+            n += if two > 32767 { two - 65536 } else { two }
+            break
+        } }
+        let step = if rounds == .Token { std.f32.from_bits(s.rounded.apart[v]) } else { s.rounded.about[(v * blocks + b) * 2] }
+        y.push(n.to_f64() * step.to_f64())
+    } }
+    let r: u64 = 0
+    while r < s.rows {
+        row.clear()
+        read_row(s.file, t, r, mut row)
+        for v in 0..s.count {
+            let want: f64 = 0.0
+            for c in 0..s.cols { want += row[c].to_f64() * y[v * s.cols + c] }
+            let d = (got[v * s.rows + r].to_f64() - want).abs()
+            // Written this way round, it also catches what isn't a number.
+            if !(d <= far) { far = if d >= 0.0 { d } else { std.f64.INFINITY } }
+            size = std.num.max(size, want.abs())
+        }
+        r += skip
+    }
+    far / size
+}

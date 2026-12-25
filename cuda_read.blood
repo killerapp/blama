@@ -151,7 +151,7 @@ priv fn Reading.load_columns(mut r: Reading, block: Val) {
 
 /// What goes with the two vectors of a thread: their scales, their sums, and what the columns kept apart lack.
 @derive(Copy)
-priv struct About { scale: [Val; 2], sum: [Val; 2], lacks: [[Val; 2]; 2] }
+pub struct About { scale: [Val; 2], sum: [Val; 2], lacks: [[Val; 2]; 2] }
 
 priv fn Reading.load_about(mut r: Reading, half: i64, n: u64) -> About {
     let at = 2 * r.held + half * r.words
@@ -178,22 +178,34 @@ priv fn Reading.weights_apart(mut r: Reading, m: u64) -> [[Val; 2]; 2] {
     all
 }
 
-/// Adds a block's sums for tile `m`, `n` to the results. An instruction on floats takes time from the tensor cores,
-/// where one on whole numbers hardly does, so there are as few as can be.
+/// Adds the sums of a block to the results of 16 rows by 8 vectors. An instruction on floats takes time from the tensor
+/// cores, where one on whole numbers hardly does, so there are as few as can be. `scale` and `less` are for a thread's
+/// two rows, and `apart` has their weights in the columns kept apart.
+pub fn Ptx.add_up(mut k: Ptx, rounds: Bytes8, f: [Val; 4], sums: [Val; 4], about: About, scale: [Val; 2], less: [Val; 2], apart: [[Val; 2]; 2]) {
+    for row: u64 in 0..2 { for v: u64 in 0..2 {
+        let (sum, to) = (sums[row * 2 + v], f[row * 2 + v])
+        for c in 0..rounds.kept() { sum = k.words("mad24.lo.s32", [apart[c][row], about.lacks[v][c], sum]) }
+        let x = k.reals("cvt.rn.f32.s32", [sum])
+        if rounds != .Token { x = k.reals("mul.rn.f32", [x, about.scale[v]]) }
+        k.op("fma.rn.f32", to, [scale[row], x, to])
+        k.op("fma.rn.f32", to, [less[row], about.sum[v], to])
+    } }
+}
+
 priv fn Reading.add_up(mut r: Reading, m: u64, n: u64, about: About, less: [Val; 2], apart: [[Val; 2]; 2]) {
     let i = m * r.t.wide + n
-    for row: u64 in 0..2 { for v: u64 in 0..2 {
-        let (sum, f) = (r.sums[i][row * 2 + v], r.f[i][row * 2 + v])
-        for c in 0..r.rounds.kept() { sum = r.k.words("mad24.lo.s32", [apart[c][row], about.lacks[v][c], sum]) }
-        let x = r.k.reals("cvt.rn.f32.s32", [sum])
-        if r.rounds != .Token { x = r.k.reals("mul.rn.f32", [x, about.scale[v]]) }
-        r.k.op("fma.rn.f32", f, [r.rows[row * 2], x, f])
-        r.k.op("fma.rn.f32", f, [less[row], about.sum[v], f])
-    } }
+    r.k.add_up(r.rounds, r.f[i], r.sums[i], about, [r.rows[0], r.rows[2]], less, apart)
 }
 
 /// What is taken off, turned round, so that it can be added.
 priv fn Reading.less(mut r: Reading) -> [Val; 2] { [r.k.reals("neg.f32", [r.rows[1]]), r.k.reals("neg.f32", [r.rows[3]])] }
+
+/// Eight weights of each of two rows, as the tensor cores take them. The lower and upper halves of the bytes are different
+/// columns, and go into different registers.
+pub fn Ptx.part(mut k: Ptx, one: Val, two: Val) -> [Val; 4] {
+    let half: Val = .Num(0x0f0f0f0f)
+    [k.words("and.b32", [one, half]), k.words("and.b32", [two, half]), k.words("and.b32", [k.words("shr.u32", [one, .Num(4)]), half]), k.words("and.b32", [k.words("shr.u32", [two, .Num(4)]), half])]
+}
 
 /// What a pass does besides multiplying.
 priv struct Extra {
@@ -221,13 +233,7 @@ priv fn Reading.pass(mut r: Reading, m: u64, e: Extra) {
         apart = r.weights_apart(m)
     }
     for j: u64 in 0..4 {
-        // The lower and upper halves of the bytes are different columns, and go into different registers.
-        let a: Vec<Val> = []
-        for shift: i64 in [0i64, 4] { for row: u64 in 0..2 {
-            let w = r.now_a[row][j]
-            if shift > 0 { w = r.k.words("shr.u32", [w, .Num(shift)]) }
-            a.push(r.k.words("and.b32", [w, .Num(0x0f0f0f0f)]))
-        } }
+        let a = r.k.part(r.now_a[0][j], r.now_a[1][j])
         for n in 0..r.t.wide {
             let i = m * r.t.wide + n
             let sums = r.sums[i]
@@ -239,7 +245,7 @@ priv fn Reading.pass(mut r: Reading, m: u64, e: Extra) {
                 for s: u64 in 0..4 { was[s] = r.k.words("and.b32", [r.k.words("mov.b32", [r.f[i][s]]), r.zero]) }
             }
             let b = r.now_b[n][j / 2]
-            r.k.tensor(sums, [a[0], a[1], a[2], a[3]], [b[j % 2 * 2], b[j % 2 * 2 + 1]], was)
+            r.k.tensor(sums, a, [b[j % 2 * 2], b[j % 2 * 2 + 1]], was)
         }
         if j == 0 {
             if e.scales is .Some((block, tile)) { r.load_rows(block, tile) }
@@ -342,7 +348,7 @@ pub fn read_program(cols: u64, rounds: Bytes8, t: Group) -> Program {
     let my_vec = k.times(across, t.wide.to_i64() * 8, k.words("shl.b32", [q, .Num(1)]))
     let row_near = k.times(my_row, 128, stage)
     let near_a = k.times(k.words("xor.b32", [q, k.words("shl.b32", [odd, .Num(2)])]), 16, row_near)
-    let near_a2 = k.times(k.words("xor.b32", [q, k.times(odd, 4, .Num(4))]), 16, row_near)
+    let near_a2 = k.times(k.words("xor.b32", [q, k.words("xor.b32", [k.words("shl.b32", [odd, .Num(2)]), .Num(4)])]), 16, row_near)
     let row_b = k.times(k.times(across, t.wide.to_i64() * 8, g), 256, stage)
     let near_b = [k.times(k.words("xor.b32", [k.words("shl.b32", [q, .Num(1)]), odd]), 16, row_b), k.times(k.words("xor.b32", [k.times(q, 2, .Num(1)), odd]), 16, row_b)]
     let count_ = t.tall * t.wide
