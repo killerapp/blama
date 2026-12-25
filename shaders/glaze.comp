@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+// Turns weights of any format into bytes for pane.comp: every 256 of a row become multiples of one scale, from -127
+// to 127. Weights that shared a scale among 32 lose next to nothing that way, since theirs were 4 bits, or 8 on
+// scales that are much alike. A workgroup does one block of 256.
+layout(constant_id = 0) const uint KIND = 3; // ggml's own type numbers
+layout(local_size_x = 64) in;
+layout(set = 1, binding = 0) readonly buffer Halves { uint16_t h[]; };
+layout(set = 1, binding = 0) readonly buffer Words { uint d[]; };
+layout(set = 1, binding = 1) writeonly buffer Made { uint m[]; };
+// `from` counts 16-bit halves, and is even. `to`, in words, gets 68 for each block: the scale, three
+// spare ones and the bytes.
+layout(push_constant) uniform P { uint stride, from, to; };
+#include "unpack.glsl"
+shared float peaks[64];
+
+void main() {
+    uint me = gl_LocalInvocationID.x;
+    uint row = from + gl_WorkGroupID.y * stride;
+    uint run = gl_WorkGroupID.x * 8 + me / 8;
+    vec2 s = scales(row, run);
+    vec4 a = four(row, run, me % 8) * s.x - s.y;
+    vec4 size = abs(a);
+    peaks[me] = max(max(size.x, size.y), max(size.z, size.w));
+    barrier();
+    float peak = 0.0;
+    [[unroll]] for (uint i = 0; i < 64; i++) peak = max(peak, peaks[i]);
+    float scale = peak / 127.0;
+    ivec4 q = ivec4(0);
+    if (peak != 0.0) q = ivec4(round(clamp(a / scale, vec4(-127.0), vec4(127.0))));
+    uint at = to + (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 68;
+    m[at + 4 + me] = uint(q.x & 255) | uint(q.y & 255) << 8 | uint(q.z & 255) << 16 | uint(q.w & 255) << 24;
+    if (me < 4) m[at + me] = me == 0 ? floatBitsToUint(scale) : 0;
+}

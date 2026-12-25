@@ -188,7 +188,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     if images.len() > 0 && sight == "" { fail BadUse { why: "--image and --video need --mmproj" } }
     let seen = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(if sight == "" { path } else { sight }))?
     defer unmap(move seen)
-    let eyes: Option<Eyes> = if sight == "" { .None } else { .Some(Eyes.load(seen.view_of(), m, most_seen, std.sys.temp_dir())?) }
+    let eyes: Option<Eyes> = if sight == "" { .None } else { .Some(Eyes.load(seen.view_of(), m, most_seen, std.sys.temp_dir(), if careful { .OnRealCards } else if bulk.len() > 0 { .Always } else { .Never })?) }
     let gpus: Vec<Gpu> = []
     let cudas: Vec<CudaModel> = []
     if cuda {

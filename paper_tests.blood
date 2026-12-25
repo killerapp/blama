@@ -561,7 +561,7 @@ priv fn Paper.plain(mut p: Paper, op: u64, a: u64, b: u64, wide: u64) -> u64 fai
             124 | 115 => a, 127 => a ^ 0x80000000, 171 => yes(a != b), 174 => yes(a >= b), 178 => yes(a <= b), 168 => yes(a == 0), 128 => a + b, 130 => a + 0x100000000 - b, 132 | 143 => a * b, 194 => a >> b, 196 => a << b, 197 => a | b, 199 => a & b,
             134 => if b == 0 { broken<u64>("division by zero")? } else { a / b }, 137 => if b == 0 { broken<u64>("division by zero")? } else { a % b },
             166 => a | b, 167 => a & b, 170 => yes(a == b), 172 => yes(a > b), 176 => yes(a < b), 180 => yes(real_(a) == real_(b)), 183 => yes(real_(a) != real_(b)), 186 => yes(real_(a) > real_(b)),
-            110 => real_(a).to_i64().to_u64(), 111 => bits_(whole_(a).to_f32()), 112 => bits_(a.to_f32()),
+            195 if wide == 32 && b < 32 => (whole_(a) >> b.to_i64() & 0xffffffff).to_u64(), 110 => real_(a).to_i64().to_u64(), 111 => bits_(whole_(a).to_f32()), 112 => bits_(a.to_f32()),
             129 => bits_(real_(a) + real_(b)), 131 => bits_(real_(a) - real_(b)), 133 => bits_(real_(a) * real_(b)), 136 => bits_(real_(a) / real_(b)),
             _ => broken<u64>("step $op")?,
         }

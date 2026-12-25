@@ -47,6 +47,8 @@ A picture is stretched to whole squares of 28 by 28 pixels, each of which become
 
 With `--gpu`, the card looks at pictures too. Their weights, 1.6 GB, stay in the computer's memory and cross to the card layer by layer for each picture, so that they take about 65 MB there instead of room for the conversation. Working on a picture takes the memory that is there for reading prompts; only with more than about 1,500 tokens for a picture does blama set aside more. On matrix hardware, blama compares its answers to a few questions with those of ordinary shaders at the start, and uses those if they differ. Without `--gpu` the processor does it, which is slow for Glimmer.
 
+Cards with 8-bit matrix hardware look at pictures in 8 bits, as llama.cpp does with CUDA. The card makes bytes of a layer's weights when they arrive, 256 to a scale, and rounds the vectors as `--bulk fine` does (see below). That takes about 55 MB more. `--bulk off` goes back to 16 bits. Neither its speed nor what it does to answers has been measured on a real card yet.
+
 Measured once on an RTX 4090 with Meta's INT4 Glimmer, from asking about a new picture to the first token, in seconds:
 
 | Picture | blama, on the card | llama.cpp, on the card | llama.cpp, picture part on the processor |
