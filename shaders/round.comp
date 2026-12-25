@@ -23,6 +23,9 @@ layout(constant_id = 5) const uint SUB = 32; // invocations in a subgroup
 layout(constant_id = 6) const uint DOWN = 1; // tiles from top to bottom in a subgroup's share
 layout(constant_id = 7) const uint WIDE = 16; // vectors of 8 bits
 layout(constant_id = 8) const bool JOIN = false;
+// Spare words after every row of weights and every vector in shared memory. A card reads that through 32 banks
+// of one word each, a tile load reads eight rows at once, and rows of 32 or 64 words all wait for the same banks.
+layout(constant_id = 9) const uint SPARE = 0;
 layout(local_size_x_id = 0) in;
 layout(set = 0, binding = 0) buffer Work { float w[]; };
 layout(set = 0, binding = 0) readonly buffer Packed { uvec4 p[]; };
@@ -43,9 +46,11 @@ const uint ROWS_EACH = (ROWS * 8 + GROUP - 1) / GROUP;
 const uint VECS_EACH = (VECS * 16 + GROUP - 1) / GROUP;
 const uint SCALES_EACH = (ROWS + GROUP - 1) / GROUP;
 const uint ABOUT_EACH = (VECS + GROUP - 1) / GROUP;
+const uint WEIGHED = 32 + SPARE; // words from one row of weights to the next
+const uint ASKED = 64 + SPARE; // and from one vector to the next
 shared int spots[EDGE * EDGE];
-shared uint weights[2 * ROWS * 32]; // a block of every row, two weights a byte
-shared uint vectors[2 * VECS * 64]; // the same 256 columns of every vector
+shared uint weights[2 * ROWS * WEIGHED]; // a block of every row, two weights a byte
+shared uint vectors[2 * VECS * ASKED]; // the same 256 columns of every vector
 shared vec2 scales[2 * ROWS];
 shared vec2 about[2 * VECS]; // the step of every vector's block, and the block's sum
 // Results meet here even when there is one lane and nothing to add. Written straight to `w`, they came out wrong on an
@@ -91,7 +96,7 @@ void put(uint to, NEXT) {
     uint me = gl_LocalInvocationID.x;
     [[unroll]] for (uint i = 0; i < ROWS_EACH; i++) {
         uint at = me + i * GROUP;
-        if (at < ROWS * 8) [[unroll]] for (uint j = 0; j < 4; j++) weights[(to * ROWS * 8 + at) * 4 + j] = next_w[i][j];
+        if (at < ROWS * 8) [[unroll]] for (uint j = 0; j < 4; j++) weights[(to * ROWS + at / 8) * WEIGHED + at % 8 * 4 + j] = next_w[i][j];
     }
     [[unroll]] for (uint i = 0; i < SCALES_EACH; i++) {
         uint at = me + i * GROUP;
@@ -99,7 +104,7 @@ void put(uint to, NEXT) {
     }
     [[unroll]] for (uint i = 0; i < VECS_EACH; i++) {
         uint at = me + i * GROUP;
-        if (at < VECS * 16) [[unroll]] for (uint j = 0; j < 4; j++) vectors[(to * VECS * 16 + at) * 4 + j] = next_v[i][j];
+        if (at < VECS * 16) [[unroll]] for (uint j = 0; j < 4; j++) vectors[(to * VECS + at / 16) * ASKED + at % 16 * 4 + j] = next_v[i][j];
     }
     [[unroll]] for (uint i = 0; i < ABOUT_EACH; i++) {
         uint at = me + i * GROUP;
@@ -145,13 +150,13 @@ void main() {
                 Vectors low[ACROSS];
                 Vectors high[ACROSS];
                 [[unroll]] for (uint j = 0; j < ACROSS; j++) {
-                    uint at = (from * VECS + lane * WIDE + (left + j) * EDGE) * 64 + q * 16 + k / 4;
-                    coopMatLoad(low[j], vectors, at, 64, gl_CooperativeMatrixLayoutColumnMajor);
-                    coopMatLoad(high[j], vectors, at + 8, 64, gl_CooperativeMatrixLayoutColumnMajor);
+                    uint at = (from * VECS + lane * WIDE + (left + j) * EDGE) * ASKED + q * 16 + k / 4;
+                    coopMatLoad(low[j], vectors, at, ASKED, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(high[j], vectors, at + 8, ASKED, gl_CooperativeMatrixLayoutColumnMajor);
                 }
                 [[unroll]] for (uint i = 0; i < DOWN; i++) {
                     Weights(uint8_t) both;
-                    coopMatLoad(both, weights, (from * ROWS + lane * TALL + (top + i) * EDGE) * 32 + q * 8 + k / 4, 32, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(both, weights, (from * ROWS + lane * TALL + (top + i) * EDGE) * WEIGHED + q * 8 + k / 4, WEIGHED, gl_CooperativeMatrixLayoutRowMajor);
                     Weights(uint8_t) upper = both / Weights(uint8_t)(uint8_t(16));
                     Weights(int8_t) one = Weights(int8_t)(both - upper * uint8_t(16));
                     Weights(int8_t) two = Weights(int8_t)(upper);

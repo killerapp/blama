@@ -39,6 +39,12 @@ test "16 vectors in halves, shape 2, are right on paper" { split_way(2, 16) }
 test "16 vectors in halves, shape 3, are right on paper" { split_way(3, 16) }
 test "16 vectors in halves, shape 4, are right on paper" { split_way(4, 16) }
 test "16 vectors in halves, shape 7, are right on paper" { split_way(7, 16) }
+test "16 vectors in halves, shape 9 with spare words, are right on paper" { split_way(9, 16) }
+test "16 vectors in halves, shape 10 with spare words, are right on paper" { split_way(10, 16) }
+test "16 vectors in halves, shape 11 with spare words, are right on paper" { split_way(11, 16) }
+test "16 vectors in halves, shape 12 with spare words, are right on paper" { split_way(12, 16) }
+test "8 vectors in halves, shape 9 with spare words, are right on paper" { split_way(9, 8) }
+test "8 vectors in halves, shape 11 with spare words, are right on paper" { split_way(11, 8) }
 
 test "the proof for halves notices one that is left out" {
     let checks: Vec<verify.BreakVerdict> = []

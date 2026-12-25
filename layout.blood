@@ -53,7 +53,7 @@ pub fn byte_layouts(tiles: Option<TileShape>, group: u32) -> Vec<Layout> {
     if t.deep == 0 { return all }
     for shape in ROUND_SHAPES {
         if round_settings(t, group, shape) is .None { continue }
-        all.push(Layout { name: "${shape.tall} rows on 8-bit hardware for ${shape.group} invocations, ${shape.lanes} at a time", how: .Round { shape }, rows: shape.tall.to_u64(), vectors: 16 })
+        all.push(Layout { name: "${shape.tall} rows on 8-bit hardware for ${shape.group} invocations, ${shape.lanes} at a time${spared(shape)}", how: .Round { shape }, rows: shape.tall.to_u64(), vectors: 16 })
     }
     for how in [6u32, 4, 7, 0, 1, 2, 3, 5] {
         for (subs, down) in [(8u32, 2u32), (4, 1), (8, 1), (4, 2), (2, 1)] {
@@ -70,10 +70,13 @@ pub fn split_layouts(tiles: Option<TileShape>, group: u32, n: u32) -> Vec<Layout
     let .Some(t) = tiles else { return all }
     for shape in SPLIT_SHAPES {
         if split_settings(t, group, shape, n) is .None { continue }
-        all.push(Layout { name: "${shape.tall} rows on 8-bit hardware twice for ${shape.group} invocations, ${shape.lanes} at a time", how: .Split { shape, n }, rows: shape.tall.to_u64(), vectors: n.to_u64() })
+        all.push(Layout { name: "${shape.tall} rows on 8-bit hardware twice for ${shape.group} invocations, ${shape.lanes} at a time${spared(shape)}", how: .Split { shape, n }, rows: shape.tall.to_u64(), vectors: n.to_u64() })
     }
     all
 }
+
+/// The end of a name, for shapes with spare words.
+pub fn spared(s: RoundShape) -> str { if s.spare > 0 { ", ${s.spare} spare words a row" } else { "" } }
 
 /// Bytes of shared memory that bytes.comp takes.
 priv fn byte_room(t: TileShape, how: u32, subs: u32, down: u32) -> u32 {
@@ -115,8 +118,8 @@ pub fn Layout.tag(l: Layout) -> str {
     match l.how {
         .One { group, tall } => "one,$group,$tall",
         .Bytes { how, subs, down } => "bytes,$how,$subs,$down",
-        .Round { shape } => "round,${shape.group},${shape.tall},${shape.lanes}",
-        .Split { shape, n } => "split,${shape.group},${shape.tall},${shape.lanes},$n",
+        .Round { shape } => "round,${shape.group},${shape.tall},${shape.lanes}${if shape.spare > 0 { ",spare ${shape.spare}" } else { "" }}",
+        .Split { shape, n } => "split,${shape.group},${shape.tall},${shape.lanes},$n${if shape.spare > 0 { ",spare ${shape.spare}" } else { "" }}",
         .Many { tall, wide, down } => "many,$tall,$wide,$down",
         .Crowd { group, tall, wide, down } => "crowd,$group,$tall,$wide,$down",
         .Tiles { group, tall, wide, runs } => "tiles,$group,$tall,$wide,$runs",
