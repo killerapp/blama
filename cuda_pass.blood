@@ -145,7 +145,8 @@ pub const MATRICES: [str; 5] = ["queries, keys, values and gate", "attention's o
 
 /// Like `Gpu.read`: reads the `n` tokens in `x`, which follow `start` earlier ones, and answers scores for all of
 /// them or the last one, or with `brief` the likeliest tokens. With `more`, others follow and nobody needs scores for these, so it answers
-/// none and leaves the card at work.
+/// none and leaves the card at work. There is room for `SCORED` tokens' scores: with more tokens and `all`, it answers those of the
+/// first ones, and `scores_of` the others'.
 pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
     let s = g.shape
     assert n > 0 && n <= g.batch && x.len() == n * s.width
@@ -231,12 +232,9 @@ pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u6
         return []
     }
     let from: u64 = if all { 0 } else { n - 1 }
-    let count = n - from
-    assert count <= SCORED
+    let count = std.num.min(n - from, SCORED)
     let scores = at + p.scores * 4
-    g.weigh(g.out.clone(), at + (p.a + from * s.width) * 4, s.width, scores, count)?
-    g.c.mark("weights")?
-    g.c.run(k.finals, [scores], [], parts_of(s.words), count)?
+    g.score(from, count)?
     let few = std.num.min(g.brief, s.words)
     if few == 0 {
         g.c.mark("final scores")?
@@ -250,6 +248,23 @@ pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u6
     g.c.mark("final scores")?
     g.inform(start, n, before)?
     g.c.read_f32(g.work, p.tops * 4, count * asked * 2)?
+}
+
+/// Leaves the scores for the `count` tokens from the `from`th on of the batch just read in `spots.scores`.
+priv fn CudaModel.score(mut g: CudaModel, from: u64, count: u64) needs { Cudas } fails { GpuFailure } {
+    assert count <= SCORED
+    let (s, at) = (g.shape, g.work.at)
+    let scores = at + g.spots.scores * 4
+    g.weigh(g.out.clone(), at + (g.spots.a + from * s.width) * 4, s.width, scores, count)?
+    g.c.mark("weights")?
+    g.c.run(g.steady.finals, [scores], [], parts_of(s.words), count)?
+}
+/// The scores for `count` tokens from the `from`th on of the batch that `read` read last, with `all`.
+pub fn CudaModel.scores_of(mut g: CudaModel, from: u64, count: u64) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+    g.c.use_here()?
+    g.score(from, count)?
+    g.c.mark("final scores")?
+    g.c.read_f32(g.work, g.spots.scores * 4, count * g.shape.words)?
 }
 
 /// Lets the drafter remember what was just read. The card has the steps for the scores first, and nobody waits for these.

@@ -304,3 +304,20 @@ test "nothing of warming up is left on the paper NVIDIA card" {
         }
     } }
 }
+
+test "scores of a large batch come in parts on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let p = Pair.new()?
+        let ids = some_words(3, SCORED + 5)
+        let want = p.m.read(p.d, mut p.mem, ids, true)?
+        let x: Vec<f32> = []
+        p.m.embed_all(p.d, ids, mut x)
+        let _ = p.g.read(p.m, x, 0, ids.len(), true, false)?
+        p.f.follow(mut p.g.c)?
+        let scores = p.g.work.at + p.g.spots.scores * 4
+        alike(p.f.memory.floats(scores, SCORED * 512)?, std.slice.to_vec(want[0..SCORED * 512]))
+        let _ = p.g.scores_of(SCORED, 5)?
+        p.f.follow(mut p.g.c)?
+        alike(p.f.memory.floats(scores, 5 * 512)?, std.slice.to_vec(want[SCORED * 512..(SCORED + 5) * 512]))
+    } }
+}

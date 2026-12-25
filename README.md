@@ -143,6 +143,8 @@ blama MODEL.gguf --cuda --judge FILE --judge-with FILE.notes
 
 The texts, `--ctx` and the model must be the same both times. The file has the tokens of the texts in it.
 
+Each way is read twice: 32 tokens at a time, like the 16-bit reading, and in batches as large as a prompt's. A column is chosen once for a whole batch, so the second is what a prompt gets. The table below is from before that, 32 at a time only.
+
 On an RTX 4090, 8,192 tokens came out like this against 16 bits, whose surprise was 1.0675:
 
 | rounding | surprise | same first choice |
