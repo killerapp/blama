@@ -19,6 +19,14 @@ layout(constant_id = 4) const uint DEEP = 32; // columns the hardware adds up at
 layout(constant_id = 5) const uint SUB = 32; // invocations in a subgroup
 layout(constant_id = 6) const uint DOWN = 2; // tiles from top to bottom in a subgroup's share
 layout(constant_id = 7) const uint APART = 0; // 1 if the largest number of a vector's block is kept apart, 2 if one column is (see pack.glsl)
+// Words a row of weights or a vector takes in shared memory. It needs 32. A card reads shared memory through
+// 32 banks of one word each, a tile load reads eight rows at once, and with 32 words a row all eight wait for
+// the same banks. A few words more spread them out; llama.cpp does the same. From 36 on, the spare words
+// hold the scales, so that this takes little more room.
+layout(constant_id = 8) const uint PITCH = 32;
+// 1 if the two weights of a byte are parted when they are put into shared memory, a word at a time, and not
+// after loading, a number of a tile at a time. That takes a load more for each tile of weights, and twice the room.
+layout(constant_id = 9) const uint HALVED = 0;
 layout(local_size_x_id = 0) in;
 layout(set = 0, binding = 0) buffer Work { float w[]; };
 layout(set = 0, binding = 0) readonly buffer Packed { uvec4 p[]; };
@@ -36,15 +44,30 @@ const uint VECS_EACH = (WIDE * 8 + GROUP - 1) / GROUP; // lots of 16 columns
 const uint SPOTS = EDGE * EDGE;
 // First what tells which numbers of a tile an invocation holds. With APART then, for the block of every vector,
 // what pack.glsl kept apart: there is hardly room for both.
-shared int spots[APART != 0 && WIDE > SPOTS ? WIDE : SPOTS];
-shared uint weights[TALL * 32]; // a block of every row, two weights a byte
-shared uint vectors[WIDE * 32]; // 128 columns of every vector
-shared vec2 scales[TALL];
-shared vec2 about[WIDE]; // the step of every vector's block, and the block's sum
+const bool TUCKED = PITCH > 35;
+shared int spots[TUCKED ? SPOTS : APART != 0 && WIDE > SPOTS ? WIDE : SPOTS];
+// A block of every row, two weights a byte, or with HALVED one a byte and the other 32 columns on in a second
+// lot of rows. If TUCKED, a row's scale and offset follow in words 32 and 33.
+shared uint weights[TALL * PITCH * (HALVED != 0 ? 2 : 1)];
+// 128 columns of every vector. If TUCKED, word 32 and 33 have the step of the vector's block and the block's
+// sum, and word 34 what was kept apart.
+shared uint vectors[WIDE * PITCH];
+shared vec2 scales[TUCKED ? 1 : TALL];
+shared vec2 about[TUCKED ? 1 : WIDE];
 
 #define Sums coopmat<int, gl_ScopeSubgroup, EDGE, EDGE, gl_MatrixUseAccumulator>
 #define Weights(T) coopmat<T, gl_ScopeSubgroup, EDGE, DEEP, gl_MatrixUseA>
 #define Vectors coopmat<int8_t, gl_ScopeSubgroup, DEEP, EDGE, gl_MatrixUseB>
+
+// What was kept apart of vector `v` of the tile's block.
+uint apart_of(uint v) { return TUCKED ? vectors[v * PITCH + 34] : uint(spots[v]); }
+
+// The weight of row `r` of the tile in column `k` of the block.
+uint weight_of(uint r, uint k) {
+    uint at = r * PITCH + k / 64 * 8 + k % 32 / 4;
+    if (HALVED != 0) return weights[k / 32 % 2 * TALL * PITCH + at] >> k % 4 * 8 & 15;
+    return weights[at] >> (k % 4 * 8 + k / 32 % 2 * 4) & 15;
+}
 
 void main() {
     uint me = gl_LocalInvocationID.x;
@@ -96,25 +119,42 @@ void main() {
         // The scales are few, and wanted only once the block is done.
         [[unroll]] for (uint i = me; i < TALL; i += GROUP) {
             uvec4 s = d[min(r0 + i, rows - 1) * (stride / 8) + b * 9];
-            scales[i] = unpackHalf2x16(s.x) * vec2(s.y & 63, s.z & 63);
+            vec2 both = unpackHalf2x16(s.x) * vec2(s.y & 63, s.z & 63);
+            if (TUCKED) {
+                weights[i * PITCH + 32] = floatBitsToUint(both.x);
+                weights[i * PITCH + 33] = floatBitsToUint(both.y);
+            } else scales[i] = both;
         }
         [[unroll]] for (uint i = me; i < WIDE; i += GROUP) {
             uint at = totals + (min(v0 + i, count - 1) * blocks + b) * 2;
-            about[i] = vec2(w[at], w[at + 1]);
-            if (APART != 0) spots[i] = floatBitsToInt(w[totals + (padded * 2 + min(v0 + i, count - 1)) * blocks + b]);
+            uint kept = APART != 0 ? floatBitsToUint(w[totals + (padded * 2 + min(v0 + i, count - 1)) * blocks + b]) : 0;
+            if (TUCKED) {
+                vectors[i * PITCH + 32] = floatBitsToUint(w[at]);
+                vectors[i * PITCH + 33] = floatBitsToUint(w[at + 1]);
+                if (APART != 0) vectors[i * PITCH + 34] = kept;
+            } else {
+                about[i] = vec2(w[at], w[at + 1]);
+                if (APART != 0) spots[i] = int(kept);
+            }
         }
         // Every vector has the same place there with APART 2, so the first one's will do.
         uint column = APART == 2 ? floatBitsToUint(w[totals + padded * 2 * blocks + b]) & 255 : 0;
         [[unroll]] for (uint i = 0; i < ROWS_EACH; i++) {
             uint at = me + i * GROUP;
-            if (at < TALL * 8) [[unroll]] for (uint j = 0; j < 4; j++) weights[at * 4 + j] = next_w[i][j];
+            if (at < TALL * 8) [[unroll]] for (uint j = 0; j < 4; j++) {
+                uint to = at / 8 * PITCH + at % 8 * 4 + j;
+                if (HALVED != 0) {
+                    weights[to] = next_w[i][j] & 0x0f0f0f0fu;
+                    weights[TALL * PITCH + to] = next_w[i][j] >> 4 & 0x0f0f0f0fu;
+                } else weights[to] = next_w[i][j];
+            }
         }
         Sums sums[DOWN * ACROSS];
         [[unroll]] for (uint i = 0; i < DOWN * ACROSS; i++) sums[i] = Sums(0);
         [[unroll]] for (uint half_ = 0; half_ < 2; half_++) {
             [[unroll]] for (uint i = 0; i < VECS_EACH; i++) {
                 uint at = me + i * GROUP;
-                if (at < WIDE * 8) [[unroll]] for (uint j = 0; j < 4; j++) vectors[at * 4 + j] = next_v[i][j];
+                if (at < WIDE * 8) [[unroll]] for (uint j = 0; j < 4; j++) vectors[at / 8 * PITCH + at % 8 * 4 + j] = next_v[i][j];
             }
             // Asked for now, needed after the next barrier.
             if (half_ == 0 || more) {
@@ -138,16 +178,24 @@ void main() {
                     Vectors low[ACROSS];
                     Vectors high[ACROSS];
                     [[unroll]] for (uint j = 0; j < ACROSS; j++) {
-                        uint at = (left + j) * EDGE * 32 + q * 16 + k / 4;
-                        coopMatLoad(low[j], vectors, at, 32, gl_CooperativeMatrixLayoutColumnMajor);
-                        coopMatLoad(high[j], vectors, at + 8, 32, gl_CooperativeMatrixLayoutColumnMajor);
+                        uint at = (left + j) * EDGE * PITCH + q * 16 + k / 4;
+                        coopMatLoad(low[j], vectors, at, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(high[j], vectors, at + 8, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
                     }
                     [[unroll]] for (uint i = 0; i < DOWN; i++) {
-                        Weights(uint8_t) both;
-                        coopMatLoad(both, weights, (top + i) * EDGE * 32 + half_ * 16 + q * 8 + k / 4, 32, gl_CooperativeMatrixLayoutRowMajor);
-                        Weights(uint8_t) upper = both / Weights(uint8_t)(uint8_t(16));
-                        Weights(int8_t) one = Weights(int8_t)(both - upper * uint8_t(16));
-                        Weights(int8_t) two = Weights(int8_t)(upper);
+                        uint at = (top + i) * EDGE * PITCH + half_ * 16 + q * 8 + k / 4;
+                        Weights(int8_t) one;
+                        Weights(int8_t) two;
+                        if (HALVED != 0) {
+                            coopMatLoad(one, weights, at, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(two, weights, TALL * PITCH + at, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                        } else {
+                            Weights(uint8_t) both;
+                            coopMatLoad(both, weights, at, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                            Weights(uint8_t) upper = both / Weights(uint8_t)(uint8_t(16));
+                            one = Weights(int8_t)(both - upper * uint8_t(16));
+                            two = Weights(int8_t)(upper);
+                        }
                         [[unroll]] for (uint j = 0; j < ACROSS; j++) {
                             sums[i * ACROSS + j] = coopMatMulAdd(one, low[j], sums[i * ACROSS + j]);
                             sums[i * ACROSS + j] = coopMatMulAdd(two, high[j], sums[i * ACROSS + j]);
@@ -160,23 +208,22 @@ void main() {
         [[unroll]] for (uint e = 0; e < HELD; e++) {
             uint spot = uint(where[e]);
             float lacks[ACROSS];
-            if (APART == 2) [[unroll]] for (uint j = 0; j < ACROSS; j++) lacks[j] = uintBitsToFloat(uint(spots[(left + j) * EDGE + spot % EDGE]) & 0xffffff00u);
+            if (APART == 2) [[unroll]] for (uint j = 0; j < ACROSS; j++) lacks[j] = uintBitsToFloat(apart_of((left + j) * EDGE + spot % EDGE) & 0xffffff00u);
             [[unroll]] for (uint i = 0; i < DOWN; i++) {
                 uint r = (top + i) * EDGE + spot / EDGE;
-                vec2 s = scales[r];
+                vec2 s = TUCKED ? vec2(uintBitsToFloat(weights[r * PITCH + 32]), uintBitsToFloat(weights[r * PITCH + 33])) : scales[r];
                 // One look-up for all vectors of a row, where APART 1 takes one for each.
                 float shared_ = 0.0;
-                if (APART == 2) shared_ = s.x * float(weights[r * 32 + column / 64 * 8 + column % 32 / 4] >> (column % 4 * 8 + column / 32 % 2 * 4) & 15);
+                if (APART == 2) shared_ = s.x * float(weight_of(r, column));
                 [[unroll]] for (uint j = 0; j < ACROSS; j++) {
-                    vec2 a = about[(left + j) * EDGE + spot % EDGE];
+                    uint v = (left + j) * EDGE + spot % EDGE;
+                    vec2 a = TUCKED ? vec2(uintBitsToFloat(vectors[v * PITCH + 32]), uintBitsToFloat(vectors[v * PITCH + 33])) : about[v];
                     total[(i * ACROSS + j) * HELD + e] += float(sums[i * ACROSS + j][e]) * s.x * a.x - s.y * a.y;
                     if (APART == 2) total[(i * ACROSS + j) * HELD + e] += lacks[j] * shared_;
                     if (APART == 1) {
                         // What the largest number lacks, times the weight in its column.
-                        uint apart = uint(spots[(left + j) * EDGE + spot % EDGE]);
-                        uint k = apart & 255;
-                        uint one = weights[r * 32 + k / 64 * 8 + k % 32 / 4] >> (k % 4 * 8 + k / 32 % 2 * 4) & 15;
-                        total[(i * ACROSS + j) * HELD + e] += uintBitsToFloat(apart & 0xffffff00u) * s.x * float(one);
+                        uint apart = apart_of(v);
+                        total[(i * ACROSS + j) * HELD + e] += uintBitsToFloat(apart & 0xffffff00u) * s.x * float(weight_of(r, apart & 255));
                     }
                 }
             }

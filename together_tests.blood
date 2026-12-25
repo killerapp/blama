@@ -7,8 +7,8 @@ namespace blama
 
 /// `heads` is 4, with 2 for keys and values. Runs workgroup (`h`, `y`) and says what is wrong with it.
 /// `without` leaves out one of the shader's barriers, counted from 0.
-priv fn together_wrong(t: TileShape, deal: u64, n: u64, start: u64, window: u64, head: u64, gated: bool, h: u64, y: u64, without: Option<u64>, group: u32 = 256, asks: u64 = 32) -> str {
-    let .Some(settings) = together_settings(t, group, head.to_u32(), gated, asks.to_u32()) else { return "no settings" }
+priv fn together_wrong(t: TileShape, deal: u64, n: u64, start: u64, window: u64, head: u64, gated: bool, h: u64, y: u64, without: Option<u64>, group: u32 = 256, asks: u64 = 32, padded: bool = false) -> str {
+    let .Some(settings) = together_settings(t, group, head.to_u32(), gated, asks.to_u32(), padded) else { return "no settings" }
     let (heads, share): (u64, u64) = (4, 2)
     let (kw, all, seen, seed) = (heads / share * head, heads * head, start + n, 5u64)
     let (q, open) = (spread(mut seed, n * all, 9.0), spread(mut seed, n * all, 4.0))
@@ -73,6 +73,19 @@ test "together.comp is right on paper for 64 tokens at a time, and in half as ma
     assert together_wrong(RTX, 0, 40, 150, 70, 128, true, 1, 0, .None, 128, 32) == ""
     assert together_wrong(RTX, 3, 40, 90, 0, 128, false, 2, 1, .None, 128, 32) == ""
     for i: u64 in 0..8 { assert together_wrong(RTX, 0, 64, 90, 0, 64, true, 0, 0, .Some(i), 256, 64) != "" }
+}
+
+test "together.comp is right on paper with spare words after each row" {
+    assert together_wrong(RTX, 2, 65, 95, 0, 128, true, 1, 0, .None, 256, 64, true) == ""
+    assert together_wrong(RTX, 3, 65, 95, 0, 128, true, 2, 1, .None, 256, 64, true) == ""
+    assert together_wrong(RTX, 1, 70, 150, 70, 128, true, 3, 0, .None, 256, 64, true) == ""
+    assert together_wrong(RTX, 0, 40, 150, 70, 128, true, 1, 0, .None, 128, 32, true) == ""
+    assert together_wrong(RTX, 3, 40, 90, 0, 64, false, 2, 1, .None, 256, 32, true) == ""
+    for i: u64 in 0..8 { assert together_wrong(RTX, 0, 64, 90, 0, 64, true, 0, 0, .Some(i), 256, 64, true) != "" }
+}
+
+test "every shape of together.comp fits an RTX 4090 for Glimmer, with spare words too" {
+    for (group, asks, _each, padded) in LOOKERS { assert together_settings(RTX, group, 128, true, asks, padded) is .Some(_) }
 }
 
 test "together.comp's blocks of tiles cover everything" {
