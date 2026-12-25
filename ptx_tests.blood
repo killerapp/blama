@@ -1,0 +1,51 @@
+namespace blama
+
+test "a program's text" {
+    let p = sum_program()
+    assert p.takes.len() == 3 && p.threads == 64
+    assert p.text.contains(".param .b64 go_0, .param .b64 go_1, .param .b32 go_2")
+    // Where `BLAMA_PTX` names a folder, for NVIDIA's own assembler to look at.
+    provide { std.sys.Host } { if std.sys.Env.var("BLAMA_PTX") is .Some(to) { std.sys.write_text("$to/sum.ptx", p.text)? } }
+}
+
+test "floats and folded numbers" {
+    assert Val.Float(1.0).text() == "0f3F800000" && Val.Float(-0.5).text() == "0fBF000000"
+    let k = Ptx.new()
+    assert k.add(.Num(3), .Num(4)).text() == "7"
+    let r = k.word()
+    assert k.add(r, .Num(0)).text() == r.text() && k.times(.Num(5), 3, .Num(2)).text() == "17"
+}
+
+test "a card without NVIDIA's driver says so, and a real one adds up right" {
+    provide { std.Unsafe } { provide { Sys, CudaCall } {
+        let c = Cuda.open(0) catch { GpuFailure { .. } => return }
+        let kernel = c.load(sum_program())?
+        let x: Vec<f32> = []
+        for i in 0..640 { x.push(i.to_f32()) }
+        let (from, to) = (c.span(2560)?, c.span(20)?)
+        c.write_f32(from, 0, x)?
+        c.run(kernel, [from.at, to.at], [128], 5, 1)?
+        let sums = c.read_f32(to, 0, 5)?
+        // Of 128 numbers in a row, beginning with 128 * i.
+        for i in 0..5 { assert sums[i] == (128 * 128 * i + 8128).to_f32() }
+        // Copies, filling and timing.
+        let near = c.near(20)?
+        c.keep(to, 0, near, 0, 20)?
+        c.fill(to, 0, 0, 5)?
+        c.bring(near, 4, to, 0, 8)?
+        c.carry(to, 0, to, 8, 8)?
+        let sums = c.read_f32(to, 0, 5)?
+        assert sums[0] == 24512.0 && sums[2] == 24512.0 && sums[3] == 40896.0 && sums[4] == 0.0
+        c.time_steps()?
+        for _i in 0..2 { c.run(kernel, [from.at, to.at], [128], 5, 1)?; c.mark("adding up")? }
+        c.add_up()?
+        assert c.spent.len() == 1 && c.spent[0].0 == "adding up" && c.spent[0].1 > 0
+        let bad = Program { text: "BAD", ..sum_program() }
+        let why = try { let _ = c.load(bad)?; "" } catch { GpuFailure { what } => what }
+        assert why.contains("compiling adding up")
+        c.drop_near(move near)?
+        c.drop_span(from)?
+        c.drop_span(to)?
+        c.unload(kernel)?
+    } }
+}
