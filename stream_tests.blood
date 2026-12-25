@@ -9,8 +9,9 @@ namespace blama
 // - mend.comp adds to a tile all that was carried for it, and nothing else.
 
 /// One workgroup size, one size of weights, and how many workgroups share them.
-/// With `fine`, the largest number of every block of a vector is kept apart.
-priv struct Runs { shape: (u32, u32, u32), cols: u64, rows: u64, count: u64, groups: u64, deal: u64, fine: bool = false }
+/// With `fine`, the largest number of every block of a vector is kept apart, and with `joint` too, the same column
+/// of all vectors.
+priv struct Runs { shape: (u32, u32, u32), cols: u64, rows: u64, count: u64, groups: u64, deal: u64, fine: bool = false, joint: bool = false }
 
 priv fn Runs.across(b: Runs) -> u64 { (b.count + b.shape.2.to_u64() - 1) / b.shape.2.to_u64() }
 priv fn Runs.tiles(b: Runs) -> u64 { (b.rows + b.shape.1.to_u64() - 1) / b.shape.1.to_u64() * b.across() }
@@ -40,7 +41,7 @@ priv fn Runs.prove(b: Runs, g: u64, barrier: Option<u64>) fails { Fault } {
     let out = apart + (if b.fine { padded * blocks } else { 0 }) + gap
     let carry = out + b.rows * b.count
     let settings: Vec<u32> = []
-    if stream_settings(RTX, b.shape.0, b.shape.1, b.shape.2, b.fine) is .Some(s) { settings = s.to_vec() }
+    if stream_settings(RTX, b.shape.0, b.shape.1, b.shape.2, b.fine, b.joint) is .Some(s) { settings = s.to_vec() }
     let code = words_of(STREAM_SPV)
     if barrier is .Some(nth) {
         let left = nth
@@ -58,7 +59,7 @@ priv fn Runs.prove(b: Runs, g: u64, barrier: Option<u64>) fails { Fault } {
     if b.fine {
         // Any place will do for the numbers kept apart, so these are random.
         let seed: u64 = g + 3
-        for _i in 0..padded * blocks { seed = random_step(seed); p.tags.push(seed >> 56) }
+        for i in 0..padded * blocks { seed = random_step(seed); p.tags.push(if b.joint && i >= blocks { p.tags[i % blocks] } else { seed >> 56 }) }
     }
     p.all = (b.groups, 1)
     p.run(g, 0)?
@@ -185,12 +186,12 @@ priv fn all_right(move all: Vec<Runs>) needs { std.test.Asserts } {
 }
 
 /// Runs that end inside tiles, a run of several tiles, one tile each, and more workgroups than units.
-priv fn stream_way(shape: (u32, u32, u32), fine: bool = false) needs { std.test.Asserts } {
+priv fn stream_way(shape: (u32, u32, u32), fine: bool = false, joint: bool = false) needs { std.test.Asserts } {
     let (tall, wide) = (shape.1.to_u64(), shape.2.to_u64())
     all_right([
-        Runs { shape, cols: 768, rows: tall + 13, count: wide + 5, groups: 5, deal: 0, fine },
-        Runs { shape, cols: 512, rows: tall - 3, count: wide - 9, groups: 1, deal: 1, fine },
-        Runs { shape, cols: 512, rows: 21, count: 17, groups: 3, deal: 3, fine },
+        Runs { shape, cols: 768, rows: tall + 13, count: wide + 5, groups: 5, deal: 0, fine, joint },
+        Runs { shape, cols: 512, rows: tall - 3, count: wide - 9, groups: 1, deal: 1, fine, joint },
+        Runs { shape, cols: 512, rows: 21, count: 17, groups: 3, deal: 3, fine, joint },
     ])
 }
 
@@ -211,6 +212,15 @@ test "stream.comp with one number apart, 192 rows by 96 vectors" { stream_way(SH
 test "stream.comp with one number apart, 256 rows by 96 vectors" { stream_way(SHAPES[5], true) }
 test "stream.comp with one number apart, 128 rows by 128 vectors" { stream_way(SHAPES[6], true) }
 test "stream.comp with one number apart, 192 rows by 128 vectors" { stream_way(SHAPES[7], true) }
+
+test "stream.comp with one column apart, 128 rows by 32 vectors" { stream_way(SHAPES[0], true, true) }
+test "stream.comp with one column apart, 256 rows by 32 vectors" { stream_way(SHAPES[1], true, true) }
+test "stream.comp with one column apart, 64 rows by 64 vectors" { stream_way(SHAPES[2], true, true) }
+test "stream.comp with one column apart, 256 rows by 64 vectors" { stream_way(SHAPES[3], true, true) }
+test "stream.comp with one column apart, 192 rows by 96 vectors" { stream_way(SHAPES[4], true, true) }
+test "stream.comp with one column apart, 256 rows by 96 vectors" { stream_way(SHAPES[5], true, true) }
+test "stream.comp with one column apart, 128 rows by 128 vectors" { stream_way(SHAPES[6], true, true) }
+test "stream.comp with one column apart, 192 rows by 128 vectors" { stream_way(SHAPES[7], true, true) }
 
 test "every shape has room on an RTX 4090 for the numbers apart" {
     for (group, tall, wide) in SHAPES { for fine in [false, true] { assert stream_settings(RTX, group, tall, wide, fine) is .Some(_) } }

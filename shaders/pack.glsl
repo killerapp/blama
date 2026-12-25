@@ -1,12 +1,14 @@
 // Rounds 256 numbers of a vector to 8 bits, for pack.comp and swish.comp. All 256 share a scale, as they do
 // in llama.cpp on a processor. In Glimmer most blocks have one number that stands far out and takes precision
 // from the other 255. With APART the scale is made for those 255, and what is then missing of the largest one
-// is kept next to the rounded numbers.
+// is kept next to the rounded numbers. With APART 2 it is not the largest one but the one in the column that
+// vote.comp chose for all vectors, so that stream.comp needs to look up only one weight of a row. Numbers
+// that are left and stand out make the scale coarser, as without APART.
 layout(constant_id = 0) const uint APART = 0;
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) buffer Work { float w[]; };
 layout(set = 0, binding = 0) readonly buffer Work4 { vec4 w4[]; };
-layout(set = 0, binding = 0) writeonly buffer Bits { uint u[]; };
+layout(set = 0, binding = 0) buffer Bits { uint u[]; };
 shared vec2 peaks[64]; // the two largest of every four
 shared int sums[64];
 
@@ -19,13 +21,20 @@ void pack(vec4 a, uint cols, uint y, uint padded) {
     uint block = gl_WorkGroupID.x;
     uint v = gl_WorkGroupID.y;
     vec4 size = abs(a);
+    // The invocation with the number kept apart, which writes what there is one of.
+    uint who = 0;
+    uint column = 0;
+    if (APART == 2) {
+        column = u[y + padded * (cols / 4 + cols / 256 * 3) + block];
+        who = column / 4;
+        if (me == who) size[column % 4] = 0.0;
+    }
     float one = max(size.x, size.y);
     float two = max(size.z, size.w);
     peaks[me] = vec2(max(one, two), max(min(one, two), max(min(size.x, size.y), min(size.z, size.w))));
     barrier();
     float peak = 0.0;
-    uint who = 0; // the invocation with the largest number, which writes what there is one of
-    if (APART != 0) {
+    if (APART == 1) {
         float top = 0.0;
         [[unroll]] for (uint i = 0; i < 64; i++) {
             float p = peaks[i].x;
@@ -53,7 +62,7 @@ void pack(vec4 a, uint cols, uint y, uint padded) {
         uint at = y + padded * (cols / 4);
         if (APART != 0) {
             float top = peaks[me].x;
-            uint i = size.x == top ? 0 : size.y == top ? 1 : size.z == top ? 2 : 3;
+            uint i = APART == 2 ? column % 4 : size.x == top ? 0 : size.y == top ? 1 : size.z == top ? 2 : 3;
             uint lacks = floatBitsToUint(a[i] - float(q[i]) * scale) & 0xffffff00u;
             total += uintBitsToFloat(lacks);
             u[at + padded * (cols / 256) * 2 + nth] = lacks | (me * 4 + i);

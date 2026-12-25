@@ -2,9 +2,12 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 // The feed-forward gate (each.comp's SiLU) and pack.comp in one step, for prompts. What comes out of the
-// gate is only ever read by the next weights, so its full numbers needn't be written and read again.
+// gate is only ever read by the next weights, so its full numbers needn't be written and read again. A LoRA
+// on those weights does read them, and with KEEP they are written too.
 // A workgroup does 256 numbers of one vector.
 #include "pack.glsl"
+layout(constant_id = 1) const uint KEEP = 0;
+layout(set = 0, binding = 0) writeonly buffer Full { vec4 full[]; };
 // `padded` is `count` made a multiple of 16; the vectors added for that are zeros.
 layout(push_constant) uniform P { uint cols, x, y, count, padded, gate; };
 
@@ -13,5 +16,7 @@ void main() {
     uint at = v * cols / 4 + gl_WorkGroupID.x * 64 + gl_LocalInvocationID.x;
     vec4 a = v < count ? w4[x / 4 + at] : vec4(0.0);
     vec4 z = v < count ? w4[gate / 4 + at] : vec4(0.0);
-    pack(a * (z * (1.0 / (1.0 + exp(min(-z, vec4(80.0)))))), cols, y, padded);
+    a *= z * (1.0 / (1.0 + exp(min(-z, vec4(80.0)))));
+    if (KEEP != 0 && v < count) full[x / 4 + at] = a;
+    pack(a, cols, y, padded);
 }

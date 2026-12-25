@@ -18,7 +18,7 @@ layout(constant_id = 3) const uint EDGE = 16;
 layout(constant_id = 4) const uint DEEP = 32; // columns the hardware adds up at a time; at most 32
 layout(constant_id = 5) const uint SUB = 32; // invocations in a subgroup
 layout(constant_id = 6) const uint DOWN = 2; // tiles from top to bottom in a subgroup's share
-layout(constant_id = 7) const uint APART = 0; // whether the largest number of a vector's block is kept apart (see pack.glsl)
+layout(constant_id = 7) const uint APART = 0; // 1 if the largest number of a vector's block is kept apart, 2 if one column is (see pack.glsl)
 layout(local_size_x_id = 0) in;
 layout(set = 0, binding = 0) buffer Work { float w[]; };
 layout(set = 0, binding = 0) readonly buffer Packed { uvec4 p[]; };
@@ -103,6 +103,8 @@ void main() {
             about[i] = vec2(w[at], w[at + 1]);
             if (APART != 0) spots[i] = floatBitsToInt(w[totals + (padded * 2 + min(v0 + i, count - 1)) * blocks + b]);
         }
+        // Every vector has the same place there with APART 2, so the first one's will do.
+        uint column = APART == 2 ? floatBitsToUint(w[totals + padded * 2 * blocks + b]) & 255 : 0;
         [[unroll]] for (uint i = 0; i < ROWS_EACH; i++) {
             uint at = me + i * GROUP;
             if (at < TALL * 8) [[unroll]] for (uint j = 0; j < 4; j++) weights[at * 4 + j] = next_w[i][j];
@@ -157,13 +159,19 @@ void main() {
         }
         [[unroll]] for (uint e = 0; e < HELD; e++) {
             uint spot = uint(where[e]);
+            float lacks[ACROSS];
+            if (APART == 2) [[unroll]] for (uint j = 0; j < ACROSS; j++) lacks[j] = uintBitsToFloat(uint(spots[(left + j) * EDGE + spot % EDGE]) & 0xffffff00u);
             [[unroll]] for (uint i = 0; i < DOWN; i++) {
                 uint r = (top + i) * EDGE + spot / EDGE;
                 vec2 s = scales[r];
+                // One look-up for all vectors of a row, where APART 1 takes one for each.
+                float shared_ = 0.0;
+                if (APART == 2) shared_ = s.x * float(weights[r * 32 + column / 64 * 8 + column % 32 / 4] >> (column % 4 * 8 + column / 32 % 2 * 4) & 15);
                 [[unroll]] for (uint j = 0; j < ACROSS; j++) {
                     vec2 a = about[(left + j) * EDGE + spot % EDGE];
                     total[(i * ACROSS + j) * HELD + e] += float(sums[i * ACROSS + j][e]) * s.x * a.x - s.y * a.y;
-                    if (APART != 0) {
+                    if (APART == 2) total[(i * ACROSS + j) * HELD + e] += lacks[j] * shared_;
+                    if (APART == 1) {
                         // What the largest number lacks, times the weight in its column.
                         uint apart = uint(spots[(left + j) * EDGE + spot % EDGE]);
                         uint k = apart & 255;

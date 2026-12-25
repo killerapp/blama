@@ -98,7 +98,38 @@ pub struct Gpu {
     pub glimpse: Recall
     /// For each of `KINDS`: a few vectors together, for matrices with few rows.
     priv slim: Vec<u64>
+    /// What does a LoRA's two halves.
+    priv lift: Lift
 }
+
+/// lower.comp for up to 4 vectors and for more, `thin` for 4 rows and `lower` for multiples of 16, and raise.comp for any number of rows and for multiples of 4.
+/// 0 without a LoRA.
+@derive(Copy)
+pub struct Lift { pub thin: (u64, u64), pub lower: (u64, u64), pub raise: (u64, u64) }
+pub fn Lift.none() -> Lift { Lift { thin: (0, 0), lower: (0, 0), raise: (0, 0) } }
+
+pub fn Device.lift(mut dev: Device) -> Lift needs { Native } fails { GpuFailure } {
+    let group: u32 = if dev.group >= 256 { 256 } else { 128 }
+    Lift {
+        thin: (dev.pipeline(LOWER_SPV, [128, 1, 1])?, dev.pipeline(LOWER_SPV, [128, 2, 1])?),
+        lower: (dev.pipeline(LOWER_SPV, [group, 1, 4])?, dev.pipeline(LOWER_SPV, [group, 2, 4])?),
+        raise: (dev.pipeline(RAISE_SPV, [0])?, dev.pipeline(RAISE_SPV, [1])?),
+    }
+}
+
+/// The shader for the first half of an adjustment for `n` vectors, and how many vectors and rows a workgroup takes.
+pub fn Lift.of(l: Lift, a: Tensor, n: u64) -> (u64, u64, u64) {
+    let (pipes, tall) = if a.rows == 4 { (l.thin, 4u64) } else { (l.lower, 16u64) }
+    if n <= 4 { (pipes.0, 4, tall) } else { (pipes.1, 8, tall) }
+}
+
+/// Columns of a LoRA's first half that a workgroup takes when there are few vectors. Without that, one
+/// workgroup would go through all of them while the rest of the card waits.
+priv const LOWERED: u64 = 1664
+priv const MOST_PARTS: u64 = 8
+
+/// Whether lower.comp and raise.comp can do this adjustment. `Model.adapt` sees to the rest.
+priv fn Bend.even(b: Bend) -> bool { b.a.kind == .F32 && b.b.kind == .F32 && b.a.cols % 4 == 0 && (b.a.rows == 4 || b.a.rows % 16 == 0) }
 
 pub fn Kind.ggml(k: Kind) -> u32 {
     match k { .F32 => 0, .F16 => 1, .Q4_0 => 2, .Q5_0 => 6, .Q8_0 => 8, .Q4_K => 12, .Q5_K => 13, .Q6_K => 14, .BF16 => 30 }
@@ -146,7 +177,7 @@ priv fn places(m: Model, room: u64) -> (Places, u64) {
     for y in m.layers {
         for group: u64 in 0..4 {
             let (a, b): (u64, u64) = (0, 0)
-            for bend in y.bends { if bend.part.group() == group { a += bend.a.rows; b += bend.b.rows } }
+            for bend in y.bends { if bend.part.group() == group { a += bend.a.rows; if !bend.even() { b += bend.b.rows } } }
             ranks = std.num.max(ranks, a)
             tall = std.num.max(tall, b)
         }
@@ -296,6 +327,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
         join: dev.pipeline(JOIN_SPV, [if s.width >= 1024 { wide } else { 64 }, if s.width % 4 == 0 && s.head % 4 == 0 { 1 } else { 0 }])?, asks: dev.pipeline(HEADS_SPV, [head, 0])?, answers: dev.pipeline(HEADS_SPV, [head, 1])?,
         add: dev.pipeline(EACH_SPV, [0])?, silu: dev.pipeline(EACH_SPV, [1])?, finals: dev.pipeline(EACH_SPV, [2])?,
         recall: dev.recall(s.head, s.heads / s.kv_heads, s.family == .MuseGlimmer)?, glimpse: Recall.none(), slim,
+        lift: if adjusted > 0 { dev.lift()? } else { Lift.none() },
         d: dev, draft: [],
     }
 }
@@ -468,28 +500,50 @@ pub fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { 
 
 /// Adds a LoRA's adjustments to matrices that `Gpu.mul` was just given. Each of `parts` says which
 /// matrix, where its vectors are and where its result goes. All of them go through their first half side
-/// by side, together with the matrices themselves, then through their second half, and are then added.
+/// by side, together with the matrices themselves. Then their second half is added right to the results.
 priv fn Gpu.bend(mut g: Gpu, y: Layer, on: Placed, parts: [(Spot, u64, u64)], n: u64) needs { Native } {
     let p = g.at
-    // Which adjustment, where it belongs, and where its halves go.
-    let all: Vec<(u64, u64, u64, u64)> = []
+    // Which adjustment, where it belongs, where its halves go, and in how many parts the first one is. Those
+    // that lower.comp can't do have 0 parts, and are added in a step of their own.
+    let all: Vec<(u64, u64, u64, u64, u64)> = []
     let (small, more) = (p.small, p.more)
     for (part, x, out) in parts {
         for i in 0..y.bends.len() {
             let b = y.bends[i]
             if b.part != part { continue }
-            g.mul(b.a, g.bends[on.bends + i * 2], x, small, n)
-            all.push((i, out, small, more))
+            if b.even() && x % 4 == 0 {
+                let parts = if n <= FEW { std.num.min(std.num.max(b.a.cols / LOWERED, 1), MOST_PARTS) } else { 1 }
+                let (pipe, wide, tall) = g.lift.of(b.a, n)
+                g.d.run(pipe, g.base, g.bends[on.bends + i * 2], [b.a.cols.to_u32(), b.a.rows.to_u32(), x.to_u32(), small.to_u32(), n.to_u32(), parts.to_u32()], b.a.rows / tall * parts, (n + wide - 1) / wide)
+                all.push((i, out, small, 0, parts))
+            } else {
+                g.mul(b.a, g.bends[on.bends + i * 2], x, small, n)
+                all.push((i, out, small, more, 0))
+                more += BATCH * b.b.rows
+            }
             small += BATCH * b.a.rows
-            more += BATCH * b.b.rows
         }
     }
     if all.len() == 0 { return }
+    g.d.mark("weights")
     g.d.settle()
     g.holds = (0, 0, 0)
-    for (i, _, small, more) in all { g.mul(y.bends[i].b, g.bends[on.bends + i * 2 + 1], small, more, n) }
-    g.d.settle()
-    for (i, out, _, more) in all { g.each(g.add, n * y.bends[i].b.rows, out, more) }
+    let apart = false
+    for (i, out, small, more, parts) in all {
+        let (b, set) = (y.bends[i].b, g.bends[on.bends + i * 2 + 1])
+        if parts == 0 {
+            g.mul(b, set, small, more, n)
+            apart = true
+            continue
+        }
+        g.d.run(if b.rows % 4 == 0 && out % 4 == 0 { g.lift.raise.1 } else { g.lift.raise.0 }, g.base, set,
+            [b.cols.to_u32(), b.rows.to_u32(), small.to_u32(), out.to_u32(), n.to_u32(), parts.to_u32()], (b.rows + 63) / 64, (n + 15) / 16)
+    }
+    if apart {
+        g.d.settle()
+        for (i, out, _, more, parts) in all { if parts == 0 { g.each(g.add, n * y.bends[i].b.rows, out, more) } }
+    }
+    g.d.mark("LoRA")
 }
 
 /// Normalizes `n` vectors; `by` is where the weights are, if there are any.

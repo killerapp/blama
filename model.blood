@@ -187,8 +187,10 @@ pub fn Model.adapt(mut m: Model, d: [u8], strength: f32) fails { Unsupported } {
             if a.cols != whole.cols || b.rows != whole.rows || a.rows != b.cols || a.rows == 0 { fail Unsupported { what: "the LoRA's shape for blk.$i.$name" } }
             // As in llama.cpp, an alpha of 0 means no scale of its own.
             let k = if alpha == 0.0 { strength } else { strength * alpha / a.rows.to_f32() }
-            let a = unpack(mut m.extra, d, a, 1.0)
-            let b = unpack(mut m.extra, d, b, k)
+            // A card takes 4 or 16 of the numbers in between at a time, so there are zeros up to there.
+            let rank = if a.rows <= 4 { 4 } else { (a.rows + 15) / 16 * 16 }
+            let a = unpack(mut m.extra, d, a, 1.0, rank, a.cols)
+            let b = unpack(mut m.extra, d, b, k, b.rows, rank)
             m.layers[i].bends.push(Bend { part, a, b })
             used += 2
         }
@@ -196,18 +198,19 @@ pub fn Model.adapt(mut m: Model, d: [u8], strength: f32) fails { Unsupported } {
     if used == 0 || used != f.info.tensor_count { fail Unsupported { what: "the LoRA, which changes parts blama can't adjust" } }
 }
 
-/// Appends `t`, times `k`, as 32-bit floats.
-priv fn unpack(mut all: Vec<u8>, d: [u8], t: Tensor, k: f32) -> Tensor {
+/// Appends `t`, times `k`, as 32-bit floats, with zeros after it to make it `rows` by `cols`.
+priv fn unpack(mut all: Vec<u8>, d: [u8], t: Tensor, k: f32, rows: u64, cols: u64) -> Tensor {
     let at = all.len()
-    for r in 0..t.rows {
+    for r in 0..rows {
         let row: Vec<f32> = []
-        read_row(d, t, r, mut row)
+        if r < t.rows { read_row(d, t, r, mut row) }
+        while row.len() < cols { row.push(0.0) }
         for v in row {
             let w = (v * k).to_bits()
             for i: u32 in 0..4 { all.push(((w >> (i * 8)) & 255).to_u8()) }
         }
     }
-    Tensor { kind: .F32, at, cols: t.cols, rows: t.rows }
+    Tensor { kind: .F32, at, cols, rows }
 }
 
 /// One of a layer's matrices times `n` vectors, with the LoRA's adjustment if there is one.

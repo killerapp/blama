@@ -56,12 +56,12 @@ One variant uses 8-bit matrix hardware without losing much: `split.comp` cuts ev
 
 `--round auto` rounds vectors to 8 bits while checking guesses, as llama.cpp and blama do on the CPU, with the fastest shader the card gets right. That is off unless asked for, since it can word things slightly differently. On an RTX 4090, `--round 6,8,2` made the drafter write code at 92.7 tokens a second instead of 33.5. `--round WAY,SUBGROUPS,TILES` picks a variant of `bytes.comp` by hand, and is ignored if the card gets it wrong: on an RTX 4090 only ways 4, 6 and 7 of the eight come out right. `round.comp` is a second version, which fetches the next weights while it multiplies the last ones, because the first one spent most of its time there waiting for memory. With it, the same card wrote code at 154 tokens a second, and at 144 without `--round`, in the same words as without a drafter. These steps, and the one with halves, only work for Q4_K weights where each block of 256 has a single scale and offset, as in all the blocks sampled from Meta's Glimmer file. The card looks through all blocks at the start (`even.comp`), and the others are done the usual way.
 
-Two more steps read prompts faster on cards with 8-bit matrix hardware. blama uses both by itself where the card can and the model has Q4_K weights; `--bulk off` turns them off. An RTX 4090 with Glimmer read prompts of 790 and 3,959 tokens at about 2,600 a second with them, against 730 and 590 for an earlier build without.
+Two more steps read prompts faster on cards with 8-bit matrix hardware. blama uses both by itself where the card can and the model has Q4_K weights; `--bulk off` turns them off. An RTX 4090 with Glimmer read prompts of 790 and 3,959 tokens at about 2,900 and 2,800 a second with them, against 730 and 590 for an earlier build without.
 
 - `--bulk` multiplies Q4_K weights by batches of 17 tokens or more. It needs the same kind of weights as `--round`. It picks a shape of workgroup by the size of each matrix and batch, out of eight that the card checks and times at the start, and shares the work evenly over all cores, so that none waits for the last few workgroups (`stream.comp` and `mend.comp`, known as Stream-K, which llama.cpp uses too). It also puts the feed-forward gate and the rounding after it in one step.
 - `--together` lets 32 tokens of a prompt look back at earlier ones in one go, on 16-bit matrix hardware, and does the same for rounds of guesses (`glimpse.comp`).
 
-Vectors are rounded to 8 bits in one of two ways. With `--bulk fine`, the one blama uses by itself, the number that stands far out in most blocks of 256 is left out of the scale they share, and what it then lacks is multiplied by its weight separately. That stays closest to the 16-bit text (see below). `--bulk auto` leaves that out: it read about a fifth faster on that card, but its text strays a little more. `--bulk GROUP,ROWS,VECTORS` uses one fixed shape, such as `256,128,128`, with `auto`'s rounding. Asking for `--bulk` or `--together` by name turns on only what is asked for.
+Vectors are rounded to 8 bits in one of two ways. With `--bulk fine`, the one blama uses by itself, the number that stands far out in most blocks of 256 is left out of the scale they share, and what it then lacks is multiplied by its weight separately. That takes a look-up for every result. So for what goes into attention and into the feed-forward step, two thirds of the weights, the same column is left out for all tokens of a batch, the one where most have their largest number (`vote.comp`), and one look-up serves a row, which made that card read 7 to 9% faster. All this stays closest to the 16-bit text (see below). `--bulk auto` leaves that out: it read 12 to 14% faster on that card, but its text strays a little more. `--bulk GROUP,ROWS,VECTORS` uses one fixed shape, such as `256,128,128`, with `auto`'s rounding. Asking for `--bulk` or `--together` by name turns on only what is asked for.
 
 `--bench-prompts N` times both on card N next to the steps they replace, and says whether their answers are right. `stream_tests.blood`, `bulk_tests.blood` and `together_tests.blood` run the compiled shaders with the 4090's matrix sizes on the card made of Blood code.
 
@@ -81,10 +81,11 @@ What rounding costs was also measured without a card, by rounding the same way i
 | one scale for 256 | +0.0122, give or take 0.0089 | 0.0166 | 96.0% | 18 |
 | one scale for 32 | +0.0028, give or take 0.0035 | 0.0035 | 98.5% | 8 |
 | one for 256, the largest apart | +0.0020, give or take 0.0038 | 0.0027 | 98.5% | 4 |
+| the same, with a shared column where `--bulk fine` uses one | +0.0027, give or take 0.0039 | 0.0041 | not noted | 6 |
 
-So none is clearly worse than 16 bits on these texts, but `--bulk fine` moves the model's choices about a sixth as far as `--bulk auto`, for one more multiplication in 256. The file was Unsloth's, not Meta's.
+So none is clearly worse than 16 bits on these texts, but `--bulk fine` moves the model's choices about a quarter as far as `--bulk auto`. The file was Unsloth's, not Meta's.
 
-With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens are guessed at once, up to 15: that many with a drafter, and 7 without, unless you say otherwise. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models).
+With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens are guessed at once, up to 15: that many with a drafter, and 7 without, unless you say otherwise. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models). Where the last 32 tokens have come up before in the same order, blama copies what followed then instead of asking the drafter, which saves the drafter's share of the round.
 
 When it starts, blama reads a batch of made-up tokens, so that the card is awake and its shaders ready before the first prompt. While the card reads one batch of a long prompt, the processor prepares the next, and only the last batch gets scores.
 
@@ -97,6 +98,8 @@ When it starts, blama reads a batch of made-up tokens, so that the card is awake
 ```
 
 `--lora-scale X` applies more or less of it. The LoRA is added while running, so the model file stays as it is. It must be a GGUF LoRA for the model's own family, and may adjust the attention and feed-forward matrices only; anything else is refused.
+
+On a card, `lower.comp` does the first half of an adjustment, a few long rows whose columns are shared out, and `raise.comp` adds the second half right to the result. General matrix shaders share out rows, so with a LoRA of 2 rows most of the card had nothing to do: an RTX 4090 read a prompt of 195 tokens at 720 a second with such a LoRA and 2,014 without. With these two it reads that prompt at about 2,000 to 2,100 with the LoRA.
 
 ### Behind llama-swap
 

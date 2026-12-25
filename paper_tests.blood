@@ -175,7 +175,7 @@ pub fn Paper.new(code: [u32], settings: [u32], card: PaperCard) -> Paper fails {
                 let x = p.start[p.home[code[i + 4].to_u64()]]
                 let y = p.start[p.home[code[i + 5].to_u64()]]
                 p.start[p.home[b]] = match c {
-                    128 => (x + y) & FULL, 130 => (x + 0x100000000 - y) & FULL, 132 => x * y & FULL, 134 => x / y, 137 => x % y, 199 => x & y, 171 => if x != y { 1 } else { 0 }, 166 => x | y, 167 => x & y, 172 => yes(x > y),
+                    128 => (x + y) & FULL, 130 => (x + 0x100000000 - y) & FULL, 132 => x * y & FULL, 134 => x / y, 137 => x % y, 199 => x & y, 171 => yes(x != y), 170 => yes(x == y), 166 => x | y, 167 => x & y, 172 => yes(x > y),
                     169 => if x != 0 { y } else { p.start[p.home[code[i + 6].to_u64()]] },
                     _ => broken<u64>("constant step $c")?,
                 }

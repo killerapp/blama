@@ -10,3 +10,18 @@ test "guesses continue the longest earlier match" {
     // Of equal ones, the later.
     assert repeat_of([5, 1, 2, 3, 7, 6, 1, 2, 3, 8, 9, 1, 2, 3])[0] == 8
 }
+
+test "a long match is copied instead of asking the drafter" {
+    let ids: Vec<u32> = []
+    for i: u32 in 0..60 { ids.push(i) }
+    for i: u32 in 0..31 { ids.push(i) }
+    assert copy_of(ids, 15) is .None
+    ids.push(31)
+    assert copy_of(ids, 15) == .Some([32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46])
+    // One token that differs ends it.
+    ids.push(99)
+    assert copy_of(ids, 15) is .None
+    // A match that ends right before the last tokens has too little to copy.
+    let same: Vec<u32> = Vec.filled(80, 7)
+    assert copy_of(same, 15) is .None
+}
