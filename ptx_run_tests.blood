@@ -9,6 +9,10 @@ namespace blama
 // It knows only the instructions it lists, and refuses any other, as well as any modifier it doesn't
 // know. Results of ".approx" functions are more exact here than on a card.
 //
+// Its own reading of the manual was checked from outside, with kernels that NVIDIA's compiler made of code
+// known to work on real cards. ninfer's weight steps ran right (`mma` with whole numbers, copies beside
+// the threads, barriers), and so did llama.cpp's tiles of 16-bit floats (`ldmatrix`, turned and not).
+//
 //     let c = PtxCard.new(text)?
 //     let a = c.give(bytes)
 //     let b = c.room(4096)
@@ -207,6 +211,8 @@ pub struct PtxCard {
     priv copies: Vec<Copying>, priv batches: Vec<u64>
     /// Instructions run, each counted once for a warp, and the most that a warp may take.
     pub ran: u64, pub limit: u64
+    /// Whether to print what goes wrong.
+    pub loud: bool
     /// How many times an instruction ran on a warp, by its place in the text.
     pub counts: Vec<u64>
 }
@@ -317,15 +323,20 @@ priv fn PtxCard.lay_shared(mut c: PtxCard, mut t: PtxText, mut names: PtxNames) 
     c.fixed += count * each
 }
 
-/// Reads a module with one kernel.
-pub fn PtxCard.new(move text: str) -> PtxCard fails { Fault } {
+/// Reads a module with one kernel. What is wrong with it is printed too, since a test that fails only tells that something is.
+pub fn PtxCard.new(text: str) -> PtxCard fails { Fault } {
+    let c = PtxCard.read_text(text.clone()) catch { Fault { what } => { dbg(what.clone()); broken<PtxCard>(what)? } }
+    c.loud = true
+    c
+}
+priv fn PtxCard.read_text(move text: str) -> PtxCard fails { Fault } {
     let lines: Vec<str> = []
     for l in text.lines() { lines.push(l.trim()) }
     let t = split_ptx(move text)
     let c = PtxCard {
         steps: [], args: [], lines, sizes: [], params: [], fixed: 0, open: false, most: 0, exact: false, name: "", areas: [], next: 0x100000,
         grid: (1, 1, 1), group: (1, 1, 1), at: (0, 0, 0), number: 0, threads: 0, handed: [], regs: [], known: [], pcs: [], shared: [], filled: [], pending: [],
-        writer: [], wrote: [], wrote_warp: [], reader: [], read: [], read_warp: [], epoch: 1, epochs: [], copies: [], batches: [], ran: 0, limit: 100_000_000, counts: [],
+        writer: [], wrote: [], wrote_warp: [], reader: [], read: [], read_warp: [], epoch: 1, epochs: [], copies: [], batches: [], ran: 0, limit: 100_000_000, loud: false, counts: [],
     }
     let names = PtxNames { regs: [], places: Map.new(), params: Map.new() }
     let version = false
@@ -385,7 +396,10 @@ priv fn PtxCard.read_params(mut c: PtxCard, mut t: PtxText, mut names: PtxNames)
 }
 
 priv fn PtxCard.read_body(mut c: PtxCard, mut t: PtxText, mut names: PtxNames) fails { Fault } {
-    while t.peek() == ".maxntid" || t.peek() == ".reqntid" {
+    while t.peek().starts_with(".") {
+        // Hints about groups at once and registers change no answers.
+        if t.peek() == ".minnctapersm" || t.peek() == ".maxnreg" { let _ = t.take(); let _ = t.take(); continue }
+        if t.peek() != ".maxntid" && t.peek() != ".reqntid" { broken<()>("line ${t.line()}: the paper card doesn't know ${t.peek()}")? }
         c.exact = t.take() == ".reqntid"
         let size: [u64; 3] = [1, 1, 1]
         for i in 0..3 {
@@ -641,14 +655,16 @@ priv fn PtxCard.prepare(mut c: PtxCard, grid: (u64, u64, u64), group: (u64, u64,
     let threads = group.0 * group.1 * group.2
     if threads == 0 || threads > 1024 { broken<()>("groups of $threads threads")? }
     if c.most > 0 && (threads > c.most || (c.exact && threads != c.most)) { broken<()>("groups of $threads threads for a kernel made for ${c.most}")? }
-    if given.len() != c.params.len() { broken<()>("${given.len()} parameters for ${c.params.len()}")? }
+    // A parameter longer than 8 bytes takes several numbers.
+    let places: Vec<(u64, u64)> = []
+    for (at, n) in c.params { for k in 0..(n + 7) / 8 { places.push((at + k * 8, std.num.min(n - k * 8, 8))) } }
+    if given.len() != places.len() { broken<()>("${given.len()} parameters for ${places.len()}")? }
     if stage > 0 && !c.open { broken<()>("shared memory for a kernel that has no name for it")? }
     // The 4090's limit, a little below 100 KB.
     if c.fixed + stage > 101376 { broken<()>("${c.fixed + stage} bytes of shared memory")? }
     c.handed.clear()
     for i in 0..given.len() {
-        let (at, n) = c.params[i]
-        if n > 8 { broken<()>("a parameter of $n bytes")? }
+        let (at, n) = places[i]
         if n < 8 && given[i] >> (n * 8) != 0 { broken<()>("parameter $i is too large")? }
         while c.handed.len() < at { c.handed.push(0) }
         for k in 0..n { c.handed.push((given[i] >> (k * 8)).to_u8()) }
@@ -697,7 +713,9 @@ priv fn PtxCard.run_group(mut c: PtxCard, x: u64, y: u64, z: u64) fails { Fault 
 priv fn PtxCard.stuck(c: PtxCard) -> u64 { for t in 0..c.threads { if c.pcs[t] < c.steps.len() { return t } }; 0 }
 priv fn PtxCard.say(c: PtxCard, step: u64, what: str) fails { Fault } {
     let line = c.steps[std.num.min(step, c.steps.len() - 1)].line
-    broken<()>(if line == 0 || line > c.lines.len() { what.clone() } else { "line $line, \"${c.lines[line - 1]}\", group ${c.at.0}, ${c.at.1}: $what" })?
+    let all = if line == 0 || line > c.lines.len() { what.clone() } else { "line $line, \"${c.lines[line - 1]}\", group ${c.at.0}, ${c.at.1}: $what" }
+    if c.loud { dbg(all.clone()) }
+    broken<()>(all)?
 }
 
 /// Runs warp `w` until all of it waits at a barrier or is done. Threads that part ways take turns, those furthest
@@ -1266,7 +1284,7 @@ priv fn small_kernel(body: str) -> str {
 }
 /// What each of `threads` threads of one group leaves in the answers, given the words 0, 1, 2 and so on.
 priv fn small_run(body: str, threads: u64) -> Vec<u32> fails { Fault } {
-    let c = PtxCard.new(small_kernel(body))?
+    let c = PtxCard.read_text(small_kernel(body))?
     c.limit = 10000
     let words: Vec<u32> = []
     for i: u32 in 0..256 { words.push(i) }
@@ -1278,17 +1296,21 @@ priv fn small_run(body: str, threads: u64) -> Vec<u32> fails { Fault } {
 /// What it complains about, or nothing.
 priv fn small_fault(body: str, threads: u64) -> str { try { let _ = small_run(body, threads)?; "" } catch { Fault { what } => what } }
 
-test "the paper NVIDIA card adds up as ptx.blood's example says" {
-    let p = sum_program()
-    let c = PtxCard.new(p.text)?
-    let x: Vec<f32> = []
-    for i in 0..640 { x.push(i.to_f32()) }
-    let from = c.give_floats(x)
-    let to = c.room(20)
-    c.launch((5, 1, 1), (p.threads, 1, 1), p.shared, [from, to, 128])?
-    let sums = c.floats(to, 5)?
-    for i in 0..5 { assert sums[i] == (128 * 128 * i + 8128).to_f32() }
+/// Runs a case as `--bench-cuda` does, but here.
+pub fn CudaCase.on_paper(t: CudaCase) needs { std.test.Asserts } fails { Fault } {
+    let c = PtxCard.new(t.program.text)?
+    let given: Vec<u64> = []
+    for g in t.given { given.push(match g { .Words(w) => c.give_words(w), .Room(n) => c.room(n * 4) }) }
+    let answers = given[t.out]
+    for v in t.counts { given.push(v.to_u64()) }
+    c.launch((t.x, t.y, 1), (t.program.threads, 1, 1), t.program.shared, given)?
+    let most: u64 = 0
+    for (i, _) in t.want { most = std.num.max(most, i + 1) }
+    let why = t.wrong(c.floats(answers, most)?)
+    if why is .Some(w) { dbg("${t.program.name}: $w") }
+    assert why is .None
 }
+test "what --bench-cuda runs is right on the paper NVIDIA card" { for t in cuda_cases() { t.on_paper()? } }
 
 test "the paper NVIDIA card notices what a real one lets pass" {
     let put = "st.shared.u32 [%r2], %r0;"
