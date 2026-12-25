@@ -18,10 +18,11 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 | Running | several threads, conversation memory, temperature / top-k / top-p |
 | Serving | `GET /v1/models`, `POST /v1/chat/completions` with or without streaming, `POST /apply-template`, and `GET /health`, on this machine only |
 | Tool calls | with Muse Glimmer 1.5, several at once, in the shape llama-server returns them |
+| Fixed forms | replies that keep to a JSON schema or a grammar (`response_format`, `json_schema`, `grammar`), asked for as with llama-server |
 
 ## What doesn't
 
-Sound (Glimmer can't hear), pictures and videos that a request only links to, JSON-only replies (`response_format`), mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
+Sound (Glimmer can't hear), pictures and videos that a request only links to, mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
 
 ## Use
 
@@ -269,6 +270,18 @@ models:
 
 Send `tools`, and optionally `tool_choice` and `parallel_tool_calls`, to `/v1/chat/completions`, then send each result back as a `tool` message. The model can only address tools that were offered. Its arguments are not forced to fit their schema, so check them as you would any input. A streamed call arrives whole, in one event. If the model writes a call that can't be read, its text is returned as the answer.
 
+### Replies in a fixed form
+
+Send one of these to `/v1/chat/completions`, as you would to llama-server:
+
+- `response_format`: `{"type": "json_schema", "json_schema": {"schema": ...}}` for JSON that fits a schema, or `{"type": "json_object"}` for any object, with or without a `schema` beside it
+- `json_schema`: the schema itself
+- `grammar`: rules in llama.cpp's GBNF
+
+Tokens that don't fit are never chosen, so a reply that ends with `stop` fits, as far as the rules below go. One that ends with `length` was cut off. Glimmer still thinks first, freely, and guessing ahead goes on. The model isn't told about the schema, so say in a message what you want.
+
+Members come in the order of the schema. As in llama.cpp, `minimum` and `maximum` count only for whole numbers, `multipleOf`, `uniqueItems` and `not` are ignored, and a date only looks like one (February 31 passes). A `pattern` that can't be turned into rules allows any text. None of this goes together with `tools`.
+
 ### Thinking
 
 Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` sets how much, and a request can choose for itself with `reasoning_effort`, where `minimal` and `none` also mean `low`. blama starts at `low`, while Glimmer 1.5's own template starts at `xhigh`. A reply ends after 8,192 tokens unless the request sets `max_tokens`.
@@ -303,7 +316,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 
 `tools/back.py` times going back to an earlier conversation through the server, and compares the replies with those of a server that keeps none: `python tools/back.py OUT.txt 10 ./blama model.gguf --cuda`.
 
-`tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming and refusals. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
+`tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming, JSON schemas and refusals. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
 
 ## Files
 
@@ -333,6 +346,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `tools.blood`: read-only file tools a model may call, not connected to anything yet
 - `shaders/`: the GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
 - `chat.blood`: conversation formats
+- `grammar.blood`, `schema.blood`: rules that a reply has to keep to, and making them from a JSON schema
 - `serve.blood`, `main.blood`: the API and the command line
 
 llama.cpp is MIT licensed. The number formats and Glimmer's structure were worked out from its source.
