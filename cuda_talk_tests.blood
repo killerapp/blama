@@ -1,0 +1,27 @@
+namespace blama
+
+test "two conversations on the paper NVIDIA card don't disturb each other" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        // The third is taken up in turns by both cards, and closed again.
+        let (p, q) = (Pair.new()?, Pair.new()?)
+        assert p.g.open_talk(8)? == 1
+        assert p.g.open_talk(8)? == 2
+        p.g.talks[1].past.forget.most = 40
+        p.f.follow(mut p.g.c)?
+        let at: [u64; 2] = [0, 0]
+        // Enough that one grows, and one moves what it remembers.
+        for (who, n) in [(0u64, 20u64), (1, 7), (0, 13), (1, 30), (0, 1), (0, 9), (1, 2), (0, 2)] {
+            p.g.now = who
+            if who == 1 && at[1] > 0 && p.g.talks.len() == 3 { p.g.now = 0; p.g.close_talk(2)?; p.g.now = who }
+            let ids = some_words(at[who] + who * 200, n)
+            let got = p.on_card(ids, at[who], false, false)?
+            if who == 0 { assert got == q.on_card(ids, at[0], false, false)? }
+            else {
+                let want = p.m.read(p.d, mut p.mem, ids, false)?
+                assert off_on_average(got, want) < 0.06
+            }
+            at[who] += n
+        }
+        assert p.g.talks.len() == 2 && p.g.talks[0].past.forget.kept.from > 0 && p.g.talks[1].room >= 39
+    } }
+}

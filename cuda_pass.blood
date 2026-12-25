@@ -11,13 +11,15 @@ priv struct Fixed { attn: u64, ffn: u64, attn_post: u64, ffn_post: u64, q: u64, 
 @derive(Copy)
 priv struct Steady { rows: Kernel, norm: Kernel, join: Kernel, queries: [Kernel; 2], keys: [Kernel; 2], gate: Kernel, finals: Kernel, one: [Kernel; 2], many: [Kernel; 2] }
 
-/// Glimmer on a card, with what it remembers of one conversation.
+/// Glimmer on a card, with the conversations it remembers (see cuda_talk.blood).
 pub struct CudaModel {
     pub c: Cuda
     pub shape: Shape
-    pub past: CudaPast
-    /// How many tokens there is room for in layers that remember everything.
-    pub room: u64
+    pub talks: Vec<CudaTalk>
+    /// Which of them it reads and guesses for. See `Memory.turn_to`.
+    pub now: u64
+    /// Whether layers with a window remember everything too.
+    whole: bool
     /// How many it reads at once at most.
     pub batch: u64
     /// How many of the likeliest tokens to answer instead of all scores, and which new token each new one follows, as in `Gpu`.
@@ -32,8 +34,8 @@ pub struct CudaModel {
     pub draft: Vec<CudaDraft> = []
     /// For each of `sizes_of`, how many blocks had a column kept apart and how many there were; or nothing, which is faster.
     pub kept: Vec<(u64, u64)> = []
-    /// What moves remembered tokens next to each other, and the batch that needs it: its first token, and which of it came true.
-    tidy: Kernel, untidy: Option<(u64, Vec<u64>)>
+    /// What moves remembered tokens next to each other.
+    tidy: Kernel
 }
 
 /// Puts `m` on the card, with room for `room` remembered tokens at first. It reads up to `batch` tokens at once. With `whole`,
@@ -56,7 +58,6 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     // Weights come in blocks of 256 columns, tokens' rows too.
     assert s.width % 256 == 0
     let kv = s.kv_heads * s.head
-    let past = CudaPast.new(s.window, kv * 2, batch, whole)
     let (spots, floats) = spots(s, batch, room)
     let work = c.span(floats * 4)?
     let numbers: Vec<f32> = []
@@ -75,13 +76,12 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     for i in 0..m.layers.len() {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }
-        let mine = c.store(by, s, d, y, if y.sliding { std.num.min(room, past.forget.most) } else { room })?
-        if y.sliding { past.layers.push((mine.keys, mine.values)) }
-        layers.push(mine)
+        layers.push(c.store(by, d, y)?)
         sliding.push(y.sliding)
     }
     let out = c.join(by, d, [m.out])?
     c.drop_splitter(by)?
+    let talks: Vec<CudaTalk> = [c.new_talk(s, sliding, batch, room, whole)?]
     let weighers = c.weighers(sizes_of(s), s.hidden, rounds)?
     let lookers = c.lookers(Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: true, asks: 0, branching: false })?
     let h = Heading { head: s.head, keep: false, scaled: true, turned: false, apart: false, eps: s.eps }
@@ -95,7 +95,7 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     }
     let stages: Vec<(Near_, Moment_)> = []
     for _i: u64 in 0..2 { stages.push((c.near(batch * (s.width + s.head) * 4)?, c.moment()?)) }
-    CudaModel { c: Cuda.on_paper(), shape: s, past, room, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, untidy: .None, benders: c.benders(m, batch)? }
+    CudaModel { c: Cuda.on_paper(), shape: s, talks: move talks, now: 0, whole, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, benders: c.benders(m, batch)? }
 }
 
 /// The columns and rows of every matrix the weight step works on.
@@ -111,23 +111,6 @@ pub fn CudaModel.round_by(mut g: CudaModel, rounds: Bytes8) needs { Cudas } fail
 /// The programs of the weight step, for `use_weighers` to go back to.
 pub fn CudaModel.its_weighers(g: CudaModel) -> Weighers { g.weighers.clone() }
 pub fn CudaModel.use_weighers(mut g: CudaModel, w: Weighers) { g.weighers = w.clone() }
-
-/// Makes room for `need` remembered tokens, twice as much each time so that it is seldom needed.
-priv fn CudaModel.grow(mut g: CudaModel, need: u64) needs { Cudas } fails { GpuFailure } {
-    if need <= g.room { return }
-    let room = std.num.max(g.room * 2, need)
-    let each = g.shape.kv_heads * g.shape.head * 2
-    let j: u64 = 0
-    for i in 0..g.layers.len() {
-        let mine = if g.sliding[i] { std.num.min(room, g.past.forget.most) } else { room }
-        if mine * each > g.layers[i].keys.size {
-            g.layers[i].keys = g.c.widen(g.layers[i].keys, mine * each)?
-            g.layers[i].values = g.c.widen(g.layers[i].values, mine * each)?
-        }
-        if g.sliding[i] { g.past.layers[j] = (g.layers[i].keys, g.layers[i].values); j += 1 }
-    }
-    g.room = room
-}
 
 /// Multiplies `n` vectors at `x`, `stride` floats apart, by a matrix. `gated` is as for `Cuda.weigh`.
 priv fn CudaModel.weigh(mut g: CudaModel, j: Joined, x: u64, stride: u64, y: u64, n: u64, gated: bool = false) needs { Cudas } fails { GpuFailure } {
@@ -171,15 +154,16 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     assert n > 0 && n <= g.batch
     // A server's threads take turns.
     g.c.use_here()?
-    g.tidy_up()?
-    g.grow(start + n)?
+    let who = g.now
+    g.tidy_up(who)?
+    g.grow(who, start + n)?
     let p = g.spots
     let at = g.work.at
     let before = g.before.clone()
     let deep = depths_of(before, n)
     let (wide, kv, both) = (s.heads * s.head, s.kv_heads * s.head, s.hidden * 2)
     let row = (wide + kv) * 2
-    let rolling = g.c.make_way(mut g.past, start, n)?
+    let rolling = g.c.make_way(mut g.talks[who].past, start, n)?
     // What the new tokens see in layers that remember everything, and in those with a window.
     let (far, near): (Option<Outlook>, Option<Outlook>) = (.None, .None)
     if before.len() > 0 { far = .Some(sights_of(before, n, false, 0)); near = .Some(sights_of(before, n, false, s.window)) }
@@ -222,6 +206,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     for l in 0..s.layers {
         if g.draft.len() > 0 { g.c.tap(g.draft[0], l, at + p.x * 4, n)? }
         let (on, f, sliding) = (g.layers[l].clone(), g.fixed[l], g.sliding[l])
+        let (own_keys, own_values) = g.talks[who].layers[l]
         let (looked, last) = (at + p.looked * 4, l + 1 == s.layers)
         let y = m.layers.get_view(l)
         let .Some(y) = y else { break }
@@ -234,13 +219,13 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
         let turned: u64 = if sliding { 1 } else { 0 }
         let (keys, values, off) = (looked + wide * 4, looked + (wide + kv) * 4, place * kv * 2)
         g.c.run(k.queries[turned], [looked, f.q, at + p.angles * 4], [row.to_u32()], s.heads, n)?
-        g.c.run(k.keys[turned], [keys, f.k, at + p.angles * 4, values, on.keys.at + off, on.values.at + off], [row.to_u32()], s.kv_heads, n)?
+        g.c.run(k.keys[turned], [keys, f.k, at + p.angles * 4, values, own_keys.at + off, own_values.at + off], [row.to_u32()], s.kv_heads, n)?
         g.c.mark("queries and keys")?
         // The last layer's keys and values are all that later tokens need of it.
         if last && more { break }
         let window: u64 = if sliding { s.window } else { 0 }
         let sight = if sliding { near.clone() } else { far.clone() }
-        g.c.look(g.lookers, looked, looked + (wide + kv * 2) * 4, at + p.mixed * 4, on.keys, on.values, at + p.look * 4, g.work.size / 4 - p.look, place, window, n, sight, row, wide)?
+        g.c.look(g.lookers, looked, looked + (wide + kv * 2) * 4, at + p.mixed * 4, own_keys, own_values, at + p.look * 4, g.work.size / 4 - p.look, place, window, n, sight, row, wide)?
         g.c.mark("attention")?
         // Nothing after the last layer's attention looks at other tokens. So where only the last token's
         // scores are wanted, the rest of that layer is for it alone.
@@ -310,27 +295,15 @@ pub fn CudaModel.scores_of(mut g: CudaModel, from: u64, count: u64) -> Vec<f32> 
 
 /// Lets the drafter remember what was just read. The card has the steps for the scores first, and nobody waits for these.
 priv fn CudaModel.inform(mut g: CudaModel, start: u64, n: u64, before: Vec<u64>) needs { Cudas } fails { GpuFailure } {
-    if g.draft.len() > 0 { g.c.inform(mut g.draft[0], start, n, before)? }
+    if g.draft.len() > 0 { g.c.inform(mut g.draft[0], mut g.talks[g.now].draft[0], start, n, before)? }
 }
 
 /// Notes that of the batch read at `start`, the tokens at `taken` came true, one after the other. The first
 /// token of the batch isn't among them.
 pub fn CudaModel.keep(mut g: CudaModel, start: u64, taken: Vec<u64>) {
-    g.untidy = .None
-    for i in 0..taken.len() { if taken[i] != i + 1 { g.untidy = .Some((start, taken.clone())) } }
+    g.talks[g.now].untidy = .None
+    for i in 0..taken.len() { if taken[i] != i + 1 { g.talks[g.now].untidy = .Some((start, taken.clone())) } }
 }
-/// Moves what is remembered of them side by side, before anything else is read.
-pub fn CudaModel.tidy_up(mut g: CudaModel) needs { Cudas } fails { GpuFailure } {
-    let .Some((start, taken)) = g.untidy.clone() else { return }
-    g.untidy = .None
-    let each = g.shape.kv_heads * g.shape.head * 2
-    let all: Vec<(Span_, Span_)> = []
-    for i in 0..g.layers.len() { if !g.sliding[i] { all.push((g.layers[i].keys, g.layers[i].values)) } }
-    g.c.tidy(g.tidy, all, each, start, taken)?
-    if g.past.forget.kept.place(start) is .Some(at) { g.c.tidy(g.tidy, g.past.layers, each, at, taken)? }
-    if g.draft.len() > 0 { g.c.settle(g.draft[0], start, taken)? }
-}
-
 /// Every score after the `i`th token the last `read` answered for. They stay on the card until the next.
 pub fn CudaModel.row(mut g: CudaModel, i: u64) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
     assert i < SCORED
@@ -372,7 +345,7 @@ pub fn CudaModel.prove(mut g: CudaModel, m: Model, d: [u8]) needs { Cudas, std.t
 /// first time that the card touches all weights, and a card that has been idle is slow at first. Nothing remembers
 /// these tokens.
 pub fn CudaModel.warm(mut g: CudaModel, m: Model) needs { Cudas } fails { GpuFailure } {
-    for n in [std.num.min(g.batch, g.room), 1u64] { let _ = g.read(m, Vec.filled(n * m.shape.width, 0.01), 0, n, false, false)? }
+    for n in [std.num.min(g.batch, g.talks[g.now].room), 1u64] { let _ = g.read(m, Vec.filled(n * m.shape.width, 0.01), 0, n, false, false)? }
 }
 
 /// Multiplies `j`, which is made of `parts`, by `n` made-up vectors, and compares the first and last rows of each part
