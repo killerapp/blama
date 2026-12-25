@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo show it pictures, use --mmproj FILE.gguf, the picture file that goes with the model. The API then takes them, and --image FILE adds one to the prompt. Videos work the same way, with --video FILE, if ffmpeg is installed. --image-max-tokens N sets how finely it looks (1024, at most 4096).\nTo use a graphics card, add --gpu, or --cuda to have an NVIDIA one do it through CUDA where it can (new), or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, which it does by itself for the INT4 Glimmer that Meta trained for that, --round off not to, --round worth to have --cuda keep a column apart only where that helps (being tried out), --round token to have it use one scale a token (faster, but worse), or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both, --bench-cuda N checks and times what blama has for CUDA so far), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text (with --cuda, its ways to round to 8 bits; --judge-save FILE keeps the 16-bit reading of a start without --cuda, and --judge-with FILE compares those of --cuda with it), --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without; with --cuda and a drafter 31 checks up to that many where they are likely enough), --one-chain to never let it guess several tokens for one place, --log-guesses FILE to note what the drafter weighed for every token (slow, see tools/guesses.py), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, --ctx N to set aside room for a conversation of N tokens, --at-once N for how many conversations a server with --cuda answers at the same time (4, each with memory of its own once it is needed, 1 to have them wait for each other), and --remember-all to keep the whole conversation in every layer, which takes up to four times the memory with Glimmer but lets it go back to any earlier point without rereading.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo show it pictures, use --mmproj FILE.gguf, the picture file that goes with the model. The API then takes them, and --image FILE adds one to the prompt. Videos work the same way, with --video FILE, if ffmpeg is installed. --image-max-tokens N sets how finely it looks (1024, at most 4096).\nTo use a graphics card, add --gpu, or --cuda to have an NVIDIA one do it through CUDA where it can (new), or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, which it does by itself for the INT4 Glimmer that Meta trained for that, --round off not to, --round worth to have --cuda keep a column apart only where that helps (being tried out), --round token to have it use one scale a token (faster, but worse), or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both, --bench-cuda N checks and times what blama has for CUDA so far), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text (with --cuda, its ways to round to 8 bits; --judge-save FILE keeps the 16-bit reading of a start without --cuda, and --judge-with FILE compares those of --cuda with it; --judge-together N compares what a conversation gets next to N - 1 others with what it gets alone), --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without; with --cuda and a drafter 31 checks up to that many where they are likely enough), --one-chain to never let it guess several tokens for one place, --log-guesses FILE to note what the drafter weighed for every token (slow, see tools/guesses.py), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, --ctx N to set aside room for a conversation of N tokens, --at-once N for how many conversations a server with --cuda answers at the same time (4, each with memory of its own once it is needed, 1 to have them wait for each other), and --remember-all to keep the whole conversation in every layer, which takes up to four times the memory with Glimmer but lets it go back to any earlier point without rereading.\n"
 
 struct BadUse { why: str }
 
@@ -71,6 +71,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     let judged: Vec<str> = []
     let save = ""
     let with = ""
+    let company: u64 = 0
     let layout = "auto"
     let gpu_layers: Option<u64> = .None
     let card: Option<u64> = .None
@@ -118,6 +119,10 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         else if a == "--judge" { gpu = true; judged.push(v) }
         else if a == "--judge-save" { save = v }
         else if a == "--judge-with" { with = v }
+        else if a == "--judge-together" {
+            company = std.num.parse_u64(v)?
+            if company < 2 || company > 8 { fail BadUse { why: "--judge-together needs a number from 2 to 8" } }
+        }
         else if a == "--effort" {
             let .Some(e) = Effort.named(v) else { fail BadUse { why: "--effort takes low, medium, high or xhigh" } }
             effort = e
@@ -165,6 +170,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     let looking = images.len() == 1 && prompt == "" && dump != ""
     if path == "" || (prompt == "" && port == 0 && judged.len() == 0 && !looking) { fail BadUse { why: "a model and a prompt are needed" } }
     if (save != "" || with != "") && judged.len() == 0 { fail BadUse { why: "--judge-save and --judge-with need --judge" } }
+    if company > 0 && (judged.len() == 0 || !cuda) { fail BadUse { why: "--judge-together needs --judge and --cuda" } }
     if save != "" && cuda { fail BadUse { why: "--judge-save keeps readings in 16 bits, which --cuda doesn't have" } }
     if with != "" && !cuda { fail BadUse { why: "--judge-with needs --cuda" } }
     if rounds != .Blocks(1) && !cuda { fail BadUse { why: "--round worth and --round token need --cuda" } }
@@ -237,10 +243,12 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         let texts: Vec<(str, str)> = []
         for f in judged { texts.push((f.clone(), std.sys.Fs.read_text(f)?)) }
         if mem.cuda.len() > 0 {
+            if company > 0 { judge_company(m, d, mut mem, texts, room, company, rounds == .Token)?; return .None }
             let plain: Vec<Sat> = if with != "" { unpack_sat(std.sys.Fs.read(with)?, m.mark(d))? } else { [] }
             judge_cuda(m, d, mut mem, texts, room, plain)?
             return .None
         }
+        if company > 0 { fail GpuFailure { what: "--judge-together reads through CUDA, which doesn't work here" } }
         if with != "" { fail GpuFailure { what: "--judge-with compares readings through CUDA, which doesn't work here" } }
         let kept = judge(m, d, mut mem, texts, room)?
         if save != "" { std.sys.Fs.write(save, pack_sat(kept, m.mark(d)))? }

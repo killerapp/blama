@@ -79,3 +79,42 @@ test "conversations read together on the paper NVIDIA card get what they get alo
         assert tipped * 5 < seen && p.g.talks[2].past.forget.kept.from > 0
     } }
 }
+
+test "what neighbours on the paper NVIDIA card read doesn't change a bit of a conversation" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let all: Vec<Vec<u32>> = []
+        let firsts: Vec<f32> = []
+        // The same lengths each time, but the first two read something else.
+        for other in [0u64, 211] {
+            let p = Pair.new()?
+            p.g.round_by(.Token)?
+            for who: u64 in 1..3 { assert p.g.open_talk(8)? == who }
+            for t in mut p.g.talks { t.past.forget.most = 60 }
+            p.f.follow(mut p.g.c)?
+            let at: [u64; 3] = [17, 4, 30]
+            for who: u64 in 0..3 {
+                p.g.now = who
+                let _ = p.on_card(some_words(who * 150 + (if who < 2 { other } else { 0 }), at[who]), 0, false, false)?
+            }
+            let bits: Vec<u32> = []
+            for lengths in [[16u64, 16, 16], [5, 1, 12]] {
+                let ids: Vec<u32> = []
+                let bunches: Vec<Bunch> = []
+                for who: u64 in 0..3 {
+                    ids.append_copy(some_words(at[who] * 7 + who * 90 + (if who < 2 { other } else { 0 }), lengths[who]))
+                    bunches.push(Bunch { who, start: at[who], n: lengths[who], before: [] })
+                    at[who] += lengths[who]
+                }
+                let _ = p.g.read_together(p.m, p.d, [], ids, bunches)?
+                p.f.follow(mut p.g.c)?
+                let from = lengths[0] + lengths[1]
+                for v in p.f.memory.floats(p.g.work.at + p.g.spots.scores * 4 + from * 512 * 4, lengths[2] * 512)? { bits.push(v.to_bits()) }
+firsts.push(p.f.memory.floats(p.g.work.at + p.g.spots.scores * 4, 1)?[0])
+            }
+            all.push(move bits)
+        }
+        assert all[0] == all[1]
+        // Their own scores did change.
+        assert firsts[0] != firsts[2] && firsts[1] != firsts[3]
+    } }
+}

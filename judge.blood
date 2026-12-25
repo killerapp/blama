@@ -216,6 +216,87 @@ pub fn judge_cuda(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, mo
     mem.cuda[0].use_weighers(first)
 }
 
+/// A reading next to other conversations: the notes on each token, and a number made of all bits of its scores.
+pub struct Company { pub notes: Vec<f32>, pub prints: Vec<u64> }
+
+/// How many wrong tokens follow the right ones in every batch of `sit_among`, like guesses that don't come true. They are forgotten again.
+priv const WRONG: u64 = 4
+
+/// Reads `ids` from the start as the last of several conversations, `batch` right tokens at a time. The others read one of `others` each, in the
+/// same batches. All of them are as long as `ids`. `like` is as for `sit`.
+pub fn Model.sit_among(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, others: Vec<Vec<u32>>, batch: u64, like: Vec<f32>) -> Company needs { Native, CudaCall } fails { GpuFailure } {
+    let (words, who) = (m.shape.words, others.len())
+    for p in 0..who + 1 { mem.turn_to(p); let _ = mem.rewind(m, 0) }
+    let out = Company { notes: Vec.filled(ids.len() * NOTE, 0.0), prints: [] }
+    let at: u64 = 0
+    while at < ids.len() {
+        let to = std.num.min(at + batch, ids.len())
+        let tokens: Vec<u32> = []
+        let bunches: Vec<Bunch> = []
+        for p in 0..who + 1 {
+            let mine = if p == who { ids } else { others[p] }
+            for i in at..to { tokens.push(mine[i]) }
+            for i in 0..WRONG { tokens.push(mine[(at + i * 7) % mine.len()]) }
+            bunches.push(Bunch { who: p, start: at, n: to - at + WRONG, before: [] })
+        }
+        let rows = m.read_together(d, mut mem, tokens, bunches, 0)?
+        let from = who * (to - at + WRONG)
+        for i in 0..to - at {
+            let scores = rows[(from + i) * words..(from + i + 1) * words]
+            let print: u64 = 14695981039346656037
+            for v in scores { print = (print ^ v.to_bits().to_u64()).wrapping_mul(1099511628211) }
+            out.prints.push(print)
+            let t = at + i
+            let kept = if like.len() > 0 { like[t * NOTE + 2..t * NOTE + 2 + KEPT] } else { like[0..0] }
+            note(scores, if t + 1 < ids.len() { .Some(ids[t + 1]) } else { .None }, kept, mut out.notes.items.slice_mut(t * NOTE, (t + 1) * NOTE))
+        }
+        for p in 0..who + 1 {
+            mem.turn_to(p)
+            if mem.rewind(m, to) != to { fail GpuFailure { what: "conversation $p has forgotten too much to go back $WRONG tokens" } }
+        }
+        at = to
+    }
+    mem.turn_to(0)
+    out
+}
+
+/// `n` texts as long as `ids`: the same one from other places on.
+priv fn neighbours(ids: Vec<u32>, n: u64, shift: u64) -> Vec<Vec<u32>> {
+    let all: Vec<Vec<u32>> = []
+    for p in 0..n { all.push([ids[(i + p * 101 + shift) % ids.len()] for i in 0..ids.len()]) }
+    all
+}
+
+/// How many of two readings' tokens have the same scores to the bit.
+pub fn alike_to_the_bit(a: Vec<u64>, b: Vec<u64>) -> u64 {
+    let same: u64 = 0
+    for i in 0..a.len() { if a[i] == b[i] { same += 1 } }
+    same
+}
+
+/// Whether conversations that share batches stay apart: reads each text next to `people` - 1 others, and compares that with reading it alone. Alone it
+/// is read in batches of two sizes, because the card adds up in another order then. That shows how much of a difference is only rounding. With `--round token`
+/// a token's numbers don't depend on the others in its batch, so different neighbours mustn't change a bit.
+pub fn judge_company(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64, people: u64, exact: bool) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
+    let batch = ABREAST / people - WRONG
+    for (name, text) in texts {
+        let ids = m.vocab.encode(text, true)
+        ids.truncate(std.num.min(most, m.shape.train_ctx) - WRONG)
+        if ids.len() < 2 { continue }
+        while mem.cuda[0].talks.len() < people { let _ = mem.cuda[0].open_talk(ids.len() + WRONG)? }
+        let alone = m.sit_among(d, mut mem, ids, [], batch, [])?
+        let other = m.sit_among(d, mut mem, ids, [], batch / 2, alone.notes)?
+        let among = m.sit_among(d, mut mem, ids, neighbours(ids, people - 1, 37), batch, alone.notes)?
+        let again = m.sit_among(d, mut mem, ids, neighbours(ids, people - 1, 59), batch, alone.notes)?
+        std.sys.Stdio.eprintln("blama: $name, ${ids.len()} tokens, $batch at a time for each of $people conversations")
+        std.sys.Stdio.eprintln("blama:   alone: surprise ${places_of(weigh(alone.notes, alone.notes).before, 4)}")
+        std.sys.Stdio.eprintln("blama:   alone, ${batch / 2} at a time: ${weigh(alone.notes, other.notes).line()}")
+        std.sys.Stdio.eprintln("blama:   with others: ${weigh(alone.notes, among.notes).line()}")
+        let same = alike_to_the_bit(among.prints, again.prints)
+        std.sys.Stdio.eprintln("blama:   with different others: $same of ${ids.len()} tokens' scores the same to the bit${if !exact { " (only --round token promises that)" } else if same == ids.len() { ", so the conversations stay apart" } else { ", so the conversations DISTURB each other" }}")
+    }
+}
+
 /// Reads each text in 16 bits, then with every kind of 8-bit step this `Gpu` was given, and prints how the
 /// readings compare. Takes at most `most` tokens of a text. Answers the 16-bit readings.
 pub fn judge(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64) -> Vec<Sat> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {

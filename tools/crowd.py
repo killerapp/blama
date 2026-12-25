@@ -5,8 +5,9 @@ how long the first word takes, and whether a reply has the same words as when no
 usage: python tools/crowd.py PORT [--model NAME] [--tokens 300] [--words 600] [--people 1,2,4] [--save FILE]
 
 Replies may part from those written alone, because blama rounds a batch's vectors together. How far they are the same is told in
-letters. --save writes all of them to a file, to see whether they make sense. With blama's `--round token`, rounding doesn't depend on the batch, so
-there nearly all should be the same.
+letters. --save writes all of them to a file, to see whether they make sense. Even with blama's
+`--round token` they part, because a card adds up in another order for another number of tokens, and near ties then fall the other way. Whether
+blama keeps conversations apart is for `--judge FILE --judge-together N` to tell.
 """
 import argparse, json, threading, time, urllib.request
 

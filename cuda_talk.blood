@@ -64,7 +64,7 @@ pub fn CudaModel.open_talk(mut g: CudaModel, room: u64) -> u64 needs { Cudas } f
 }
 /// Bytes of the card that one more conversation leaves free, for what the screen and other programs may still want. What they have already isn't free
 /// anyway. Windows would move what doesn't fit to the computer's own memory and tell nobody, and then everything is slow.
-priv const LEFT_FREE: u64 = 1 << 30
+priv const LEFT_FREE: u64 = 768 << 20
 
 /// Why the card has no room for one more conversation of `room` tokens, or nothing if it has.
 pub fn CudaModel.no_room(mut g: CudaModel, room: u64) -> Option<str> needs { Cudas } fails { GpuFailure } {
