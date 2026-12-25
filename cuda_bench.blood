@@ -71,7 +71,7 @@ pub fn sum_cases() -> Vec<CudaCase> { [sum_case(128, 5), sum_case(4096, 200)] }
 /// All of what `bench_cuda` runs. Those of `long_look_cases` are too long for the paper card.
 priv fn cuda_cases() -> Vec<CudaCase> {
     let all: Vec<CudaCase> = []
-    for list in [sum_cases(), step_cases(), look_cases(), long_look_cases()] { for t in list { all.push(t.clone()) } }
+    for list in [sum_cases(), step_cases(), weigh_cases(), look_cases(), long_look_cases()] { for t in list { all.push(t.clone()) } }
     all
 }
 
@@ -125,9 +125,13 @@ pub fn bench_cuda(card: u64) needs { std.sys.Host, Cudas } fails { GpuFailure } 
     std.sys.Stdio.eprintln("${c.name}, generation ${c.kind}, ${c.cores} cores, ${c.shared} bytes shared at most, driver up to CUDA ${c.version / 1000}.${c.version % 1000 / 10}")
     let bad: u64 = 0
     let cases = cuda_cases()
-    for i in 0..cases.len() {
-        let .Some(t) = cases.get_view(i) else { break }
-        let why = try { let _ = c.try_case(t, 5)?; "" } catch { GpuFailure { what } => what }
+    let all = cases.len() + WEIGH_TIMINGS
+    for i in 0..all {
+        let why = try {
+            // The large weight steps are only made when it's their turn, since each takes a few hundred megabytes.
+            if cases.get_view(i) is .Some(t) { let _ = c.try_case(t, 5)? } else { let _ = c.try_case(weigh_timing(i - cases.len()), 5)? }
+            ""
+        } catch { GpuFailure { what } => what }
         if why == "" { continue }
         std.sys.Stdio.eprintln("WRONG: $why")
         if i == 0 { fail GpuFailure { what: "the simplest program doesn't run right, so the others weren't tried" } }
@@ -135,6 +139,6 @@ pub fn bench_cuda(card: u64) needs { std.sys.Host, Cudas } fails { GpuFailure } 
         // After a fault in memory the driver refuses all further work.
         if (try { c.finish()?; "" } catch { GpuFailure { what } => what }) != "" { fail GpuFailure { what: "the card gave up" } }
     }
-    if bad > 0 { fail GpuFailure { what: "$bad of ${cases.len()} programs are wrong" } }
-    std.sys.Stdio.eprintln("all ${cases.len()} programs are right")
+    if bad > 0 { fail GpuFailure { what: "$bad of $all programs are wrong" } }
+    std.sys.Stdio.eprintln("all $all programs are right")
 }
