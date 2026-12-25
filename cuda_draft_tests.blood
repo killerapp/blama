@@ -1,0 +1,226 @@
+namespace blama
+
+/// The small drafter of rollback_tests.blood with heads that CUDA's attention takes, and fixed numbers that all differ.
+priv fn draft_pair() -> (Model, Drafter, Vec<u8>) {
+    let (m, r, d) = small_pair(512, 128)
+    r.window = 10
+    r.fuse_norm = near_one(1, 512)
+    r.out_norm = near_one(2, 512)
+    for i in 0..r.layers.len() {
+        let s = i * 10
+        r.layers[i].attn_norm = near_one(s + 3, 512)
+        r.layers[i].ffn_norm = near_one(s + 4, 512)
+        r.layers[i].q_norm = near_one(s + 5, 128)
+        r.layers[i].k_norm = near_one(s + 6, 128)
+        r.layers[i].attn_base = near_one(s + 7, 2048)
+        r.layers[i].ffn_base = near_one(s + 8, 2048)
+    }
+    (move m, move r, move d)
+}
+priv fn near_one(seed: u64, n: u64) -> Vec<f32> { [1.5 + v for v in mixed_up(mut (seed * 7919 + 13), n, 1.0)] }
+/// What the model's layers that the drafter wants would have been given for `n` tokens.
+priv fn made_taps(seed: u64, n: u64) -> Vec<f32> { mixed_up(mut (seed * 104729 + 5), n * 1536, 3.0) }
+
+/// A stretch of a conversation: tokens the model reads, which of them each follows, and those that come true, if not all.
+/// Then the drafter looks at the places after token `last`.
+priv struct DraftTurn { start: u64, n: u64, before: Vec<u64>, taken: Vec<u64>, last: u32, count: u64 }
+/// Its window is 10 tokens and a batch 12, so its memory has room for 44.
+priv fn branching_talk() -> Vec<DraftTurn> {
+    [
+        DraftTurn { start: 0, n: 12, before: [], taken: [], last: 55, count: 9 },
+        // Longer than its window, and guesses that branch.
+        DraftTurn { start: 12, n: 8, before: [0, 0, 0, 1, 3, 4, 2, 5], taken: [1, 3, 4, 5], last: 201, count: 15 },
+        // The other guesses are gone.
+        DraftTurn { start: 17, n: 1, before: [], taken: [], last: 14, count: 2 },
+    ]
+}
+priv fn moving_talk() -> Vec<DraftTurn> {
+    let all: Vec<DraftTurn> = []
+    // The last makes its memory move, and is so short that the drafter looks at what moved. Before it, some tokens
+    // were guessed wrong, and others take their place.
+    for (start, n) in [(0u64, 12u64), (12, 12), (22, 12), (34, 9), (43, 4)] { all.push(DraftTurn { start, n, before: [], taken: [], last: 14, count: if start == 43 { 5 } else { 0 } }) }
+    all
+}
+
+/// What the drafter makes of each turn on the paper NVIDIA card.
+priv fn paper_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Cudas, std.sys.Stdio } fails { GpuFailure, Fault } {
+    let (m, r, d) = draft_pair()
+    let c = Cuda.on_paper()
+    let by = c.splitter()?
+    let out = c.join(by, d, [m.out])?
+    let weighers = c.weighers([(512, 300)], .Blocks(1))?
+    let packed = c.span(1 << 18)?
+    // The model's weight step may read past the last vector, and mustn't care what is there.
+    c.fill(packed, 0, 0x5a5a5a5a, packed.size / 4)?
+    let a = c.attach(move r, d, m, d, 12)?
+    let x = c.span(12 * 512 * 4)?
+    let card = Follower.new()?
+    let found: Vec<Vec<f32>> = []
+    for i in 0..turns.len() {
+        let .Some(t) = turns.get_view(i) else { break }
+        let taps = made_taps(i, t.n)
+        for l: u64 in 0..3 {
+            let these: Vec<f32> = []
+            for v in 0..t.n { these.append_copy(std.slice.to_vec(taps[(v * 3 + l) * 512..(v * 3 + l + 1) * 512])) }
+            c.write_f32(x, 0, these)?
+            c.tap(a, l, x.at, t.n)?
+        }
+        c.inform(mut a, t.start, t.n, t.before)?
+        let next = t.start + if t.taken.len() > 0 { 1 + t.taken.len() } else { t.n }
+        if t.taken.len() > 0 { c.settle(a, t.start, t.taken)? }
+        if t.count == 0 { continue }
+        assert c.consider(mut a, m, d, weighers, out, packed.at, t.last, next, t.count)? == t.count
+        card.follow(mut c)?
+        let (at, _) = a.found_at()
+        let one = card.memory.floats(at, t.count * 32)?
+        one.append_copy(card.memory.floats(at + PLACES * 32 * 4, t.count * 32)?)
+        found.push(one)
+    }
+    found
+}
+
+/// The same through Vulkan.
+priv fn vulkan_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Native, std.sys.Stdio } fails { GpuFailure } {
+    let (m, r, d) = draft_pair()
+    let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [])?
+    g.attach(move r, d)?
+    let out: Vec<Vec<f32>> = []
+    for i in 0..turns.len() {
+        let .Some(t) = turns.get_view(i) else { break }
+        g.stage.write_f32(0, made_taps(i, t.n))
+        g.d.carry(g.stage, 0, g.draft[0].work, g.draft[0].at.taps * 4, t.n * 1536 * 4)
+        g.d.hand_over()
+        g.d.finish()?
+        g.before = t.before.clone()
+        g.inform(m, t.start, t.n)?
+        g.d.hand_over()
+        g.d.finish()?
+        g.before = []
+        let next = t.start + if t.taken.len() > 0 { 1 + t.taken.len() } else { t.n }
+        if t.taken.len() > 0 { g.keep(t.start, t.taken) }
+        if t.count == 0 { continue }
+        let (all, many) = g.consider(m, d, t.last, next, t.count)?
+        assert many == t.count
+        let found = std.slice.to_vec(all[0..t.count * 32])
+        found.append_copy(std.slice.to_vec(all[PLACES * 32..PLACES * 32 + t.count * 32]))
+        out.push(found)
+    }
+    out
+}
+
+/// Whether both find the same, but for rounding.
+priv fn drafts_agree(turns: Vec<DraftTurn>) -> bool needs { Native, CudaCall, std.sys.Stdio } fails { GpuFailure, Fault } {
+    let (mine, good) = (paper_drafts(turns)?, vulkan_drafts(turns)?)
+    let right = mine.len() == good.len() && good.len() > 0
+    for i in 0..good.len() {
+        // For every place 32 numbers for its likeliest tokens and 32 for what matters there.
+        let count = good[i].len() / 64
+        for p in 0..count {
+            let same: u64 = 0
+            for k: u64 in 0..16 { for j: u64 in 0..16 { if mine[i][p * 32 + k].to_bits() == good[i][p * 32 + j].to_bits() { same += 1 } } }
+            // The last of them may be another token that is about as likely.
+            if same < 15 { dbg("$i, place $p: only $same of the likeliest tokens are right"); right = false }
+            let far = apart(std.slice.to_vec(mine[i][p * 32 + 16..p * 32 + 32]), std.slice.to_vec(good[i][p * 32 + 16..p * 32 + 32]))
+            // Scores come from vectors in 8 bits here, and in 16 there.
+            if !(far < 0.03) { dbg("$i, place $p: scores are off by $far"); right = false }
+        }
+        let far = apart(std.slice.to_vec(mine[i][count * 32..]), std.slice.to_vec(good[i][count * 32..]))
+        if !(far < 0.015) { dbg("$i: what matters is off by $far"); right = false }
+    }
+    right
+}
+
+test "the drafter finds the same through CUDA as through Vulkan after guesses that branch" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call, CudaCall } {
+        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        if cards.len() > 0 { assert drafts_agree(branching_talk())? }
+    } }
+}
+
+test "the drafter finds the same through CUDA as through Vulkan once its memory has moved" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call, CudaCall } {
+        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        if cards.len() > 0 { assert drafts_agree(moving_talk())? }
+    } }
+}
+
+/// Reads two prompts and guesses after each, on the paper NVIDIA card or through Vulkan. Answers the drafter's scores
+/// for the likeliest token of each place, and those guesses.
+priv fn whole_rounds(cuda: bool) -> (Vec<f32>, Vec<u32>) needs { Native, CudaCall, std.sys.Stdio, std.test.Asserts } fails { GpuFailure, Fault } {
+    let (m, r, d) = draft_pair()
+    let (scores, ids): (Vec<f32>, Vec<u32>) = ([], [])
+    let start: u64 = 0
+    let on_card: Vec<CudaModel> = []
+    let others: Vec<Gpu> = []
+    let f = Follower.new()?
+    if cuda {
+        let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, false)?
+        g.attach(move r, d, m, d)?
+        g.c.fill(g.work, g.spots.packed * 4, 0x5a5a5a5a, g.spots.tops - g.spots.packed)?
+        on_card.push(move g)
+    } else {
+        let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [])?
+        g.attach(move r, d)?
+        others.push(move g)
+    }
+    // The second is a round with branches, of which the first and third guess come true.
+    let rounds: Vec<(u64, Vec<u64>)> = [(11, []), (4, [0, 0, 0, 1])]
+    for (n, before) in rounds {
+        let x: Vec<f32> = []
+        for i in 0..n { read_row(d, m.embed, (start + i) * 37 % 300, mut x) }
+        let found: Vec<f32> = []
+        let next = start + std.num.min(n, if before.len() > 0 { 3 } else { n })
+        if cuda {
+            on_card[0].before = before.clone()
+            let _ = on_card[0].read(m, x, start, n, false, false)?
+            on_card[0].before = []
+            if before.len() > 0 {
+                // A guess one place off changes less than rounding does, so this looks at the places themselves.
+                f.follow(mut on_card[0].c)?
+                let a = on_card[0].draft[0].at
+                assert f.memory.floats(a.angles, n * 128)? == angles_of(on_card[0].draft[0].r.turn, start, [0, 1, 1, 2])
+                on_card[0].keep(start, [1, 3])
+            }
+            let _ = on_card[0].branch(m, d, 9, next, 3)?
+            f.follow(mut on_card[0].c)?
+            found = f.memory.floats(on_card[0].draft[0].found_at().0, 3 * 32)?
+        } else {
+            others[0].before = before.clone()
+            let _ = others[0].read(m, x, start, n, false, [])?
+            others[0].before = []
+            if before.len() > 0 { others[0].keep(start, [1, 3]) }
+            found = others[0].consider(m, d, 9, next, 3)?.0
+        }
+        for p: u64 in 0..3 { ids.push(found[p * 32].to_bits()); for k: u64 in 0..16 { scores.push(found[p * 32 + 16 + k]) } }
+        start += n
+    }
+    (scores, ids)
+}
+
+test "the drafter gets the same from a whole pass through CUDA as through Vulkan" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call, CudaCall } {
+        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        if cards.len() == 0 { return }
+        let ((mine, ids), (good, right)) = (whole_rounds(true)?, whole_rounds(false)?)
+        // This pass rounds the model's vectors to 8 bits, and Vulkan's here to 16, which makes up to 7 percent. Mistakes in
+        // what the drafter gets make 30 or more.
+        for round: u64 in 0..2 {
+            let far = apart(std.slice.to_vec(mine[round * 48..round * 48 + 48]), std.slice.to_vec(good[round * 48..round * 48 + 48]))
+            if !(far < 0.12) { dbg("round $round: off by $far, $ids and $right") }
+            assert far < 0.12
+        }
+        let same: u64 = 0
+        for i in 0..ids.len() { if ids[i] == right[i] { same += 1 } }
+        assert same + 2 >= ids.len()
+    } }
+}
+
+test "the drafter's own small steps are right on the paper NVIDIA card" { assert cases_right(draft_cases(), 0) && cases_right(draft_cases(), 1) }
+
+test "the texts of the drafter's small steps" {
+    provide { std.sys.Host } {
+        let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
+        std.sys.write_text("$to/lay.ptx", lay_program(6656).text)?
+        std.sys.write_text("$to/blend.ptx", blend_program(6656).text)?
+    }
+}
