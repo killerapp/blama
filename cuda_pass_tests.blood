@@ -178,8 +178,8 @@ test "two columns apart or one give the processor's scores on the paper NVIDIA c
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } { round_each([.Blocks(2), .Blocks(1)])? } }
 }
 
-test "a column apart where it helps or one scale a token give the processor's scores on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } { round_each([.Worth, .Token])? } }
+test "one column apart or one scale a token give the processor's scores on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } { round_each([.Blocks(1), .Token])? } }
 }
 
 test "guesses that branch and the likeliest tokens on the paper NVIDIA card" {
@@ -226,34 +226,33 @@ test "a round of 32 tokens on the paper NVIDIA card" {
         // With one scale a token, a token's rounding doesn't depend on the others in its batch. So what a chain gives in a round is
         // what it gives alone, but for the order that sums are taken in. That can tip a number to the next of its 255 steps, which small
         // vectors like these notice, but only now and then. Tokens after it inherit that.
-        let (p, q) = (Pair.new()?, Pair.new()?)
-        let first = some_words(0, 11)
+        let p = Pair.new()?
+        let first = some_words(0, 3)
         p.g.round_by(.Token)?
-        q.g.round_by(.Token)?
         // More than a pair has, so that the round fits without moving anything.
         p.g.talks[0].past.forget.most = 80
-        q.g.talks[0].past.forget.most = 80
         let _ = p.on_card(first, 0, false, true)?
-        let _ = q.on_card(first, 0, false, true)?
         // Two chains of 15 and 14 guesses, and a short one.
         let ids = some_words(100, CUDA_ROUND)
         for t in 0..CUDA_ROUND { p.g.before.push(if t == 0 || t == 16 || t == 30 { 0 } else { t - 1 }) }
-        let got = p.on_card(ids, 11, true, false)?
-        // Most of the second chain comes true.
+        let got = p.on_card(ids, 3, true, false)?
+        // Half of the second chain comes true, which is as much as its time allows here.
         let taken: Vec<u64> = []
-        for t: u64 in 16..29 { taken.push(t) }
+        for t: u64 in 16..24 { taken.push(t) }
         let some: Vec<u32> = [ids[0]]
         for t in taken { some.push(ids[t]) }
-        let want = q.on_card(some, 11, true, false)?
+        p.g.keep(3, taken)
+        p.g.before = []
+        let more = some_words(200, 1)
+        let after = p.on_card(more, 12, false, false)?
+        // Then the same from the start of the round, without anything beside it.
+        let want = p.on_card(some, 3, true, false)?
         let offs: Vec<f64> = []
         for i in 0..some.len() {
             let at = if i == 0 { 0 } else { taken[i - 1] }
             offs.push(off_on_average(std.slice.to_vec(got[at * 512..(at + 1) * 512]), std.slice.to_vec(want[i * 512..(i + 1) * 512])))
         }
-        p.g.keep(11, taken)
-        p.g.before = []
-        let more = some_words(200, 1)
-        offs.push(off_on_average(p.on_card(more, 25, false, false)?, q.on_card(more, 25, false, false)?))
+        offs.push(off_on_average(after, p.on_card(more, 12, false, false)?))
         dbg("apart by $offs")
         let tipped: u64 = 0
         for off in offs { if off > 0.001 { tipped += 1 }; assert off < 0.06 }
@@ -381,5 +380,32 @@ test "scores of a large batch come in parts on the paper NVIDIA card" {
         let _ = p.g.scores_of(SCORED, 5)?
         p.f.follow(mut p.g.c)?
         alike(p.f.memory.floats(scores, 5 * 512)?, std.slice.to_vec(want[SCORED * 512..(SCORED + 5) * 512]))
+    } }
+}
+
+/// Reads the last 3 tokens of a prompt and a round with guesses that branch. Answers all their scores.
+priv fn Pair.finish(mut p: Pair, from: u64) -> Vec<f32> needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
+    let scores = p.on_card(some_words(from, 3), from, false, false)?
+    p.g.talks[0].past.forget.mark(from + 3)
+    p.g.before = [0, 0, 0, 1, 3]
+    scores.append_copy(p.on_card(some_words(from + 3, 5), from + 3, true, false)?)
+    p.g.before = []
+    scores
+}
+
+test "going back to a prompt after another one changes no bit on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        // Two prompts begin with the same 12 tokens. In other batches the same tokens wouldn't give the same bits, since a
+        // batch chooses together which columns are kept apart.
+        let p = Pair.new()?
+        // Only a part of what the layers with a window saw is saved, so it comes back to another place than it had.
+        p.g.talks[0].past.forget.margin = 1
+        let _ = p.on_card(some_words(0, 12), 0, false, true)?
+        let want = p.finish(12)?
+        assert p.g.talks[0].past.forget.rewind(12) == 12
+        for (start, n) in [(12u64, 20u64), (32, 9)] { let _ = p.on_card(some_words(start + 90, n), start, false, true)? }
+        assert p.g.talks[0].past.forget.kept.from > 12
+        assert p.g.talks[0].past.forget.rewind(12) == 12 && p.g.talks[0].past.forget.back is .Some(_) && p.g.talks[0].past.forget.kept.from > 0
+        assert p.finish(12)? == want
     } }
 }

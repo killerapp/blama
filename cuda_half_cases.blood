@@ -64,7 +64,7 @@ pub fn half_case(s: Halving, rows: u64, n: u64, few: u64) -> CudaCase {
     }
     CudaCase {
         program: half_program(s), given: [.Words(d), .Words(packed), .Room(n * stride)], counts: [rows.to_u32(), n.to_u32(), stride.to_u32()],
-        x: (rows + s.tall - 1) / s.tall, y: (n + s.wide - 1) / s.wide, out: 2, want, slack: 0.0, bounds, weights: (rows * s.cols * n).to_f64() / 1000000000.0,
+        x: (n + s.wide - 1) / s.wide, y: (rows + s.tall - 1) / s.tall, out: 2, want, slack: 0.0, bounds, weights: (rows * s.cols * n).to_f64() / 1000000000.0,
     }
 }
 pub fn half_cases() -> Vec<CudaCase> {
@@ -74,12 +74,13 @@ pub fn half_cases() -> Vec<CudaCase> {
         half_case(Halving { kind: .F16, cols: 512, tall: 32, wide: 16 }, 32, 7, 224), half_case(Halving { kind: .F32, cols: 256, tall: 16, wide: 32 }, 20, 33, 660),
     ]
 }
-/// Sizes like a drafter's, for a real card.
+/// Sizes like a drafter's, for a real card. The last are what it does with 512 tokens of a prompt.
 pub fn long_half_cases() -> Vec<CudaCase> {
     let all: Vec<CudaCase> = []
     for tall: u64 in [16u64, 32, 64] {
         all.push(half_case(Halving { kind: .Q4_K, cols: 6656, tall, wide: 16 }, 19968, 16, 60))
         all.push(half_case(Halving { kind: .BF16, cols: 6656, tall, wide: 16 }, 1664, 16, 60))
     }
+    for kind in [Kind.Q4_K, .BF16] { all.push(half_case(Halving { kind, cols: 13312, tall: 32, wide: 32 }, 6656, 512, 60)) }
     all
 }

@@ -28,7 +28,8 @@ pub fn halve_program(cols: u64) -> Program {
     k.done("rounding to 16 bits", 64, 0, 2, 1)
 }
 
-/// A matrix times vectors that `halve_program` made. x is `tall` rows, y `wide` vectors. Takes the weights as they are in
+/// A matrix times vectors that `halve_program` made. x is `wide` vectors, y `tall` rows: groups next to each other in x run
+/// together and take the same weights, so a long prompt fetches them from the card's memory once and not for every group. Takes the weights as they are in
 /// the model file, the vectors and where the results go. Then rows, vectors, and floats from one result to the next.
 pub fn half_program(s: Halving) -> Program {
     assert s.cols % 256 == 0 && (s.tall == 16 || s.tall == 32 || s.tall == 64) && (s.wide == 16 || s.wide == 32)
@@ -39,7 +40,7 @@ pub fn half_program(s: Halving) -> Program {
     let k = Ptx.new()
     let (d, x, y) = (k.address(0), k.address(1), k.address(2))
     let (rows, count, stride) = (k.count(3), k.count(4), k.count(5))
-    let (me, gx, gy) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let (me, gx, gy) = (k.given("%tid.x"), k.given("%ctaid.y"), k.given("%ctaid.x"))
     let stage = k.stage()
     // Shared memory: this block's weights, and vectors for this block and for the next.
     let at_x = s.tall.to_i64() * HALF_ROW
@@ -276,7 +277,7 @@ pub fn Cuda.times_half(mut c: Cuda, all: Halvers, h: Halved, packed: u64, to: u6
         let found = false
         for (t, kernel) in all.many {
             if t != s { continue }
-            c.run(kernel, [p.at, packed, to + p.first * 4], [p.rows.to_u32(), n.to_u32(), stride.to_u32()], (p.rows + s.tall - 1) / s.tall, (n + s.wide - 1) / s.wide)?
+            c.run(kernel, [p.at, packed, to + p.first * 4], [p.rows.to_u32(), n.to_u32(), stride.to_u32()], (n + s.wide - 1) / s.wide, (p.rows + s.tall - 1) / s.tall)?
             found = true
         }
         if !found { fail GpuFailure { what: "no step for a matrix of ${p.rows} rows and $n vectors" } }

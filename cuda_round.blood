@@ -94,10 +94,10 @@ priv fn Ptx.round_block(mut k: Ptx, rounds: Bytes8, v: [Val; 8], column: Val, ap
     }
     if apart.len() > 0 {
         // Two columns may be the same one, where a block has nothing else. Then the first has it all.
-        let two = k.words("and.b32", [k.all_of("add.s32", lacks[0]), .Num(65535)])
+        let two = k.all_of("add.s32", lacks[0])
         if apart.len() > 1 {
             let second = k.words("selp.b32", [.Num(0), k.all_of("add.s32", lacks[1]), k.asks("setp.eq.u32", [apart[0], apart[1]])])
-            two = k.words("bfi.b32", [second, two, .Num(16), .Num(16)])
+            two = k.words("bfi.b32", [second, k.words("and.b32", [two, .Num(65535)]), .Num(16), .Num(16)])
         }
         k.only(is_first, "st.global.b32 ${spot_text(to.apart, 0)}, ${two.text()}")
     }
@@ -216,7 +216,7 @@ pub fn ready_program(cols: u64, rounds: Bytes8, gated: bool, most: u64) -> Progr
         k.again(turn, k.asks("setp.lt.u32", [nth, count]))
         k.mark("looked$round")
         k.meet()
-        won.push(k.winner(stage, off, most, k.words("and.b32", [me, .Num(most.to_i64() - 1)]), slot, if rounds == .Worth { .Some(count) } else { .None }))
+        won.push(k.winner(stage, off, most, k.words("and.b32", [me, .Num(most.to_i64() - 1)]), slot))
         let one = k.asks("setp.eq.u32", [me, .Num(0)])
         k.only(one, "st.global.b32 ${spot_text(k.reach(columns, block, kept.to_i64() * 4), round.to_i64() * 4)}, ${won[round].text()}")
     }
@@ -235,9 +235,8 @@ pub fn ready_program(cols: u64, rounds: Bytes8, gated: bool, most: u64) -> Progr
 
 /// Counts the `most` votes at `stage + off` for places up to 255, where 256 is none. The most wins, and of places with
 /// equally many the first. Uses as much room again behind them. Everyone answers it, with `seat` one of the votes, and those
-/// with `writes` have one each. With `worth`, which is how many vectors voted, it is 256 unless enough of them did for the
-/// winner (see `Bytes8.Worth`).
-priv fn Ptx.winner(mut k: Ptx, stage: Val, off: i64, most: u64, seat: Val, writes: Val, worth: Option<Val>) -> Val {
+/// with `writes` have one each.
+priv fn Ptx.winner(mut k: Ptx, stage: Val, off: i64, most: u64, seat: Val, writes: Val) -> Val {
     let mine = k.times(seat, 4, stage)
     let place = k.word()
     k.load("ld.shared.b32", place, mine, off)
@@ -258,14 +257,11 @@ priv fn Ptx.winner(mut k: Ptx, stage: Val, off: i64, most: u64, seat: Val, write
         k.near16(v, stage, behind + j.to_i64() * 16)
         for y in v { k.op("max.u32", best, [best, y]) }
     }
-    let won = k.words("sub.s32", [.Num(255), k.words("and.b32", [best, .Num(255)])])
-    let .Some(voters) = worth else { return won }
-    let enough = k.asks("setp.ge.u32", [k.times(k.words("shr.u32", [best, .Num(8)]), WORTH.to_i64(), .Num(0)), voters])
-    k.words("selp.b32", [won, .Num(256), enough])
+    k.words("sub.s32", [.Num(255), k.words("and.b32", [best, .Num(255)])])
 }
 
 /// Finds the columns to keep apart: for every block, the one where most vectors have their largest number, and with
-/// `.Blocks(2)` the one where most have the largest of what is left. With `.Worth`, it is 256 if too few agree. A group
+/// `.Blocks(2)` the one where most have the largest of what is left. A group
 /// does one block, and a thread looks at one vector: up to 64 of them, evenly spread. It takes the addresses of the numbers and of `columns`, how many vectors
 /// there are, and the floats from one to the next. `gated` is as in `round_program`. vote.comp does the same for Vulkan.
 pub fn vote_program(cols: u64, rounds: Bytes8, gated: bool) -> Program {
@@ -306,7 +302,7 @@ pub fn vote_program(cols: u64, rounds: Bytes8, gated: bool) -> Program {
         k.mark("looked$round")
         k.store("st.shared.b32", mine, off, place)
         k.meet()
-        let winner = k.winner(stage, off, 64, me, k.asks("setp.lt.u32", [me, .Num(64)]), if rounds == .Worth { .Some(k.words("min.u32", [count, .Num(64)])) } else { .None })
+        let winner = k.winner(stage, off, 64, me, k.asks("setp.lt.u32", [me, .Num(64)]))
         k.only(is_first, "st.global.b32 ${spot_text(to, round.to_i64() * 4)}, ${winner.text()}")
         before = winner
     }

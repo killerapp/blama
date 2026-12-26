@@ -46,8 +46,6 @@ pub struct CudaModel {
     benders: Vec<Benders>
     /// Its drafter, or none. See cuda_draft.blood.
     pub draft: Vec<CudaDraft> = []
-    /// For each of `sizes_of`, how many blocks had a column kept apart and how many there were; or nothing, which is faster.
-    pub kept: Vec<(u64, u64)> = []
     /// What moves remembered tokens next to each other.
     tidy: Kernel
 }
@@ -129,18 +127,7 @@ pub fn CudaModel.use_weighers(mut g: CudaModel, w: Weighers) { g.weighers = w.cl
 /// Multiplies `n` vectors at `x`, `stride` floats apart, by a matrix. `gated` is as for `Cuda.weigh`.
 priv fn CudaModel.weigh(mut g: CudaModel, j: Joined, x: u64, stride: u64, y: u64, n: u64, gated: bool = false) needs { Cudas } fails { GpuFailure } {
     g.c.weigh(g.weighers, j, x, stride, y, n, g.work.at + g.spots.packed * 4, gated)?
-    if g.kept.len() == 0 { return }
-    let sizes = sizes_of(g.shape)
-    for i in 0..sizes.len() {
-        if sizes[i].0 != j.cols || sizes[i].1 != j.rows { continue }
-        for c in g.c.read_f32(g.work, g.weighers.columns_at(g.spots.packed * 4, j.cols, n), j.cols / 256)? {
-            if c.to_bits() < 256 { g.kept[i].0 += 1 }
-            g.kept[i].1 += 1
-        }
-    }
 }
-/// What the matrices of `sizes_of` are, for people.
-pub const MATRICES: [str; 5] = ["queries, keys, values and gate", "attention's output", "feed-forward, first part", "feed-forward, second part", "scores"]
 
 /// Like `Gpu.read`: reads the `n` tokens in `x`, which follow `start` earlier ones, and answers scores for all of
 /// them or the last one, or with `brief` the likeliest tokens. With `more`, others follow and nobody needs scores for these, so it answers

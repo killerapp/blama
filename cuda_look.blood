@@ -49,10 +49,11 @@ priv fn Ptx.pick(mut k: Ptx, all: Vec<Val>, i: Val) -> Val {
 }
 
 /// What is fixed about attention for a model: numbers in a head, heads of keys and how many heads of queries share
-/// each. A group takes `asks` queries, 16 or 32: more need more registers than there are. With `branching`, up to `CUDA_ROUND` new tokens say which others they
+/// each. A group takes `asks` queries: 16, 32 or 64. Threads hold them in registers, or with `near` load them from shared memory for every
+/// piece of 64 tokens. 64 queries need that, or there aren't enough registers. With `branching`, up to `CUDA_ROUND` new tokens say which others they
 /// see (see `Outlook`). Without, each sees those before it. `gated` multiplies answers by the sigmoid of a gate.
 @derive(Copy, Eq)
-pub struct Looks { pub head: u64, pub kv_heads: u64, pub share: u64, pub asks: u64, pub branching: bool, pub gated: bool }
+pub struct Looks { pub head: u64, pub kv_heads: u64, pub share: u64, pub asks: u64, pub branching: bool, pub gated: bool, pub near: bool = false }
 
 /// Four floats at `base + off` in the card's memory.
 pub fn Ptx.load4(mut k: Ptx, base: Val, off: i64) -> [Val; 4] {
@@ -105,12 +106,19 @@ priv fn Ptx.low(mut k: Ptx, at: Val, window: Val) -> Val {
     k.words("selp.b32", [from, .Num(0), k.asks("and.pred", [far, some])])
 }
 
+/// A thread's part of numbers 16 * `d` and on of queries 16 * `a` and on.
+priv fn Ptx.asked_tile(mut k: Ptx, left: Val, at: i64, a: u64, d: u64, row: i64) -> [Val; 4] {
+    let to = [k.word(), k.word(), k.word(), k.word()]
+    k.tiles(to, left, at + (a * 16).to_i64() * row + (d * 32).to_i64(), false)
+    to
+}
+
 /// The first step. x is the piece, y a lot of queries of one head of keys. Takes the queries, the layer's keys and
 /// values, both in 16 bits, and where its findings go. Then the number of new tokens, how many are remembered before them, the
 /// window, tokens in a piece, pieces, floats from one token's queries to the next one's, and lots for each head of
 /// keys. With `branching`, the words of `Outlook` follow.
 pub fn look_program(s: Looks) -> Program {
-    assert (s.head == 128 || s.head == 256) && (s.asks == 16 || s.asks == 32)
+    assert (s.head == 128 || s.head == 256) && (s.asks == 16 || s.asks == 32 || (s.asks == 64 && s.near))
     let k = Ptx.new()
     let (q, keys, values, parts) = (k.address(0), k.address(1), k.address(2), k.address(3))
     let (count, start, window, size, pieces, stride, lots) = (k.count(4), k.count(5), k.count(6), k.count(7), k.count(8), k.count(9), k.count(10))
@@ -125,7 +133,9 @@ pub fn look_program(s: Looks) -> Program {
     let at_values = KEPT_.to_i64() * row
     let at_shares = at_values * 2
     let at_best = at_shares + s.asks.to_i64() * share_row
-    let shared = (at_best + s.asks.to_i64() * 32).to_u64()
+    // Queries wait where the values will be, until every thread has the parts it multiplies, or have a place of their own.
+    let at_asked = if s.near { at_best + s.asks.to_i64() * 32 } else { at_values }
+    let shared = (at_best + s.asks.to_i64() * 32 + if s.near { s.asks.to_i64() * row } else { 0 }).to_u64()
 
     let warp = k.words("shr.u32", [me, .Num(5)])
     let lane = k.words("and.b32", [me, .Num(31)])
@@ -176,7 +186,6 @@ pub fn look_program(s: Looks) -> Program {
         }
     }
 
-    // Queries wait where the values will be, until every thread has the parts it multiplies.
     let scale = 1.0 / std.f32.sqrt(s.head.to_f32())
     let mine = k.words("div.u32", [me, .Num(quarter.to_i64())])
     let part = k.words("rem.u32", [me, .Num(quarter.to_i64())])
@@ -190,7 +199,7 @@ pub fn look_program(s: Looks) -> Program {
         let v = k.load4(k.reach(q, at, 4), 0)
         let small: Vec<Val> = []
         for x in v { small.push(k.small(k.reals("mul.rn.f32", [x, .Float(scale)]))) }
-        k.line("st.shared.v4.b16 ${spot_text(place, at_values + (i * abreast).to_i64() * row)}, ${braced(small)}")
+        k.line("st.shared.v4.b16 ${spot_text(place, at_asked + (i * abreast).to_i64() * row)}, ${braced(small)}")
     }
     k.meet()
     // Where a thread's row of a tile begins, for loads of four 8 by 8 tiles.
@@ -204,13 +213,7 @@ pub fn look_program(s: Looks) -> Program {
     let numbers = s.head / 8
     let right_values = k.times(warp, numbers.to_i64() * 2, left)
     let asked: Vec<[Val; 4]> = []
-    for a in 0..s.asks / 16 {
-        for d in 0..s.head / 16 {
-            let to = [k.word(), k.word(), k.word(), k.word()]
-            k.tiles(to, left, at_values + (a * 16).to_i64() * row + (d * 32).to_i64(), false)
-            asked.push(to)
-        }
-    }
+    if !s.near { for a in 0..s.asks / 16 { for d in 0..s.head / 16 { asked.push(k.asked_tile(left, at_asked, a, d, row)) } } }
 
     // For each row of this thread: the best score so far, and the sum of its shares as if that were 0.
     let (top, sum): (Vec<Val>, Vec<Val>) = ([], [])
@@ -237,8 +240,10 @@ pub fn look_program(s: Looks) -> Program {
         k.tiles(b, right_keys, (d * 64).to_i64(), false)
         for a in 0..s.asks / 16 {
             let c = [scores[a * 4], scores[a * 4 + 1], scores[a * 4 + 2], scores[a * 4 + 3]]
-            k.tensor_half(c, asked[a * (s.head / 16) + d * 2], [b[0], b[1]], c)
-            k.tensor_half(c, asked[a * (s.head / 16) + d * 2 + 1], [b[2], b[3]], c)
+            for e: u64 in 0..2 {
+                let q = if s.near { k.asked_tile(left, at_asked, a, d * 2 + e, row) } else { asked[a * (s.head / 16) + d * 2 + e] }
+                k.tensor_half(c, q, [b[e * 2], b[e * 2 + 1]], c)
+            }
         }
     }
     // Scores of tokens that a query doesn't see become the least there is.
@@ -452,34 +457,40 @@ pub fn gather_program(s: Looks, lanes: u64) -> Program {
 
 /// How `n` new tokens look at what a layer remembers: which settings, how many warps' worth put an answer together,
 /// the groups of the first step, and what both are told. `start` is where the new ones are in the layer's memory.
-pub struct Looking { pub asks: u64, pub branching: bool, pub lanes: u64, pub groups: (u64, u64), pub look: Vec<u32>, pub gather: Vec<u32>, pub room: u64 }
+pub struct Looking { pub asks: u64, pub near: bool, pub branching: bool, pub lanes: u64, pub groups: (u64, u64), pub look: Vec<u32>, pub gather: Vec<u32>, pub room: u64 }
 
-/// Plans it. `sight` is for up to `CUDA_ROUND` tokens that don't just follow each other (see `sights_of`). `stride` is floats from
+/// Plans it. With `s.asks` 0 it picks how many queries a group takes. `sight` is for up to `CUDA_ROUND` tokens that don't just follow each other (see `sights_of`). `stride` is floats from
 /// one token's queries and gates to the next one's, and `out` the same for the answers. `room` is the floats there are for
 /// the findings.
 pub fn looking(s: Looks, start: u64, window: u64, n: u64, sight: Option<Outlook>, stride: u64, out: u64, room: u64) -> Looking {
-    let asks: u64 = if n * s.share <= 16 { 16 } else { 32 }
+    let branching = sight is .Some(_)
+    // The more queries a group takes, the fewer groups fetch the same keys and values. But there have to be enough groups.
+    let asks: u64 = if s.asks != 0 { s.asks } else if n * s.share <= 16 { 16 } else if branching || n * s.share / 64 * s.kv_heads < CROWD { 32 } else { 64 }
     let lots = (n * s.share + asks - 1) / asks
     let rows = lots * s.kv_heads
     let row = rows * asks * (s.head + 4)
     assert row <= room
     let seen = (if window != 0 && start >= window { window - 1 } else { start }) + n
-    let branching = sight is .Some(_)
     // Enough groups to keep the card busy. A prompt has them without cutting up what is remembered.
     let (size, pieces) = cut_up(seen, rows, room / row, CROWD, 1, KEPT_)
     let look: Vec<u32> = [n.to_u32(), start.to_u32(), window.to_u32(), size.to_u32(), pieces.to_u32(), stride.to_u32(), lots.to_u32()]
     if sight is .Some(see) { for x in see.deep { look.push(x) }; for x in see.sees { look.push(x) } }
-    Looking { asks, branching, lanes: if pieces == 1 { 1 } else { 8 }, groups: (pieces, rows), look, gather: [pieces.to_u32(), lots.to_u32(), stride.to_u32(), out.to_u32()], room: row * pieces }
+    Looking { asks, near: s.near || asks == 64, branching, lanes: if pieces == 1 { 1 } else { 8 }, groups: (pieces, rows), look, gather: [pieces.to_u32(), lots.to_u32(), stride.to_u32(), out.to_u32()], room: row * pieces }
 }
 
 /// Attention's programs on the card, for a model or a drafter.
 pub struct Lookers { priv s: Looks, priv kernels: Vec<(u64, bool, Kernel)>, priv gathers: Vec<(u64, u64, Kernel)> }
 
-/// Has them compiled. `s.asks` and `s.branching` don't matter here.
+/// Has them compiled. `s.asks` is 0, and `s.branching` doesn't matter here.
 pub fn Cuda.lookers(mut c: Cuda, s: Looks) -> Lookers needs { Cudas } fails { GpuFailure } {
+    assert s.asks == 0
     let all = Lookers { s, kernels: [], gathers: [] }
-    for asks: u64 in [16u64, 32] {
-        for branching in [false, true] { all.kernels.push((asks, branching, c.load(look_program(Looks { asks, branching, ..s }))?)) }
+    for asks: u64 in [16u64, 32, 64] {
+        for branching in [false, true] {
+            // Rounds of guesses are too small for so many.
+            if asks == 64 && branching { continue }
+            all.kernels.push((asks, branching, c.load(look_program(Looks { asks, branching, near: asks == 64, ..s }))?))
+        }
         for lanes: u64 in [1u64, 8] { all.gathers.push((asks, lanes, c.load(gather_program(Looks { asks, ..s }, lanes))?)) }
     }
     all
