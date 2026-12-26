@@ -167,3 +167,24 @@ test "a row of large weights may be off by more, and one of small weights by les
     good[EDGE] = 1010.0
     assert how_far(good, right, 4, 2) > SLACK
 }
+
+test "the notes can hold the name of every shader there is to choose from" {
+    let card = TileShape { edge: 16, sub: 32, shared: 49152, deep: 32 }
+    let tags: Vec<str> = []
+    for list in [one_layouts(1024), layouts(.Some(card), 1024), byte_layouts(.Some(card), 1024), split_layouts(.Some(card), 1024, 8), split_layouts(.Some(card), 1024, 16)] { for l in list { tags.push(l.tag()) } }
+    // Among them those with spare words, whose names once had a space in them.
+    let spared: u64 = 0
+    for i in 0..tags.len() {
+        if tags[i].contains("spare") { spared += 1 }
+        // Written down as wrong, as the fastest, and as the one that was being tried.
+        let n = paper_notes([tags[i].clone()], tags[i].clone())
+        for step in [Batch.One, .Few, .Eight, .Twice] { for tall in [true, false] { n.picks.push((Role { step, tall }.name(), tags[i].clone(), i + 1)) } }
+        let back = paper_notes([], "")
+        back.take(n.text())
+        assert back.bad.len() == 2 && back.bad_for("few-tall") == [tags[i].clone(), tags[i].clone()]
+        assert back.picks == n.picks
+        // Two shaders with one name would share their notes.
+        for t in tags[0..i] { assert t != tags[i] }
+    }
+    assert spared > 0
+}

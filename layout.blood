@@ -118,8 +118,8 @@ pub fn Layout.tag(l: Layout) -> str {
     match l.how {
         .One { group, tall } => "one,$group,$tall",
         .Bytes { how, subs, down } => "bytes,$how,$subs,$down",
-        .Round { shape } => "round,${shape.group},${shape.tall},${shape.lanes}${if shape.spare > 0 { ",spare ${shape.spare}" } else { "" }}",
-        .Split { shape, n } => "split,${shape.group},${shape.tall},${shape.lanes},$n${if shape.spare > 0 { ",spare ${shape.spare}" } else { "" }}",
+        .Round { shape } => "round,${shape.group},${shape.tall},${shape.lanes}${if shape.spare > 0 { ",spare${shape.spare}" } else { "" }}",
+        .Split { shape, n } => "split,${shape.group},${shape.tall},${shape.lanes},$n${if shape.spare > 0 { ",spare${shape.spare}" } else { "" }}",
         .Many { tall, wide, down } => "many,$tall,$wide,$down",
         .Crowd { group, tall, wide, down } => "crowd,$group,$tall,$wide,$down",
         .Tiles { group, tall, wide, runs } => "tiles,$group,$tall,$wide,$runs",
