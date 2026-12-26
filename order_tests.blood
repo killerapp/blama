@@ -854,11 +854,11 @@ test "shaders touch only what the proofs say" {
         // Halves of ones, so that no weight is infinite.
         tried(WEIGHTS, SLIM_SPV, slim_settings(.Q4_K, 128), eleven, 3, 1, head)?
         if cards[0].tiles is .Some(shape) {
-            if glimpse_settings(shape, 64) is .Some(s) {
+            for padded in [false, true] { if glimpse_settings(shape, 64, padded) is .Some(s) {
                 // Four new tokens of 32 heads would take more room than there is. Eight share a key here.
                 let (size, count) = cut_up(74, 1, 100, 4, 1, 64)
                 tried(GLANCE + GLIMPSED, GLIMPSE_SPV, s, std.slice.to_vec(sighted(sight_of([], 4, false, 0), [8, 8, 64, 70, 0, 512, 8192, 4, size.to_u32(), count.to_u32(), 4096, 6144])), count, 1, head)?
-            }
+            } }
         }
         for l in layouts(cards[0].tiles, cards[0].group) {
             let (code, settings) = l.parts(cards[0].tiles)

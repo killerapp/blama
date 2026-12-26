@@ -16,7 +16,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 | Graphics cards | any with Vulkan 1.1 and 16-bit storage, for every number format above. Layers that don't fit stay on the CPU |
 | LoRA | one GGUF LoRA on top of the model, on the CPU or a card |
 | Running | several threads, conversation memory, temperature / top-k / top-p |
-| Serving | `GET /v1/models`, `POST /v1/chat/completions` with or without streaming, `POST /apply-template`, and `GET /health`, on this machine only |
+| Serving | chats as OpenAI and as Anthropic have them, plain completions, all with or without streaming, counting tokens, and llama-server's pages about its state, on this machine only (see "The API") |
 | Tool calls | with Muse Glimmer 1.5, several at once, in the shape llama-server returns them |
 | Fixed forms | replies that keep to a JSON schema or a grammar (`response_format`, `json_schema`, `grammar`), asked for as with llama-server |
 
@@ -139,6 +139,8 @@ The choice is written to `gpu-….txt` in `%LOCALAPPDATA%\blama`, `$XDG_CACHE_HO
 
 One variant uses 8-bit matrix hardware without losing much: `split.comp` cuts every number of a vector into two halves of 8 bits, which keeps about 15, and `round.comp` multiplies both and adds them up. The weights, which take most of the time, are read once for both. It is used where it beats the 16-bit shaders.
 
+Four shapes of `round.comp` for each of these two uses also come with four spare words after every row in shared memory, so that tile loads don't wait for each other, and so does attention for a round of guesses (`glimpse.comp`). That made reading prompts much faster on an RTX 4090. For rounds it does less, since those mostly wait for weights: with `--round auto`, a round took 31.9 ms instead of 32.8 after 3,959 tokens, and 32.8 instead of 34.4 after 11,694 (median of three starts). About two thirds of that is attention.
+
 `--round auto` rounds vectors to 8 bits while checking guesses, as llama.cpp and blama do on the CPU, with the fastest shader the card gets right. It can word things slightly differently, so blama only does it by itself for a model that was trained that way (see below), and `--round off` turns it off there too. On an RTX 4090, `--round 6,8,2` made the drafter write code at 92.7 tokens a second instead of 33.5. `--round WAY,SUBGROUPS,TILES` picks a variant of `bytes.comp` by hand, and is ignored if the card gets it wrong: on an RTX 4090 only ways 4, 6 and 7 of the eight come out right. `round.comp` is a second version, which fetches the next weights while it multiplies the last ones, because the first one spent most of its time there waiting for memory. With it, the same card wrote code at 154 tokens a second, and at 144 without `--round`, in the same words as without a drafter. These steps, and the one with halves, only work for Q4_K weights where each block of 256 has a single scale and offset, as in all the blocks sampled from Meta's Glimmer file. The card looks through all blocks at the start (`even.comp`), and the others are done the usual way.
 
 Meta trained the INT4 version of Glimmer 1.5 for 8-bit vectors. The table of quantized versions on [Meta's own page for the file](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (read on 25 December 2026) gives the INT4 activations as "Dynamic per-token symmetric INT8 across all linear layers": one scale for a whole vector, where blama is finer and uses one for every 256 numbers. So with that file, `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, blama turns `--round auto` on by itself and says so when it starts.
@@ -253,7 +255,7 @@ A card only has room for a few conversations, so when no place is free for it, a
 
 - **What it takes:** about 14 MB for every 1,024 tokens, plus up to 190 MB for the layers with a window, plus what the drafter remembers. Without a drafter that makes roughly 270 MB for 11,700 tokens. `--cache-ram N` sets how many MB all of them may take together (4,096 unless you say otherwise, 0 for none, as with llama-server's option of that name). The memory is taken as it is needed, and is not given back before blama ends. The conversation unused for the longest goes first.
 - **What it saves:** on an RTX 4090 with the drafter, a reply in a conversation of 9,500 tokens began after 38 and 45 ms instead of 1.8 seconds, and in one of 5,800 after 42 ms instead of 1.1 seconds. About 25 ms of that went into reading the 16 or so new tokens. The first time a conversation is put away took 33 ms more, probably because the memory is set aside then.
-- **New chats:** chats of one app begin alike, with its instructions and tools. If those have 512 tokens or more, blama puts a copy of the system message away by itself once it has read it. A new chat with the same one, or another person's with `--at-once`, only reads what comes after. The idea is from [llama.blood](https://github.com/Heman10x-NGU/llama.blood), where up to 16 agents share the text they begin with. Without that, the card only finds such a beginning again by itself from the third chat on, and no longer once another app's chat came between. On an RTX 4090, the second chat with the same 9,600 tokens was read in 0.75 seconds instead of 2.49. Later ones took 0.68 to 0.73 seconds, 14 to 34 ms more than without. Two apps taking turns haven't been timed yet. System messages that no other prompt has had yet are kept four at a time, so an app that writes the time into its instructions doesn't fill the memory with them.
+- **New chats:** chats of one app begin alike, with its instructions and tools. If those have 512 tokens or more, blama puts a copy of the system message away by itself once it has read it. A new chat with the same one, or another person's with `--at-once`, only reads what comes after. The idea is from [llama.blood](https://github.com/Heman10x-NGU/llama.blood), where up to 16 agents share the text they begin with. Without that, the card only finds such a beginning again by itself from the third chat on, and no longer once another app's chat came between. On an RTX 4090, the second chat with the same 9,600 tokens was read in 0.75 seconds instead of 2.49. Later ones took 0.68 to 0.73 seconds, 14 to 34 ms more than without. With two such apps taking turns, new chats were read in 0.69 to 0.72 seconds instead of 2.45 to 2.46. System messages that no other prompt has had yet are kept four at a time, so an app that writes the time into its instructions doesn't fill the memory with them.
 - **What it doesn't do:** conversations of fewer than 512 tokens are read again. A conversation can be taken up at the end of its system message, at the end of its last prompt, or anywhere after that as far as the prompt is the same. If something between those was changed, all that follows the system message is read again, except in short conversations of up to about 2,000 tokens. `--gpu` without `--cuda` doesn't have this yet, and nothing outlasts blama itself.
 
 Replies can be worded differently than after rereading, as with any two ways to cut a prompt into batches: the numbers of a batch are rounded together. In the test above, 4 of 9 were. Saving itself changes nothing. `cuda_attic_tests.blood` follows every copy on a card made of Blood code, through 180 prompts in up to four mixed conversations, and compares conversations that came back with ones that were never interrupted: what the model and the drafter remember and the scores of the next batch are the same to the bit.
@@ -278,6 +280,29 @@ A server with `--cuda --at-once 4` answers up to four conversations at the same 
 - **Wording.** blama rounds a batch's vectors to 8 bits, with one column of each block kept apart that the whole batch agrees on. So who else is being answered can change the last digits of a score, and now and then the wording of a reply, as it already does between a prompt read in one batch or in two. With `--round token` neighbours can't change a bit, but how many tokens a batch has still can. `blama MODEL.gguf --cuda --judge FILE --judge-together 4` compares what a conversation gets next to three others with what it gets alone, and with how much it changes alone when it is read in other batches. On an RTX 4090 with 3,068 tokens of this page, `--round token` gave every token the same scores to the bit with other neighbours. By default the likeliest token was the same as alone for 98.57% of the tokens, against 98.60% when read alone in smaller batches, and the text was as unsurprising as before (-0.0001, give or take 0.0010).
 
 With `--gpu` or on the processor there is room for one conversation, and requests wait for each other.
+
+### The API
+
+`--serve PORT` answers these, in the shapes llama-server uses:
+
+| | |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI's chat |
+| `POST /v1/messages` | Anthropic's messages, with thinking, tools, pictures and streaming |
+| `POST /v1/completions` | text that goes on from a `prompt`: text, a list of tokens, or a list of both |
+| `POST /completion` | the same as llama-server has it, with `n_predict` and `return_tokens` |
+| `POST /v1/messages/count_tokens`, `/v1/chat/completions/input_tokens` | how many tokens such a request has, without answering it |
+| `POST /tokenize`, `/detokenize`, `/apply-template` | text to tokens and back, and the prompt a chat becomes |
+| `GET /health`, `/v1/models`, `/props` | whether it is ready, and what the model is and can do |
+| `GET /slots`, `/metrics` | what each conversation is doing, without its text, and the totals since the start, for Prometheus |
+
+`/v1/health`, `/models`, `/chat/completions`, `/chat/completions/input_tokens` and `/completions` (for `/completion`) work too, as in llama-server.
+
+- **Messages.** `system`, `tools`, `tool_choice`, `stop_sequences`, `temperature`, `top_p`, `top_k` and `max_tokens` (4,096 unless set) are used. `output_config` can set the `effort`, where `max` means `xhigh`, and a JSON schema as the `format`. `thinking` only counts when it is `disabled`, which means the least effort: Glimmer always thinks a little, and a `budget_tokens` is ignored. Tools that Anthropic runs itself, such as its web search, are refused. A reply that a stop text ended says `stop_sequence`, as Anthropic's does; llama-server says `end_turn`.
+- **Completions.** One prompt and one answer in a request. `echo`, `suffix`, `logprobs`, and `n` or `best_of` above 1 are refused. The prompt goes to the model as it is, without its chat format.
+- **State.** `n_ctx` is what `--ctx` says, or without it the length the model was trained for, since the room grows as needed. `/metrics` has those of llama-server's numbers that blama knows, and both pages are there without an option.
+
+There is no Responses API, no embeddings and no reranking yet.
 
 ### Behind llama-swap
 
@@ -304,6 +329,8 @@ Send one of these to `/v1/chat/completions`, as you would to llama-server:
 Tokens that don't fit are never chosen, so a reply that ends with `stop` fits, as far as the rules below go. One that ends with `length` was cut off. Glimmer still thinks first, freely, and guessing ahead goes on. The model isn't told about the schema, so say in a message what you want.
 
 Members come in the order of the schema. As in llama.cpp, `minimum` and `maximum` count only for whole numbers, `multipleOf`, `uniqueItems` and `not` are ignored, and a date only looks like one (February 31 passes). A `pattern` that can't be turned into rules allows any text. None of this goes together with `tools`.
+
+Measured on an RTX 4090 with the drafter, seven requests for JSON, with the same requests to llama.cpp's CUDA build (b13678) for comparison: the six replies that ended all fit, and the seventh, a story, ran into its limit of 1,500 tokens. Without the story, blama wrote 235 tokens a second without a schema and 237 with one; llama.cpp wrote 184 and 166. With it, that was 209 and 215 against 165 and 138. A round took 29.2 ms without and 28.8 with a schema. Without a schema, none of the replies had the shape that was wanted. `python tools/shapes.py MINUTES ./blama model.gguf --cuda` measures it, and with `URL` in place of the program and what follows, on a server that runs already.
 
 ### Thinking
 
@@ -341,7 +368,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 
 `tools/begin.py` times new chats that share a long system message, with and without `--cache-ram`: `python tools/begin.py ./blama model.gguf --cuda --ctx 16384`.
 
-`tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming, JSON schemas and refusals. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
+`tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming, JSON schemas, refusals, and the other ways to ask, such as Anthropic's messages. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
 
 ## Files
 
@@ -372,6 +399,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `shaders/`: the GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
 - `chat.blood`: conversation formats
 - `grammar.blood`, `schema.blood`: rules that a reply has to keep to, and making them from a JSON schema
-- `serve.blood`, `main.blood`: the API and the command line
+- `serve.blood`, `main.blood`: the server with OpenAI's chat, and the command line
+- `api.blood`: the other ways to ask it, such as Anthropic's messages and plain completions, and the pages about its state
 
 llama.cpp is MIT licensed. The number formats and Glimmer's structure were worked out from its source.

@@ -175,8 +175,8 @@ test "attention in pieces gives the plain sums" {
 /// Runs workgroup (`piece`, `y`) of glimpse.comp, as compiled into spirv.blood, on the paper card with an RTX
 /// 4090's matrix sizes, and says what is wrong with it. `heads` is 32, with `kv_heads` for keys and values, and
 /// pieces have 128 tokens. `without` leaves out one of the shader's barriers, counted from 0.
-priv fn glimpse_wrong(c: Case, deal: u64, piece: u64, y: u64, without: Option<u64>) -> str {
-    let .Some(settings) = glimpse_settings(RTX, c.head) else { return "no settings" }
+priv fn glimpse_wrong(c: Case, deal: u64, piece: u64, y: u64, without: Option<u64>, padded: bool = false) -> str {
+    let .Some(settings) = glimpse_settings(RTX, c.head, padded) else { return "no settings" }
     let share = c.heads / c.kv_heads
     let (kw, all, seen, seed) = (c.kv_heads * c.head, c.n * c.heads * c.head, c.start + c.n, 5u64)
     let q = spread(mut seed, all, 9.0)
@@ -272,6 +272,14 @@ test "tokens see what they follow" {
     // A window of 2 leaves only the token itself and the one before.
     assert sight_of([0, 0, 0, 1, 3], 5, false, 2).sees[2] == 0b11000
     assert sight_of([], 3, false, 0) == sight_of([0, 0, 1], 3, false, 0)
+}
+
+test "glimpse.comp is right on paper with spare words after each row" {
+    assert glimpse_wrong(on_tiles(), 0, 0, 0, .None, true) == ""
+    assert glimpse_wrong(Case { head: 128, start: 150, window: 90, ..on_tiles() }, 2, 0, 3, .None, true) == ""
+    assert glimpse_wrong(Case { kv_heads: 8, start: 150, window: 90, n: 15, block: true, ..on_tiles() }, 3, 0, 15, .None, true) == ""
+    assert glimpse_wrong(Case { start: 150, window: 90, branches: true, ..on_tiles() }, 1, 0, 15, .None, true) == ""
+    for i: u64 in 0..7 { assert glimpse_wrong(on_tiles(), 0, 0, 0, .Some(i), true) != "" }
 }
 
 test "glimpse.comp needs every one of its barriers" {

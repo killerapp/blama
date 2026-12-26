@@ -39,11 +39,11 @@ pub fn bench_recall(card: u64, slow: bool) needs { std.sys.Host, Native } fails 
         let how = dev.recall(head, heads / kv_heads, true, fetched, crowd)?
         if how.asks != 0 { shapes.push((fetched, crowd, how)) }
     } }
-    let tiled: Vec<(u64, Recall)> = []
-    for crowd: u64 in [64u64, 128, 256, 512] {
-        let how = dev.glimpse(head, true, crowd)?
-        if how.asks != 0 { tiled.push((crowd, how)) }
-    }
+    let tiled: Vec<(u64, bool, Recall)> = []
+    for padded in [false, true] { for crowd: u64 in [64u64, 128, 256, 512] {
+        let how = dev.glimpse(head, true, crowd, padded)?
+        if how.asks != 0 { tiled.push((crowd, padded, how)) }
+    } }
     let spans: Vec<(u64, u64)> = if slow { [(700, 1), (700, 16)] } else { [(790, 1), (3959, 1), (790, 16), (3959, 16)] }
     for (start, n) in spans {
         // As in a layer that sees everything.
@@ -65,14 +65,14 @@ pub fn bench_recall(card: u64, slow: bool) needs { std.sys.Host, Native } fails 
             std.sys.Stdio.eprintln("  in ${groups.0} pieces, $fetched fetched together, aiming for $crowd workgroups: ${tenth(took / 1e3)} us, ${verdict(got, right, 0.001)}")
         }
         if n * (heads / kv_heads) < GLIMPSED { continue }
-        for (crowd, how) in tiled {
+        for (crowd, padded, how) in tiled {
             let (groups, push) = how.steps(Glance { heads, kv_heads, head, start, window: 0, n, block: false, q: 0, open: one, dst: one * 3, parts: one * 4, room })
             let took = dev.rounds([
                 Shader { pipe: how.glance, base, both: true, push: push.to_vec(), x: groups.0, y: groups.1 },
                 Shader { pipe: how.gather, base, both: false, push: push.to_vec(), x: heads, y: n },
             ], past)?
             let got = dev.results(work, stage, one * 3, n * all)?
-            std.sys.Stdio.eprintln("  on matrix hardware in ${groups.0} pieces, aiming for $crowd workgroups: ${tenth(took / 1e3)} us, ${verdict(got, right, 0.02)}")
+            std.sys.Stdio.eprintln("  on matrix hardware in ${groups.0} pieces, aiming for $crowd workgroups${if padded { ", spare words after each row" } else { "" }}: ${tenth(took / 1e3)} us, ${verdict(got, right, 0.02)}")
         }
     }
 }

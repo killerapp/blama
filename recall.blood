@@ -46,16 +46,18 @@ pub fn Device.recall(mut d: Device, head: u64, share: u64, gated: bool, fetched:
 }
 
 /// glimpse.comp's settings, or none if the card's tiles don't suit heads of `head` numbers. It uses its
-/// tiles as together.comp does.
-pub fn glimpse_settings(t: TileShape, head: u64) -> Option<[u32; 4]> {
-    let .Some(s) = together_settings(t, 256, head.to_u32(), false) else { return .None }
-    .Some([s[0], s[1], s[2], s[3]])
+/// tiles as together.comp does. `padded` ones leave spare words after each row in shared memory.
+pub fn glimpse_settings(t: TileShape, head: u64, padded: bool = false) -> Option<[u32; 5]> {
+    let .Some(s) = together_settings(t, 256, head.to_u32(), false, 32, padded) else { return .None }
+    .Some([s[0], s[1], s[2], s[3], s[9]])
 }
 
-/// The same two steps, with the first on matrix hardware.
-pub fn Device.glimpse(mut d: Device, head: u64, gated: bool, crowd: u64 = CROWD) -> Recall needs { Native } fails { GpuFailure } {
+/// The same two steps, with the first on matrix hardware. Rows get spare words if there is room and `padded`:
+/// on an RTX 4090 that made together.comp, which works the same way, take about 30% less time.
+pub fn Device.glimpse(mut d: Device, head: u64, gated: bool, crowd: u64 = CROWD, padded: bool = true) -> Recall needs { Native } fails { GpuFailure } {
     let .Some(tiles) = d.tiles else { return Recall.none() }
-    let .Some(first) = glimpse_settings(tiles, head) else { return Recall.none() }
+    let .Some(plain) = glimpse_settings(tiles, head) else { return Recall.none() }
+    let first = match glimpse_settings(tiles, head, true) { .Some(s) if padded => s, _ => plain }
     let lots = (head / 4).to_u32()
     Recall {
         glance: d.pipeline(GLIMPSE_SPV, first)?, gather: d.pipeline(GATHER_SPV, [std.num.max(256 / lots, 1) * lots, lots, GLIMPSED.to_u32(), if gated { 1 } else { 0 }])?,
