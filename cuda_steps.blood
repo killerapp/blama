@@ -13,7 +13,7 @@ pub fn Ptx.leap(mut k: Ptx, on: Val, unless: bool) -> u64 {
 pub fn Ptx.land(mut k: Ptx, place: u64) { k.code.push("past$place:\n") }
 
 /// The most threads, up to 256, that can share `lots` things evenly.
-priv fn even_threads(lots: u64) -> u64 {
+pub fn even_threads(lots: u64) -> u64 {
     let n: u64 = 1
     while n < 256 && lots % (n * 2) == 0 { n *= 2 }
     n
@@ -21,7 +21,7 @@ priv fn even_threads(lots: u64) -> u64 {
 
 /// The sum of what all `threads` have in `x`, for everyone. Uses 32 bytes of shared memory at `off`, which nobody may use
 /// for anything else since the last time everyone met.
-priv fn Ptx.total(mut k: Ptx, x: Val, me: Val, stage: Val, threads: u64, off: i64) -> Val {
+pub fn Ptx.total(mut k: Ptx, x: Val, me: Val, stage: Val, threads: u64, off: i64) -> Val {
     let bits: Vec<i64> = []
     let bit: u64 = 1
     while bit < std.num.min(threads, 32) { bits.push(bit.to_i64()); bit *= 2 }

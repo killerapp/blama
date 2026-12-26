@@ -46,6 +46,8 @@ pub struct CudaModel {
     benders: Vec<Benders>
     /// Its drafter, or none. See cuda_draft.blood.
     pub draft: Vec<CudaDraft> = []
+    /// What it needs to look at pictures, or none. See cuda_gaze.blood.
+    pub gaze: Vec<CudaGaze> = []
     /// What moves remembered tokens next to each other.
     tidy: Kernel
 }

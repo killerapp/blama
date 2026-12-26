@@ -10,7 +10,7 @@ priv const CROWD_: u64 = 256
 /// Rows of 16-bit numbers in shared memory have this many bytes more, so that the eight rows a tile load wants
 /// aren't all in the same bank.
 priv const PAD: u64 = 16
-priv const LEAST_: f32 = -1e38
+pub const LEAST_: f32 = -1e38
 
 /// The most tokens of a round of guesses, with the sure one before them. They cost hardly more than 16 to check, since
 /// the weights have to be fetched once either way.
@@ -87,7 +87,7 @@ pub fn Ptx.pool(mut k: Ptx, how: str, x: Val, apart: [i64]) -> Val {
     sum
 }
 /// Eight floats in a row of shared memory, one of each warp, made into one.
-priv fn Ptx.eight(mut k: Ptx, how: str, base: Val, off: i64) -> Val {
+pub fn Ptx.eight(mut k: Ptx, how: str, base: Val, off: i64) -> Val {
     let all: Vec<Val> = []
     for i: i64 in 0..2 {
         let v = [k.real(), k.real(), k.real(), k.real()]
@@ -107,7 +107,7 @@ priv fn Ptx.low(mut k: Ptx, at: Val, window: Val) -> Val {
 }
 
 /// A thread's part of numbers 16 * `d` and on of queries 16 * `a` and on.
-priv fn Ptx.asked_tile(mut k: Ptx, left: Val, at: i64, a: u64, d: u64, row: i64) -> [Val; 4] {
+pub fn Ptx.asked_tile(mut k: Ptx, left: Val, at: i64, a: u64, d: u64, row: i64) -> [Val; 4] {
     let to = [k.word(), k.word(), k.word(), k.word()]
     k.tiles(to, left, at + (a * 16).to_i64() * row + (d * 32).to_i64(), false)
     to

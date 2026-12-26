@@ -4,13 +4,13 @@ namespace blama
 // compared with plain sums in cuda_look_tests.blood; here each program is by itself.
 
 /// Two 16-bit floats to a word.
-priv fn half_words(x: Vec<f32>) -> Vec<u32> {
+pub fn half_words(x: Vec<f32>) -> Vec<u32> {
     let out: Vec<u32> = []
     for i in 0..x.len() / 2 { out.push(x[i * 2].to_f16().to_bits().to_u32() | x[i * 2 + 1].to_f16().to_bits().to_u32() << 16) }
     out
 }
 /// Numbers that 16 bits hold exactly.
-priv fn rough(mut seed: u64, n: u64, size: f32) -> Vec<f32> { [(v * 64.0).round() / 64.0 for v in mixed_up(mut seed, n, size)] }
+pub fn rough(mut seed: u64, n: u64, size: f32) -> Vec<f32> { [(v * 64.0).round() / 64.0 for v in mixed_up(mut seed, n, size)] }
 
 /// The first step for `n` tokens after `start` others, each seeing those before it. Checks the blends of `few` queries.
 pub fn look_case(s: Looks, start: u64, window: u64, n: u64, room: u64, few: u64) -> CudaCase {

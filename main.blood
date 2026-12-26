@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo show it pictures, use --mmproj FILE.gguf, the picture file that goes with the model. The API then takes them, and --image FILE adds one to the prompt. Videos work the same way, with --video FILE, if ffmpeg is installed. --image-max-tokens N sets how finely it looks (1024, at most 4096). --image-exact N has a card with 8-bit matrix hardware look in 16 bits for the first N layers only and in 8 for the others, which is faster but moves what it sees (10 is a good start; all, unless you say so).\nTo use a graphics card, add --gpu, or --cuda to have an NVIDIA one do it through CUDA where it can (new), or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, which it does by itself for the INT4 Glimmer that Meta trained for that, --round off not to, --round token to have it use one scale a token (faster, but worse), or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both, --bench-cuda N checks and times what blama has for CUDA so far), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text (with --cuda, its ways to round to 8 bits; --judge-save FILE keeps the 16-bit reading of a start without --cuda, and --judge-with FILE compares those of --cuda with it; --judge-together N compares what a conversation gets next to N - 1 others with what it gets alone), --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without; with --cuda and a drafter 31 checks up to that many where they are likely enough), --one-chain to never let it guess several tokens for one place, --log-guesses FILE to note what the drafter weighed for every token (slow, see tools/guesses.py), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, --ctx N to set aside room for a conversation of N tokens, --cache-ram N to let --serve with --cuda keep earlier conversations in up to N MB of the computer's memory (4096; 0 for none), --at-once N for how many conversations a server with --cuda answers at the same time (1, so that they wait for each other; each gets memory of its own once it is needed), and --remember-all to keep the whole conversation in every layer, which takes up to four times the memory with Glimmer but lets it go back to any earlier point without rereading.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo show it pictures, use --mmproj FILE.gguf, the picture file that goes with the model. The API then takes them, and --image FILE adds one to the prompt. Videos work the same way, with --video FILE, if ffmpeg is installed. --image-max-tokens N sets how finely it looks (1024, at most 4096). With --gpu, --image-exact N has a card with 8-bit matrix hardware look in 16 bits for the first N layers only and in 8 for the others, which is faster but moves what it sees (10 is a good start; all, unless you say so).\nTo use a graphics card, add --gpu, or --cuda to have an NVIDIA one do it with Ichor, blama's own engine for CUDA, where it can (new), or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, which it does by itself for the INT4 Glimmer that Meta trained for that, --round off not to, --round token to have it use one scale a token (faster, but worse), or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both, --bench-cuda N checks and times what blama has for CUDA so far), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text (with --cuda, its ways to round to 8 bits; --judge-save FILE keeps the 16-bit reading of a start without --cuda, and --judge-with FILE compares those of --cuda with it; --judge-together N compares what a conversation gets next to N - 1 others with what it gets alone), --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without; with --cuda and a drafter 31 checks up to that many where they are likely enough), --one-chain to never let it guess several tokens for one place, --log-guesses FILE to note what the drafter weighed for every token (slow, see tools/guesses.py), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, --ctx N to set aside room for a conversation of N tokens, --cache-ram N to let --serve with --cuda keep earlier conversations in up to N MB of the computer's memory (4096; 0 for none), --at-once N for how many conversations a server with --cuda answers at the same time (1, so that they wait for each other; each gets memory of its own once it is needed), and --remember-all to keep the whole conversation in every layer, which takes up to four times the memory with Glimmer but lets it go back to any earlier point without rereading.\n"
 
 struct BadUse { why: str }
 
@@ -196,12 +196,12 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     if cuda {
         // Whatever keeps it from working, Vulkan may still do.
         let started = std.sys.Clock.now()
-        try { cudas.push(open_cuda(m, d, card ?? 0, room, whole, rounds, if gpu_layers is .Some(_) { "only some layers" } else { "" }, drafter, if eyes is .Some(e) { let (floats, more) = e.room(); floats * 4 + more } else { 0 })?) }
+        try { cudas.push(open_cuda(m, d, card ?? 0, room, whole, rounds, if gpu_layers is .Some(_) { "only some layers" } else { "" }, drafter, if eyes is .Some(e) { room_to_look(e) } else { 0 })?) }
         catch { GpuFailure { what } => std.sys.Stdio.eprintln("blama: no CUDA, so Vulkan: $what"), _ => ? }
-        if cudas.len() > 0 { std.sys.Stdio.eprintln("blama: CUDA on ${cudas[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s, reading ${cudas[0].batch} tokens at a time") }
+        if cudas.len() > 0 { std.sys.Stdio.eprintln("blama: Ichor, through CUDA on ${cudas[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s, reading ${cudas[0].batch} tokens at a time") }
     }
     if drafter != "" && !gpu { fail BadUse { why: "--drafter needs --gpu or --cuda" } }
-    // What it takes to look at pictures on the card. Next to CUDA, see `beside_cuda`.
+    // What it takes to look at pictures on the card through Vulkan. With CUDA, see `look_beside`.
     let on_card = gpu && cudas.len() == 0 && (if eyes is .Some(e) { e.even() } else { false })
     let (least, beside): (u64, u64) = if eyes is .Some(e) && on_card { e.room() } else { (0, 0) }
     if drafter != "" && cudas.len() == 0 {
@@ -241,8 +241,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     let mem = Memory.new(m, move gpus)
     std.mem.swap(mut mem.cuda, mut cudas)
     if eyes is .Some(e) && mem.cuda.len() > 0 {
-        try { mem.looker.push(beside_cuda(mem.cuda[0].c, e, seen.view_of())?); std.sys.Stdio.eprintln("blama: the card looks at pictures through Vulkan") }
-        catch { GpuFailure { what } => std.sys.Stdio.eprintln("blama: the processor looks at pictures, which is slow, since Vulkan can't: $what") }
+        look_beside(mut mem, e, seen.view_of())?
     }
     if judged.len() > 0 {
         let texts: Vec<(str, str)> = []
@@ -300,7 +299,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
             return .None
         }
         if looks.len() > 0 { std.sys.Stdio.eprintln("blama: looked at ${looks.len()} pictures or pairs of frames in ${tenth((std.sys.Clock.now() - t0).to_f64() / 1e9)} s") }
-        if profile && looks.len() > 0 { tell_times(mem.spent_looking(), "looking", std.sys.Clock.now() - t0) }
+        if profile && looks.len() > 0 { tell_times(mem.spent_looking()?, "looking", std.sys.Clock.now() - t0) }
         t0 = std.sys.Clock.now()
     }
     let scores: Vec<f32> = []
@@ -399,6 +398,28 @@ priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: 
     let why = try { g.prove(m, d)?; if beside[0] == 0 { g.warm(m)? }; "" } catch { GpuFailure { what } => what }
     if why != "" { g.close()?; fail GpuFailure { what: why } }
     move g
+}
+
+/// Bytes that looking at pictures takes next to a model on CUDA, through CUDA or else Vulkan.
+priv fn room_to_look(e: Eyes) -> u64 {
+    if e.not_for_cuda() is .None { return e.cuda_size() }
+    let (floats, more) = e.room()
+    floats * 4 + more
+}
+
+/// Has the card that the model is on through CUDA look at pictures as well. Where CUDA can't, Vulkan does it, and where that can't
+/// either, the processor. `d` is the picture file.
+priv fn look_beside(mut mem: Memory, e: Eyes, d: [u8]) needs { Native, CudaCall, std.sys.Stdio, std.sys.Clock } fails { GpuFailure } {
+    let started = std.sys.Clock.now()
+    let why = try { mem.cuda[0].watch_pictures(e, d)?; "" } catch { GpuFailure { what } => what }
+    if why == "" {
+        std.sys.Stdio.eprintln("blama: Ichor looks at pictures, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s")
+        if e.exact < e.layers.len() { std.sys.Stdio.eprintln("blama: --image-exact changes nothing with --cuda, which looks at pictures in 16 bits") }
+        return
+    }
+    std.sys.Stdio.eprintln("blama: Ichor can't look at pictures: $why")
+    try { mem.looker.push(beside_cuda(mem.cuda[0].c, e, d)?); std.sys.Stdio.eprintln("blama: the card looks at them through Vulkan instead") }
+    catch { GpuFailure { what } => std.sys.Stdio.eprintln("blama: the processor looks at them, which is slow, since Vulkan can't either: $what") }
 }
 
 /// Vulkan on the card that `c` is, only to look at pictures. `d` is the picture file.

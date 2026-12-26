@@ -1,6 +1,7 @@
 namespace blama
 
-// NVIDIA cards through CUDA, by way of the library that comes with the graphics driver. It takes programs as PTX text
+// This is the base of Ichor, blama's own engine for NVIDIA cards: all files whose names start with cuda, and ptx.blood.
+// It works through CUDA, by way of the library that comes with the graphics driver. It takes programs as PTX text
 // (see ptx.blood) and compiles them for the card, so neither NVIDIA's toolkit nor any C is needed.
 // https://docs.nvidia.com/cuda/cuda-driver-api/ describes the functions.
 

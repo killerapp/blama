@@ -13,7 +13,7 @@ pub fn mixed_up(mut seed: u64, n: u64, size: f32) -> Vec<f32> {
 }
 pub fn bits_of(x: Vec<f32>) -> Vec<u32> { [v.to_bits() for v in x] }
 /// Answers to check: about `few` of `all`, spread out, with the last.
-priv fn some_of(all: Vec<f32>, few: u64) -> Vec<(u64, f32)> {
+pub fn some_of(all: Vec<f32>, few: u64) -> Vec<(u64, f32)> {
     let step = all.len() / few | 1
     let out: Vec<(u64, f32)> = []
     let i: u64 = 0

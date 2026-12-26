@@ -48,7 +48,7 @@ A picture is stretched to whole squares of 28 by 28 pixels, each of which become
 
 With `--gpu`, the card looks at pictures too. Their weights, 1.6 GB, stay in the computer's memory and cross to the card layer by layer for each picture, so that they take about 65 MB there instead of room for the conversation. Working on a picture takes the memory that is there for reading prompts; only with more than about 1,500 tokens for a picture does blama set aside more. On matrix hardware, blama compares its answers to a few questions with those of ordinary shaders at the start, and uses those if they differ. Without `--gpu` the processor does it, which is slow for Glimmer.
 
-With `--image-exact N`, a card with 8-bit matrix hardware looks in 16 bits for the first N layers only and in 8 for the others. The card makes bytes of a layer's weights when they arrive, 256 to a scale, and rounds the vectors as `--bulk fine` does (see below). That takes about 55 MB more. It is faster, but moves what the model gets, so all layers are in 16 bits unless you say otherwise. Measured once on an RTX 4090 with Meta's INT4 Glimmer 1.5 and a 20-second video:
+With `--image-exact N` and `--gpu`, a card with 8-bit matrix hardware looks in 16 bits for the first N layers only and in 8 for the others. The card makes bytes of a layer's weights when they arrive, 256 to a scale, and rounds the vectors as `--bulk fine` does (see below). That takes about 55 MB more. It is faster, but moves what the model gets, so all layers are in 16 bits unless you say otherwise. Measured once on an RTX 4090 with Meta's INT4 Glimmer 1.5 and a 20-second video:
 
 | | Looking at the video | What the model gets, apart from 16 bits |
 |---|---|---|
@@ -105,10 +105,10 @@ Audio isn't possible: Glimmer has no part that hears, and Meta's page for it say
 ./blama --gpus                              # what Vulkan offers
 ./blama model.gguf -p "Hello" --gpu         # as many layers as should fit
 ./blama model.gguf -p "Hello" --gpu-layers 20
-./blama model.gguf -p "Hello" --cuda        # through CUDA, on NVIDIA cards
+./blama model.gguf -p "Hello" --cuda        # with Ichor, on NVIDIA cards
 ```
 
-`--cuda` is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan. Pictures still go through Vulkan on the same card, which takes about 700 MB next to CUDA with `--image-max-tokens 4096` and about 230 with the usual 1,024. Where Vulkan can't, or that doesn't fit, blama says so and the processor looks at them, which is slow. On an RTX 4090 with `--image-max-tokens 4096`, the first token came 0.85 to 2.66 seconds after a question about one of three test pictures, and the card's memory reached 19,509 MiB at most.
+`--cuda` turns on Ichor, blama's own CUDA engine, written in Blood and named after the blood of the Greek gods. It is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan. Pictures and videos go through Ichor too (`cuda_gaze.blood`), from their pixels to what Glimmer reads: in 16 bits, but for the pixels, which get 32. That takes about 690 MB next to the model with `--image-max-tokens 4096` and about 440 with the usual 1,024, by calculation. The start checks these steps like the others, and tries the picture file's own weights next to plain sums. Where that fails, or a picture file has another shape, blama says so and Vulkan looks at pictures on the same card, or the processor where Vulkan can't either, which is slow. `--image-exact` changes nothing with `--cuda`. Measured on an RTX 4090 on 26 December 2026 with Glimmer 1.5 and `--image-max-tokens 4096`, next to Vulkan looking on the same card: 5.3 seconds instead of 6.7 for a 20-second video, 1.3 instead of 1.8 for a picture of 4,015 tokens, and 0.5 instead of 0.7 for one of 1,600. The card's memory reached 19,534 MiB at most, other programs included. What the model gets differs from Vulkan mostly in a few heavy tokens, which small differences in rounding move around. For one page of small print it was held against the processor with nothing rounded: Ichor was 6.5% off and Vulkan 16.3%, and both under 1% without the 20 tokens that differed most.
 
 It has been timed once on an RTX 4090, on 25 December 2026, with Glimmer 1.5 and its drafter. Tokens a second, one run each, or the range of three starts where there are two numbers:
 
@@ -384,7 +384,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `draft.blood`: Glimmer's drafter, on the GPU
 - `judge.blood`: comparing 8-bit readings of a text with 16-bit ones
 - `layout.blood`: the variants of the matrix steps for one vector and for a few
-- `ptx.blood`, `cuda.blood`: writing programs for NVIDIA cards, and calling CUDA's driver (only used with `--cuda`)
+- `ptx.blood`, `cuda.blood`: the base of Ichor, the CUDA engine: writing programs for NVIDIA cards, and calling CUDA's driver (only used with `--cuda`)
 - `cuda_model.blood`, `cuda_pass.blood`: a Glimmer's weights and working numbers on such a card, and a whole pass through it
 - `cuda_read.blood`, `cuda_few.blood`, `cuda_round.blood`, `cuda_plan.blood`, `cuda_weigh.blood`: multiplying by its weights there, for many tokens and for a few, rounding vectors to 8 bits for that, and choosing between them. The first two follow ninfer's `fq4_gemm.cu` ([JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows), Apache License 2.0, in `LICENSE-ninfer`), rewritten as PTX and changed
 - `cuda_look.blood`, `cuda_steps.blood`, `cuda_past.blood`, `cuda_bend.blood`: attention there, the small steps between, what is remembered, and LoRAs
