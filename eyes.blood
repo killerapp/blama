@@ -40,6 +40,9 @@ pub struct Eyes {
     pub film: FilmRules
     /// Where videos are unpacked: the folder for temporary files.
     pub scratch: str
+    /// On 8-bit matrix hardware the first so many layers are done in 16 bits and the others in 8. In Glimmer 1.0's 50
+    /// layers, rounding the first ten to 8 bits did most of the harm.
+    pub exact: u64
 }
 
 /// The most tokens two frames of a video may take, the most frames, and whether 2 by 2 patches of them are
@@ -79,7 +82,7 @@ priv fn Reader.level(f: Reader, d: [u8], name: str) -> Level fails { Unsupported
 priv fn vision_count(d: [u8], name: str) -> u64 { (gguf.get_u32(d, "clip.vision.$name") ?? 0).to_u64() }
 
 /// Reads what the picture file `d` says about the pictures of `m`.
-pub fn Eyes.load(d: [u8], m: Model, most: u64, scratch: str) -> Eyes fails { Unsupported } {
+pub fn Eyes.load(d: [u8], m: Model, most: u64, scratch: str, exact: u64) -> Eyes fails { Unsupported } {
     let info = gguf.inspect(d, d.len())
     if !info.is_ok() { fail Unsupported { what: "damaged or incomplete picture file" } }
     let kind = gguf.get_str(d, "clip.vision.projector_type") ?? gguf.get_str(d, "clip.projector_type") ?? ""
@@ -118,7 +121,7 @@ pub fn Eyes.load(d: [u8], m: Model, most: u64, scratch: str) -> Eyes fails { Uns
     let pixels = patch * patch * 3
     let cell = (pixels * 2 + 31) / 32 * 32
     Eyes {
-        layers, width, hidden, heads, head: width / heads, patch, side, cells: f.cells(d, width, pixels, cell)?, cell, spots, joins, most, scratch: scratch.clone(),
+        layers, width, hidden, heads, head: width / heads, patch, side, cells: f.cells(d, width, pixels, cell)?, cell, spots, joins, most, scratch: scratch.clone(), exact,
         eps: gguf.get_f32(d, "clip.vision.attention.layer_norm_epsilon") ?? 1e-5, turned: kind == "muse-glimmer",
         film: if kind == "muse-glimmer" { FilmRules { tokens: 144, frames: 96, pooled: false } } else { FilmRules { tokens: 256, frames: 600, pooled: true } },
         first: f.level(d, "v.pre_ln")?, last: f.level(d, "v.post_ln")?,
