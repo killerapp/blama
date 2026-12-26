@@ -255,7 +255,9 @@ test "a server's new chats start after the system message they share" {
             let (k, d, _f) = paper_desk(most)?
             k.seat.mem.cuda[0].attic = Attic.new(256 << 20)
             // The second is short, so nothing is kept of its system message. The others share one of 600 tokens.
-            let asks: Vec<(Vec<u32>, u64)> = [(chat_with(1, 600, 0, 90), 600), (chat_with(2, 100, 0, 30), 100), (chat_with(1, 600, 1, 40), 600), (chat_with(1, 600, 2, 200), 600)]
+            let asks: Vec<(Vec<u32>, u64)> = [(chat_with(1, 600, 0, 90), 600), (chat_with(2, 100, 0, 30), 100), (chat_with(1, 600, 1, 40), 600), (chat_with(1, 600, 2, 200), 600),
+                // Two apps take turns, each with new chats.
+                (chat_with(3, 700, 0, 300), 700), (chat_with(1, 600, 3, 400), 600), (chat_with(3, 700, 1, 300), 700)]
             let reused: Vec<u64> = []
             for i in 0..asks.len() {
                 let reply = Reply.plain(k.seat.model, asks[i].0, 5, 0)
@@ -271,7 +273,7 @@ test "a server's new chats start after the system message they share" {
                     assert steps < 1000
                 }
             }
-            assert reused == [0, 0, 600, 600]
+            assert reused == [0, 0, 600, 600, 0, 600, 700]
         }
     } }
 }

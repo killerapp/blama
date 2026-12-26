@@ -2,8 +2,8 @@
 
 usage: python begin.py BLAMA.exe MODEL.gguf [blama options, such as --cuda --drafter FILE --ctx 16384]
 
-Asks six chats with one system message, of about 9,000 tokens, and then two with one of their own. It does so with --cache-ram as it is
-and with --cache-ram 0. blama says how many tokens it didn't have to read.
+Two apps, A and B, have a system message of about 9,600 tokens each. First A opens three chats, then B and A take turns. Every chat is new.
+It does so with --cache-ram as it is and with --cache-ram 0. blama says how many tokens it didn't have to read.
 """
 import json, os, socket, subprocess, sys, time, urllib.request
 
@@ -26,9 +26,9 @@ for extra in ([], ['--cache-ram', '0']):
             except OSError:
                 if p.poll() is not None: sys.exit('blama ended')
                 time.sleep(0.5)
-        for i in range(8):
+        for i, app in enumerate('AAABABAB'):
             # A long question, so that what the layers with a window saw at the system message's end is gone from the card.
             question = f'Question {i}. ' + rules[i * 1500:i * 1500 + 12000] + '\nWhat is this text about?'
-            t = chat(port, rules if i < 6 else f'Rules {i}. {rules}', question)
-            print(f"chat {i + 1}: {t['cache_n']} tokens were there, {t['prompt_n']} read, {t['prompt_ms']:.0f} ms", flush=True)
+            t = chat(port, f'Rules of {app}. {rules}', question)
+            print(f"chat {i + 1}, app {app}: {t['cache_n']} tokens were there, {t['prompt_n']} read, {t['prompt_ms']:.0f} ms", flush=True)
     finally: p.kill(); p.wait()
