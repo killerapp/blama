@@ -53,6 +53,47 @@ class Server:
         r = urllib.request.Request(f'http://127.0.0.1:{self.port}{path}', json.dumps(body).encode(), {'Content-Type': 'application/json'})
         try: return 200, urllib.request.urlopen(r, timeout=60).read().decode()
         except urllib.error.HTTPError as e: return e.code, e.read().decode()
+    def ask(self, path, body):
+        code, text = self.post(path, body)
+        assert code == 200, text
+        return json.loads(text)
+    def read(self, path): return urllib.request.urlopen(f'http://127.0.0.1:{self.port}{path}', timeout=60).read().decode()
+    def text(self, path, **body):
+        """A plain completion and why it ended, after checking that streaming gives the same."""
+        choice = self.ask(path, body)['choices'][0]
+        code, text = self.post(path, {**body, 'stream': True})
+        assert code == 200 and text.endswith('data: [DONE]\n\n'), text
+        parts = [json.loads(line.removeprefix('data: ')) for line in text.split('\n\n')[:-2]]
+        assert ''.join(p['choices'][0]['text'] for p in parts) == choice['text'] and parts[-1]['choices'][0]['finish_reason'] == choice['finish_reason'] and 'usage' in parts[-1], (text, choice)
+        return choice['text'], choice['finish_reason']
+    def letter(self, **body):
+        """The blocks of an answer to Anthropic's messages and why it ended, after checking that streaming gives the same."""
+        body = {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 500, **body}
+        whole = self.ask('/v1/messages', body)
+        code, text = self.post('/v1/messages?beta=true', {**body, 'stream': True})
+        assert code == 200, text
+        blocks, open_, names = [], False, []
+        for part in text.split('\n\n')[:-1]:
+            name, data = part.split('\n')
+            e = json.loads(data.removeprefix('data: '))
+            assert name == f'event: {e["type"]}'
+            names.append(e['type'])
+            if e['type'] == 'content_block_start': assert not open_ and e['index'] == len(blocks); blocks.append(e['content_block']); open_, said = True, ''
+            if e['type'] == 'content_block_delta':
+                assert open_ and e['index'] == len(blocks) - 1
+                for k, v in e['delta'].items():
+                    if k == 'partial_json': said += v
+                    elif k != 'type': blocks[-1][k] += v
+            if e['type'] == 'content_block_stop':
+                assert open_ and e['index'] == len(blocks) - 1
+                if blocks[-1]['type'] == 'tool_use': blocks[-1]['input'] = json.loads(said)
+                open_ = False
+            if e['type'] == 'message_delta': end = e
+        assert names[0] == 'message_start' and names[-2:] == ['message_delta', 'message_stop'] and not open_, names
+        bare = lambda bs: [{k: v for k, v in b.items() if k != 'id'} for b in bs]
+        assert bare(blocks) == bare(whole['content']) and (end['delta']['stop_reason'], end['delta']['stop_sequence']) == (whole['stop_reason'], whole['stop_sequence']), (text, whole)
+        assert end['usage']['output_tokens'] == whole['usage']['output_tokens']
+        return blocks, (whole['stop_reason'], whole['stop_sequence'])
     def chat(self, **body):
         """The reply, after checking that streaming gives the same one."""
         body = {'messages': [{'role': 'user', 'content': 'hi'}], **body}
@@ -135,6 +176,8 @@ def main(blama, template):
                 assert code == 400 and why in json.loads(text)['error']['message'], (bad, code, text)
         print('calls: replies keep to a JSON schema or a grammar')
 
+        others(blama, model)
+
         # A streamed reply that waits behind another one with a long prompt.
         with Server(blama, model) as s:
             ask = lambda text: s.post('/v1/chat/completions', {'messages': [{'role': 'user', 'content': text}], 'stream': True})[1]
@@ -165,6 +208,88 @@ def main(blama, template):
             assert s.chat(tools=[TIME], tool_choice='none')[0] == 'x'
             assert s.chat(tools=[WEATHER, TIME], tool_choice={'type': 'function', 'function': {'name': 'get_time'}})[2] == [('get_time', {})]
         print('calls: only offered tools, and required ones, are called')
+
+def others(blama, model):
+    """What isn't OpenAI's chat: Anthropic's messages, plain completions, tokens, and the pages about the server."""
+    recite(model, [*message('self', 'I need', ' both.', first=True), EOM, *message('commentary', 'Let me', ' look.'), EOM,
+                   *message('get_weather', *call('get_weather', ('city', '12'), ('days', '3'))), EOM, *message('get_time', *call('get_time')), EOT])
+    offered = [{'name': t['function']['name'], 'description': 'x', 'input_schema': t['function']['parameters']} for t in (WEATHER, TIME)]
+    with Server(blama, model) as s:
+        blocks, end = s.letter(tools=offered)
+        ids = [b.pop('id') for b in blocks if b['type'] == 'tool_use']
+        assert len(set(ids)) == 2 and all(ids), ids
+        assert blocks == [{'type': 'thinking', 'thinking': 'I need both.', 'signature': ''}, {'type': 'text', 'text': 'Let me look.'},
+                          {'type': 'tool_use', 'name': 'get_weather', 'input': {'city': '12', 'days': 3}}, {'type': 'tool_use', 'name': 'get_time', 'input': {}}], blocks
+        assert end == ('tool_use', None)
+        blocks, _ = s.letter(tools=offered, tool_choice={'type': 'auto', 'disable_parallel_tool_use': True})
+        assert [b['type'] for b in blocks] == ['thinking', 'text', 'tool_use']
+        assert s.letter(tools=offered, max_tokens=30)[1] == ('max_tokens', None)
+        assert s.letter(tools=offered, stop_sequences=['me l'])[1] == ('stop_sequence', 'me l')
+
+        # The same conversation in both forms is laid out the same, so it has as many tokens.
+        picked = [{'type': 'tool_use', 'id': 'a1', 'name': 'get_weather', 'input': {'city': 'X'}}, {'type': 'tool_use', 'id': 'a2', 'name': 'get_time', 'input': {}}]
+        letter = {'system': [{'type': 'text', 'text': 'Be '}, {'type': 'text', 'text': 'brief.'}], 'tools': offered, 'messages': [{'role': 'user', 'content': 'Now?'},
+            {'role': 'assistant', 'content': [{'type': 'thinking', 'thinking': 'Hm', 'signature': 'x'}, {'type': 'text', 'text': 'Looking.'}, *picked]},
+            {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'a1', 'content': [{'type': 'text', 'text': 'rain'}]}, {'type': 'tool_result', 'tool_use_id': 'a2', 'content': 'noon'}, {'type': 'text', 'text': 'Go on.'}]}]}
+        chat = {'tools': [{'type': 'function', 'function': {'name': o['name'], 'description': 'x', 'parameters': o['input_schema']}} for o in offered], 'messages': [{'role': 'system', 'content': 'Be brief.'}, {'role': 'user', 'content': 'Now?'},
+            {'role': 'assistant', 'content': 'Looking.', 'reasoning_content': 'Hm', 'tool_calls': [{'id': c['id'], 'type': 'function', 'function': {'name': c['name'], 'arguments': json.dumps(c['input'])}} for c in picked]},
+            {'role': 'tool', 'tool_call_id': 'a1', 'content': 'rain'}, {'role': 'tool', 'tool_call_id': 'a2', 'content': 'noon'}, {'role': 'user', 'content': 'Go on.'}]}
+        laid = s.ask('/apply-template', chat)['prompt']
+        n = len(s.ask('/tokenize', {'content': laid})['tokens'])
+        assert s.ask('/v1/messages/count_tokens?beta=true', letter) == {'input_tokens': n}
+        assert s.ask('/v1/chat/completions/input_tokens', chat) == {'object': 'response.input_tokens', 'input_tokens': n}
+        first, again = (s.ask('/v1/messages', {**letter, 'max_tokens': 2})['usage'] for _ in range(2))
+        assert first['input_tokens'] + first['cache_read_input_tokens'] == n and again['input_tokens'] == 1 and again['cache_read_input_tokens'] == n - 1, (first, again)
+        # Claude Code's number at the start of its instructions changes, and the rest is still remembered.
+        for cch in ('0a1b2', 'ffff0'): used = s.ask('/v1/messages', {'system': f'x-anthropic-billing-header: cc_version=2; cch={cch}; Be brief.', 'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 1})['usage']
+        assert used['input_tokens'] == 1, used
+        for bad, why in (({'messages': []}, 'message'), ({'tools': [{'type': 'web_search_20250305', 'name': 'web_search'}]}, 'web_search'), ({'messages': [{'role': 'user', 'content': [{'type': 'audio'}]}]}, 'text'), ({'tool_choice': {'type': 'any'}}, 'tool_choice')):
+            code, text = s.post('/v1/messages', {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 5, **bad})
+            v = json.loads(text)
+            assert code == 400 and v['type'] == 'error' and v['error']['type'] == 'invalid_request_error' and why in v['error']['message'], (bad, code, text)
+    print('calls: messages as Anthropic has them, whole and streamed, with thinking, tools and counts')
+
+    recite(model, ['one', ' two', '\nthr', 'ee', EOT, 'x'])
+    with Server(blama, model) as s:
+        text = lambda **more: s.text('/v1/completions', prompt='At', **more)
+        assert text() == ('one two\nthree', 'stop') and text(stop='\nth') == ('one two', 'stop') and text(max_tokens=2) == ('one two', 'length')
+        assert s.text('/v1/completions', prompt=['At']) == s.text('/v1/completions', prompt=[ord('A'), ord('t')]) == s.text('/v1/completions', prompt=[ord('A'), 't']) == ('one two\nthree', 'stop')
+        assert text(grammar='root ::= "yes"', max_tokens=9)[0] == 'yes'
+        for bad, why in (({'prompt': None}, 'prompt'), ({'prompt': ['a', 'b']}, 'one prompt'), ({'prompt': [999999]}, '999999'), ({'echo': True}, 'echo'), ({'n': 2}, 'n and best_of'), ({'logprobs': 1}, 'logprobs'), ({'prompt': ''}, 'empty')):
+            code, answer = s.post('/v1/completions', {'prompt': 'At', **bad})
+            assert code == 400 and why in json.loads(answer)['error']['message'], (bad, code, answer)
+        whole = s.ask('/completion', {'prompt': 'At', 'return_tokens': True})
+        first = 260
+        assert (whole['content'], whole['stop_type'], whole['stopping_word'], whole['tokens'], whole['has_new_line'], whole['prompt'], whole['tokens_evaluated']) == ('one two\nthree', 'eos', '', [first, first + 1, first + 2, first + 3], True, 'At', 2), whole
+        assert s.ask('/completion', {'prompt': 'At', 'stop': [' two']})['stopping_word'] == ' two' and s.ask('/completion', {'prompt': 'At', 'n_predict': 1, 'max_tokens': 3})['stop_type'] == 'limit'
+        events = [json.loads(line.removeprefix('data: ')) for line in s.post('/completion', {'prompt': 'At', 'stream': True})[1].split('\n\n')[:-1]]
+        assert ''.join(e['content'] for e in events) == whole['content'] and [t for e in events for t in e['tokens']] == whole['tokens'] and [e['stop'] for e in events] == [False] * (len(events) - 1) + [True], events
+
+        mixed = f'é{EOT}one'
+        ids = s.ask('/tokenize', {'content': mixed})['tokens']
+        assert ids[2] == 259 and s.ask('/detokenize', {'tokens': ids}) == {'content': mixed}
+        assert len(s.ask('/tokenize', {'content': mixed, 'parse_special': False})['tokens']) == len(mixed.encode()) and s.ask('/tokenize', {})['tokens'] == []
+        pieces = s.ask('/tokenize', {'content': mixed, 'with_pieces': True})['tokens']
+        assert [p['piece'] for p in pieces[:3]] == [[0xc3], [0xa9], EOT] and [p['id'] for p in pieces] == ids
+        assert s.post('/detokenize', {'tokens': [999999]})[0] == 400
+
+        for path in ('/v1/health', '/v1/models', '/models'): s.read(path)
+        props, slots = (json.loads(s.read(p)) for p in ('/props', '/slots'))
+        assert props['model_path'] == model and props['chat_template'] == 'reasoning_effort_map' and props['total_slots'] == len(slots) == 1 and props['eos_token'] in (EOT, EOM) and props['default_generation_settings']['n_ctx'] == 8192, props
+        assert slots[0]['is_processing'] is False
+        numbers = lambda: {l.split()[0].removeprefix('llamacpp:'): float(l.split()[1]) for l in s.read('/metrics').splitlines() if l[0] != '#'}
+        before = numbers()
+        done = s.ask('/completion', {'prompt': 'And at'})
+        after = numbers()
+        grew = lambda name: after[name] - before[name]
+        assert grew('tokens_predicted_total') == done['tokens_predicted'] and grew('prompt_tokens_total') + grew('prompt_tokens_cached_total') == 6 and after['requests_processing'] == 0 and grew('prompt_seconds_total') > 0, (before, after)
+        # The pages answer while a reply is being written, and count it.
+        waiting = threading.Thread(target=s.ask, args=('/completion', {'prompt': 'long ' * 8000, 'n_predict': 1}))
+        waiting.start(); time.sleep(0.15)
+        busy, now = json.loads(s.read('/slots'))[0], numbers()
+        waiting.join()
+        assert busy['is_processing'] and 0 < busy['n_prompt_tokens_processed'] < busy['n_prompt_tokens'] == 40000 and now['requests_processing'] == 1 and now['prompt_tokens_total'] > after['prompt_tokens_total'], (busy, now)
+    print('calls: plain completions, tokens, and the pages about the server')
 
 def prompts(s, template):
     import datetime, jinja2

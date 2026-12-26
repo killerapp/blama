@@ -209,16 +209,11 @@ test "a request asks for its answer's form as llama-server takes it" {
 
 test "a server's reply is the JSON that was asked for" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
-        let m = wordy_glimmer()
-        let (_, d) = small_glimmer()
-        while m.vocab.text.len() < m.shape.words { m.vocab.text.push(std.slice.to_vec(std.bytes.of_str("zz${m.vocab.text.len()} ").view_of())); m.vocab.kind.push(1) }
-        for i in 0..m.vocab.text.len() { let _ = m.vocab.ids.insert(m.vocab.text[i].clone(), i.to_u32()) }
-        let mem = Memory.new(m, [])
-        let k = Desk { seat: Seat { model: move m, mem: move mem, places: [Place {}], most: 1, room: 512, effort: .Low, guess: false, guesses: 0 }, open: [] }
+        let (k, d) = wordy_desk()
         let whole: u64 = 0
         for seed: u64 in 0..6 {
-            let ask = std.json.decode<Ask>("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"seed\":$seed,\"temperature\":9,\"max_tokens\":150,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}}}}")?
-            k.open.push(Open { id: http.ConnId { slot: 0, gen: 1 }, reply: Reply.new(mut k.seat, ask, 0, 0, "2026-12-25")?, live: false })
+            let ask = std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"seed\":$seed,\"temperature\":9,\"max_tokens\":150,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}}}}")
+            let _ = k.take_on(http.ConnId { slot: 0, gen: 1 }, .Chat, ask.view_of(), 0, 0, "2026-12-25")?
             while k.open[0].reply.why == "" { let _ = k.work(d, [], "small")? }
             let (why, made, answer) = (k.open[0].reply.why.clone(), k.open[0].reply.made, k.open[0].answer.clone())
             k.drop_reply(http.ConnId { slot: 0, gen: 1 })
