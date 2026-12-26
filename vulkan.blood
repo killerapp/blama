@@ -13,7 +13,9 @@ pub shareable extern service Sys {
     @target(os: "windows") priv fn load_library(path: std.ffi.CStr, reserved: u64, flags: u32) -> u64 = "LoadLibraryExA";
     @target(os: "windows") priv fn get_address(lib: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
     priv fn calloc(n: std.ffi.CSize, each: std.ffi.CSize) -> u64 = "calloc";
+    priv fn free(at: u64) = "free";
     priv fn give(to: u64, @ptr bytes: [u8], n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn shift(to: u64, from: u64, n: std.ffi.CSize) -> u64 = "memmove";
     priv fn give_f32(to: u64, @ptr numbers: [f32], n: std.ffi.CSize) -> u64 = "memmove";
     priv fn take_f32(@ptr mut numbers: [f32], at: u64, n: std.ffi.CSize) -> u64 = "memcpy";
 }
@@ -85,24 +87,24 @@ pub shareable extern service Call {
 
 /// A ring of C memory for the arguments of Vulkan calls.
 @derive(Copy)
-priv struct Nest { base: u64, used: u64 }
-priv const NEST: u64 = 262144
+pub struct Nest { base: u64, used: u64 }
+pub const NEST: u64 = 262144
 
 /// Puts `v` where C can read it and answers its address.
-priv fn Nest.put<T: std.Copy>(mut n: Nest, move v: T) -> u64 needs { Native } {
+pub fn Nest.put<T: std.Copy>(mut n: Nest, move v: T) -> u64 needs { std.Unsafe } {
     let at = n.room(std.mem.size_of<T>())
     std.ffi.MutPtr.from_raw<T>(at).write(move v)
     at
 }
 /// Space for `size` bytes.
-priv fn Nest.room(mut n: Nest, size: u64) -> u64 {
+pub fn Nest.room(mut n: Nest, size: u64) -> u64 {
     // Long before the start is reached again, the calls that used it are over.
     if n.used + size > NEST { n.used = 0 }
     let at = n.base + n.used
     n.used += (size + 15) / 16 * 16
     at
 }
-priv fn peek<T: std.Copy>(at: u64) -> T needs { Native } { std.ffi.Ptr.from_raw<T>(at).read() }
+pub fn peek<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
 
 priv fn check(code: i32, what: str) fails { GpuFailure } {
     if code == 0 { return }
@@ -357,6 +359,8 @@ pub struct Device {
     /// Without a card, everything goes into `acts` instead, so that a test can check the order of
     /// steps. `made` counts the buffers and pairs, and `pairs` has each pair's buffers.
     priv dry: bool, pub acts: Vec<Act>, priv made: u64, pub pairs: Map<u64, (u64, u64)>
+    /// How many more pairs there is room for. Counted here because some drivers let more pass and others don't.
+    priv left: u32
 }
 
 /// A device without a card, which takes notes.
@@ -370,7 +374,7 @@ pub fn Device.dry() -> Device needs { Native } {
     Device {
         nest: Nest { base: 0, used: 0 }, call: none, dev: 0, queue: 0, cmds: [0, 0], fences: [0, 0], sent: [false, false], now: 0, cmd: 0,
         shape: 0, layout: 0, pool: 0, types: [], largest: std.u64.MAX, group: 1024, real: true, tiles: .None, adds: true, mark: "", tick: 0.0, bits: 0, stamps: 0, names: [[], []], spent: [],
-        dry: true, acts: [], made: 0, pairs: Map.new(),
+        dry: true, acts: [], made: 0, pairs: Map.new(), left: std.u32.MAX,
     }
 }
 
@@ -485,7 +489,7 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
     let size = v.nest.put(PoolSize { kind: 7, n: sets * 2 })
     let sets_info = v.nest.put(SetPool { kind: 33, next: 0, flags: 0, sets, sizes: 1, size })
     check(Call.r4(call.set_pool, dev, sets_info, 0, out), what)?
-    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest, group: card.group, real: card.kind != 4, tiles: card.tiles, adds: card.adds, mark: card.mark.clone(), tick: card.tick, bits: peek<u32>(list + family.to_u64() * 24 + 8), stamps: 0, names: [[], []], spent: [], dry: false, acts: [], made: 0, pairs: Map.new() }
+    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest, group: card.group, real: card.kind != 4, tiles: card.tiles, adds: card.adds, mark: card.mark.clone(), tick: card.tick, bits: peek<u32>(list + family.to_u64() * 24 + 8), stamps: 0, names: [[], []], spent: [], dry: false, acts: [], made: 0, pairs: Map.new(), left: sets }
     d.start()?
     d
 }
@@ -581,6 +585,8 @@ pub fn Device.pair(mut d: Device, a: Buffer, b: Buffer) -> u64 needs { Native } 
         d.repair(d.made, a, b)
         return d.made
     }
+    if d.left == 0 { fail GpuFailure { what: "more pairs of buffers than were asked for" } }
+    d.left -= 1
     let shapes = d.nest.put(d.shape)
     let info = d.nest.put(SetInfo { kind: 34, next: 0, pool: d.pool, n: 1, shapes })
     let out = d.nest.put<u64>(0)
@@ -590,14 +596,23 @@ pub fn Device.pair(mut d: Device, a: Buffer, b: Buffer) -> u64 needs { Native } 
     set
 }
 
+/// A pair of the same piece of a buffer twice: bytes `from` to `to`. `from` is a multiple of 256.
+pub fn Device.pair_from(mut d: Device, a: Buffer, from: u64, to: u64) -> u64 needs { Native } fails { GpuFailure } {
+    let set = d.pair(a, a)?
+    if !d.dry { d.point(set, 0, a, from, to - from); d.point(set, 1, a, from, to - from) }
+    set
+}
+
 /// Points an existing pair at other buffers. No recorded work may still be using it.
 pub fn Device.repair(mut d: Device, set: u64, a: Buffer, b: Buffer) needs { Native } {
     if d.dry { d.pairs.insert(set, (a.buf, b.buf)); return }
-    for i: u32 in 0..2 {
-        let buffer = d.nest.put(BufferPart { buf: if i == 0 { a.buf } else { b.buf }, at: 0, size: std.u64.MAX })
-        let write = d.nest.put(SetWrite { kind: 35, next: 0, set, binding: i, item: 0, n: 1, what: 7, image: 0, buffer, texel: 0 })
-        Call.update_sets(d.call.update, d.dev, 1, write, 0, 0)
-    }
+    d.point(set, 0, a, 0, std.u64.MAX)
+    d.point(set, 1, b, 0, std.u64.MAX)
+}
+priv fn Device.point(mut d: Device, set: u64, binding: u32, b: Buffer, at: u64, size: u64) needs { Native } {
+    let buffer = d.nest.put(BufferPart { buf: b.buf, at, size })
+    let write = d.nest.put(SetWrite { kind: 35, next: 0, set, binding, item: 0, n: 1, what: 7, image: 0, buffer, texel: 0 })
+    Call.update_sets(d.call.update, d.dev, 1, write, 0, 0)
 }
 
 priv fn Device.start(mut d: Device) needs { Native } fails { GpuFailure } {

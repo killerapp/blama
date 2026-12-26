@@ -1,0 +1,50 @@
+[
+ {
+  "ask": "How many units of Gaff were moved in week 7? Answer with the number only.",
+  "answer": "3217"
+ },
+ {
+  "ask": "How many units of Rudder were moved in week 11? Answer with the number only.",
+  "answer": "1304"
+ },
+ {
+  "ask": "How many units of Buoy were moved in week 3? Answer with the number only.",
+  "answer": "3979"
+ },
+ {
+  "ask": "How many units of Yoke were moved in week 12? Answer with the number only.",
+  "answer": "231"
+ },
+ {
+  "ask": "How many units of Mast were moved in week 5? Answer with the number only.",
+  "answer": "2027"
+ },
+ {
+  "ask": "How many units of Keel bolt were moved in week 9? Answer with the number only.",
+  "answer": "8151"
+ },
+ {
+  "ask": "How many kilograms did parcel NE3136 weigh? Answer with the number only.",
+  "answer": "27"
+ },
+ {
+  "ask": "How many kilograms did parcel SW6237 weigh? Answer with the number only.",
+  "answer": "458"
+ },
+ {
+  "ask": "How many kilograms did parcel XL6448 weigh? Answer with the number only.",
+  "answer": "643"
+ },
+ {
+  "ask": "How many kilograms did parcel ZR5927 weigh? Answer with the number only.",
+  "answer": "271"
+ },
+ {
+  "ask": "What is the code of the parcel in line 6 of the small print? Answer with the code only.",
+  "answer": "CN3779"
+ },
+ {
+  "ask": "What is the code of the parcel in line 16 of the small print? Answer with the code only.",
+  "answer": "GJ8807"
+ }
+]

@@ -1,0 +1,136 @@
+namespace blama
+
+// A Glimmer on an NVIDIA card through CUDA: which models can go there, their weights and what they remember, and
+// where a pass keeps its numbers.
+
+/// Matrices that are multiplied by the same vectors, one below the other, as one. A result has the rows of the
+/// first, then those of the second and so on, so the card starts one step instead of up to four. The weights are in two
+/// planes, one after the other in `span`; see cuda_read.blood.
+pub struct Joined { pub span: Span_, pub cols: u64, pub rows: u64, pub first: Vec<u64> }
+
+/// The addresses of the two planes.
+pub fn Joined.weights(j: Joined) -> u64 { j.span.at }
+pub fn Joined.scales(j: Joined) -> u64 { j.span.at + j.rows * (j.cols / 2) }
+/// Bytes that both take for `t`.
+pub fn planes(t: Tensor) -> u64 { t.rows * (t.cols / 256) * 136 }
+
+/// What takes weights apart into those planes: a program, and room on the card for `WEIGHTS_AT_ONCE` blocks.
+@derive(Copy)
+pub struct Splitter { pub kernel: Kernel, pub room: Span_ }
+priv const WEIGHTS_AT_ONCE: u64 = 262144
+pub fn Cuda.splitter(mut c: Cuda) -> Splitter needs { Cudas } fails { GpuFailure } { Splitter { kernel: c.load(split_program())?, room: c.span(WEIGHTS_AT_ONCE * 144)? } }
+/// Gives the room back once all weights are there.
+pub fn Cuda.drop_splitter(mut c: Cuda, s: Splitter) needs { Cudas } fails { GpuFailure } { c.unload(s.kernel)?; c.drop_span(s.room)? }
+
+/// Whether a matrix can be used there: Q4_K, with a scale and an offset for whole blocks.
+pub fn joins(d: [u8], t: Tensor) -> bool { t.kind == .Q4_K && t.cols % 256 == 0 && flat(d, t) }
+
+/// Copies `parts` to the card as one matrix.
+pub fn Cuda.join(mut c: Cuda, s: Splitter, d: [u8], parts: [Tensor]) -> Joined needs { Cudas } fails { GpuFailure } {
+    let (cols, rows, first): (u64, u64, Vec<u64>) = (parts[0].cols, 0, [])
+    for t in parts {
+        assert t.kind == .Q4_K && t.cols == cols
+        first.push(rows)
+        rows += t.rows
+    }
+    let blocks = cols / 256
+    let j = Joined { span: c.span(rows * blocks * 136)?, cols, rows, first }
+    for i in 0..parts.len() {
+        let (t, done) = (parts[i], 0u64)
+        while done < t.rows * blocks {
+            let n = std.num.min(t.rows * blocks - done, WEIGHTS_AT_ONCE)
+            c.write(s.room, 0, d[t.at + done * 144..t.at + (done + n) * 144])?
+            c.run(s.kernel, [s.room.at, j.weights(), j.scales()], [(j.first[i] * blocks + done).to_u32(), n.to_u32()], (n + 255) / 256, 1)?
+            done += n
+        }
+    }
+    move j
+}
+
+/// One layer's weights by the vectors they are multiplied by: the queries, keys, values and attention gate; what puts the
+/// heads together; the two halves of the feed-forward step's first part; and its second part.
+pub struct Stored { pub looks: Joined, pub o: Joined, pub feeds: Joined, pub down: Joined }
+
+/// Where each step keeps its numbers in the working memory, counted in floats. For every token, `looked` has its
+/// queries, keys, values and gate next to each other, and `fed` its two halves of the feed-forward step.
+@derive(Copy)
+pub struct Spots { pub x: u64, pub a: u64, pub looked: u64, pub mixed: u64, pub fed: u64, pub o: u64, pub angles: u64, pub scores: u64, pub packed: u64, pub tops: u64, pub lists: u64, pub look: u64 }
+
+/// How many tokens to read at once through CUDA, the first that the card has room for. A core multiplies 128 rows of weights
+/// by 128 tokens at a time, and an RTX 4090 has 128 cores. With 512 tokens, the matrices with 6,656 rows make 208 such
+/// groups, so the second round of cores is only five eighths full. With 1,024 they make three full rounds, and `weigh_plan` has
+/// smaller groups do the rest. By its count, larger batches than that keep the cores no busier.
+pub const CUDA_BATCHES: [u64; 2] = [1024, 512]
+
+/// What the driver takes beside what blama asks for, such as for programs. A guess, on the safe side.
+priv const DRIVERS: u64 = 512 << 20
+
+/// Which of `CUDA_BATCHES` to use on a card with `memory` bytes, `spare` of them free, where they take `sizes`. None if even
+/// the last is too much. More tokens at once are only worth it in memory that is really free: Windows moves what
+/// doesn't fit to the computer's own memory and tells nobody, and then everything is slow.
+pub fn batch_that_fits(sizes: [u64; 2], memory: u64, spare: u64) -> Option<u64> {
+    // Leave a tenth of the card for the screen and other programs.
+    let most = memory / 10 * 9
+    if sizes[0] <= most && sizes[0] + DRIVERS <= spare { return .Some(CUDA_BATCHES[0]) }
+    if sizes[1] <= most { .Some(CUDA_BATCHES[1]) } else { .None }
+}
+
+/// Room for `batch` tokens at once after up to `room` remembered ones, and how many floats that takes.
+pub fn spots(s: Shape, batch: u64, room: u64) -> (Spots, u64) {
+    let all = s.heads * s.head
+    let next: u64 = 0
+    let x = next; next += batch * s.width
+    let a = next; next += batch * s.width
+    let looked = next; next += batch * (all * 2 + s.kv_heads * s.head * 2)
+    let mixed = next; next += batch * all
+    let fed = next; next += batch * s.hidden * 2
+    let o = next; next += batch * s.width
+    let angles = next; next += batch * s.head
+    let scores = next; next += ABREAST * s.words
+    // Vectors rounded to 8 bits, and three words for every 256 of their numbers.
+    let packed = next
+    let most = std.num.max(std.num.max(s.width, s.hidden), all)
+    next += batch * (most / 4 + (most / 256 + 1) * 3)
+    let tops = next; next += ABREAST * TOPS * 2
+    let lists = next; next += ABREAST * lists_size(s.words, TOPS)
+    // What `Cuda.look` finds in its first step: a head and four more numbers for every query of every piece. A prompt
+    // has one piece. Fewer queries have as many as make `CROWD` groups, of up to 64 queries each.
+    let look = next; next += std.num.max(batch * s.heads + s.kv_heads * 64, CROWD * 64) * (s.head + 4)
+    (Spots { x, a, looked, mixed, fed, o, angles, scores, packed, tops, lists, look }, next)
+}
+
+/// Why this model has to stay on Vulkan, or nothing if CUDA can run it.
+pub fn not_for_cuda(m: Model, d: [u8]) -> Option<str> {
+    if m.shape.family != .MuseGlimmer { return .Some("only Glimmer runs through CUDA so far") }
+    if !joins(d, m.out) { return .Some("the scores' weights are in another format than Q4_K with even blocks") }
+    for i in 0..m.layers.len() {
+        let y = m.layers.get_view(i)
+        let .Some(y) = y else { break }
+        for b in y.bends { if !bends_well(b) { return .Some("the LoRA has a shape that blama's CUDA steps don't do") } }
+        let .Some(gate) = y.attn_gate else { return .Some("layer $i has no attention gate") }
+        for t in [y.q, y.k, y.v, gate, y.o, y.up, y.gate, y.down] {
+            if !joins(d, t) { return .Some("layer $i has weights in another format than Q4_K with even blocks") }
+        }
+        if y.q.cols != y.k.cols || y.q.cols != y.v.cols || y.q.cols != gate.cols || y.up.cols != y.gate.cols { return .Some("layer $i has matrices that don't fit together") }
+    }
+    .None
+}
+
+/// Bytes of the card a model takes with room for `room` remembered tokens, `most` of them in layers with a window.
+pub fn cuda_size(m: Model, batch: u64, room: u64, most: u64) -> u64 {
+    let s = m.shape
+    let sum = spots(s, batch, room).1 * 4 + planes(m.out) + m.bend_size(batch)
+    for i in 0..m.layers.len() {
+        let y = m.layers.get_view(i)
+        let .Some(y) = y else { break }
+        for t in [y.q, y.k, y.v, y.attn_gate ?? y.q, y.o, y.up, y.gate, y.down] { sum += planes(t) }
+        sum += (if y.sliding { std.num.min(room, most) } else { room }) * s.kv_heads * s.head * 4
+    }
+    sum
+}
+
+/// Puts layer `y` on the card.
+pub fn Cuda.store(mut c: Cuda, by: Splitter, d: [u8], y: Layer) -> Stored needs { Cudas } fails { GpuFailure } {
+    let .Some(gate) = y.attn_gate else { fail GpuFailure { what: "a layer without an attention gate" } }
+    Stored { looks: c.join(by, d, [y.q, y.k, y.v, gate])?, o: c.join(by, d, [y.o])?, feeds: c.join(by, d, [y.up, y.gate])?, down: c.join(by, d, [y.down])? }
+}

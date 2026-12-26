@@ -1,0 +1,182 @@
+namespace blama
+
+// Videos for Muse Glimmer. The model gets two frames for every second, in pairs, with the time written before each
+// pair. Which frames those are, and what the prompt says about them, follows Meta's own way of preparing videos,
+// as llama.cpp does. ffmpeg and ffprobe, which have to be installed, take the file apart.
+
+/// What ffprobe says about a video: pixels as they are shown, frames per second, and how many frames there are.
+pub struct Reel { pub w: u64, pub h: u64, pub rate: f64, pub frames: u64 }
+
+/// What is known of a video that was unpacked before: the size of its frames in patches, and their times. So one
+/// that comes back in the next request needn't be unpacked again.
+pub struct Known { pub mark: [u8; 32], pub wide: u64, pub high: u64, pub times: Vec<str> }
+/// How many videos to know.
+priv const KNOWN: u64 = 32
+
+/// How long ffmpeg may take, in seconds.
+priv const PATIENCE: u64 = 300
+/// Kinds of files ffmpeg may open. Playlists aren't among them, since those can name other files.
+priv const REELS: str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg,asf,gif"
+
+/// Which frames of a video the model gets: two for every second, an even number, spread over all of it. The last
+/// steps are counted from the end, in 32 bits, as PyTorch's `linspace` does.
+pub fn pick_frames(frames: u64, rate: f64, most: u64) -> Vec<u64> {
+    if frames == 0 { return [] }
+    let n = std.num.min((frames.to_f64() * 2.0 / rate).to_u64(), std.num.min(most, frames))
+    n = std.num.min(std.num.max(n / 2 * 2, 2), frames)
+    let last = frames - 1
+    if n == 1 { return [0] }
+    let step = last.to_f32() / (n - 1).to_f32()
+    let out: Vec<u64> = []
+    for i in 0..n - 1 {
+        // One rounding only, as a processor's fused step has. 64 bits hold the product exactly.
+        out.push(if i < n / 2 { (i.to_f32() * step).to_u64() } else { (last.to_f64() - step.to_f64() * (n - 1 - i).to_f64()).to_f32().to_u64() })
+    }
+    out.push(last)
+    out
+}
+
+/// The time of each pair, as the prompt says it.
+pub fn pair_times(picked: Vec<u64>, rate: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..(picked.len() + 1) / 2 { out.push(std.text.fmt_f64_fixed(picked[i * 2].to_f64() / rate, 1)) }
+    out
+}
+
+/// "30000/1001" as a number, or 0.
+priv fn ratio(text: str) -> f64 {
+    let sides = text.trim().replace(":", "/").split("/")
+    let up = std.num.parse_f64(sides[0]) ?? 0.0
+    let down = if sides.len() > 1 { std.num.parse_f64(sides[1]) ?? 0.0 } else { 1.0 }
+    if down > 0.0 && up > 0.0 { up / down } else { 0.0 }
+}
+
+/// Reads what ffprobe wrote, a line for each fact.
+pub fn read_reel(text: str) -> Reel {
+    let r = Reel { w: 0, h: 0, rate: 0.0, frames: 0 }
+    let (shape, turned) = (1.0f64, false)
+    for line in text.lines() {
+        let cut = line.find("=") ?? 0
+        if cut == 0 { continue }
+        let v = line[cut + 1..line.len()].trim()
+        match line[0..cut] {
+            "width" => r.w = std.num.parse_u64(v) ?? 0,
+            "height" => r.h = std.num.parse_u64(v) ?? 0,
+            "r_frame_rate" => r.rate = ratio(v),
+            "sample_aspect_ratio" => { let k = ratio(v); if k >= 0.1 && k <= 10.0 { shape = k } }
+            "rotation" => { let k = std.num.parse_i64(v) ?? 0; turned = k % 180 == 90 || k % 180 == -90 }
+            "nb_frames" | "nb_read_packets" => { let n = std.num.parse_u64(v) ?? 0; if n > 0 { r.frames = n } }
+            _ => (),
+        }
+    }
+    r.w = (r.w.to_f64() * shape + 0.5).to_u64()
+    if turned { std.mem.swap(mut r.w, mut r.h) }
+    r
+}
+
+/// Runs ffmpeg or ffprobe, and answers what it wrote.
+priv fn ask_ffmpeg(name: str, args: Vec<str>) -> str needs { std.sys.Process } fails { BadChat } {
+    let c = std.sys.command(name)
+    for a in args { std.sys.arg(mut c, a) }
+    std.sys.timeout(mut c, PATIENCE * 1000000000)
+    let o = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => fail BadChat { why: "videos need ffmpeg and ffprobe, and $name can't be started here" } }
+    if o.timed_out { fail BadChat { why: "a video takes too long to unpack" } }
+    if !(o.status is .Code { code: 0 }) { fail BadChat { why: "a video can't be read: it is damaged, or not a video" } }
+    o.stdout
+}
+
+priv fn joined(a: Vec<str>, b: Vec<str>) -> Vec<str> { let out = a.clone(); for s in b { out.push(s.clone()) }; out }
+
+/// What picks `frames` in ffmpeg's language. Halves in brackets keep it from nesting deeply.
+priv fn choice(frames: [u64]) -> str {
+    let n = frames.len()
+    if n == 1 { "eq(n,${frames[0]})" } else { "(${choice(frames[0..n / 2])}+${choice(frames[n / 2..n])})" }
+}
+
+/// Puts frames that lie one after the other in `raw` into pairs. A last one without a partner is its own.
+pub fn pairs(raw: [u8], wide: u64, high: u64, patch: u64, pooled: bool, mark: [u8; 32]) -> Vec<Shown> {
+    let size = wide * high * patch * patch * 3
+    let n = raw.len() / size
+    let out: Vec<Shown> = []
+    for i in 0..(n + 1) / 2 {
+        let rgb = std.slice.to_vec(raw[i * 2 * size..(i * 2 + 1) * size])
+        let next = std.num.min(i * 2 + 1, n - 1)
+        rgb.append_copy(std.slice.to_vec(raw[next * size..(next + 1) * size]))
+        out.push(Shown { wide, high, rgb, pair: true, pooled, mark: pair_mark(mark, i, wide, high) })
+    }
+    out
+}
+
+/// Pairs of a known video, without their pixels.
+priv fn Known.pairs(k: Known, pooled: bool) -> Vec<Shown> {
+    [Shown { wide: k.wide, high: k.high, rgb: [], pair: true, pooled, mark: pair_mark(k.mark, i, k.wide, k.high) } for i in 0..k.times.len()]
+}
+
+/// Tells the pairs of all videos and all pictures apart.
+priv fn pair_mark(film: [u8; 32], i: u64, wide: u64, high: u64) -> [u8; 32] {
+    let all: Vec<u8> = []
+    for b in film { all.push(b) }
+    for v in [i, wide, high] { for k: u64 in 0..4 { all.push((v >> (k * 8) & 255).to_u8()) } }
+    std.crypto.sha256(all)
+}
+
+/// Takes a video apart, unless it was seen before. Then its frames stay out, and `Scene.unpack` gets them if they
+/// are needed after all.
+pub fn Eyes.film(e: Eyes, mut m: Model, move file: Vec<u8>) -> Scene needs { std.sys.Process, std.sys.Fs } fails { BadChat } {
+    for t in ["<|vid_start|>", "<|vid_frame_separator|>", "<|vid_end|>"] { if m.vocab.find(t) is .None { fail BadChat { why: "this model has no tokens for videos" } } }
+    let mark = std.crypto.sha256(file)
+    for k in m.pictures.films { if k.mark == mark { return Scene { shown: k.pairs(e.film.pooled), times: k.times.clone(), film: move file } } }
+    let (known, shown) = e.unpack(file, mark)?
+    let times = known.times.clone()
+    if m.pictures.films.len() >= KNOWN { m.pictures.films = m.pictures.films.slice(1, m.pictures.films.len()) }
+    m.pictures.films.push(move known)
+    Scene { shown, times, film: move file }
+}
+
+/// Brings back the frames of a video that was known.
+pub fn Scene.unpack(mut s: Scene, e: Eyes) needs { std.sys.Process, std.sys.Fs } fails { BadChat } {
+    let (_, shown) = e.unpack(s.film, std.crypto.sha256(s.film))?
+    if shown.len() != s.shown.len() { fail BadChat { why: "a video came out differently the second time" } }
+    s.shown = move shown
+}
+
+/// ffmpeg reads from a file and writes to another, both in a folder of their own that goes away afterwards.
+priv fn Eyes.unpack(e: Eyes, file: [u8], mark: [u8; 32]) -> (Known, Vec<Shown>) needs { std.sys.Process, std.sys.Fs } fails { BadChat } {
+    try {
+        let folder = std.r#test.TempDir.new_in(e.scratch, "blama-video")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let (from, to) = (folder.join("in")?, folder.join("out")?)
+        std.sys.Fs.write(from, std.slice.to_vec(file))?
+        e.unpack_file(from, to, mark)?
+    } catch {
+        std.sys.IoError { .. } => fail BadChat { why: "a video can't be unpacked: the folder for temporary files can't be used" }
+        BadChat { why } => fail BadChat { why }
+    }
+}
+
+priv fn Eyes.unpack_file(e: Eyes, from: str, to: str, mark: [u8; 32]) -> (Known, Vec<Shown>) needs { std.sys.Process, std.sys.Fs } fails { BadChat, std.sys.IoError } {
+    let safe: Vec<str> = ["-v", "error", "-format_whitelist", REELS, "-protocol_whitelist", "file"]
+    let ask = joined(safe, ["-select_streams", "v:0", "-show_entries", "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames:stream_side_data=rotation", "-of", "default=noprint_wrappers=1", from.clone()])
+    let r = read_reel(ask_ffmpeg("ffprobe", ask)?)
+    if r.w == 0 || r.h == 0 || r.rate <= 0.0 { fail BadChat { why: "a video has no pictures in it" } }
+    if r.frames == 0 {
+        // Some files don't say how many frames they have, so they are counted.
+        let count = joined(safe, ["-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "default=noprint_wrappers=1", from.clone()])
+        r.frames = read_reel(ask_ffmpeg("ffprobe", count)?).frames
+    }
+    let picked = pick_frames(r.frames, r.rate, e.film.frames)
+    if picked.len() == 0 { fail BadChat { why: "a video has no pictures in it" } }
+    let side: u64 = if e.film.pooled { 4 } else { 2 }
+    let (x, y) = fit(r.w, r.h, e.patch * side, e.film.tokens)
+    let (wide, high) = (x * side, y * side)
+    // Frames are made RGB before they shrink, as when Python does both.
+    let how = "select='${choice(picked)}',format=rgb24,scale=${wide * e.patch}:${high * e.patch}:flags=lanczos+accurate_rnd+full_chroma_int"
+    let make = joined(joined(["-nostdin", "-y"], safe), ["-i", from.clone(), "-map", "0:v:0", "-vf", how, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", to.clone()])
+    let _ = ask_ffmpeg("ffmpeg", make)?
+    let raw = std.sys.Fs.read(to)?
+    let shown = pairs(raw, wide, high, e.patch, e.film.pooled, mark)
+    if shown.len() == 0 { fail BadChat { why: "a video has no pictures in it" } }
+    // A file may promise more frames than it holds.
+    let times = pair_times(picked, r.rate).slice(0, std.num.min((picked.len() + 1) / 2, shown.len()))
+    (Known { mark, wide, high, times }, shown)
+}

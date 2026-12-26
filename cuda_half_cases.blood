@@ -1,0 +1,86 @@
+namespace blama
+
+/// A matrix of format `kind` with made-up numbers, as words.
+priv fn made_matrix(kind: Kind, cols: u64, rows: u64, mut seed: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if kind == .Q4_K {
+        for _b in 0..rows * cols / 256 {
+            seed = random_step(seed)
+            out.push((0.01 + (seed >> 9 & 7).to_f32() / 1000.0).to_f16().to_bits().to_u32() | (0.02 + (seed >> 14 & 7).to_f32() / 500.0).to_f16().to_bits().to_u32() << 16)
+            for _i: u64 in 0..35 { seed = random_step(seed); out.push((seed >> 7 & 0xffffffff).to_u32()) }
+        }
+        return out
+    }
+    let x = mixed_up(mut seed, cols * rows, 2.0)
+    if kind == .F32 { return bits_of(x) }
+    for i in 0..x.len() / 2 {
+        let (a, b) = if kind == .F16 { (x[i * 2].to_f16().to_bits().to_u32(), x[i * 2 + 1].to_f16().to_bits().to_u32()) } else { (x[i * 2].to_bits() >> 16, x[i * 2 + 1].to_bits() >> 16) }
+        out.push(a | b << 16)
+    }
+    out
+}
+
+/// How far off a sum of these products may be when tensor cores add them up in 32 bits, 8 at a time. An RTX 40 (and, going by
+/// "Accurate Models of NVIDIA Tensor Cores", arXiv 2512.07004, an RTX 30) lines up the 8 products and the sum so far with
+/// the largest of the nine, drops what is below 24 bits after its first one, adds them, and drops what
+/// doesn't fit into a float. It never rounds up, so errors pile up instead of cancelling out.
+fn tensor_bound(products: [f64]) -> f64 {
+    let (sum, off): (f64, f64) = (0.0, 0.0)
+    let (line, float): (f64, f64) = (1.0 / 16777216.0, 1.0 / 8388608.0)
+    let i: u64 = 0
+    while i < products.len() {
+        let most = sum.abs() + off
+        for p in products[i..i + 8] { most = std.num.max(most, p.abs()); sum += p }
+        // Nine numbers lose less than one place each.
+        off += 9.0 * line * most
+        off += float * (sum.abs() + off)
+        i += 8
+    }
+    // The known answer is a float too.
+    off + sum.abs() * line
+}
+
+/// Checks `few` answers, spread out.
+pub fn half_case(s: Halving, rows: u64, n: u64, few: u64) -> CudaCase {
+    let seed: u64 = 21
+    let d = made_matrix(s.kind, s.cols, rows, mut seed)
+    let bytes: Vec<u8> = []
+    for w in d { put_word(mut bytes, w) }
+    let x = [(v * 256.0).round() / 256.0 for v in mixed_up(mut seed, s.cols * n, 2.0)]
+    let packed: Vec<u32> = []
+    for i in 0..x.len() / 2 { packed.push(x[i * 2].to_f16().to_bits().to_u32() | x[i * 2 + 1].to_f16().to_bits().to_u32() << 16) }
+    let stride = rows + 12
+    let want: Vec<(u64, f32)> = []
+    let (row, bounds, products): (Vec<f32>, Vec<f64>, Vec<f64>) = ([], [], [])
+    for c in 0..few {
+        let (r, v) = if few >= rows * n { (c % rows, c / rows % n) } else { (c * 37 % rows, c * 5 % n) }
+        row.clear()
+        read_row(bytes, Tensor { kind: s.kind, at: 0, cols: s.cols, rows }, r, mut row)
+        let sum: f64 = 0.0
+        products.clear()
+        for i in 0..s.cols { let p = row[i].to_f16().to_f64() * x[v * s.cols + i].to_f64(); products.push(p); sum += p }
+        bounds.push(tensor_bound(products))
+        want.push((v * stride + r, sum.to_f32()))
+    }
+    CudaCase {
+        program: half_program(s), given: [.Words(d), .Words(packed), .Room(n * stride)], counts: [rows.to_u32(), n.to_u32(), stride.to_u32()],
+        x: (n + s.wide - 1) / s.wide, y: (rows + s.tall - 1) / s.tall, out: 2, want, slack: 0.0, bounds, weights: (rows * s.cols * n).to_f64() / 1000000000.0,
+    }
+}
+pub fn half_cases() -> Vec<CudaCase> {
+    [
+        half_case(Halving { kind: .Q4_K, cols: 768, tall: 64, wide: 16 }, 76, 16, 1216), half_case(Halving { kind: .Q4_K, cols: 256, tall: 32, wide: 32 }, 32, 40, 1280),
+        half_case(Halving { kind: .Q4_K, cols: 512, tall: 16, wide: 16 }, 16, 3, 48), half_case(Halving { kind: .BF16, cols: 512, tall: 16, wide: 16 }, 36, 15, 540),
+        half_case(Halving { kind: .F16, cols: 512, tall: 32, wide: 16 }, 32, 7, 224), half_case(Halving { kind: .F32, cols: 256, tall: 16, wide: 32 }, 20, 33, 660),
+    ]
+}
+/// Sizes like a drafter's, for a real card. The last are what it does with 512 tokens of a prompt.
+pub fn long_half_cases() -> Vec<CudaCase> {
+    let all: Vec<CudaCase> = []
+    for tall: u64 in [16u64, 32, 64] {
+        all.push(half_case(Halving { kind: .Q4_K, cols: 6656, tall, wide: 16 }, 19968, 16, 60))
+        all.push(half_case(Halving { kind: .BF16, cols: 6656, tall, wide: 16 }, 1664, 16, 60))
+    }
+    for kind in [Kind.Q4_K, .BF16] { all.push(half_case(Halving { kind, cols: 13312, tall: 32, wide: 32 }, 6656, 512, 60)) }
+    all
+}

@@ -1,0 +1,417 @@
+namespace blama
+
+// Rules for what a reply may look like, in the format llama.cpp calls GBNF, and which tokens keep to them.
+// schema.blood writes such rules for a JSON schema.
+
+/// Rules that can't be used.
+pub struct BadGrammar { pub why: str }
+
+/// One step of a rule. Characters are any of `ranges[from..to]`, or with `not` any but those.
+@derive(Copy, Eq)
+priv enum GrammarStep { Chars { not: bool, from: u32, to: u32 }, Rule { id: u32 }, End }
+
+/// Rules as steps one after another. A rule has several ways to go, and each is told by its first step.
+pub struct Grammar { priv steps: Vec<GrammarStep>, priv ranges: Vec<(u32, u32)>, priv rules: Vec<Vec<u32>>, priv root: u32 }
+
+/// More repetitions than this are as good as no limit, as in llama.cpp.
+priv const MOST_REPEATS: u64 = 2000
+/// The most steps, so that repetitions of repetitions can't fill the memory.
+priv const MOST_STEPS: u64 = 1000000
+/// How deep brackets may lie in each other.
+priv const DEEPEST: u64 = 200
+
+/// A symbol while rules are read: ways to go, each a list of steps.
+priv struct Route { steps: Vec<GrammarStep> }
+priv struct GrammarReader { b: Vec<u8>, at: u64, names: Map<str, u32>, shown: Vec<str>, rules: Vec<Option<Vec<Route>>>, ranges: Vec<(u32, u32)>, size: u64 }
+
+pub fn Grammar.read(text: str) -> Grammar fails { BadGrammar } {
+    let r = GrammarReader { b: std.slice.to_vec(std.bytes.of_str(text).view_of()), at: 0, names: Map.new(), shown: [], rules: [], ranges: [], size: 0 }
+    r.blank(true)
+    while r.at < r.b.len() {
+        let name = r.name()?
+        r.blank(false)
+        if !(r.take("::=")) { fail BadGrammar { why: "the grammar needs ::= after $name" } }
+        r.blank(true)
+        let id = r.id_of(name)
+        if r.rules[id.to_u64()] is .Some(_) { fail BadGrammar { why: "the grammar has two rules called $name" } }
+        let ways = r.ways(false, 0)?
+        r.rules[id.to_u64()] = .Some(move ways)
+        if r.at < r.b.len() && r.b[r.at] != '\n' && r.b[r.at] != '\r' { fail BadGrammar { why: "the grammar's rule $name has something unexpected: ${r.near()}" } }
+        r.blank(true)
+    }
+    let .Some(root) = r.id("root") else { fail BadGrammar { why: "the grammar has no rule called root" } }
+    let g = Grammar { steps: [], ranges: r.ranges.clone(), rules: [], root }
+    for i in 0..r.rules.len() {
+        let rule = r.rules.get_view(i)
+        let .Some(rule) = rule else { break }
+        let .Some(ways) = rule else { fail BadGrammar { why: "the grammar has no rule called ${r.shown[i]}" } }
+        let starts: Vec<u32> = []
+        for w in ways {
+            starts.push(g.steps.len().to_u32())
+            for s in w.steps { g.steps.push(s) }
+            g.steps.push(.End)
+        }
+        g.rules.push(starts)
+    }
+    g.check_loops(r.shown)?
+    g
+}
+
+/// A rule that can come back to itself before a character is written would never end.
+priv fn Grammar.check_loops(g: Grammar, names: Vec<str>) fails { BadGrammar } {
+    // Rules that may write nothing.
+    let empty: Vec<bool> = Vec.filled(g.rules.len(), false)
+    let more = true
+    while more {
+        more = false
+        for i in 0..g.rules.len() {
+            if empty[i] { continue }
+            for start in g.rules[i] {
+                let at = start.to_u64()
+                while g.steps[at] is .Rule { id } && empty[id.to_u64()] { at += 1 }
+                if g.steps[at] == .End { empty[i] = true; more = true; break }
+            }
+        }
+    }
+    // 1 while what a rule begins with is looked at, 2 after it.
+    let seen: Vec<u8> = Vec.filled(g.rules.len(), 0)
+    for i in 0..g.rules.len() {
+        if seen[i] != 0 { continue }
+        // Rules being looked at, and which of the rules they begin with is next.
+        let path: Vec<(u64, u64)> = [(i, 0)]
+        seen[i] = 1
+        while path.len() > 0 {
+            let (rule, nth) = path[path.len() - 1]
+            let next: Option<u64> = .None
+            let count: u64 = 0
+            for start in g.rules[rule] {
+                let at = start.to_u64()
+                while g.steps[at] is .Rule { id } {
+                    if count == nth && next is .None { next = .Some(id.to_u64()) }
+                    count += 1
+                    if !empty[id.to_u64()] { break }
+                    at += 1
+                }
+                if next is .Some(_) { break }
+            }
+            let .Some(to) = next else { seen[rule] = 2; path.truncate(path.len() - 1); continue }
+            path[path.len() - 1] = (rule, nth + 1)
+            if seen[to] == 1 { fail BadGrammar { why: "the grammar's rule ${names[to]} begins with itself" } }
+            if seen[to] == 0 { seen[to] = 1; path.push((to, 0)) }
+        }
+    }
+}
+
+priv fn GrammarReader.near(r: GrammarReader) -> str { std.text.from_utf8_lossy(r.b.view_of()[r.at..std.num.min(r.at + 20, r.b.len())]) }
+priv fn GrammarReader.peek(r: GrammarReader) -> u8 { if r.at < r.b.len() { r.b[r.at] } else { 0 } }
+priv fn GrammarReader.take(mut r: GrammarReader, what: str) -> bool {
+    let n = what.len()
+    if r.at + n > r.b.len() { return false }
+    for i in 0..n { if r.b[r.at + i] != what.byte(i) { return false } }
+    r.at += n
+    true
+}
+/// Skips spaces and comments, and with `lines` line ends too.
+priv fn GrammarReader.blank(mut r: GrammarReader, lines: bool) {
+    while r.at < r.b.len() {
+        let c = r.b[r.at]
+        if c == '#' { while r.at < r.b.len() && r.b[r.at] != '\n' && r.b[r.at] != '\r' { r.at += 1 } }
+        else if c == ' ' || c == '\t' || (lines && (c == '\n' || c == '\r')) { r.at += 1 }
+        else { return }
+    }
+}
+priv fn name_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' }
+priv fn GrammarReader.name(mut r: GrammarReader) -> str fails { BadGrammar } {
+    let from = r.at
+    while name_byte(r.peek()) { r.at += 1 }
+    if r.at == from { fail BadGrammar { why: "the grammar needs a name at: ${r.near()}" } }
+    std.text.from_utf8_lossy(r.b.view_of()[from..r.at])
+}
+priv fn GrammarReader.id(r: GrammarReader, name: str) -> Option<u32> { let id = r.names.get(name) catch { NotFound { .. } => return .None }; .Some(id) }
+priv fn GrammarReader.id_of(mut r: GrammarReader, name: str) -> u32 {
+    if r.id(name) is .Some(id) { return id }
+    let id = r.new_rule(name)
+    r.names.insert(name.clone(), id)
+    id
+}
+priv fn GrammarReader.new_rule(mut r: GrammarReader, name: str) -> u32 {
+    r.rules.push(.None)
+    r.shown.push(name.clone())
+    (r.rules.len() - 1).to_u32()
+}
+/// A new rule without a name of its own.
+priv fn GrammarReader.hide(mut r: GrammarReader, move ways: Vec<Route>) -> GrammarStep {
+    let id = r.new_rule("(...)")
+    r.rules[id.to_u64()] = .Some(move ways)
+    .Rule { id }
+}
+
+/// A character, maybe written as \n, \x41, \u0041 or the like.
+priv fn GrammarReader.char(mut r: GrammarReader) -> u32 fails { BadGrammar } {
+    if r.peek() == '\\' {
+        let c = if r.at + 1 < r.b.len() { r.b[r.at + 1] } else { 0 }
+        let digits: u64 = if c == 'x' { 2 } else if c == 'u' { 4 } else if c == 'U' { 8 } else { 0 }
+        if digits > 0 {
+            let value: u32 = 0
+            for i in 0..digits {
+                let h = if r.at + 2 + i < r.b.len() { r.b[r.at + 2 + i] } else { 0 }
+                let v = if h >= '0' && h <= '9' { h - '0' } else if h >= 'a' && h <= 'f' { h - 'a' + 10 } else if h >= 'A' && h <= 'F' { h - 'A' + 10 }
+                    else { fail BadGrammar { why: "the grammar needs $digits digits at: ${r.near()}" } }
+                value = value << 4 | v.to_u32()
+            }
+            r.at += 2 + digits
+            return value
+        }
+        let value: u32 = if c == 't' { 9 } else if c == 'n' { 10 } else if c == 'r' { 13 } else if c == '\\' || c == '"' || c == '[' || c == ']' || c == '-' { c.to_u32() }
+            else { fail BadGrammar { why: "the grammar has an unknown escape at: ${r.near()}" } }
+        r.at += 2
+        return value
+    }
+    if r.at >= r.b.len() { fail BadGrammar { why: "the grammar ends too early" } }
+    // The text was a str, so its characters are whole.
+    let first = r.b[r.at]
+    let more: u64 = if first >= 0xf0 { 3 } else if first >= 0xe0 { 2 } else if first >= 0xc0 { 1 } else { 0 }
+    let value = first.to_u32() & (if more == 0 { 0x7f } else { 0x3fu32 >> more.to_u32() })
+    for i in 1..more + 1 { value = value << 6 | (r.b[r.at + i].to_u32() & 0x3f) }
+    r.at += more + 1
+    value
+}
+
+/// Ways with a | between them.
+priv fn GrammarReader.ways(mut r: GrammarReader, inside: bool, depth: u64) -> Vec<Route> fails { BadGrammar } {
+    let all: Vec<Route> = [r.way(inside, depth)?]
+    while r.peek() == '|' {
+        r.at += 1
+        r.blank(true)
+        all.push(r.way(inside, depth)?)
+    }
+    all
+}
+
+priv fn GrammarReader.way(mut r: GrammarReader, inside: bool, depth: u64) -> Route fails { BadGrammar } {
+    let out: Vec<GrammarStep> = []
+    // Where the last symbol begins, which is what a repetition is about.
+    let last: u64 = 0
+    while r.at < r.b.len() {
+        let c = r.peek()
+        if c == '"' {
+            r.at += 1
+            last = out.len()
+            while r.peek() != '"' || r.at >= r.b.len() {
+                let v = r.char()?
+                r.ranges.push((v, v))
+                let n = r.ranges.len().to_u32()
+                out.push(.Chars { not: false, from: n - 1, to: n })
+            }
+            r.at += 1
+        } else if c == '[' {
+            r.at += 1
+            let not = r.take("^")
+            let from = r.ranges.len().to_u32()
+            while r.peek() != ']' || r.at >= r.b.len() {
+                let low = r.char()?
+                let high = low
+                if r.peek() == '-' && r.at + 1 < r.b.len() && r.b[r.at + 1] != ']' { r.at += 1; high = r.char()? }
+                r.ranges.push((low, high))
+            }
+            r.at += 1
+            last = out.len()
+            out.push(.Chars { not, from, to: r.ranges.len().to_u32() })
+        } else if c == '.' {
+            r.at += 1
+            last = out.len()
+            out.push(.Chars { not: true, from: 0, to: 0 })
+        } else if c == '(' {
+            if depth >= DEEPEST { fail BadGrammar { why: "the grammar has too many brackets in each other" } }
+            r.at += 1
+            r.blank(true)
+            let ways = r.ways(true, depth + 1)?
+            if r.peek() != ')' { fail BadGrammar { why: "the grammar needs a ) at: ${r.near()}" } }
+            r.at += 1
+            last = out.len()
+            let rule = r.hide(move ways)
+            out.push(rule)
+        } else if c == '*' || c == '+' || c == '?' || c == '{' {
+            if last == out.len() { fail BadGrammar { why: "the grammar repeats nothing at: ${r.near()}" } }
+            r.at += 1
+            let (least, most): (u64, Option<u64>) = if c == '*' { (0, .None) } else if c == '+' { (1, .None) } else if c == '?' { (0, .Some(1)) } else { r.times()? }
+            r.repeat(mut out, last, least, most)?
+            // It can be repeated again as a whole.
+            let whole = std.slice.to_vec(out[last..out.len()])
+            out.truncate(last)
+            let rule = r.hide([Route { steps: whole }])
+            out.push(rule)
+        } else if name_byte(c) {
+            let name = r.name()?
+            last = out.len()
+            let id = r.id_of(name)
+            out.push(.Rule { id })
+        } else { break }
+        r.blank(inside)
+        r.size += 1
+    }
+    if r.at > r.b.len() { fail BadGrammar { why: "the grammar ends too early" } }
+    Route { steps: out }
+}
+
+/// What stands in {}, after the {.
+priv fn GrammarReader.times(mut r: GrammarReader) -> (u64, Option<u64>) fails { BadGrammar } {
+    r.blank(true)
+    let .Some(least) = r.number() else { fail BadGrammar { why: "the grammar needs a number at: ${r.near()}" } }
+    let most: Option<u64> = .Some(least)
+    r.blank(true)
+    if r.take(",") { r.blank(true); most = r.number(); r.blank(true) }
+    if !(r.take("}")) { fail BadGrammar { why: "the grammar needs a } at: ${r.near()}" } }
+    if least > MOST_REPEATS { fail BadGrammar { why: "the grammar repeats something at least $least times; $MOST_REPEATS is the most" } }
+    if most is .Some(n) {
+        if n < least { fail BadGrammar { why: "the grammar repeats something at least $least and at most $n times" } }
+        if n > MOST_REPEATS { most = .None }
+    }
+    (least, most)
+}
+priv fn GrammarReader.number(mut r: GrammarReader) -> Option<u64> {
+    let from = r.at
+    let n: u64 = 0
+    while r.peek() >= '0' && r.peek() <= '9' { n = std.num.min(n * 10 + (r.b[r.at] - '0').to_u64(), 1000000); r.at += 1 }
+    if r.at > from { .Some(n) } else { .None }
+}
+
+/// Repeats the steps from `last` on. What may be left out goes into rules that each hold one and then the next rule, or nothing.
+priv fn GrammarReader.repeat(mut r: GrammarReader, mut out: Vec<GrammarStep>, last: u64, least: u64, most: Option<u64>) fails { BadGrammar } {
+    let one = std.slice.to_vec(out[last..out.len()])
+    out.truncate(last)
+    r.size += one.len() * (std.num.max(least, most ?? least) + 1)
+    if r.size > MOST_STEPS { fail BadGrammar { why: "the grammar repeats too much" } }
+    for _i in 0..least { out.append_copy(one) }
+    if most is .Some(n) {
+        let next: Option<GrammarStep> = .None
+        for _i in least..n {
+            let steps = one.clone()
+            if next is .Some(s) { steps.push(s) }
+            next = .Some(r.hide([Route { steps }, Route { steps: [] }]))
+        }
+        if next is .Some(s) { out.push(s) }
+        return
+    }
+    let id = r.new_rule("(...)")
+    let steps = one.clone()
+    steps.push(.Rule { id })
+    r.rules[id.to_u64()] = .Some([Route { steps }, Route { steps: [] }])
+    out.push(.Rule { id })
+}
+
+/// Follows a text through a grammar. It may be in several places at once.
+pub struct Follow {
+    priv g: Grammar
+    /// The steps to go on with after a rule, and the one to go on with after that one's rule. The first is none.
+    priv back: Vec<(u32, u32)>
+    /// The characters that may come next, as steps, each with what to go on with after its rule.
+    priv open: Vec<(u32, u32)>
+    /// Whether the text may end here.
+    pub done: bool
+    /// The start of a character, how many bytes it lacks, and the least it may become: a smaller one would have fewer bytes.
+    priv part: u32, priv lacks: u32, priv least: u32
+}
+
+/// Ready to follow a text through these rules.
+pub fn begin(rules: str) -> Follow fails { BadGrammar } {
+    let f = Follow { g: Grammar.read(rules)?, back: [(0, 0)], open: [], done: false, part: 0, lacks: 0, least: 0 }
+    let left: Vec<(u32, u32)> = []
+    for start in f.g.rules[f.g.root.to_u64()] { left.push((start, 0)) }
+    f.settle(mut left)
+    if !f.done && f.open.len() == 0 { fail BadGrammar { why: "the grammar allows nothing, or can be in too many places at once" } }
+    f
+}
+
+/// The most places a text may be in at once, and the most steps to find them. Rules that need more would be too slow to follow.
+priv const MOST_PLACES: u64 = 4096
+priv const MOST_LOOKS: u64 = 100000
+
+/// Goes on from each of `left`, a step and what comes after its rule, to the characters that may come next.
+priv fn Follow.settle(mut f: Follow, mut left: Vec<(u32, u32)>) {
+    let looks: u64 = 0
+    while left.len() > 0 {
+        looks += 1
+        if looks > MOST_LOOKS || f.open.len() > MOST_PLACES { f.open.clear(); f.done = false; return }
+        let (at, then) = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        match f.g.steps[at.to_u64()] {
+            .Chars { .. } => { if !f.open.contains((at, then)) { f.open.push((at, then)) } }
+            .End => { if then == 0 { f.done = true } else { left.push(f.back[then.to_u64()]) } }
+            .Rule { id } => {
+                // At the end of a rule, there is nothing of it to come back to. That keeps long texts from piling up.
+                let next = if f.g.steps[at.to_u64() + 1] == .End { then } else { f.back.push((at + 1, then)); (f.back.len() - 1).to_u32() }
+                for i in 0..f.g.rules[id.to_u64()].len() { left.push((f.g.rules[id.to_u64()][i], next)) }
+            }
+        }
+    }
+}
+
+/// Whether step `at` takes one of the characters from `low` to `high`.
+priv fn Follow.takes(f: Follow, at: u32, low: u32, high: u32) -> bool {
+    let .Chars { not, from, to } = f.g.steps[at.to_u64()] else { return false }
+    if !not {
+        for i in from.to_u64()..to.to_u64() { let (a, b) = f.g.ranges[i]; if a <= high && b >= low { return true } }
+        return false
+    }
+    // For one character this is exact. For the start of one, a range that has all it can become rules it out.
+    for i in from.to_u64()..to.to_u64() { let (a, b) = f.g.ranges[i]; if a <= low && b >= high { return false } }
+    true
+}
+
+/// Goes on by some bytes, which may end within a character. False if they don't fit, and then `f` can't be used any more.
+pub fn Follow.go(mut f: Follow, bytes: [u8]) -> bool {
+    for b in bytes {
+        if f.lacks > 0 {
+            if b & 0xc0 != 0x80 { return false }
+            f.part = f.part << 6 | (b & 0x3f).to_u32()
+            f.lacks -= 1
+        } else if b < 0x80 { f.part = b.to_u32() }
+        else if b >= 0xc2 && b < 0xf5 {
+            f.lacks = if b >= 0xf0 { 3 } else if b >= 0xe0 { 2 } else { 1 }
+            f.part = b.to_u32() & (0x3fu32 >> f.lacks)
+            f.least = if b >= 0xf0 { 0x10000 } else if b >= 0xe0 { 0x800 } else { 0x80 }
+        } else { return false }
+        if f.lacks > 0 {
+            let from = f.part << (6 * f.lacks)
+            let (low, high) = (std.num.max(from, f.least), std.num.min(from + (1u32 << (6 * f.lacks)) - 1, 0x10ffff))
+            if high < low || low >= 0xd800 && high <= 0xdfff { return false }
+            let any = false
+            for (at, _) in f.open { if f.takes(at, low, high) { any = true; break } }
+            if !any { return false }
+            continue
+        }
+        if f.part >= 0x80 && (f.part < f.least || f.part > 0x10ffff || f.part >= 0xd800 && f.part <= 0xdfff) { return false }
+        let left: Vec<(u32, u32)> = []
+        for (at, then) in f.open { if f.takes(at, f.part, f.part) { left.push((at + 1, then)) } }
+        if left.len() == 0 { return false }
+        f.open.clear()
+        f.done = false
+        f.settle(mut left)
+    }
+    true
+}
+
+/// Whether `bytes` could come next. Leaves `f` as it was.
+pub fn Follow.fits(mut f: Follow, bytes: [u8]) -> bool {
+    if bytes.len() == 0 { return false }
+    // Most tokens that don't fit don't from their first byte on.
+    let b = bytes[0].to_u32()
+    if f.lacks == 0 && b < 0x80 {
+        let any = false
+        for (at, _) in f.open { if f.takes(at, b, b) { any = true; break } }
+        if !any { return false }
+    }
+    let (kept, open, done, part, lacks, least) = (f.back.len(), f.open.clone(), f.done, f.part, f.lacks, f.least)
+    let good = f.go(bytes)
+    f.back.truncate(kept)
+    f.open = open
+    f.done = done
+    f.part = part
+    f.lacks = lacks
+    f.least = least
+    good
+}
+
+/// Whether the text has to end here.
+pub fn Follow.over(f: Follow) -> bool { f.done && f.open.len() == 0 }

@@ -1,0 +1,228 @@
+namespace blama
+
+// The weight step of cuda_read.blood for a few vectors, such as one new token or a round of guesses, and for up to
+// some 200. The weights are the same and so are the results. With few vectors, the card can multiply
+// faster than its memory brings the weights, so what counts is to keep asking for them: every warp loads the next block
+// while it multiplies this one, straight into its registers. This too follows ninfer's fq4_gemm.cu (Apache
+// License 2.0, see LICENSE-ninfer).
+
+/// What a group makes: 16 * `down` rows by 8 * `wide` vectors. `parts` warps share the columns of each 16 rows.
+@derive(Copy, Eq)
+pub struct Sheet { pub wide: u64, pub down: u64, pub parts: u64 }
+
+pub fn Sheet.rows(s: Sheet) -> u64 { s.down * 16 }
+pub fn Sheet.vectors(s: Sheet) -> u64 { s.wide * 8 }
+pub fn Sheet.threads(s: Sheet) -> u64 { s.down * s.parts * 32 }
+/// Bytes of shared memory: the warps that share columns leave their sums there for the first of them.
+pub fn Sheet.shares(s: Sheet) -> u64 { if s.parts > 1 { s.down * s.parts * s.wide * 512 } else { 0 } }
+
+/// All that a warp needs of one block.
+priv struct Held {
+    a: [[[Val; 4]; 2]; 2], b: Vec<[[[Val; 4]; 2]; 2]>, scale: [Val; 2], less: [Val; 2], about: Vec<About>
+    /// The bytes with its rows' weights in each column kept apart, and how far up in them those are.
+    apart: [[Val; 2]; 2], up: [Val; 2]
+}
+
+priv struct Few {
+    k: Ptx, s: Sheet, rounds: Bytes8, blocks: i64
+    /// Where the first block is of the weights and scales of a thread's first row, of its vector in the first eight,
+    /// and of what goes with its first vector. The others are at known distances.
+    a: Val, scales: Val, b: Val, about: Val, apart: Val
+    /// The same for the weights of its row's whole blocks.
+    whole: Val, columns: Val
+    /// The columns kept apart in the block that is loaded next.
+    coming: Vec<Val>, f: Vec<[Val; 4]>, none: Val
+}
+
+/// Asks for everything of block `block`, and for the columns kept apart in `after`, which is loaded next.
+priv fn Few.load(mut r: Few, block: Val, after: Val) -> Held {
+    let a = [[four(mut r.k), four(mut r.k)], [four(mut r.k), four(mut r.k)]]
+    let (scale, less, apart): ([Val; 2], [Val; 2], [[Val; 2]; 2]) = ([.Num(0), .Num(0)], [.Num(0), .Num(0)], [[.Num(0), .Num(0)], [.Num(0), .Num(0)]])
+    let (at, at_scales, at_b, at_about) = (r.k.reach(r.a, block, 128), r.k.reach(r.scales, block, 8), r.k.reach(r.b, block, 256), r.k.reach(r.about, block, r.rounds.wide().to_i64()))
+    for row: u64 in 0..2 {
+        let down = row.to_i64() * 8 * r.blocks
+        for half: u64 in 0..2 { r.k.line("ld.global.nc.v4.b32 ${braced(a[half][row])}, ${spot_text(at, down * 128 + half.to_i64() * 64)}") }
+        let two = [r.k.real(), r.k.real()]
+        r.k.line("ld.global.nc.v2.f32 ${braced(two)}, ${spot_text(at_scales, down * 8)}")
+        scale[row] = two[0]
+        less[row] = two[1]
+    }
+    for i in 0..r.rounds.kept() {
+        let c = r.coming[i]
+        let byte = r.k.words("add.s32", [r.k.words("shl.b32", [r.k.words("shr.u32", [c, .Num(6)]), .Num(5)]), r.k.words("and.b32", [c, .Num(31)])])
+        let at = r.k.reach(r.whole, r.k.times(block, 128, byte), 1)
+        for row: u64 in 0..2 { apart[i][row] = r.k.word(); r.k.load("ld.global.nc.u8", apart[i][row], at, row.to_i64() * 1024 * r.blocks) }
+    }
+    let (b, about): (Vec<[[[Val; 4]; 2]; 2]>, Vec<About>) = ([], [])
+    let at_apart = if r.rounds.kept() > 0 { r.k.reach(r.apart, block, 4) } else { r.apart }
+    for n in 0..r.s.wide {
+        let to = [[four(mut r.k), four(mut r.k)], [four(mut r.k), four(mut r.k)]]
+        for half: u64 in 0..2 { for part: u64 in 0..2 { r.k.line("ld.global.nc.v4.b32 ${braced(to[half][part])}, ${spot_text(at_b, n.to_i64() * 2048 * r.blocks + (half * 128 + part * 16).to_i64())}") } }
+        b.push(to)
+        let e = About { scale: [.Num(0), .Num(0)], sum: [.Num(0), .Num(0)], lacks: [[.Num(0), .Num(0)], [.Num(0), .Num(0)]] }
+        for v: u64 in 0..2 {
+            let on = (n * 8 + v).to_i64() * r.blocks
+            e.sum[v] = r.k.real()
+            if r.rounds == .Token { r.k.load("ld.global.nc.f32", e.sum[v], at_about, on * 4) } else {
+                e.scale[v] = r.k.real()
+                r.k.line("ld.global.nc.v2.f32 ${braced([e.scale[v], e.sum[v]])}, ${spot_text(at_about, on * 8)}")
+            }
+            if r.rounds.kept() > 0 { e.lacks[v][0] = r.k.word(); r.k.load("ld.global.nc.b32", e.lacks[v][0], at_apart, on * 4) }
+        }
+        about.push(e)
+    }
+    let up: [Val; 2] = [.Num(0), .Num(0)]
+    for i in 0..r.rounds.kept() { up[i] = r.k.words("and.b32", [r.k.words("shr.u32", [r.coming[i], .Num(3)]), .Num(4)]) }
+    r.load_columns(after)
+    // Nothing here uses what was just asked for, which would make the warp wait.
+    Held { a, b, scale, less, about, apart, up }
+}
+
+priv fn Few.load_columns(mut r: Few, block: Val) {
+    let kept = r.rounds.kept()
+    if kept == 0 { return }
+    let last = r.k.words("min.u32", [block, .Num(r.blocks - 1)])
+    let at = r.k.reach(r.columns, last, kept.to_i64() * 4)
+    for i in 0..kept { r.k.load("ld.global.nc.u32", r.coming[i], at, i.to_i64() * 4) }
+}
+
+/// Multiplies a block and adds it to the results.
+priv fn Few.sum(mut r: Few, h: Held) {
+    let apart = h.apart
+    for i in 0..r.rounds.kept() { for row: u64 in 0..2 { apart[i][row] = r.k.words("and.b32", [r.k.words("shr.u32", [h.apart[i][row], h.up[i]]), .Num(15)]) } }
+    // The sums begin with what the columns kept apart lack. Adding that at the end would hold more registers than there are.
+    let (sums, was): (Vec<[Val; 4]>, Vec<[Val; 4]>) = ([], [])
+    for n in 0..r.s.wide {
+        sums.push(four(mut r.k))
+        let from = [r.none, r.none, r.none, r.none]
+        for row: u64 in 0..2 { for v: u64 in 0..2 { for i in 0..r.rounds.kept() {
+            let lacks = r.k.words("bfe.s32", [h.about[n].lacks[v][0], .Num(16 * i.to_i64()), .Num(16)])
+            from[row * 2 + v] = r.k.words("mad24.lo.s32", [apart[i][row], lacks, from[row * 2 + v]])
+        } } }
+        was.push(from)
+    }
+    for half: u64 in 0..2 { for j: u64 in 0..4 {
+        let a = r.k.part(h.a[half][0][j], h.a[half][1][j])
+        for n in 0..r.s.wide {
+            let b = h.b[n][half][j / 2]
+            r.k.tensor(sums[n], a, [b[j % 2 * 2], b[j % 2 * 2 + 1]], if half + j == 0 { was[n] } else { sums[n] })
+        }
+    } }
+    let less = [r.k.reals("neg.f32", [h.less[0]]), r.k.reals("neg.f32", [h.less[1]])]
+    // Nothing is left to add for the columns kept apart, whose scales are those of their block.
+    let rounds: Bytes8 = if r.rounds == .Token { .Token } else { .Blocks(0) }
+    for n in 0..r.s.wide { r.k.add_up(rounds, r.f[n], sums[n], h.about[n], h.scale, less, apart) }
+}
+
+/// The weight step for `cols` columns with groups that make `s`. It takes the same addresses as `read_program`, and
+/// two counts: rows, at least 16, and vectors. There has to be room for as many vectors as its groups make.
+pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet) -> Program {
+    assert cols % 256 == 0 && cols > 0 && rounds.kept() <= 2
+    let k = Ptx.new()
+    let blocks = (cols / 256).to_i64()
+    let parts = s.parts.to_i64()
+    let (weights, scales, vectors, about, apart, columns, out) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4), k.address(5), k.address(6))
+    let (rows, count) = (k.count(7), k.count(8))
+    let (me, gx, gy) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let (warp, lane) = (k.words("shr.u32", [me, .Num(5)]), k.words("and.b32", [me, .Num(31)]))
+    let part = k.words("rem.u32", [warp, .Num(parts)])
+    let down = k.words("div.u32", [warp, .Num(parts)])
+    let (g, q) = (k.words("shr.u32", [lane, .Num(2)]), k.words("and.b32", [lane, .Num(3)]))
+    // The last 16 rows are moved back until they are full.
+    let row_want = k.times(k.times(gy, s.down.to_i64(), down), 16, .Num(0))
+    let row = k.add(k.words("min.u32", [row_want, k.add(rows, .Num(-16))]), g)
+    let whole = k.reach(weights, row, blocks * 128)
+    let tile = k.times(gx, s.wide.to_i64() * 8, .Num(0))
+    let nth = k.times(q, 2, tile)
+    let (a, at_scales) = (k.reach(whole, q, 16), k.reach(scales, row, blocks * 8))
+    let b = k.reach(k.reach(vectors, k.add(tile, g), blocks * 256), q, 32)
+    let (at_about, at_apart) = (k.reach(about, nth, blocks * rounds.wide().to_i64()), k.reach(apart, nth, if rounds == .Token { 4 } else { blocks * 4 }))
+    let f: Vec<[Val; 4]> = []
+    for _n in 0..s.wide { f.push([k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)])]) }
+    let coming: Vec<Val> = []
+    for _i in 0..rounds.kept() { coming.push(k.word()) }
+    let r = Few { s, rounds, blocks, a, scales: at_scales, b, about: at_about, apart: at_apart, whole, columns, coming, f, none: k.words("mov.b32", [.Num(0)]), k }
+    let block = r.k.words("mov.b32", [part])
+    let past = r.k.asks("setp.ge.u32", [block, .Num(blocks)])
+    if blocks < parts { r.k.only(past, "bra summed") }
+    r.load_columns(block)
+    // Two sets of registers take turns: one is multiplied while the other is loaded.
+    let one = r.load(block, r.k.add(block, .Num(parts)))
+    let turn = r.k.label()
+    r.k.op("add.s32", block, [block, .Num(parts)])
+    r.k.op("setp.ge.u32", past, [block, .Num(blocks)])
+    r.k.only(past, "bra last_one")
+    let two = r.load(block, r.k.add(block, .Num(parts)))
+    r.sum(one)
+    r.k.op("add.s32", block, [block, .Num(parts)])
+    r.k.op("setp.ge.u32", past, [block, .Num(blocks)])
+    r.k.only(past, "bra last_two")
+    r.reload(one, block)
+    r.sum(two)
+    r.k.line("bra again$turn")
+    r.k.mark("last_one")
+    r.sum(one)
+    r.k.line("bra summed")
+    r.k.mark("last_two")
+    r.sum(two)
+    r.k.mark("summed")
+    let first = r.k.asks("setp.eq.u32", [part, .Num(0)])
+    if s.parts > 1 { r.gather(warp, lane, first) }
+    for n in 0..s.wide { for v: u64 in 0..2 {
+        let nth = r.k.add(nth, .Num((n * 8 + v).to_i64()))
+        let on = r.k.asks("and.pred", [first, r.k.asks("setp.lt.u32", [nth, count])])
+        let base = r.k.longs("add.s64", [out, r.k.longs("shl.b64", [r.k.longs("mul.wide.u32", [nth, rows]), .Num(2)])])
+        let scale = r.k.real()
+        if rounds == .Token { r.k.load("ld.global.nc.f32", scale, r.apart, ((n * 8 + v) * 4).to_i64()) }
+        for i: u64 in 0..2 {
+            let to = r.k.add(row, .Num(i.to_i64() * 8))
+            let on = r.k.asks("and.pred", [on, r.k.asks("setp.ge.u32", [to, row_want])])
+            let x = r.f[n][i * 2 + v]
+            if rounds == .Token { x = r.k.reals("mul.rn.f32", [x, scale]) }
+            let at = r.k.reach(base, to, 4)
+            r.k.only(on, "st.global.f32 ${spot_text(at, 0)}, ${x.text()}")
+        }
+    } }
+    move r.k.done("a few vectors by $cols columns", s.threads(), s.shares(), 7, 2)
+}
+
+/// Loads block `block` into the registers of `to`.
+priv fn Few.reload(mut r: Few, to: Held, block: Val) {
+    let new = r.load(block, r.k.add(block, .Num(r.s.parts.to_i64())))
+    let moves: Vec<(Val, Val)> = []
+    for half: u64 in 0..2 { for i: u64 in 0..2 { for j: u64 in 0..4 {
+        moves.push((to.a[half][i][j], new.a[half][i][j]))
+        for n in 0..r.s.wide { moves.push((to.b[n][half][i][j], new.b[n][half][i][j])) }
+    } } }
+    for i: u64 in 0..2 {
+        moves.push((to.scale[i], new.scale[i]))
+        moves.push((to.less[i], new.less[i]))
+        for c in 0..r.rounds.kept() { moves.push((to.apart[c][i], new.apart[c][i])) }
+        for n in 0..r.s.wide {
+            moves.push((to.about[n].sum[i], new.about[n].sum[i]))
+            if r.rounds != .Token { moves.push((to.about[n].scale[i], new.about[n].scale[i])) }
+            if r.rounds.kept() > 0 { moves.push((to.about[n].lacks[i][0], new.about[n].lacks[i][0])) }
+        }
+    }
+    for c in 0..r.rounds.kept() { moves.push((to.up[c], new.up[c])) }
+    // The assembler sees that these are the same registers, and leaves the moves out.
+    for (a, b) in moves { r.k.op(if a is .Real(_) { "mov.f32" } else { "mov.b32" }, a, [b]) }
+}
+
+/// Adds up what the warps that share columns have, in the first of them.
+priv fn Few.gather(mut r: Few, warp: Val, lane: Val, first: Val) {
+    let stage = r.k.stage()
+    let mine = r.k.times(warp, r.s.wide.to_i64() * 512, r.k.times(lane, 16, stage))
+    for n in 0..r.s.wide { r.k.line("@!${first.text()} st.shared.v4.f32 ${spot_text(mine, n.to_i64() * 512)}, ${braced(r.f[n])}") }
+    r.k.meet()
+    r.k.line("@!${first.text()} bra gathered")
+    for p in 1..r.s.parts { for n in 0..r.s.wide {
+        let x = [r.k.real(), r.k.real(), r.k.real(), r.k.real()]
+        r.k.line("ld.shared.v4.f32 ${braced(x)}, ${spot_text(mine, ((p * r.s.wide + n) * 512).to_i64())}")
+        for i: u64 in 0..4 { r.k.op("add.rn.f32", r.f[n][i], [r.f[n][i], x[i]]) }
+    } }
+    r.k.mark("gathered")
+}
+
+/// A place to jump to by name.
+pub fn Ptx.mark(mut k: Ptx, name: str) { k.code.push(name); k.code.push(":\n") }

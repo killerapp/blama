@@ -1,0 +1,351 @@
+/// Conversations in the attic (cuda_attic.blood). The first tests follow only the copies on the paper NVIDIA card: every token's keys
+/// and values are numbers that say which token of which text they belong to, so any copy to a wrong place shows. The last ones run whole
+/// passes, and want the same bits as from a conversation that was never put away.
+namespace blama
+
+priv const WINDOW: u64 = 40
+priv const KEYS: u64 = 16
+
+/// What layer `l` remembers of token `t` of the text `ids`: something that depends on every token up to it.
+priv fn codes(ids: Vec<u32>) -> Vec<u32> {
+    let (out, sum): (Vec<u32>, u64) = ([], 7)
+    for t in ids { sum = random_step(sum + t.to_u64()) % 1000000; out.push(sum.to_u32()) }
+    out
+}
+
+/// A conversation with two layers that remember everything, three with a window and a drafter with two, on the paper card.
+priv struct Desk_ { priv c: Cuda, priv f: Follower, priv t: CudaTalk, priv s: Attic, priv ids: Vec<u32>, priv asked: u64, priv fetched: u64, priv stowed: u64, priv early: u64 }
+
+priv fn Desk_.new(limit: u64, whole: bool) -> Desk_ needs { Cudas } fails { GpuFailure, Fault } {
+    let c = Cuda.on_paper()
+    let shape = Shape { family: .MuseGlimmer, layers: 5, width: 256, hidden: 512, heads: 4, kv_heads: 1, head: KEYS / 2, words: 512, train_ctx: 8192, eps: 1e-5, window: WINDOW, logit_scale: 0.5, logit_cap: 30.0 }
+    let t = c.new_talk(shape, [true, false, true, false, true], 24, 700, whole)?
+    t.draft.push(DraftPast { layers: c.span_pairs([200 * 8, 200 * 8])?, kept: Kept { from: 0, held: 0 }, each: 8, window: 30 })
+    Desk_ { c: move c, f: Follower.new()?, t: move t, s: Attic.new(limit, 32), ids: [], asked: 0, fetched: 0, stowed: 0, early: 0 }
+}
+
+/// Reads the tokens `more`: checks that all they look at is there, and writes what is remembered of them.
+priv fn Desk_.read(mut k: Desk_, more: Vec<u32>) needs { Cudas, std.test.Asserts } fails { GpuFailure, Fault } {
+    let (start, n) = (k.ids.len(), more.len())
+    k.ids.append_copy(more)
+    if k.t.stowed is .Some((id, same)) { k.t.stowed = .Some((id, std.num.min(same, start))) }
+    let want = codes(k.ids)
+    let rolling = k.c.make_way(mut k.t.past, start, n)?
+    let Berth { at: drafted, moved } = k.t.draft[0].kept.take(start, n, 30, 200)
+    if moved is .Some(from) { for (keys, values) in k.t.draft[0].layers { k.c.slide(keys, values, from, 30, 8)? } }
+    k.f.follow(mut k.c)?
+    let places: Vec<(Span_, Span_, u64, u64, u64)> = []
+    for l in 0..5u64 {
+        let (keys, values) = k.t.layers[l]
+        places.push(if l % 2 == 0 { (keys, values, rolling, std.num.min(start, WINDOW - 1), KEYS / 4) } else { (keys, values, start, start, KEYS / 4) })
+    }
+    // The drafter may know less than its window, but nothing wrong.
+    for (keys, values) in k.t.draft[0].layers { places.push((keys, values, drafted, std.num.min(drafted, 29), 2)) }
+    for l in 0..places.len() {
+        let (keys, values, at, seen, words) = places[l]
+        for (what, side) in [(keys, 0u64), (values, 1)] {
+            let got = k.f.memory.words(what.at + (at - seen) * words * 4, seen * words)?
+            for i in 0..got.len() { assert got[i] == want[start - seen + i / words] + ((l * 2 + side) * 1000000).to_u32() }
+            let new: Vec<u32> = []
+            for i in 0..n { for _j in 0..words { new.push(want[start + i] + ((l * 2 + side) * 1000000).to_u32()) } }
+            k.f.memory.put(what.at + at * words * 4, new)?
+        }
+    }
+}
+
+/// Does for a prompt what `Memory.turn_up` and `Memory.rewind` do. Answers how many of its tokens needn't be read.
+priv fn Desk_.ask(mut k: Desk_, prompt: Vec<u32>, reply: u64) -> u64 needs { Cudas, std.test.Asserts } fails { GpuFailure, Fault } {
+    let same = std.num.min(same_start(k.ids, prompt), prompt.len() - 1)
+    let (len, asked) = (k.ids.len(), k.asked)
+    let (cuda, ids) = (k.t.past.forget.clone(), k.ids.clone())
+    let left = if same >= len { len } else { cuda.rewind(same) }
+    let found = k.s.best(prompt, WINDOW)
+    if found is .Some((_, n)) && n <= left { found = .None }
+    if left + 5 < asked || found is .Some(_) {
+        if k.c.put_away(mut k.s, mut k.t, ids, asked, if found is .Some((id, _)) { .Some(id) } else { .None })? { k.stowed += 1 }
+    }
+    if found is .Some((id, n)) {
+        k.c.fetch(mut k.s, mut k.t, id, n)?
+        k.ids = std.slice.to_vec(prompt[0..n])
+        k.fetched += 1
+        left = n
+    } else if left < k.ids.len() {
+        left = k.t.past.forget.rewind(left)
+        k.ids.truncate(left)
+        if k.t.past.forget.back is .Some(_) {
+            // Somebody else comes between before anything is read, so what goes to the attic isn't on the card yet.
+            let ids = k.ids.clone()
+            if k.c.put_away(mut k.s, mut k.t, ids, std.num.min(asked, left), .None)? && k.t.stowed is .Some((id, _)) { k.c.fetch(mut k.s, mut k.t, id, left)?; k.early += 1 }
+        }
+    }
+    let at = left
+    while at < prompt.len() {
+        let to = std.num.min(at + 24, prompt.len())
+        k.read(std.slice.to_vec(prompt[at..to]))?
+        at = to
+    }
+    k.t.past.forget.mark(prompt.len())
+    k.asked = prompt.len()
+    for i in 0..reply { k.read([(prompt.len() * 31 + i * 7 % 500).to_u32()])? }
+    k.check()
+    left
+}
+/// No page is used twice, none gets lost, and there are no more than allowed.
+priv fn Desk_.check(k: Desk_) needs { std.test.Asserts } {
+    let times: Vec<u64> = Vec.filled(k.s.pages.len(), 0)
+    for p in k.s.free { times[p] += 1 }
+    for r in k.s.talks {
+        for p in r.all { times[p] += 1 }
+        for p in r.draft.pages { times[p] += 1 }
+        for y in r.near { for p in y.pages { times[p] += 1 } }
+    }
+    for n in times { assert n == 1 }
+    assert k.s.held() <= k.s.limit
+}
+
+/// Many prompts in `people` conversations, in any order: most go on, with the last reply or without its first part, and some change
+/// earlier text or start like another's.
+priv fn mixed_talk(limit: u64, whole: bool, people: u64, turns: u64) -> Desk_ needs { Cudas, std.test.Asserts } fails { GpuFailure, Fault } {
+    let k = Desk_.new(limit, whole)?
+    let texts: Vec<Vec<u32>> = Vec.filled(people, [])
+    let seed: u64 = 5
+    for _i in 0..turns {
+        let who = pick(mut seed, people)
+        let text = texts[who].clone()
+        let kind = pick(mut seed, 8)
+        if kind == 0 { text.truncate(pick(mut seed, text.len() + 1)) }
+        if kind == 1 { text = texts[pick(mut seed, people)].clone(); text.truncate(text.len() / 2) }
+        if text.len() > 450 { text = [] }
+        for _j in 0..pick(mut seed, 70) + 1 { text.push(pick(mut seed, 500).to_u32()) }
+        let reply = if pick(mut seed, 5) == 0 { 90 + pick(mut seed, 40) } else { pick(mut seed, 25) }
+        let _ = k.ask(text, reply)?
+        // The next prompt has all of the reply, or only its end.
+        texts[who] = if pick(mut seed, 2) == 0 { k.ids.clone() } else { let t = text.clone(); t.append_copy(std.slice.to_vec(k.ids[text.len() + reply / 2..k.ids.len()])); t }
+    }
+    k
+}
+
+test "conversations come back from the attic whole, on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, CudaCall } {
+        // A page has 32 tokens of the two layers that remember everything: 2 KB.
+        let k = mixed_talk(1 << 20, false, 4, 90)?
+        dbg("${k.stowed} put away, ${k.fetched} brought back, ${k.s.talks.len()} there, ${k.early} early")
+        assert k.early > 0 && k.stowed > 30 && k.fetched > 30 && k.t.past.forget.kept.from > 0
+        // Room for one and a half long ones, so that they push each other out.
+        let k = mixed_talk(60 << 10, false, 4, 60)?
+        dbg("${k.stowed} put away, ${k.fetched} brought back, ${k.s.talks.len()} there")
+        assert k.stowed > 5 && k.fetched > 2 && k.s.pages.len() > 20
+        // Every layer remembers everything.
+        let k = mixed_talk(1 << 20, true, 3, 30)?
+        assert k.fetched > 8
+    } }
+}
+
+test "a conversation that goes on keeps its pages in the attic" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, CudaCall } {
+        let k = Desk_.new(1 << 20, false)?
+        let first: Vec<u32> = [(i * 13 % 499).to_u32() for i in 0..200u64]
+        let other: Vec<u32> = [(i * 17 % 491 + 1).to_u32() for i in 0..100u64]
+        assert k.ask(first, 10)? == 0
+        assert k.ask(other, 10)? == 0
+        assert k.s.talks.len() == 1 && k.s.talks[0].ids.len() == 210
+        let pages = k.s.talks[0].all.clone()
+        // The reply is left out, so it goes on where the prompt ended.
+        let more = first.clone()
+        for i in 0..50u64 { more.push(i.to_u32()) }
+        assert k.ask(more, 10)? == 200
+        assert k.ask(other, 5)? == 99
+        // The two are there once each. Of the first, 200 tokens are the same as before, so 6 pages of 32.
+        assert k.s.talks.len() == 2
+        let i = if k.s.talks[0].ids.len() == 260 { 0u64 } else { 1 }
+        assert k.s.talks[i].ids.len() == 260 && k.s.talks[i].all[0..6].to_vec() == pages[0..6].to_vec()
+    } }
+}
+
+test "a pass goes on after the attic as if nothing had come between, on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let (p, q) = (Pair.new()?, Pair.new()?)
+        p.g.attic = Attic.new(1 << 24, 8)
+        let ids = some_words(0, 30)
+        let other = some_words(300, 11)
+        for (from, n) in [(0u64, 20u64), (20, 10)] {
+            let part = std.slice.to_vec(ids[from..from + n])
+            assert p.on_card(part, from, false, false)? == q.on_card(part, from, false, false)?
+        }
+        assert p.g.stow(ids, 25, .None)?
+        // Somebody else's.
+        let _ = p.g.talks[0].past.forget.rewind(0)
+        let _ = p.on_card(other, 0, false, false)?
+        let found = p.g.attic.best(some_words(0, 40), 9)
+        assert found is .Some((_, 30))
+        let .Some((id, n)) = found else { return }
+        p.g.recall_talk(id, n)?
+        // One token, and enough that what is remembered moves.
+        for (from, n) in [(30u64, 1u64), (31, 12), (43, 3)] {
+            let part = some_words(from, n)
+            assert p.on_card(part, from, n == 3, false)? == q.on_card(part, from, n == 3, false)?
+        }
+        assert p.g.talks[0].past.forget.kept.from > 0
+    } }
+}
+
+/// Reads the prompt `ids` as `Reply.advance` does, and a reply of `reply` tokens. Answers how many tokens were there already.
+priv fn chat_turn(m: Model, d: Vec<u8>, mut mem: Memory, mut seen: Vec<u32>, mut asked: u64, ids: Vec<u32>, reply: u64) -> u64 needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall, std.test.Asserts } fails { GpuFailure } {
+    let same = mem.turn_up(mut seen, asked, ids)?
+    asked = ids.len()
+    same = mem.rewind(m, same)
+    seen.truncate(same)
+    assert same < ids.len() && seen == std.slice.to_vec(ids[0..same]) && mem.len == same
+    let _ = m.read_all(d, mut mem, ids[same..ids.len()])?
+    mem.mark()
+    seen = ids.clone()
+    for i in 0..reply {
+        let next = (i * 11 % 512).to_u32()
+        let _ = m.read(d, mut mem, [next], false)?
+        seen.push(next)
+    }
+    same
+}
+
+test "a server's conversations take turns through the attic" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let (m, d) = small_glimmer()
+        for limit in [64u64 << 20, 0] {
+            let mem = Memory.new(m, [])
+            mem.cuda.push(CudaModel.open(Cuda.on_paper(), m, d, 128, 32, false, .Blocks(1))?)
+            mem.cuda[0].attic = Attic.new(limit)
+            let on = limit > 0
+            let (seen, asked): (Vec<u32>, u64) = ([], 0)
+            let first = some_words(0, 700)
+            let second = some_words(100, 900)
+            let title = some_words(7, 60)
+            assert chat_turn(m, d, mut mem, mut seen, mut asked, first, 20)? == 0
+            // Something short comes between, which isn't worth keeping, and the reply was left out of the next prompt.
+            assert chat_turn(m, d, mut mem, mut seen, mut asked, title, 5)? == 0
+            first.append_copy(some_words(50, 40))
+            assert chat_turn(m, d, mut mem, mut seen, mut asked, first, 20)? == if on { 700 } else { 0 }
+            assert chat_turn(m, d, mut mem, mut seen, mut asked, second, 20)? == 0
+            // Going on with what is there puts nothing away.
+            second.append_copy(some_words(60, 30))
+            assert chat_turn(m, d, mut mem, mut seen, mut asked, second, 600)? == 900
+            assert mem.cuda[0].attic.talks.len() == if on { 1 } else { 0 }
+            // The whole reply is part of this one.
+            first.append_copy([(i * 11 % 512).to_u32() for i in 0..20u64])
+            first.append_copy(some_words(80, 10))
+            assert chat_turn(m, d, mut mem, mut seen, mut asked, first, 3)? == if on { 760 } else { 0 }
+            // Asked for the same again, without the last tokens.
+            assert chat_turn(m, d, mut mem, mut seen, mut asked, second, 3)? == if on { 929 } else { 0 }
+            assert mem.cuda[0].attic.talks.len() == if on { 2 } else { 0 }
+        }
+    } }
+}
+
+test "more people than places on the card take turns through the attic" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let (k, d, _f) = paper_desk(2)?
+        k.seat.mem.cuda[0].attic = Attic.new(256 << 20)
+        let asks: Vec<Vec<u32>> = [some_words(i * 90 + 1, 620 + i * 30) for i in 0..4u64]
+        for round: u64 in 0..3 {
+            // All four ask at once, though there is room for two.
+            for i in 0..4u64 { k.open.push(Open { id: http.ConnId { slot: i.to_u32(), gen: 1 }, reply: Reply.plain(k.seat.model, asks[i], 5, 0), live: true }) }
+            let steps: u64 = 0
+            while k.open.len() > 0 {
+                for s in k.work(d, [], "small")? {
+                    if !s.last { continue }
+                    let i = s.id.slot.to_u64()
+                    for o in k.open { if o.id == s.id {
+                        // The first time everything is new. After that only what was added is read.
+                        assert o.reply.reused == if round == 0 { 0 } else { asks[i].len() - 8 }
+                    } }
+                    k.drop_reply(s.id)
+                }
+                steps += 1
+                assert steps < 1000
+            }
+            assert k.seat.places.len() == 2 && k.seat.mem.cuda[0].attic.held() <= 256 << 20
+            // The replies are left out.
+            for i in 0..4u64 { asks[i].append_copy(some_words(round * 50 + i + 1, 8)) }
+        }
+    } }
+}
+
+/// What a model on the paper card remembers of its conversation's first `n` tokens, as far as anything may look at it: both kinds of
+/// layers, and the drafter's.
+priv fn remembered(g: CudaModel, f: Follower, n: u64) -> Vec<Vec<u32>> needs { std.test.Asserts } fails { Fault } {
+    let out: Vec<Vec<u32>> = []
+    let t = g.talks.get_view(0)
+    let .Some(t) = t else { return out }
+    let (each, kept, drafted) = (g.shape.each(), t.past.forget.kept, t.draft[0].kept)
+    for l in 0..t.layers.len() {
+        let (first, seen) = if g.sliding[l] { (kept.from, std.num.min(n, g.shape.window)) } else { (0u64, n) }
+        assert n - seen >= first && n - first <= kept.held + (if g.sliding[l] { 0 } else { n })
+        for s in [t.layers[l].0, t.layers[l].1] { out.push(f.memory.words(s.at + (n - seen - first) * each, seen * each / 4)?) }
+    }
+    let seen = std.num.min(n, t.draft[0].window)
+    assert drafted.place(n) is .Some(_) && n - seen >= drafted.from
+    for (keys, values) in t.draft[0].layers { for s in [keys, values] { out.push(f.memory.words(s.at + (n - seen - drafted.from) * t.draft[0].each, seen * t.draft[0].each / 4)?) } }
+    out
+}
+
+/// A prompt of 22 tokens, during which layers with a window run out of room, and a round of guesses of which the first and third come true.
+/// With `away`, another chat uses the card then, and the first comes back from the attic. It is taken up with `n` tokens left.
+/// Answers what is remembered then and a batch later, and that batch's scores. (What the drafter guesses only depends on what it
+/// remembers, and takes the paper card a minute.)
+priv fn interrupted(away: bool, n: u64) -> (Vec<Vec<u32>>, Vec<Vec<f32>>) needs { Cudas, std.test.Asserts } fails { GpuFailure, Fault } {
+    let (m, r, d) = draft_pair()
+    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 8, false, .Blocks(1))?
+    g.attach(move r, d, m, d)?
+    g.talks[0].past.forget.most = 20
+    g.c.fill(g.work, g.spots.packed * 4, 0x5a5a5a5a, g.spots.tops - g.spots.packed)?
+    g.attic = Attic.new(1 << 26, 8)
+    let f = Follower.new()?
+    let ids: Vec<u32> = [(i * 37 % 300).to_u32() for i in 0..22u64]
+    for (from, to) in [(0u64, 12u64), (12, 22)] { let _ = g.read_tokens(m, d, ids[from..to], from, false, true)? }
+    assert g.talks[0].past.forget.kept.from > 0
+    g.talks[0].past.forget.mark(22)
+    // Four tokens, the last three of them guesses: 1 and 2 follow the first, and 3 follows 1.
+    g.before = [0, 0, 0, 1]
+    let _ = g.read_tokens(m, d, [11, 22, 33, 44], 22, true, true)?
+    g.before = []
+    g.keep(22, [1, 3])
+    ids.append_copy([11, 22, 44])
+    if away {
+        g.tidy_up(0)?
+        assert g.stow(ids, 22, .None)?
+        assert g.talks[0].past.forget.rewind(0) == 0
+        let other: Vec<u32> = [(i * 53 % 299 + 1).to_u32() for i in 0..20u64]
+        let _ = g.read_tokens(m, d, other, 0, false, true)?
+        let prompt = std.slice.to_vec(ids[0..n])
+        prompt.push(299)
+        let .Some((id, left)) = g.attic.best(prompt, m.shape.window) else { fail GpuFailure { what: "not in the attic" } }
+        assert left == n
+        g.recall_talk(id, n)?
+    } else {
+        g.tidy_up(0)?
+        assert g.talks[0].past.forget.rewind(n) == n
+    }
+    f.follow(mut g.c)?
+    let kept = remembered(g, f, n)?
+    let found: Vec<Vec<f32>> = []
+    let _ = g.read_tokens(m, d, [70, 71, 72], n, false, false)?
+    f.follow(mut g.c)?
+    found.push(f.memory.floats(g.work.at + g.spots.scores * 4, 300)?)
+    for r in remembered(g, f, n + 3)? { kept.push(r.clone()) }
+    (kept, found)
+}
+
+test "with a drafter, a conversation comes back bit for bit where it stopped, on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, CudaCall } {
+        let ((kept, found), (was, right)) = (interrupted(true, 25)?, interrupted(false, 25)?)
+        assert kept.len() == 20 && kept == was
+        assert found == right
+    } }
+}
+
+test "with a drafter, a conversation comes back bit for bit where its prompt ended, on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, CudaCall } {
+        let ((kept, found), (was, right)) = (interrupted(true, 22)?, interrupted(false, 22)?)
+        assert kept.len() == 20 && kept == was
+        assert found == right
+    } }
+}

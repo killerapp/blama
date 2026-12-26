@@ -39,7 +39,7 @@ test "attention for many tokens at once agrees with plain arithmetic" {
 }
 
 /// `count` numbers from `-size` to `size`.
-priv fn spread(mut seed: u64, count: u64, size: f32) -> Vec<f32> {
+pub fn spread(mut seed: u64, count: u64, size: f32) -> Vec<f32> {
     let out: Vec<f32> = []
     for _i in 0..count { seed = random_step(seed); out.push(((seed >> 40).to_f32() / 8388608.0 - 1.0) * size) }
     out

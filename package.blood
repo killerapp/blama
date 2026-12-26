@@ -4,9 +4,10 @@ Package {
     version: "0.1.0"
     entry: "blama.main"
     // The GPU driver is looked up while running, so blama also starts on computers without one.
-    ffi: .Some { value: Ffi { symbols: ["dlopen", "dlsym", "LoadLibraryExA", "GetProcAddress", "calloc", "memcpy", "memmove", "@indirect"] } }
+    ffi: .Some { value: Ffi { symbols: ["dlopen", "dlsym", "LoadLibraryExA", "GetProcAddress", "calloc", "free", "memcpy", "memmove", "@indirect"] } }
     deps: [
         Dep { name: "gguf", source: .Blood }
+        Dep { name: "image", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]

@@ -223,6 +223,24 @@ priv fn after_branches(batch: Vec<u32>, before: Vec<u64>, taken: Vec<u64>) -> (V
     (out, guesses)
 }
 
+test "more guesses than places are taken only where they are worth it" {
+    let (_, r, _) = small_pair()
+    // At every place, 4 tokens are as good as each other, or the first is as good as certain.
+    for (good, count) in [(4u64, 31u64), (1, 15)] {
+        let found: Vec<f32> = Vec.filled(PLACES * (r.top * 2 + r.gate.rows), 0.0)
+        for i in 0..PLACES { for c in 0..r.top {
+            found[i * r.top * 2 + c] = f32.from_bits((i * r.top + c).to_u32())
+            found[i * r.top * 2 + r.top + c] = if c < good { 0.0 } else { -20.0 }
+        } }
+        let (ids, before) = r.choose_branches(found, 4, 15, 31)
+        assert ids.len() == count && before.len() == count + 1
+        for d in depths_of(before, count + 1) { assert d <= 15 }
+        for i in 1..count + 1 { assert before[i] < i }
+        // No two are the same token after the same one.
+        for i in 0..count { for j in 0..i { assert ids[i] != ids[j] || before[i + 1] != before[j + 1] } }
+    }
+}
+
 test "branches are the likeliest guesses, each after the one it follows" {
     let (_, r, _) = small_pair()
     let seed: u64 = 17
@@ -235,7 +253,7 @@ test "branches are the likeliest guesses, each after the one it follows" {
             found[i * r.top * 2 + r.top + c] = -(c.to_f32()) * ((seed >> 20) % 100).to_f32() / 50.0
         } }
         for j in 0..PLACES * r.gate.rows { seed = random_step(seed); found[PLACES * r.top * 2 + j] = (seed >> 40).to_f32() / 8388608.0 - 1.0 }
-        let (ids, before) = r.choose_branches(found, 4, 15)
+        let (ids, before) = r.choose_branches(found, 4, 15, 15)
         assert ids.len() == 15 && before.len() == 16
         for i in 1..16 { assert before[i] < i }
         // The likeliest chain comes first, and is as `choose` has it for as long as it goes.
@@ -289,8 +307,8 @@ priv fn rows_of(m: Model, d: [u8], tokens: [u32]) -> Vec<f32> {
     x
 }
 
-/// A small random Glimmer and a drafter for it. Every matrix is a piece of the same few numbers.
-priv fn small_pair(width: u64 = 512) -> (Model, Drafter, Vec<u8>) {
+/// A small random Glimmer and a drafter for it, with `head` numbers in a head. Every matrix is a piece of the same few numbers.
+pub fn small_pair(width: u64 = 512, head: u64 = 64) -> (Model, Drafter, Vec<u8>) {
     let d: Vec<u8> = []
     let seed: u64 = 3
     let blocks: u64 = if width == 512 { 3200 } else { width * width / 256 + 64 }
@@ -307,30 +325,30 @@ priv fn small_pair(width: u64 = 512) -> (Model, Drafter, Vec<u8>) {
     // After those, numbers of the size of 0.05 as the upper halves of 32-bit floats.
     let halves = d.len()
     for _i: u64 in 0..300 * 512 { seed = random_step(seed); d.push(((seed >> 20) & 255).to_u8()); d.push((0x3d | ((seed >> 30) & 1) << 7).to_u8()) }
-    let shape = Shape { family: .MuseGlimmer, layers: 3, width, hidden: width, heads: 4, kv_heads: 2, head: 64, words: 300, train_ctx: 8192, eps: 1e-5, window: 5, logit_scale: 0.5, logit_cap: 30.0 }
+    let shape = Shape { family: .MuseGlimmer, layers: 3, width, hidden: width, heads: 4, kv_heads: 2, head, words: 300, train_ctx: 8192, eps: 1e-5, window: 5, logit_scale: 0.5, logit_cap: 30.0 }
     let layers: Vec<Layer> = []
     for i in 0..3u64 {
         layers.push(Layer {
-            bends: [], q: four_bit(i, 256, width), k: four_bit(i + 1, 128, width), v: four_bit(i + 2, 128, width), o: four_bit(i + 3, width, 256),
-            up: four_bit(i + 4, width, width), gate: four_bit(i + 5, width, width), down: four_bit(i + 6, width, width), attn_gate: .Some(four_bit(i + 7, 256, width)),
+            bends: [], q: four_bit(i, head * 4, width), k: four_bit(i + 1, head * 2, width), v: four_bit(i + 2, head * 2, width), o: four_bit(i + 3, width, head * 4),
+            up: four_bit(i + 4, width, width), gate: four_bit(i + 5, width, width), down: four_bit(i + 6, width, width), attn_gate: .Some(four_bit(i + 7, head * 4, width)),
             attn_norm: Vec.filled(width, 1.0), ffn_norm: Vec.filled(width, 1.0), attn_post: Vec.filled(width, 1.0), ffn_post: Vec.filled(width, 1.0),
-            q_norm: Vec.filled(64, 1.0), k_norm: Vec.filled(64, 1.0), sliding: i != 1,
+            q_norm: Vec.filled(head, 1.0), k_norm: Vec.filled(head, 1.0), sliding: i != 1,
         })
     }
     let vocab = Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], stops: Set.new(), bos: .None, space_first: false, whole_words: false }
-    let m = Model { shape, vocab, embed: four_bit(9, 300, width), out: four_bit(11, 300, width), out_norm: Vec.filled(width, 1.0), layers, turn: turns(10000.0, 64), calls_tools: false, extra: [] }
+    let m = Model { shape, vocab, embed: four_bit(9, 300, width), out: four_bit(11, 300, width), out_norm: Vec.filled(width, 1.0), layers, turn: turns(10000.0, head), calls_tools: false, extra: [] }
     let mine: Vec<DraftLayer> = []
     for i in 0..2u64 {
         let blend = Tensor { kind: .BF16, at: halves + i * 512, cols: 512, rows: 128 }
         mine.push(DraftLayer {
-            q: four_bit(i + 20, 256, 512), k: four_bit(i + 21, 128, 512), v: four_bit(i + 22, 128, 512), o: four_bit(i + 23, 512, 256),
+            q: four_bit(i + 20, head * 4, 512), k: four_bit(i + 21, head * 2, 512), v: four_bit(i + 22, head * 2, 512), o: four_bit(i + 23, 512, head * 4),
             up: four_bit(i + 24, 512, 512), gate: four_bit(i + 25, 512, 512), down: four_bit(i + 26, 512, 512), attn_blend: blend, ffn_blend: blend,
             attn_base: Vec.filled(2048, 0.5), ffn_base: Vec.filled(2048, 0.5), attn_norm: Vec.filled(512, 1.0), ffn_norm: Vec.filled(512, 1.0),
-            q_norm: Vec.filled(64, 1.0), k_norm: Vec.filled(64, 1.0),
+            q_norm: Vec.filled(head, 1.0), k_norm: Vec.filled(head, 1.0),
         })
     }
     let r = Drafter {
-        block: 16, top: 16, taps: [0, 1, 2], mask: 7, width: 512, hidden: 512, heads: 4, kv_heads: 2, head: 64, window: 24, eps: 1e-5, turn: turns(10000.0, 64),
+        block: 16, top: 16, taps: [0, 1, 2], mask: 7, width: 512, hidden: 512, heads: 4, kv_heads: 2, head, window: 24, eps: 1e-5, turn: turns(10000.0, head),
         // Wider than the numbers at hand, so it takes the same ones three times.
         fuse: Tensor { kind: .Q4_K, at: 0, cols: 1536, rows: 512 }, fuse_norm: Vec.filled(512, 1.0), out_norm: Vec.filled(512, 1.0), layers: mine,
         gate: Tensor { kind: .BF16, at: halves, cols: 512, rows: 32 }, before: Tensor { kind: .BF16, at: 0, cols: 32, rows: 300 }, after: Tensor { kind: .BF16, at: 19200, cols: 32, rows: 300 },

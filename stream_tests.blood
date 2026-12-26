@@ -366,3 +366,23 @@ test "no core is left waiting for long" {
     let .Some(way) = share_out(shapes, 128, 6656, 78, 512, 0) else { assert false; return }
     assert way.whole
 }
+
+test "a plain shape is only left out where its twin with longer rows fits" {
+    let small = TileShape { edge: 16, sub: 32, shared: 24576, deep: 32 }
+    for (tiles, fine) in [(RTX, false), (RTX, true), (small, false), (small, true)] {
+        let tried: u64 = 0
+        for s in SHAPES {
+            if s.spare || stream_settings(tiles, s, fine) is .None { continue }
+            if !has_twin(tiles, s, fine) { tried += 1; continue }
+            // Something with the same rows and vectors is still tried.
+            let other = false
+            for o in SHAPES { if !o.spare && o.pitch != 32 && (o.group, o.tall, o.wide) == (s.group, s.tall, s.wide) && stream_settings(tiles, o, fine) is .Some(_) { other = true } }
+            assert other
+        }
+        assert tried > 0
+    }
+    // An RTX 4090 tries nine. Before there were longer rows it tried eight.
+    let n: u64 = 0
+    for s in SHAPES { if !s.spare && !has_twin(RTX, s, true) && stream_settings(RTX, s, true) is .Some(_) { n += 1 } }
+    assert n == 9
+}

@@ -1,0 +1,1439 @@
+namespace blama
+
+// An NVIDIA card on paper: reads a kernel's PTX, the very text that blama hands to the driver, and runs
+// it by the rules of NVIDIA's PTX manual. It stops at what those rules leave open and a real card would
+// let pass in silence: registers and memory that nobody wrote, addresses that are out of range or not
+// lined up, shared memory that two threads touch with no barrier between, copies used before they were
+// waited for, and threads that part ways where all of a warp must act together.
+//
+// It knows only the instructions it lists, and refuses any other, as well as any modifier it doesn't
+// know. Results of ".approx" functions are more exact here than on a card.
+//
+// Its own reading of the manual was checked from outside, with kernels that NVIDIA's compiler made of code
+// known to work on real cards. ninfer's weight steps ran right (`mma` with whole numbers, copies beside
+// the threads, barriers), and so did llama.cpp's tiles of 16-bit floats (`ldmatrix`, turned and not).
+//
+//     let c = PtxCard.new(text)?
+//     let a = c.give(bytes)
+//     let b = c.room(4096)
+//     c.launch((2, 1, 1), (256, 1, 1), 8192, [a, b, 17])?
+//     let answer = c.floats(b, 1024)?
+
+priv const TB8: u64 = 1
+priv const TU8: u64 = 2
+priv const TS8: u64 = 3
+priv const TB16: u64 = 4
+priv const TU16: u64 = 5
+priv const TS16: u64 = 6
+priv const TF16: u64 = 7
+priv const TBF16: u64 = 8
+priv const TB32: u64 = 9
+priv const TU32: u64 = 10
+priv const TS32: u64 = 11
+priv const TF32: u64 = 12
+priv const TB64: u64 = 13
+priv const TU64: u64 = 14
+priv const TS64: u64 = 15
+priv const TF64: u64 = 16
+priv const TPRED: u64 = 17
+
+priv fn ptx_type(s: str) -> u64 {
+    match s {
+        "b8" => TB8, "u8" => TU8, "s8" => TS8, "b16" => TB16, "u16" => TU16, "s16" => TS16, "f16" => TF16, "bf16" => TBF16,
+        "b32" => TB32, "u32" => TU32, "s32" => TS32, "f32" => TF32, "b64" => TB64, "u64" => TU64, "s64" => TS64, "f64" => TF64, "pred" => TPRED, _ => 0,
+    }
+}
+priv fn bits_of_type(t: u64) -> u64 { if t <= TS8 { 8 } else if t <= TBF16 { 16 } else if t <= TF32 { 32 } else if t <= TF64 { 64 } else { 1 } }
+priv fn has_sign(t: u64) -> bool { t == TS8 || t == TS16 || t == TS32 || t == TS64 }
+priv fn is_real(t: u64) -> bool { t == TF16 || t == TBF16 || t == TF32 || t == TF64 }
+priv fn low_bits(v: u64, bits: u64) -> u64 { if bits >= 64 { v } else { v & ((1u64 << bits) - 1) } }
+/// The lowest `bits` of `v` as a number with a sign.
+priv fn as_signed(v: u64, bits: u64) -> i64 { let by = 64 - bits; (v << by).to_i64() >> by.to_i64() }
+priv fn whole_of(v: u64, t: u64) -> i64 { if has_sign(t) { as_signed(v, bits_of_type(t)) } else { low_bits(v, bits_of_type(t)).to_i64() } }
+priv fn bfloat(v: u64) -> f32 { std.f32.from_bits((low_bits(v, 16) << 16).to_u32()) }
+/// The nearest 16-bit brain float, ties to even.
+priv fn to_bfloat(v: f32) -> u64 {
+    if v.is_nan() { return 0x7fff }
+    let b = v.to_bits().to_u64()
+    let up = b & 0xffff
+    (b >> 16) + (if up > 0x8000 || (up == 0x8000 && (b >> 16) & 1 == 1) { 1 } else { 0 })
+}
+priv fn real_of(v: u64, t: u64) -> f64 {
+    if t == TF16 { std.f16.from_bits(v.to_u16()).to_f32().to_f64() } else if t == TBF16 { bfloat(v).to_f64() } else if t == TF64 { std.f64.from_bits(v) } else { std.f32.from_bits(v.to_u32()).to_f64() }
+}
+priv fn real_bits(v: f64, t: u64) -> u64 {
+    if t == TF16 { v.to_f32().to_f16().to_bits().to_u64() } else if t == TBF16 { to_bfloat(v.to_f32()) } else if t == TF64 { v.to_bits() } else { v.to_f32().to_bits().to_u64() }
+}
+/// Numbers too small for the usual form count as 0 where ".ftz" is asked for.
+priv fn flushed(v: u64) -> u64 { if v & 0x7f800000 == 0 { v & 0x80000000 } else { v } }
+
+// Modifiers, one bit each.
+priv const M_RN: u64 = 1
+priv const M_RNI: u64 = 1 << 1
+priv const M_RZI: u64 = 1 << 2
+priv const M_RMI: u64 = 1 << 3
+priv const M_RPI: u64 = 1 << 4
+priv const M_FTZ: u64 = 1 << 5
+priv const M_SAT: u64 = 1 << 6
+priv const M_LO: u64 = 1 << 7
+priv const M_HI: u64 = 1 << 8
+priv const M_WIDE: u64 = 1 << 9
+priv const M_APPROX: u64 = 1 << 10
+priv const M_WRAP: u64 = 1 << 11
+priv const M_CLAMP: u64 = 1 << 12
+priv const M_L: u64 = 1 << 13
+priv const M_R: u64 = 1 << 14
+priv const M_GLOBAL: u64 = 1 << 15
+priv const M_SHARED: u64 = 1 << 16
+priv const M_PARAM: u64 = 1 << 17
+priv const M_SYNC: u64 = 1 << 18
+priv const M_ALIGNED: u64 = 1 << 19
+priv const M_TRANS: u64 = 1 << 20
+priv const M_X1: u64 = 1 << 21
+priv const M_X2: u64 = 1 << 22
+priv const M_X4: u64 = 1 << 23
+priv const M_V2: u64 = 1 << 24
+priv const M_V4: u64 = 1 << 25
+priv const M_UP: u64 = 1 << 26
+priv const M_DOWN: u64 = 1 << 27
+priv const M_BFLY: u64 = 1 << 28
+priv const M_IDX: u64 = 1 << 29
+priv const M_ANY: u64 = 1 << 30
+priv const M_ALL: u64 = 1 << 31
+priv const M_UNI: u64 = 1 << 32
+priv const M_BALLOT: u64 = 1 << 33
+priv const M_CACHE: u64 = 1 << 34
+priv const M_COMMIT: u64 = 1 << 35
+priv const M_WAIT: u64 = 1 << 36
+priv const M_WAITALL: u64 = 1 << 37
+priv const M_WARP: u64 = 1 << 38
+priv const M_M8N8: u64 = 1 << 39
+priv const M_K16: u64 = 1 << 40
+priv const M_K32: u64 = 1 << 41
+priv const M_ROW: u64 = 1 << 42
+priv const M_COL: u64 = 1 << 43
+priv const M_HINT: u64 = 1 << 44
+priv const M_AND: u64 = 1 << 45
+priv const M_OR: u64 = 1 << 46
+priv const M_XOR: u64 = 1 << 47
+priv const M_ASYNC: u64 = 1 << 48
+priv const M_CMP: u64 = 1 << 49
+priv const M_PAIR: u64 = 1 << 50
+priv const M_FULL: u64 = 1 << 51
+priv const M_MIN: u64 = 1 << 52
+priv const M_MAX: u64 = 1 << 53
+priv const M_ADD: u64 = 1 << 54
+
+priv fn ptx_mod(s: str) -> u64 {
+    match s {
+        "rn" => M_RN, "rni" => M_RNI, "rzi" => M_RZI, "rmi" => M_RMI, "rpi" => M_RPI, "ftz" => M_FTZ, "sat" => M_SAT, "lo" => M_LO, "hi" => M_HI, "wide" => M_WIDE,
+        "approx" => M_APPROX, "full" => M_FULL, "wrap" => M_WRAP, "clamp" => M_CLAMP, "l" => M_L, "r" => M_R, "global" => M_GLOBAL, "shared" => M_SHARED, "param" => M_PARAM,
+        "sync" => M_SYNC, "aligned" => M_ALIGNED, "trans" => M_TRANS, "x1" => M_X1, "x2" => M_X2, "x4" => M_X4, "v2" => M_V2, "v4" => M_V4,
+        "up" => M_UP, "down" => M_DOWN, "bfly" => M_BFLY, "idx" => M_IDX, "any" => M_ANY, "all" => M_ALL, "uni" => M_UNI, "ballot" => M_BALLOT,
+        "ca" | "cg" => M_CACHE, "commit_group" => M_COMMIT, "wait_group" => M_WAIT, "wait_all" => M_WAITALL, "warp" | "cta" => if s == "warp" { M_WARP } else { M_HINT },
+        "m8n8" => M_M8N8, "m16n8k16" => M_K16, "m16n8k32" => M_K32, "row" => M_ROW, "col" => M_COL, "nc" | "to" | "L1::no_allocate" => M_HINT,
+        "and" => M_AND, "or" => M_OR, "xor" => M_XOR, "async" => M_ASYNC, "min" => M_MIN, "max" => M_MAX, "add" => M_ADD, _ => 0,
+    }
+}
+priv const COMPARES: [str; 18] = ["eq", "ne", "lt", "le", "gt", "ge", "lo", "ls", "hi", "hs", "equ", "neu", "ltu", "leu", "gtu", "geu", "num", "nan"]
+
+@derive(Copy, Eq)
+priv enum PtxOp {
+    Mov, Add, Sub, Mul, Mad, Mad24, Fma, Div, Rem, Abs, Neg, Min, Max, And, Or, Xor, Not, Shl, Shr, Shf, Setp, Selp, Cvt, Rcp, Sqrt, Rsqrt, Sin, Cos, Lg2, Ex2, Tanh
+    Popc, Clz, Bfe, Bfi, Brev, Prmt, Lop3, Copysign
+    Ld, St, Bra, Ret, Bar, Shfl, Vote, Redux, Ldmatrix, Mma, Cp
+}
+/// What an instruction is, and which modifiers it may carry.
+priv fn ptx_op(s: str) -> Option<(PtxOp, u64)> {
+    let float = M_RN | M_FTZ
+    .Some(match s {
+        "mov" => (.Mov, 0), "cvta" => (.Mov, M_HINT | M_GLOBAL), "add" => (.Add, float | M_SAT), "sub" => (.Sub, float | M_SAT), "mul" => (.Mul, float | M_SAT | M_LO | M_HI | M_WIDE),
+        "mad" => (.Mad, M_LO | M_HI | M_WIDE), "mad24" => (.Mad24, M_LO), "fma" => (.Fma, float | M_SAT), "div" => (.Div, float | M_FULL | M_APPROX), "rem" => (.Rem, 0), "abs" => (.Abs, M_FTZ), "neg" => (.Neg, M_FTZ),
+        "min" => (.Min, M_FTZ), "max" => (.Max, M_FTZ), "and" => (.And, 0), "or" => (.Or, 0), "xor" => (.Xor, 0), "not" => (.Not, 0), "shl" => (.Shl, 0), "shr" => (.Shr, 0),
+        "shf" => (.Shf, M_L | M_R | M_WRAP | M_CLAMP), "setp" => (.Setp, M_CMP | M_FTZ | M_AND | M_OR | M_XOR | M_PAIR | M_LO | M_HI), "selp" => (.Selp, 0),
+        "cvt" => (.Cvt, M_RN | M_RNI | M_RZI | M_RMI | M_RPI | M_FTZ | M_SAT), "rcp" => (.Rcp, float | M_APPROX), "sqrt" => (.Sqrt, float | M_APPROX), "rsqrt" => (.Rsqrt, float | M_APPROX),
+        "sin" => (.Sin, M_FTZ | M_APPROX), "cos" => (.Cos, M_FTZ | M_APPROX), "lg2" => (.Lg2, M_FTZ | M_APPROX), "ex2" => (.Ex2, M_FTZ | M_APPROX), "tanh" => (.Tanh, M_FTZ | M_APPROX),
+        "popc" => (.Popc, 0), "clz" => (.Clz, 0), "bfe" => (.Bfe, 0), "bfi" => (.Bfi, 0), "brev" => (.Brev, 0), "prmt" => (.Prmt, 0), "lop3" => (.Lop3, 0), "copysign" => (.Copysign, 0),
+        "ld" => (.Ld, M_GLOBAL | M_SHARED | M_PARAM | M_V2 | M_V4 | M_HINT), "st" => (.St, M_GLOBAL | M_SHARED | M_V2 | M_V4), "bra" => (.Bra, M_UNI), "ret" | "exit" => (.Ret, M_UNI),
+        "bar" => (.Bar, M_SYNC | M_WARP), "shfl" => (.Shfl, M_SYNC | M_UP | M_DOWN | M_BFLY | M_IDX | M_PAIR), "vote" => (.Vote, M_SYNC | M_ANY | M_ALL | M_UNI | M_BALLOT),
+        "redux" => (.Redux, M_SYNC | M_ADD | M_MIN | M_MAX | M_AND | M_OR | M_XOR), "ldmatrix" => (.Ldmatrix, M_SYNC | M_ALIGNED | M_M8N8 | M_TRANS | M_X1 | M_X2 | M_X4 | M_SHARED),
+        "mma" => (.Mma, M_SYNC | M_ALIGNED | M_K16 | M_K32 | M_ROW | M_COL), "cp" => (.Cp, M_ASYNC | M_CACHE | M_SHARED | M_GLOBAL | M_COMMIT | M_WAIT | M_WAITALL),
+        _ => return .None,
+    })
+}
+
+// What an operand is: a register, a number, one of the card's own values, or "_".
+priv const A_REG: u64 = 1
+priv const A_NUM: u64 = 2
+priv const A_OWN: u64 = 3
+priv const A_VOID: u64 = 4
+/// `off` is added to addresses, and `flip` turns a predicate around.
+@derive(Copy)
+priv struct PtxArg { how: u64, v: u64, off: u64 = 0, flip: bool = false }
+@derive(Copy)
+priv struct PtxStep {
+    op: PtxOp, mods: u64, cmp: u64, t: u64, t2: u64, t3: u64
+    /// Its operands are `args[from..from + n]`.
+    from: u64, n: u64
+    /// The register that decides whether a thread takes part, plus 1, and the outcome that lets it.
+    when: u64, want: u64, goal: u64, line: u64
+}
+priv fn PtxStep.has(s: PtxStep, m: u64) -> bool { s.mods & m != 0 }
+priv fn is_small(k: u64) -> bool { k == TS8 || k == TU8 }
+/// A copy under way.
+@derive(Copy)
+priv struct Copying { who: u64, group: u64, to: u64, n: u64 }
+/// A buffer in the card's memory. `by` is the thread of this launch that wrote a byte, plus 1, and `touched` the places and lengths
+/// of what was written, so that the next launch needs to clear only those.
+priv struct Area { base: u64, bytes: Vec<u8>, known: Vec<bool>, by: Vec<u32>, when: Vec<u32>, touched: Vec<(u64, u64)> = [] }
+
+/// Where shared memory begins. Any multiple of 16 would do, so a kernel that counts on 0 is caught.
+priv const NEAR_BASE: u64 = 0x10010
+priv const EVERYONE: u32 = 0xffffffff
+/// Several threads of warp `w` are `SOME | w`.
+priv const SOME: u32 = 0x40000000
+
+pub struct PtxCard {
+    priv steps: Vec<PtxStep>, priv args: Vec<PtxArg>, priv lines: Vec<str>
+    /// The size of every register in bits, and where parameters lie and how long they are.
+    priv sizes: Vec<u64>, priv params: Vec<(u64, u64)>, priv fixed: u64, priv open: bool
+    /// The most threads a group may have, or just how many when `exact`. 0 where the text doesn't say.
+    priv most: u64, priv exact: bool
+    pub name: str
+    priv areas: Vec<Area>, priv next: u64
+    // The launch.
+    priv grid: (u64, u64, u64), priv group: (u64, u64, u64), priv at: (u64, u64, u64), priv number: u64, priv threads: u64
+    priv handed: Vec<u8>
+    priv regs: Vec<u64>, priv known: Vec<bool>, priv pcs: Vec<u64>
+    priv shared: Vec<u8>, priv filled: Vec<bool>, priv pending: Vec<bool>
+    priv writer: Vec<u32>, priv wrote: Vec<u32>, priv wrote_warp: Vec<u32>, priv reader: Vec<u32>, priv read: Vec<u32>, priv read_warp: Vec<u32>
+    /// How many barriers the group and each warp have passed, from 1.
+    priv epoch: u32, priv epochs: Vec<u32>
+    priv copies: Vec<Copying>, priv batches: Vec<u64>
+    /// Instructions run, each counted once for a warp, and the most that a warp may take.
+    pub ran: u64, pub limit: u64
+    /// Whether to print what goes wrong.
+    pub loud: bool
+    /// How many times an instruction ran on a warp, by its place in the text.
+    pub counts: Vec<u64>
+}
+
+// ---- Reading the text ----
+
+@derive(Copy)
+priv struct Word { from: u64, to: u64, line: u64 }
+priv struct PtxText { text: str, words: Vec<Word>, i: u64 }
+
+priv fn wordly(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c == '%' || c == '.' }
+priv fn split_ptx(move text: str) -> PtxText {
+    let words: Vec<Word> = []
+    let (i, line): (u64, u64) = (0, 1)
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        if c == '\n' { line += 1; i += 1; continue }
+        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == '/' && i + 1 < n && text.byte(i + 1) == '/' { while i < n && text.byte(i) != '\n' { i += 1 }; continue }
+        let from = i
+        if c == '"' { i += 1; while i < n && text.byte(i) != '"' { i += 1 }; i += 1 }
+        else if wordly(c) {
+            while i < n {
+                if wordly(text.byte(i)) { i += 1 }
+                else if text.byte(i) == ':' && i + 1 < n && text.byte(i + 1) == ':' { i += 2 }
+                else { break }
+            }
+        } else { i += 1 }
+        words.push(Word { from, to: i, line })
+    }
+    PtxText { text, words, i: 0 }
+}
+priv fn PtxText.more(t: PtxText) -> bool { t.i < t.words.len() }
+priv fn PtxText.peek(t: PtxText) -> str { if t.i < t.words.len() { let w = t.words[t.i]; t.text[w.from..w.to] } else { "" } }
+priv fn PtxText.after(t: PtxText) -> str { if t.i + 1 < t.words.len() { let w = t.words[t.i + 1]; t.text[w.from..w.to] } else { "" } }
+priv fn PtxText.line(t: PtxText) -> u64 { if t.i < t.words.len() { t.words[t.i].line } else { 0 } }
+priv fn PtxText.take(mut t: PtxText) -> str { let s = t.peek().clone(); t.i += 1; s }
+priv fn PtxText.need(mut t: PtxText, what: str) fails { Fault } {
+    let line = t.line()
+    let got = t.take()
+    if got != what { broken<()>("line $line: \"$got\" where \"$what\" should be")? }
+}
+
+/// A number as PTX writes it, or nothing.
+priv fn ptx_number(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0 || s.byte(0) < '0' || s.byte(0) > '9' { return .None }
+    let (from, base): (u64, u64) = (0, 10)
+    if n > 2 && s.byte(0) == '0' {
+        let c = s.byte(1)
+        if c == 'x' || c == 'X' { from = 2; base = 16 }
+        if c == 'f' || c == 'F' { if n != 10 { return .None }; from = 2; base = 16 }
+        if c == 'd' || c == 'D' { if n != 18 { return .None }; from = 2; base = 16 }
+    }
+    let to = if s.byte(n - 1) == 'U' { n - 1 } else { n }
+    // A leading 0 would make it octal.
+    if base == 10 && to > 1 && s.byte(0) == '0' { return .None }
+    let v: u64 = 0
+    for i in from..to {
+        let c = s.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 99 }
+        if d.to_u64() >= base { return .None }
+        v = v.wrapping_mul(base).wrapping_add(d.to_u64())
+    }
+    .Some(v)
+}
+
+/// The card's own values: a thread's place, the group's size, the group's place and the grid's size, by
+/// x, y and z, then the lane and the warp.
+priv fn own_value(s: str) -> u64 {
+    match s {
+        "%tid.x" => 1, "%tid.y" => 2, "%tid.z" => 3, "%ntid.x" => 4, "%ntid.y" => 5, "%ntid.z" => 6, "%ctaid.x" => 7, "%ctaid.y" => 8, "%ctaid.z" => 9,
+        "%nctaid.x" => 10, "%nctaid.y" => 11, "%nctaid.z" => 12, "%laneid" => 13, "%warpid" => 14, "%nwarpid" => 15, _ => 0,
+    }
+}
+
+priv struct PtxNames {
+    /// Names by scope, the innermost last: registers, and places in shared memory.
+    regs: Vec<Map<str, u64>>, places: Map<str, u64>, params: Map<str, u64>
+}
+priv fn PtxNames.reg(names: PtxNames, s: str) -> Option<u64> {
+    let i = names.regs.len()
+    while i > 0 { i -= 1; if names.regs[i].lookup(s) is .Some(r) { return .Some(r) } }
+    .None
+}
+
+/// `.align 16 .b8 name[64]`, after its first word. Answers its size, 0 for an open end, and its place in shared memory.
+priv fn PtxCard.lay_shared(mut c: PtxCard, mut t: PtxText, mut names: PtxNames) fails { Fault } {
+    let line = t.line()
+    let (align, each): (u64, u64) = (0, 0)
+    while t.peek().starts_with(".") {
+        let w = t.take()
+        if w == ".align" { align = ptx_number(t.take()) ?? 0 } else { each = bits_of_type(ptx_type(w[1..w.len()])) / 8 }
+    }
+    if each == 0 { broken<()>("line $line: shared memory of no known type")? }
+    align = std.num.max(align, each)
+    let name = t.take()
+    let count: u64 = 1
+    if t.peek() == "[" {
+        t.need("[")?
+        if t.peek() == "]" { count = 0; c.open = true } else { count = ptx_number(t.take()) ?? 0 }
+        t.need("]")?
+    }
+    t.need(";")?
+    c.fixed = (c.fixed + align - 1) / align * align
+    names.places.insert(name, NEAR_BASE + c.fixed)
+    c.fixed += count * each
+}
+
+/// Reads a module with one kernel. What is wrong with it is printed too, since a test that fails only tells that something is.
+pub fn PtxCard.new(text: str) -> PtxCard fails { Fault } {
+    let c = PtxCard.read_text(text.clone()) catch { Fault { what } => { dbg(what.clone()); broken<PtxCard>(what)? } }
+    c.loud = true
+    c
+}
+priv fn PtxCard.read_text(move text: str) -> PtxCard fails { Fault } {
+    let lines: Vec<str> = []
+    for l in text.lines() { lines.push(l.trim()) }
+    let t = split_ptx(move text)
+    let c = PtxCard {
+        steps: [], args: [], lines, sizes: [], params: [], fixed: 0, open: false, most: 0, exact: false, name: "", areas: [], next: 0x100000,
+        grid: (1, 1, 1), group: (1, 1, 1), at: (0, 0, 0), number: 0, threads: 0, handed: [], regs: [], known: [], pcs: [], shared: [], filled: [], pending: [],
+        writer: [], wrote: [], wrote_warp: [], reader: [], read: [], read_warp: [], epoch: 1, epochs: [], copies: [], batches: [], ran: 0, limit: 100_000_000, loud: false, counts: [],
+    }
+    let names = PtxNames { regs: [], places: Map.new(), params: Map.new() }
+    let version = false
+    while t.more() {
+        let line = t.line()
+        let w = t.take()
+        match w {
+            ".version" => { let _ = t.take(); version = true }
+            ".address_size" => { if t.take() != "64" { broken<()>("line $line: addresses must have 64 bits")? } }
+            ".target" => { let _ = t.take(); while t.peek() == "," { let _ = t.take(); let _ = t.take() } }
+            ".visible" | ".extern" | ".weak" => {}
+            ".shared" => c.lay_shared(mut t, mut names)?
+            ".entry" => {
+                if c.name != "" { broken<()>("line $line: a second kernel")? }
+                c.name = t.take()
+                c.read_params(mut t, mut names)?
+                c.read_body(mut t, mut names)?
+            }
+            _ => broken<()>("line $line: \"$w\" outside a kernel")?,
+        }
+    }
+    if !version { broken<()>("no .version")? }
+    if c.name == "" { broken<()>("no kernel")? }
+    c.counts = Vec.filled(c.steps.len(), 0)
+    c
+}
+
+priv fn PtxCard.read_params(mut c: PtxCard, mut t: PtxText, mut names: PtxNames) fails { Fault } {
+    if t.peek() != "(" { return }
+    t.need("(")?
+    let at: u64 = 0
+    while t.peek() != ")" {
+        let line = t.line()
+        t.need(".param")?
+        let (align, each): (u64, u64) = (0, 0)
+        while t.peek().starts_with(".") {
+            let w = t.take()
+            match w {
+                // After ".ptr" the alignment is that of what it points to.
+                ".align" => { let a = ptx_number(t.take()) ?? 1; if each == 0 { align = a } }
+                ".ptr" | ".global" => {}
+                _ => { each = bits_of_type(ptx_type(w[1..w.len()])) / 8 }
+            }
+        }
+        if each == 0 { broken<()>("line $line: a parameter of no known type")? }
+        align = std.num.max(align, each)
+        let name = t.take()
+        let count: u64 = 1
+        if t.peek() == "[" { t.need("[")?; count = ptx_number(t.take()) ?? 1; t.need("]")? }
+        at = (at + align - 1) / align * align
+        names.params.insert(name, at)
+        c.params.push((at, each * count))
+        at += each * count
+        if t.peek() == "," { t.need(",")? }
+    }
+    t.need(")")?
+}
+
+priv fn PtxCard.read_body(mut c: PtxCard, mut t: PtxText, mut names: PtxNames) fails { Fault } {
+    while t.peek().starts_with(".") {
+        // Hints about groups at once and registers change no answers.
+        if t.peek() == ".minnctapersm" || t.peek() == ".maxnreg" { let _ = t.take(); let _ = t.take(); continue }
+        if t.peek() != ".maxntid" && t.peek() != ".reqntid" { broken<()>("line ${t.line()}: the paper card doesn't know ${t.peek()}")? }
+        c.exact = t.take() == ".reqntid"
+        let size: [u64; 3] = [1, 1, 1]
+        for i in 0..3 {
+            size[i] = ptx_number(t.take()) ?? 0
+            if t.peek() != "," { break }
+            t.need(",")?
+        }
+        c.most = size[0] * size[1] * size[2]
+    }
+    t.need("{")?
+    names.regs.push(Map.new())
+    let labels: Map<str, u64> = Map.new()
+    let jumps: Vec<(u64, str)> = []
+    while names.regs.len() > 0 {
+        let line = t.line()
+        if !t.more() { broken<()>("the kernel never ends")? }
+        let w = t.take()
+        if w == "{" { names.regs.push(Map.new()); continue }
+        if w == "}" { let _ = try names.regs.pop(); continue }
+        if t.peek() == ":" {
+            t.need(":")?
+            if labels.contains(w) { broken<()>("line $line: label $w twice")? }
+            labels.insert(w, c.steps.len())
+            continue
+        }
+        if w == ".reg" { c.read_regs(mut t, mut names)?; continue }
+        if w == ".shared" { c.lay_shared(mut t, mut names)?; continue }
+        if w == ".pragma" { while t.take() != ";" {}; continue }
+        let (when, want): (u64, u64) = (0, 1)
+        if w == "@" {
+            if t.peek() == "!" { let _ = t.take(); want = 0 }
+            let p = t.take()
+            let .Some(r) = names.reg(p) else { broken<()>("line $line: no register $p")?; return }
+            if c.sizes[r] != 1 { broken<()>("line $line: $p is no predicate")? }
+            when = r + 1
+            w = t.take()
+        }
+        c.read_step(w, line, (when, want), mut t, names, mut jumps)?
+    }
+    // Falling off the end leaves the kernel.
+    c.steps.push(PtxStep { op: .Ret, mods: 0, cmp: 0, t: 0, t2: 0, t3: 0, from: 0, n: 0, when: 0, want: 1, goal: 0, line: 0 })
+    for (i, name) in jumps {
+        let .Some(goal) = labels.lookup(name) else { broken<()>("line ${c.steps[i].line}: no label $name")?; return }
+        c.steps[i].goal = goal
+    }
+}
+
+/// `.reg .b32 %r<20>, %x;`
+priv fn PtxCard.read_regs(mut c: PtxCard, mut t: PtxText, mut names: PtxNames) fails { Fault } {
+    let line = t.line()
+    let w = t.take()
+    let kind = if w.len() > 1 { ptx_type(w[1..w.len()]) } else { 0 }
+    if kind == 0 { broken<()>("line $line: registers of no known type")? }
+    let inner = names.regs.len() - 1
+    while true {
+        let name = t.take()
+        if t.peek() == "<" {
+            t.need("<")?
+            let n = ptx_number(t.take()) ?? 0
+            t.need(">")?
+            for i in 0..n { names.regs[inner].insert("$name$i", c.sizes.len()); c.sizes.push(bits_of_type(kind)) }
+        } else { names.regs[inner].insert(name, c.sizes.len()); c.sizes.push(bits_of_type(kind)) }
+        if t.peek() == "," { t.need(",")?; continue }
+        break
+    }
+    t.need(";")?
+}
+
+priv fn PtxCard.read_step(mut c: PtxCard, name: str, line: u64, guard: (u64, u64), mut t: PtxText, names: PtxNames, mut jumps: Vec<(u64, str)>) fails { Fault } {
+    let parts = name.split(".")
+    let .Some((op, may)) = ptx_op(parts[0]) else { broken<()>("line $line: the paper card doesn't know $name")?; return }
+    let s = PtxStep { op, mods: 0, cmp: 0, t: 0, t2: 0, t3: 0, from: c.args.len(), n: 0, when: guard.0, want: guard.1, goal: 0, line }
+    let kinds: Vec<u64> = []
+    for i in 1..parts.len() {
+        let part = parts[i]
+        let kind = ptx_type(part)
+        if kind != 0 { kinds.push(kind); continue }
+        if op == .Setp && s.cmp == 0 {
+            for k in 0..COMPARES.len() { if COMPARES[k] == part { s.cmp = k + 1 } }
+            if s.cmp != 0 { continue }
+        }
+        let m = ptx_mod(part)
+        if m == 0 || m & may == 0 { broken<()>("line $line: the paper card doesn't know .$part in $name")? }
+        s.mods |= m
+    }
+    if op == .Mma && kinds.len() == 4 {
+        if kinds[0] != kinds[3] { broken<()>("line $line: $name adds to another type than it answers")? }
+    } else if kinds.len() > 2 { broken<()>("line $line: too many types in $name")? }
+    if kinds.len() > 0 { s.t = kinds[0] }
+    if kinds.len() > 1 { s.t2 = kinds[1] }
+    if kinds.len() > 2 { s.t3 = kinds[2] }
+    if op == .Bra { jumps.push((c.steps.len(), t.take())); t.need(";")?; c.steps.push(s); return }
+    while t.peek() != ";" {
+        let w = t.peek()
+        if !t.more() { broken<()>("line $line: no end")? }
+        if w == "," || w == "{" || w == "}" { let _ = t.take(); continue }
+        if w == "|" { let _ = t.take(); s.mods |= M_PAIR; if may & M_PAIR == 0 { broken<()>("line $line: two results from $name")? }; continue }
+        c.read_arg(line, mut t, names)?
+    }
+    t.need(";")?
+    s.n = c.args.len() - s.from
+    c.check(s, name)?
+    c.steps.push(s)
+}
+
+priv fn PtxCard.read_arg(mut c: PtxCard, line: u64, mut t: PtxText, names: PtxNames) fails { Fault } {
+    let w = t.take()
+    if w == "[" {
+        let a = c.plain_arg(line, t.take(), names)?
+        while t.peek() != "]" {
+            let sign = t.take()
+            // "+-8" is how NVIDIA's compiler writes a step back.
+            if sign == "+" && t.peek() == "-" { let _ = t.take(); sign = "-" }
+            let .Some(by) = ptx_number(t.take()) else { broken<()>("line $line: an address without a number after $sign")?; return }
+            a.off = if sign == "+" { a.off.wrapping_add(by) } else if sign == "-" { a.off.wrapping_sub(by) } else { broken<u64>("line $line: $sign in an address")? }
+        }
+        t.need("]")?
+        c.args.push(a)
+    } else if w == "!" { let a = c.plain_arg(line, t.take(), names)?; c.args.push(PtxArg { flip: true, ..a }) }
+    else if w == "-" {
+        let .Some(v) = ptx_number(t.take()) else { broken<()>("line $line: - without a number")?; return }
+        c.args.push(PtxArg { how: A_NUM, v: v.wrapping_neg() })
+    } else { let a = c.plain_arg(line, w, names)?; c.args.push(a) }
+}
+priv fn PtxCard.plain_arg(c: PtxCard, line: u64, w: str, names: PtxNames) -> PtxArg fails { Fault } {
+    if w == "_" { return PtxArg { how: A_VOID, v: 0 } }
+    if ptx_number(w) is .Some(v) { return PtxArg { how: A_NUM, v } }
+    let own = own_value(w)
+    if own != 0 { return PtxArg { how: A_OWN, v: own } }
+    if names.reg(w) is .Some(r) { return PtxArg { how: A_REG, v: r } }
+    if names.places.lookup(w) is .Some(at) { return PtxArg { how: A_NUM, v: at } }
+    if names.params.lookup(w) is .Some(at) { return PtxArg { how: A_NUM, v: at } }
+    broken<PtxArg>("line $line: nothing is called $w")?
+}
+
+/// Whether an instruction has the operands and types it needs.
+priv fn PtxCard.check(c: PtxCard, s: PtxStep, name: str) fails { Fault } {
+    let pair: u64 = if s.has(M_PAIR) { 1 } else { 0 }
+    let wide: u64 = if s.has(M_V4) || s.has(M_X4) { 4 } else if s.has(M_V2) || s.has(M_X2) { 2 } else { 1 }
+    let n: u64 = match s.op {
+        .Mov | .Abs | .Neg | .Not | .Cvt | .Rcp | .Sqrt | .Rsqrt | .Sin | .Cos | .Lg2 | .Ex2 | .Tanh | .Popc | .Clz | .Brev => 2,
+        .Add | .Sub | .Mul | .Div | .Rem | .Min | .Max | .And | .Or | .Xor | .Shl | .Shr | .Copysign | .Vote | .Redux => 3,
+        .Mad | .Mad24 | .Fma | .Selp | .Bfe | .Shf | .Prmt => 4,
+        .Bfi | .Lop3 => 5,
+        .Setp => 3 + pair + (if s.has(M_AND | M_OR | M_XOR) { 1 } else { 0 }),
+        .Shfl => 5 + pair,
+        .Ld | .St | .Ldmatrix => wide + 1,
+        .Ret => 0,
+        .Bar => 1,
+        .Bra => 0,
+        .Cp => if s.has(M_COMMIT | M_WAITALL) { 0 } else if s.has(M_WAIT) { 1 } else { if s.n == 4 { 4 } else { 3 } },
+        .Mma => if s.t == TS32 { if s.has(M_K32) { 14 } else { 11 } } else if s.t == TF32 { 14 } else { 10 },
+    }
+    if s.n != n { broken<()>("line ${s.line}: $name with ${s.n} operands, not $n")? }
+    let typed = !(s.op is .Ret | .Bar | .Bra | .Cp)
+    if typed && s.t == 0 { broken<()>("line ${s.line}: $name without a type")? }
+    let whole = !is_real(s.t)
+    let wrong = match s.op {
+        .Mul | .Mad => whole && !s.has(M_LO | M_HI | M_WIDE),
+        .Mad24 => bits_of_type(s.t) != 32 || !s.has(M_LO),
+        .Fma | .Rcp | .Sqrt | .Rsqrt | .Sin | .Cos | .Lg2 | .Ex2 | .Tanh | .Copysign => whole,
+        .Div => !whole && !s.has(M_RN | M_FULL | M_APPROX),
+        .Shr | .Rem | .Bfe | .Popc | .Clz | .Brev => !whole,
+        .Setp => s.cmp == 0,
+        .Cvt => s.t2 == 0 || (is_real(s.t2) && !is_real(s.t) && !s.has(M_RNI | M_RZI | M_RMI | M_RPI)) || (is_real(s.t) && !is_real(s.t2) && !s.has(M_RN)) || (is_real(s.t) && bits_of_type(s.t2) > bits_of_type(s.t) && is_real(s.t2) && !s.has(M_RN)),
+        .Shfl => s.t != TB32 || !s.has(M_SYNC) || !s.has(M_UP | M_DOWN | M_BFLY | M_IDX),
+        .Vote => !s.has(M_SYNC) || !s.has(M_ANY | M_ALL | M_UNI | M_BALLOT) || (if s.has(M_BALLOT) { s.t != TB32 } else { s.t != TPRED }),
+        .Redux => !s.has(M_SYNC),
+        .Ld => !s.has(M_GLOBAL | M_SHARED | M_PARAM),
+        .St => !s.has(M_GLOBAL | M_SHARED),
+        .Bar => !s.has(M_SYNC),
+        .Shf => s.t != TB32 || !s.has(M_L | M_R) || !s.has(M_WRAP | M_CLAMP),
+        .Prmt | .Lop3 | .Bfi => bits_of_type(s.t) < 32 || (s.op != .Bfi && s.t != TB32),
+        .Ldmatrix => !s.has(M_SYNC) || !s.has(M_ALIGNED) || !s.has(M_M8N8) || !s.has(M_X1 | M_X2 | M_X4) || s.t != TB16,
+        .Mma => {
+            !s.has(M_SYNC) || !s.has(M_ALIGNED) || !s.has(M_ROW) || !s.has(M_COL) || !(if s.t == TS32 { s.has(M_K16 | M_K32) && is_small(s.t2) && is_small(s.t3) } else if s.t == TF32 { s.has(M_K16) && s.t2 == s.t3 && (s.t2 == TF16 || s.t2 == TBF16) } else { s.has(M_K16) && s.t == TF16 && s.t2 == TF16 && s.t3 == TF16 })
+        }
+        .Cp => !s.has(M_ASYNC) || (!s.has(M_COMMIT | M_WAIT | M_WAITALL) && !(s.has(M_CACHE) && s.has(M_SHARED) && s.has(M_GLOBAL))),
+        _ => false,
+    }
+    if wrong { broken<()>("line ${s.line}: the paper card doesn't know this form of $name")? }
+    // Registers of the right size: PTX lets values be kept in wider ones only by loads, stores and conversions.
+    let exact = s.op is .Mov | .Add | .Sub | .Min | .Max | .And | .Or | .Xor | .Not | .Abs | .Neg | .Fma | .Div | .Rem | .Rcp | .Sqrt | .Rsqrt
+    if exact { for i in 0..s.n { let a = c.args[s.from + i]; if a.how == A_REG && c.sizes[a.v] != bits_of_type(s.t) { broken<()>("line ${s.line}: a register of ${c.sizes[a.v]} bits in $name")? } } }
+}
+
+// ---- Running it ----
+
+/// Puts bytes into the card's memory and answers their address.
+pub fn PtxCard.give(mut c: PtxCard, bytes: [u8]) -> u64 {
+    let at = c.next
+    let n = bytes.len()
+    c.areas.push(Area { base: at, bytes: bytes.to_vec(), known: Vec.filled(n, true), by: Vec.filled(n, 0), when: Vec.filled(n, 0) })
+    // The next one lies far enough away that running off the end never lands in it.
+    c.next = (at + n + 0x20000) / 256 * 256
+    at
+}
+pub fn PtxCard.give_words(mut c: PtxCard, words: [u32]) -> u64 {
+    let b: Vec<u8> = []
+    for w in words { for i: u32 in 0..4 { b.push((w >> (i * 8)).to_u8()) } }
+    c.give(b)
+}
+pub fn PtxCard.give_floats(mut c: PtxCard, floats: [f32]) -> u64 {
+    let w: Vec<u32> = []
+    for x in floats { w.push(x.to_bits()) }
+    c.give_words(w)
+}
+/// Room for `n` bytes with nothing known in it.
+pub fn PtxCard.room(mut c: PtxCard, n: u64) -> u64 {
+    let zero: Vec<u8> = Vec.filled(n, 0)
+    let at = c.give(zero)
+    let last = c.areas.len() - 1
+    for i in 0..n { c.areas[last].known[i] = false }
+    at
+}
+/// Which buffer holds the `n` bytes at `at`, and where in it.
+priv fn PtxCard.find(c: PtxCard, at: u64, n: u64) -> (u64, u64) fails { Fault } {
+    for i in 0..c.areas.len() {
+        let base = c.areas[i].base
+        if at >= base && at + n <= base + c.areas[i].bytes.len() { return (i, at - base) }
+    }
+    broken<(u64, u64)>("$n bytes at $at, outside every buffer")?
+}
+pub fn PtxCard.is_known(c: PtxCard, at: u64) -> bool fails { Fault } { let (a, i) = c.find(at, 1)?; c.areas[a].known[i] }
+pub fn PtxCard.words(c: PtxCard, at: u64, count: u64) -> Vec<u32> fails { Fault } {
+    let out: Vec<u32> = []
+    if count == 0 { return out }
+    let (a, i) = c.find(at, count * 4)?
+    for k in 0..count {
+        let v: u64 = 0
+        for j in 0..4 {
+            if !c.areas[a].known[i + k * 4 + j] { broken<()>("nobody wrote word $k of the answer")? }
+            v |= c.areas[a].bytes[i + k * 4 + j].to_u64() << (j * 8)
+        }
+        out.push(v.to_u32())
+    }
+    out
+}
+pub fn PtxCard.floats(c: PtxCard, at: u64, count: u64) -> Vec<f32> fails { Fault } { [std.f32.from_bits(w) for w in c.words(at, count)?] }
+
+/// Runs the kernel for `grid` groups of `group` threads, each with `stage` bytes of shared memory for a name without a
+/// size. `given` has the parameters in order.
+pub fn PtxCard.launch(mut c: PtxCard, grid: (u64, u64, u64), group: (u64, u64, u64), stage: u64, given: [u64]) fails { Fault } {
+    c.prepare(grid, group, stage, given)?
+    for z in 0..grid.2 { for y in 0..grid.1 { for x in 0..grid.0 { c.run_group(x, y, z)? } } }
+}
+/// The same for one group of the grid, which is quicker.
+pub fn PtxCard.launch_one(mut c: PtxCard, grid: (u64, u64, u64), group: (u64, u64, u64), stage: u64, given: [u64], one: (u64, u64, u64)) fails { Fault } {
+    c.prepare(grid, group, stage, given)?
+    c.run_group(one.0, one.1, one.2)?
+}
+priv fn PtxCard.prepare(mut c: PtxCard, grid: (u64, u64, u64), group: (u64, u64, u64), stage: u64, given: [u64]) fails { Fault } {
+    let threads = group.0 * group.1 * group.2
+    if threads == 0 || threads > 1024 { broken<()>("groups of $threads threads")? }
+    if c.most > 0 && (threads > c.most || (c.exact && threads != c.most)) { broken<()>("groups of $threads threads for a kernel made for ${c.most}")? }
+    // A parameter longer than 8 bytes takes several numbers.
+    let places: Vec<(u64, u64)> = []
+    for (at, n) in c.params { for k in 0..(n + 7) / 8 { places.push((at + k * 8, std.num.min(n - k * 8, 8))) } }
+    if given.len() != places.len() { broken<()>("${given.len()} parameters for ${places.len()}")? }
+    if stage > 0 && !c.open { broken<()>("shared memory for a kernel that has no name for it")? }
+    // The 4090's limit, a little below 100 KB.
+    if c.fixed + stage > 101376 { broken<()>("${c.fixed + stage} bytes of shared memory")? }
+    c.handed.clear()
+    for i in 0..given.len() {
+        let (at, n) = places[i]
+        if n < 8 && given[i] >> (n * 8) != 0 { broken<()>("parameter $i is too large")? }
+        while c.handed.len() < at { c.handed.push(0) }
+        for k in 0..n { c.handed.push((given[i] >> (k * 8)).to_u8()) }
+    }
+    c.grid = grid
+    c.group = group
+    c.threads = threads
+    let all = c.fixed + stage
+    c.shared = Vec.filled(all, 0)
+    // Every launch comes after what earlier ones wrote.
+    for a in 0..c.areas.len() {
+        for j in 0..c.areas[a].touched.len() {
+            let (i, n) = c.areas[a].touched[j]
+            for k in i..i + n { c.areas[a].by[k] = 0 }
+        }
+        c.areas[a].touched.clear()
+    }
+}
+
+priv fn PtxCard.run_group(mut c: PtxCard, x: u64, y: u64, z: u64) fails { Fault } {
+    c.at = (x, y, z)
+    c.number = x + c.grid.0 * (y + c.grid.1 * z)
+    let all = c.shared.len()
+    c.filled = Vec.filled(all, false)
+    c.pending = Vec.filled(all, false)
+    c.writer = Vec.filled(all, 0); c.wrote = Vec.filled(all, 0); c.wrote_warp = Vec.filled(all, 0)
+    c.reader = Vec.filled(all, 0); c.read = Vec.filled(all, 0); c.read_warp = Vec.filled(all, 0)
+    c.regs = Vec.filled(c.sizes.len() * c.threads, 0)
+    c.known = Vec.filled(c.sizes.len() * c.threads, false)
+    c.pcs = Vec.filled(c.threads, 0)
+    c.batches = Vec.filled(c.threads, 0)
+    c.copies.clear()
+    c.epoch = 1
+    let warps = (c.threads + 31) / 32
+    c.epochs = Vec.filled(warps, 1)
+    let end = c.steps.len()
+    while true {
+        let (done, waiting): (u64, u64) = (0, 0)
+        for w in 0..warps {
+            c.run_warp(w)?
+            if c.pcs[w * 32] == end { done += 1 } else { waiting += 1 }
+        }
+        if waiting == 0 { break }
+        if done > 0 { c.say(c.pcs[c.stuck()], "some warps wait at a barrier that others never reach")? }
+        for t in 0..c.threads { if c.pcs[t] != c.pcs[0] { c.say(c.pcs[t], "warps wait at different barriers")? } }
+        for t in 0..c.threads { c.pcs[t] = c.pcs[t] + 1 }
+        c.epoch += 1
+        for w in 0..warps { c.epochs[w] = c.epochs[w] + 1 }
+    }
+    if c.copies.len() > 0 { broken<()>("a copy that nobody waited for")? }
+}
+priv fn PtxCard.stuck(c: PtxCard) -> u64 { for t in 0..c.threads { if c.pcs[t] < c.steps.len() { return t } }; 0 }
+priv fn PtxCard.say(c: PtxCard, step: u64, what: str) fails { Fault } {
+    let line = c.steps[std.num.min(step, c.steps.len() - 1)].line
+    let all = if line == 0 || line > c.lines.len() { what.clone() } else { "line $line, \"${c.lines[line - 1]}\", group ${c.at.0}, ${c.at.1}: $what" }
+    if c.loud { dbg(all.clone()) }
+    broken<()>(all)?
+}
+
+/// Runs warp `w` until all of it waits at a barrier or is done. Threads that part ways take turns, those furthest
+/// behind first, so they come together again where their ways meet.
+priv fn PtxCard.run_warp(mut c: PtxCard, w: u64) fails { Fault } {
+    let first = w * 32
+    let n = std.num.min(c.threads - first, 32)
+    let end = c.steps.len()
+    let taken: u64 = 0
+    while true {
+        let pc = c.pcs[first]
+        for i in 1..n { let p = c.pcs[first + i]; if p < pc { pc = p } }
+        if pc == end { return }
+        let (here, live): (u64, u64) = (0, 0)
+        for i in 0..n {
+            if c.pcs[first + i] == pc { here |= 1u64 << i }
+            if c.pcs[first + i] < end { live |= 1u64 << i }
+        }
+        let s = c.steps[pc]
+        if s.op == .Bar && !s.has(M_WARP) {
+            if here != live || live.popcount() != n { c.say(pc, "threads of a warp part ways at a barrier")? }
+            if s.when != 0 { c.say(pc, "a barrier that some threads may skip")? }
+            return
+        }
+        c.ran += 1
+        taken += 1
+        if taken > c.limit { c.say(pc, "it never ends")? }
+        c.counts[pc] = c.counts[pc] + 1
+        try { c.step(w, pc, s, here, n)? } catch { Fault { what } => c.say(pc, what)? }
+    }
+}
+
+priv fn PtxCard.step(mut c: PtxCard, w: u64, pc: u64, s: PtxStep, here: u64, n: u64) fails { Fault } {
+    let first = w * 32
+    let on = here
+    if s.when != 0 {
+        on = 0
+        for i in 0..n {
+            if here >> i & 1 == 0 { continue }
+            let r = (s.when - 1) * c.threads + first + i
+            if !c.known[r] { broken<()>("its predicate was never set")? }
+            if c.regs[r] == s.want { on |= 1u64 << i }
+        }
+    }
+    if s.op == .Bra || s.op == .Ret {
+        if s.has(M_UNI) && on != 0 && on != here { broken<()>("threads part ways at a jump marked .uni")? }
+        for i in 0..n {
+            if here >> i & 1 == 0 { continue }
+            c.pcs[first + i] = if on >> i & 1 == 0 { pc + 1 } else if s.op == .Ret { c.steps.len() } else { s.goal }
+        }
+        return
+    }
+    if on != 0 {
+        match s.op {
+            .Ld | .St => for i in 0..n { if on >> i & 1 == 1 { c.touch(s, w, first + i)? } },
+            .Cp => for i in 0..n { if on >> i & 1 == 1 { c.copy_step(s, w, first + i)? } },
+            .Bar => {
+                for i in 0..n { if on >> i & 1 == 1 && c.value(c.args[s.from], first + i, 32)? & ~on & low_bits(~0, n) != 0 { broken<()>("not every thread it names is here")? } }
+                c.epochs[w] = c.epochs[w] + 1
+            }
+            .Shfl | .Vote | .Redux => c.talk(s, first, n, on)?,
+            .Ldmatrix | .Mma => {
+                if on != 0xffffffff { broken<()>("it needs all 32 threads of a warp")? }
+                if s.op == .Mma { c.multiply(s, first)? } else { c.load_tiles(s, w, first)? }
+            }
+            _ => for i in 0..n { if on >> i & 1 == 1 { c.reckon(s, first + i)? } },
+        }
+    }
+    for i in 0..n { if here >> i & 1 == 1 { c.pcs[first + i] = pc + 1 } }
+}
+
+/// The lowest `bits` bits of an operand.
+priv fn PtxCard.value(c: PtxCard, a: PtxArg, t: u64, bits: u64) -> u64 fails { Fault } {
+    let v = if a.how == A_REG {
+        let r = a.v * c.threads + t
+        if !c.known[r] { broken<()>("a register nobody set")? }
+        if c.sizes[a.v] < bits { broken<()>("a register of only ${c.sizes[a.v]} bits")? }
+        c.regs[r]
+    } else if a.how == A_NUM { a.v } else if a.how == A_OWN {
+        let g = c.group
+        match a.v {
+            1 => t % g.0, 2 => t / g.0 % g.1, 3 => t / g.0 / g.1, 4 => g.0, 5 => g.1, 6 => g.2, 7 => c.at.0, 8 => c.at.1, 9 => c.at.2, 10 => c.grid.0, 11 => c.grid.1, 12 => c.grid.2,
+            13 => t % 32, 14 => t / 32, _ => (c.threads + 31) / 32,
+        }
+    } else { broken<u64>("\"_\" has no value")? }
+    if a.flip { v & 1 ^ 1 } else { low_bits(v, bits) }
+}
+/// Keeps `v`, of type `t`, in a register, which may be wider.
+priv fn PtxCard.keep(mut c: PtxCard, a: PtxArg, thread: u64, v: u64, t: u64) fails { Fault } {
+    if a.how == A_VOID { return }
+    if a.how != A_REG { broken<()>("a result that goes nowhere")? }
+    let bits = bits_of_type(t)
+    if c.sizes[a.v] < bits { broken<()>("a register of only ${c.sizes[a.v]} bits for a result")? }
+    let r = a.v * c.threads + thread
+    c.regs[r] = if has_sign(t) { low_bits(as_signed(v, bits).to_u64(), c.sizes[a.v]) } else { low_bits(v, bits) }
+    c.known[r] = true
+}
+
+// ---- Arithmetic ----
+
+/// An instruction that a thread does by itself.
+priv fn PtxCard.reckon(mut c: PtxCard, s: PtxStep, t: u64) fails { Fault } {
+    let bits = bits_of_type(s.t)
+    let f = s.from
+    match s.op {
+        .Setp => {
+            let k = f + (if s.has(M_PAIR) { 2 } else { 1 })
+            let (a, b) = (c.value(c.args[k], t, bits)?, c.value(c.args[k + 1], t, bits)?)
+            let v = compared(s, a, b)?
+            let other = !v
+            if s.has(M_AND | M_OR | M_XOR) {
+                let p = c.value(c.args[k + 2], t, 1)? == 1
+                if s.has(M_AND) { v = v && p; other = other && p } else if s.has(M_OR) { v = v || p; other = other || p } else { v = v != p; other = other != p }
+            }
+            c.keep(c.args[f], t, yes(v), TPRED)?
+            if s.has(M_PAIR) { c.keep(c.args[f + 1], t, yes(other), TPRED)? }
+        }
+        .Selp => { let p = c.value(c.args[f + 3], t, 1)?; let v = c.value(c.args[f + (if p == 1 { 1 } else { 2 })], t, bits)?; c.keep(c.args[f], t, v, s.t)? }
+        .Cvt => { let v = c.value(c.args[f + 1], t, bits_of_type(s.t2))?; c.keep(c.args[f], t, converted(s, v), s.t)? }
+        .Popc | .Clz => {
+            let v = c.value(c.args[f + 1], t, bits)?
+            c.keep(c.args[f], t, if s.op == .Popc { v.popcount() } else { v.leading_zeros() + bits - 64 }, TU32)?
+        }
+        .Mul | .Mad if s.has(M_WIDE) => {
+            let twice = match s.t { TU16 => TU32, TS16 => TS32, TU32 => TU64, TS32 => TS64, _ => broken<u64>("no type twice as wide")? }
+            let (a, b) = (c.value(c.args[f + 1], t, bits)?, c.value(c.args[f + 2], t, bits)?)
+            let v = whole_of(a, s.t).to_u64().wrapping_mul(whole_of(b, s.t).to_u64())
+            if s.op == .Mad { v = v.wrapping_add(c.value(c.args[f + 3], t, bits * 2)?) }
+            c.keep(c.args[f], t, v, twice)?
+        }
+        .Shl | .Shr => {
+            // How far is always 32 bits, and too far leaves nothing but the sign.
+            let (a, by) = (c.value(c.args[f + 1], t, bits)?, c.value(c.args[f + 2], t, 32)?)
+            let v = if s.op == .Shl { if by >= bits { 0 } else { a << by } }
+                else if has_sign(s.t) { (as_signed(a, bits) >> std.num.min(by, 63).to_i64()).to_u64() } else if by >= bits { 0 } else { a >> by }
+            c.keep(c.args[f], t, low_bits(v, bits), s.t)?
+        }
+        .Bfe | .Bfi => {
+            let k = if s.op == .Bfi { f + 1 } else { f }
+            let a = c.value(c.args[f + 1], t, bits)?
+            let (at, n) = (c.value(c.args[k + 2], t, 32)? & 255, c.value(c.args[k + 3], t, 32)? & 255)
+            if at + n > bits { broken<()>("$n bits from $at on, of $bits")? }
+            if s.op == .Bfi {
+                let b = c.value(c.args[f + 2], t, bits)?
+                let mask = low_bits(~0, n) << (if n == 0 { 0 } else { at })
+                c.keep(c.args[f], t, (b & ~mask) | (if n == 0 { 0 } else { (a << at) & mask }), s.t)?
+            } else {
+                let v = if n == 0 { 0 } else { low_bits(a >> at, n) }
+                c.keep(c.args[f], t, if n > 0 && has_sign(s.t) { low_bits(as_signed(v, n).to_u64(), bits) } else { v }, s.t)?
+            }
+        }
+        .Lop3 | .Prmt | .Shf => {
+            let (x, y, z) = (c.value(c.args[f + 1], t, 32)?, c.value(c.args[f + 2], t, 32)?, c.value(c.args[f + 3], t, 32)?)
+            let v: u64 = 0
+            if s.op == .Lop3 {
+                let lut = c.value(c.args[f + 4], t, 32)?
+                for i in 0..8 { if lut >> i & 1 == 1 { v |= (if i & 4 != 0 { x } else { ~x }) & (if i & 2 != 0 { y } else { ~y }) & (if i & 1 != 0 { z } else { ~z }) } }
+            } else if s.op == .Prmt {
+                for i in 0..4 {
+                    let pick = z >> (i * 4) & 15
+                    let b = (x | y << 32) >> ((pick & 7) * 8) & 255
+                    v |= (if pick & 8 != 0 { if b >= 128 { 255 } else { 0 } } else { b }) << (i * 8)
+                }
+            } else {
+                let by = if s.has(M_WRAP) { z & 31 } else { std.num.min(z, 32) }
+                let both = x | y << 32
+                v = if s.has(M_L) { if by == 0 { y } else { both >> (32 - by) } } else { both >> by }
+            }
+            c.keep(c.args[f], t, low_bits(v, 32), TB32)?
+        }
+        _ => {
+            let a = c.value(c.args[f + 1], t, bits)?
+            let b = if s.n > 2 { c.value(c.args[f + 2], t, bits)? } else { 0 }
+            let d = if s.n > 3 { c.value(c.args[f + 3], t, bits)? } else { 0 }
+            let v = if is_real(s.t) { reckon_real(s, a, b, d)? } else { reckon_whole(s, a, b, d)? }
+            c.keep(c.args[f], t, low_bits(v, bits), s.t)?
+        }
+    }
+}
+
+priv fn reckon_whole(s: PtxStep, a: u64, b: u64, d: u64) -> u64 fails { Fault } {
+    let bits = bits_of_type(s.t)
+    let (x, y) = (whole_of(a, s.t), whole_of(b, s.t))
+    let sign = has_sign(s.t)
+    match s.op {
+        .Mov => a,
+        .Add if s.has(M_SAT) => if s.t == TS32 { std.num.clamp(x + y, -0x80000000, 0x7fffffff).to_u64() } else { broken<u64>(".sat")? },
+        .Sub if s.has(M_SAT) => if s.t == TS32 { std.num.clamp(x - y, -0x80000000, 0x7fffffff).to_u64() } else { broken<u64>(".sat")? },
+        .Add => a.wrapping_add(b), .Sub => a.wrapping_sub(b),
+        .Mul | .Mad => {
+            let v = if s.has(M_LO) { a.wrapping_mul(b) }
+                else if bits < 64 { (if sign { (x * y >> bits.to_i64()).to_u64() } else { a.wrapping_mul(b) >> bits }) }
+                else if !sign { a.mul_hi(b) } else { broken<u64>(".hi of 64 bits with signs")? }
+            if s.op == .Mad { v.wrapping_add(d) } else { v }
+        }
+        .Mad24 => {
+            // Only 24 bits of each factor count.
+            let most: i64 = if sign { 1 << 23 } else { 1 << 24 }
+            if x >= most || y >= most || (sign && (x < -most || y < -most)) { broken<()>("a factor of more than 24 bits")? }
+            a.wrapping_mul(b).wrapping_add(d)
+        }
+        .Div | .Rem => {
+            if low_bits(b, bits) == 0 { broken<()>("division by zero")? }
+            if sign { if y == -1 { if s.op == .Div { a.wrapping_neg() } else { 0 } } else if s.op == .Div { (x / y).to_u64() } else { (x % y).to_u64() } }
+            else if s.op == .Div { a / b } else { a % b }
+        }
+        .Abs => if sign && x < 0 { a.wrapping_neg() } else { a }, .Neg => a.wrapping_neg(),
+        .Min => if (if sign { x < y } else { a < b }) { a } else { b }, .Max => if (if sign { x > y } else { a > b }) { a } else { b },
+        .And => a & b, .Or => a | b, .Xor => a ^ b, .Not => ~a,
+        .Brev => a.reverse_bits() >> (64 - bits),
+        _ => broken<u64>("not for whole numbers")?,
+    }
+}
+
+priv fn reckon_real(s: PtxStep, a: u64, b: u64, d: u64) -> u64 fails { Fault } {
+    let t = s.t
+    let bits = bits_of_type(t)
+    let sign = 1u64 << (bits - 1)
+    match s.op { .Mov => return a, .Neg if !s.has(M_FTZ) => return a ^ sign, .Abs if !s.has(M_FTZ) => return a & ~sign, .Copysign => return (b & ~sign) | (a & sign), _ => {} }
+    let flush = s.has(M_FTZ) && t == TF32
+    let (a, b, d) = if flush { (flushed(a), flushed(b), flushed(d)) } else { (a, b, d) }
+    let v = if t == TF32 {
+        let (x, y, z) = (std.f32.from_bits(a.to_u32()), std.f32.from_bits(b.to_u32()), std.f32.from_bits(d.to_u32()))
+        let v = match s.op {
+            .Add => x + y, .Sub => x - y, .Mul => x * y, .Fma => std.f32.fma(x, y, z), .Div => x / y, .Abs => if x < 0.0 { -x } else { x }, .Neg => -x,
+            // The number wins over what is none.
+            .Min => if x.is_nan() { y } else if y.is_nan() || x < y { x } else { y }, .Max => if x.is_nan() { y } else if y.is_nan() || x > y { x } else { y },
+            .Rcp => 1.0 / x, .Sqrt => std.f32.sqrt(x), .Rsqrt => (1.0 / std.f64.sqrt(x.to_f64())).to_f32(),
+            .Sin => std.f64.sin(x.to_f64()).to_f32(), .Cos => std.f64.cos(x.to_f64()).to_f32(), .Lg2 => std.f64.log2(x.to_f64()).to_f32(), .Ex2 => std.f64.exp2(x.to_f64()).to_f32(), .Tanh => std.f64.tanh(x.to_f64()).to_f32(),
+            _ => broken<f32>("not for floats")?,
+        }
+        if s.has(M_SAT) { v = if v > 0.0 { if v > 1.0 { 1.0 } else { v } } else { 0.0 } }
+        v.to_bits().to_u64()
+    } else {
+        if s.has(M_SAT) { broken<()>(".sat")? }
+        let (x, y, z) = (real_of(a, t), real_of(b, t), real_of(d, t))
+        real_bits(match s.op {
+            .Add => x + y, .Sub => x - y, .Mul => x * y, .Fma => std.f64.fma(x, y, z), .Div if t == TF64 => x / y, .Abs => if x < 0.0 { -x } else { x }, .Neg => -x,
+            .Min => if x.is_nan() { y } else if y.is_nan() || x < y { x } else { y }, .Max => if x.is_nan() { y } else if y.is_nan() || x > y { x } else { y },
+            .Rcp if t == TF64 => 1.0 / x, .Sqrt if t == TF64 => std.f64.sqrt(x),
+            _ => broken<f64>("not for these floats")?,
+        }, t)
+    }
+    if flush { flushed(v) } else { v }
+}
+
+priv fn compared(s: PtxStep, a: u64, b: u64) -> bool fails { Fault } {
+    let how = COMPARES[s.cmp - 1]
+    if is_real(s.t) {
+        let ftz = s.has(M_FTZ) && s.t == TF32
+        let (x, y) = (real_of(if ftz { flushed(a) } else { a }, s.t), real_of(if ftz { flushed(b) } else { b }, s.t))
+        let none = x.is_nan() || y.is_nan()
+        return match how {
+            "eq" => !none && x == y, "ne" => !none && x != y, "lt" => !none && x < y, "le" => !none && x <= y, "gt" => !none && x > y, "ge" => !none && x >= y,
+            "equ" => none || x == y, "neu" => none || x != y, "ltu" => none || x < y, "leu" => none || x <= y, "gtu" => none || x > y, "geu" => none || x >= y, "num" => !none, "nan" => none,
+            _ => broken<bool>("$how of floats")?,
+        }
+    }
+    if s.t == TB8 || s.t == TB16 || s.t == TB32 || s.t == TB64 { if how != "eq" && how != "ne" { broken<()>("$how of plain bits")? } }
+    let sign = has_sign(s.t)
+    let (x, y) = (whole_of(a, s.t), whole_of(b, s.t))
+    let less = if sign { x < y } else { a < b }
+    match how {
+        "eq" => a == b, "ne" => a != b, "lt" => less, "le" => less || a == b, "gt" => !less && a != b, "ge" => !less,
+        "lo" if !sign => less, "ls" if !sign => less || a == b, "hi" if !sign => !less && a != b, "hs" if !sign => !less, _ => broken<bool>("$how of whole numbers")?,
+    }
+}
+
+/// The nearest whole number, ties to even.
+priv fn to_even(x: f64) -> f64 {
+    let low = std.f64.floor(x)
+    let part = x - low
+    if part > 0.5 || (part == 0.5 && low / 2.0 != std.f64.floor(low / 2.0)) { low + 1.0 } else { low }
+}
+priv fn converted(s: PtxStep, v: u64) -> u64 {
+    let bits = bits_of_type(s.t)
+    if !is_real(s.t2) {
+        let x = whole_of(v, s.t2)
+        // One rounding, so not by way of 64-bit floats.
+        if s.t == TF32 { return (if has_sign(s.t2) { x.to_f32() } else { v.to_f32() }).to_bits().to_u64() }
+        if is_real(s.t) { return real_bits(if has_sign(s.t2) { x.to_f64() } else { v.to_f64() }, s.t) }
+        if s.has(M_SAT) && bits < 64 {
+            let (low, high): (i64, i64) = if has_sign(s.t) { (-(1i64 << (bits - 1).to_i64()), (1i64 << (bits - 1).to_i64()) - 1) } else { (0, (1i64 << bits.to_i64()) - 1) }
+            return low_bits(std.num.clamp(x, low, high).to_u64(), bits)
+        }
+        return low_bits(x.to_u64(), bits)
+    }
+    let from = if s.has(M_FTZ) && s.t2 == TF32 { flushed(v) } else { v }
+    let x = real_of(from, s.t2)
+    if s.has(M_RNI) { x = to_even(x) } else if s.has(M_RZI) { x = std.f64.trunc(x) } else if s.has(M_RMI) { x = std.f64.floor(x) } else if s.has(M_RPI) { x = -std.f64.floor(-x) }
+    if is_real(s.t) {
+        if s.has(M_SAT) { x = if x > 0.0 { if x > 1.0 { 1.0 } else { x } } else { 0.0 } }
+        let out = real_bits(x, s.t)
+        return if s.has(M_FTZ) && s.t == TF32 { flushed(out) } else { out }
+    }
+    // To whole numbers the card always stops at the ends of the range.
+    if s.t == TU64 { return x.to_u64() }
+    if has_sign(s.t) {
+        let end = 1i64 << std.num.min(bits - 1, 62).to_i64()
+        return if bits == 64 { x.to_i64().to_u64() } else { low_bits(std.num.clamp(x.to_i64(), -end, end - 1).to_u64(), bits) }
+    }
+    std.num.min(x.to_u64(), low_bits(~0, bits))
+}
+
+// ---- Memory ----
+
+priv fn PtxCard.address(c: PtxCard, a: PtxArg, t: u64) -> u64 fails { Fault } {
+    let wide = a.how != A_REG || c.sizes[a.v] == 64
+    let at = c.value(a, t, if wide { 64 } else { 32 })?.wrapping_add(a.off)
+    if wide { at } else { low_bits(at, 32) }
+}
+/// Whether something that `who` did, at these counts of barriers, may come before or after what thread `t` of warp `w` does now.
+priv fn PtxCard.clash(c: PtxCard, who: u32, group: u32, warp: u32, w: u64, t: u64) -> bool {
+    if who == 0 || who == t.to_u32() + 1 || group != c.epoch { return false }
+    if who == EVERYONE { return true }
+    let theirs = if who & SOME != 0 { (who ^ SOME).to_u64() } else { (who.to_u64() - 1) / 32 }
+    theirs != w || warp == c.epochs[w]
+}
+/// The place of `n` bytes in shared memory.
+priv fn PtxCard.spot(c: PtxCard, at: u64, n: u64, align: u64) -> u64 fails { Fault } {
+    if at < NEAR_BASE || at + n > NEAR_BASE + c.shared.len() { broken<()>("$n bytes at ${at.to_i64() - NEAR_BASE.to_i64()} of ${c.shared.len()} bytes of shared memory")? }
+    if at % align != 0 { broken<()>("shared address ${at - NEAR_BASE} isn't a multiple of $align")? }
+    at - NEAR_BASE
+}
+priv fn PtxCard.look_near(mut c: PtxCard, i: u64, n: u64, w: u64, t: u64) -> u64 fails { Fault } {
+    let v: u64 = 0
+    for k in i..i + n {
+        if c.pending[k] { broken<()>("byte $k of shared memory is read while a copy to it is under way")? }
+        if !c.filled[k] { broken<()>("byte $k of shared memory is read before it is written")? }
+        if c.clash(c.writer[k], c.wrote[k], c.wrote_warp[k], w, t) { broken<()>("byte $k of shared memory is written and read without a barrier between")? }
+        let me = t.to_u32() + 1
+        // Who has read it since the last barrier, as closely as one number can say.
+        let old = c.reader[k]
+        c.reader[k] = if old == 0 || old == me || !c.clash(old, c.read[k], c.read_warp[k], w, t) { me }
+            else if old != EVERYONE && (if old & SOME != 0 { (old ^ SOME).to_u64() } else { (old.to_u64() - 1) / 32 }) == w { SOME | w.to_u32() } else { EVERYONE }
+        c.read[k] = c.epoch
+        c.read_warp[k] = c.epochs[w]
+        v |= c.shared[k].to_u64() << ((k - i) * 8)
+    }
+    v
+}
+priv fn PtxCard.may_write(c: PtxCard, k: u64, w: u64, t: u64) fails { Fault } {
+    if c.pending[k] { broken<()>("byte $k of shared memory is written while a copy to it is under way")? }
+    if c.clash(c.writer[k], c.wrote[k], c.wrote_warp[k], w, t) { broken<()>("byte $k of shared memory is written twice without a barrier between")? }
+    if c.clash(c.reader[k], c.read[k], c.read_warp[k], w, t) { broken<()>("byte $k of shared memory is read and written without a barrier between")? }
+}
+priv fn PtxCard.leave_near(mut c: PtxCard, k: u64, w: u64, t: u64) {
+    c.filled[k] = true
+    c.writer[k] = t.to_u32() + 1
+    c.wrote[k] = c.epoch
+    c.wrote_warp[k] = c.epochs[w]
+}
+priv fn PtxCard.look_far(c: PtxCard, at: u64, n: u64, t: u64) -> u64 fails { Fault } {
+    if at % n != 0 { broken<()>("address $at isn't a multiple of $n")? }
+    let (a, i) = c.find(at, n)?
+    let me = (c.number * c.threads + t).to_u32() + 1
+    let v: u64 = 0
+    for k in i..i + n {
+        if !c.areas[a].known[k] { broken<()>("byte $k of buffer $a is read but nobody wrote it")? }
+        let by = c.areas[a].by[k]
+        if by != 0 && by != me && !((by.to_u64() - 1) / c.threads == c.number && c.areas[a].when[k] < c.epoch) { broken<()>("byte $k of buffer $a is read while another thread writes it")? }
+        v |= c.areas[a].bytes[k].to_u64() << ((k - i) * 8)
+    }
+    v
+}
+priv fn PtxCard.leave_far(mut c: PtxCard, at: u64, n: u64, t: u64, v: u64) fails { Fault } {
+    if at % n != 0 { broken<()>("address $at isn't a multiple of $n")? }
+    let (a, i) = c.find(at, n)?
+    let me = (c.number * c.threads + t).to_u32() + 1
+    c.areas[a].touched.push((i, n))
+    for k in i..i + n {
+        let by = c.areas[a].by[k]
+        if by != 0 && by != me && !((by.to_u64() - 1) / c.threads == c.number && c.areas[a].when[k] < c.epoch) { broken<()>("byte $k of buffer $a is written by two threads")? }
+        c.areas[a].bytes[k] = (v >> ((k - i) * 8)).to_u8()
+        c.areas[a].known[k] = true
+        c.areas[a].by[k] = me
+        c.areas[a].when[k] = c.epoch
+    }
+}
+
+/// Loads and stores.
+priv fn PtxCard.touch(mut c: PtxCard, s: PtxStep, w: u64, t: u64) fails { Fault } {
+    let each = bits_of_type(s.t) / 8
+    let count = s.n - 1
+    let load = s.op == .Ld
+    let at = c.address(c.args[s.from + (if load { count } else { 0 })], t)?
+    // All of a vector lies in one piece.
+    if at % (each * count) != 0 { broken<()>("address $at isn't a multiple of ${each * count}")? }
+    for i in 0..count {
+        let here = at + i * each
+        if load {
+            let v = if s.has(M_PARAM) {
+                if here + each > c.handed.len() { broken<()>("no such parameter")? }
+                let v: u64 = 0
+                for k in 0..each { v |= c.handed[here + k].to_u64() << (k * 8) }
+                v
+            } else if s.has(M_SHARED) { let i = c.spot(here, each, each)?; c.look_near(i, each, w, t)? } else { c.look_far(here, each, t)? }
+            c.keep(c.args[s.from + i], t, v, s.t)?
+        } else {
+            let v = c.value(c.args[s.from + 1 + i], t, each * 8)?
+            if s.has(M_SHARED) {
+                let p = c.spot(here, each, each)?
+                for k in 0..each { c.may_write(p + k, w, t)?; c.shared[p + k] = (v >> (k * 8)).to_u8(); c.leave_near(p + k, w, t) }
+            } else { c.leave_far(here, each, t, v)? }
+        }
+    }
+}
+
+/// Copies that run beside the thread: the numbers land at once here, but nobody may touch them before the wait.
+priv fn PtxCard.copy_step(mut c: PtxCard, s: PtxStep, w: u64, t: u64) fails { Fault } {
+    if s.has(M_COMMIT) { c.batches[t] = c.batches[t] + 1; return }
+    if s.has(M_WAIT | M_WAITALL) {
+        let left = if s.has(M_WAIT) { c.value(c.args[s.from], t, 32)? } else { 0 }
+        let i: u64 = 0
+        while i < c.copies.len() {
+            let k = c.copies[i]
+            if k.who != t || (s.has(M_WAIT) && k.group + left >= c.batches[t]) { i += 1; continue }
+            for b in k.to..k.to + k.n { c.pending[b] = false; c.leave_near(b, w, t) }
+            let last = c.copies.len() - 1
+            c.copies[i] = c.copies[last]
+            let _ = try c.copies.pop()
+        }
+        return
+    }
+    let n = c.value(c.args[s.from + 2], t, 32)?
+    if n != 4 && n != 8 && n != 16 { broken<()>("a copy of $n bytes")? }
+    if n != 16 && c.lines[s.line - 1].contains("async.cg") { broken<()>("a copy of $n bytes with .cg")? }
+    let take = if s.n == 4 { c.value(c.args[s.from + 3], t, 32)? } else { n }
+    if take > n { broken<()>("$take bytes of $n")? }
+    let to = c.spot(c.address(c.args[s.from], t)?, n, n)?
+    let from = c.address(c.args[s.from + 1], t)?
+    if from % n != 0 { broken<()>("address $from isn't a multiple of $n")? }
+    for k in 0..n {
+        c.may_write(to + k, w, t)?
+        c.shared[to + k] = if k < take { c.look_far(from + k, 1, t)?.to_u8() } else { 0 }
+        c.pending[to + k] = true
+    }
+    c.copies.push(Copying { who: t, group: c.batches[t], to, n })
+}
+
+// ---- What a warp does together ----
+
+priv fn PtxCard.talk(mut c: PtxCard, s: PtxStep, first: u64, n: u64, on: u64) fails { Fault } {
+    let f = s.from
+    let last = c.args[f + s.n - 1]
+    let all: [u64; 32] = [0; 32]
+    let k = if s.op == .Shfl && s.has(M_PAIR) { f + 2 } else { f + 1 }
+    let bits = bits_of_type(if s.op == .Vote { TPRED } else { s.t })
+    let members: u64 = 0
+    for i in 0..n {
+        if on >> i & 1 == 0 { continue }
+        all[i] = c.value(c.args[k], first + i, bits)?
+        let m = c.value(last, first + i, 32)?
+        if m >> i & 1 == 0 { broken<()>("a thread that isn't in its own list of members")? }
+        if m & low_bits(~0, n) & ~on != 0 { broken<()>("not every thread it names is here")? }
+        members = m & on
+    }
+    if s.op == .Shfl {
+        for i in 0..n {
+            if on >> i & 1 == 0 { continue }
+            let (b, m) = (c.value(c.args[k + 1], first + i, 32)?, c.value(c.args[k + 2], first + i, 32)?)
+            let (by, top, fence) = (b & 31, m & 31, m >> 8 & 31)
+            let high = (i & fence) | (top & ~fence)
+            let low = i & fence
+            let (from, ok) = if s.has(M_UP) { if i >= by && i - by >= low { (i - by, true) } else { (i, false) } }
+                else if s.has(M_DOWN) { (i + by, i + by <= high) }
+                else if s.has(M_BFLY) { (i ^ by, i ^ by <= high) }
+                else { let j = low | (by & ~fence); (j, j <= high) }
+            let who = if ok { from } else { i }
+            if who >= n || on >> who & 1 == 0 { broken<()>("it asks lane $who, which isn't here")? }
+            c.keep(c.args[f], first + i, all[who], TB32)?
+            if s.has(M_PAIR) { c.keep(c.args[f + 1], first + i, yes(ok), TPRED)? }
+        }
+        return
+    }
+    let (ones, count): (u64, u64) = (0, 0)
+    let sum: Option<u64> = .None
+    for i in 0..n {
+        if members >> i & 1 == 0 { continue }
+        count += 1
+        if all[i] == 1 { ones |= 1u64 << i }
+        let step = PtxStep { op: if s.has(M_ADD) { .Add } else if s.has(M_MIN) { .Min } else if s.has(M_MAX) { .Max } else if s.has(M_AND) { .And } else if s.has(M_OR) { .Or } else { .Xor }, mods: 0, ..s }
+        if s.op == .Redux { sum = .Some(match sum { .Some(v) => low_bits(reckon_whole(step, v, all[i], 0)?, bits), .None => all[i] }) }
+    }
+    for i in 0..n {
+        if on >> i & 1 == 0 { continue }
+        if s.op == .Redux { c.keep(c.args[f], first + i, sum ?? 0, s.t)? }
+        else if s.has(M_BALLOT) { c.keep(c.args[f], first + i, ones, TB32)? }
+        else {
+            let set = ones.popcount()
+            c.keep(c.args[f], first + i, yes(if s.has(M_ANY) { set > 0 } else if s.has(M_ALL) { set == count } else { set == 0 || set == count }), TPRED)?
+        }
+    }
+}
+
+/// `ldmatrix`: tiles of 8 rows of 8 numbers of 16 bits. Row r of tile j comes from the address that thread j * 8 + r has. Thread
+/// t gets numbers t % 4 * 2 and one on of row t / 4 of each tile, or of its column t / 4 with ".trans".
+priv fn PtxCard.load_tiles(mut c: PtxCard, s: PtxStep, w: u64, first: u64) fails { Fault } {
+    let tiles = s.n - 1
+    for j in 0..tiles {
+        let tile: [[u64; 8]; 8] = [[0; 8]; 8]
+        for r in 0..8 {
+            let t = first + j * 8 + r
+            let at = c.spot(c.address(c.args[s.from + tiles], t)?, 16, 16)?
+            for k in 0..8 { tile[r][k] = c.look_near(at + k * 2, 2, w, t)? }
+        }
+        for t in 0..32 {
+            let (r, k) = (t / 4, t % 4 * 2)
+            let v = if s.has(M_TRANS) { tile[k][r] | tile[k + 1][r] << 16 } else { tile[r][k] | tile[r][k + 1] << 16 }
+            c.keep(c.args[s.from + j], first + t, v, TB32)?
+        }
+    }
+}
+
+/// `mma`: 16 rows by 8 columns, 16 or 32 deep. Every register holds 4 bytes of a row of `a` or of a column of `b`. Thread t has
+/// rows t / 4 and t / 4 + 8 of `a`, column t / 4 of `b`, and places t % 4 on from each 16 bytes.
+priv fn PtxCard.multiply(mut c: PtxCard, s: PtxStep, first: u64) fails { Fault } {
+    let real = s.t != TS32
+    let size = bits_of_type(s.t2) / 8
+    let pieces: u64 = if real || s.has(M_K32) { 2 } else { 1 }
+    let packed = s.t == TF16
+    let out: u64 = if packed { 2 } else { 4 }
+    let (a0, b0, c0) = (s.from + out, s.from + out + pieces * 2, s.from + out + pieces * 3)
+    let deep = pieces * 16 / size
+    let left: Vec<f64> = Vec.filled(16 * deep, 0.0)
+    let right: Vec<f64> = Vec.filled(8 * deep, 0.0)
+    let each = 4 / size
+    for t in 0..32 {
+        for p in 0..pieces {
+            let at = p * 16 / size + t % 4 * each
+            for h in 0..2 {
+                let v = c.value(c.args[a0 + p * 2 + h], first + t, 32)?
+                for e in 0..each { left[(t / 4 + h * 8) * deep + at + e] = tile_number(v >> (e * size * 8), s.t2) }
+            }
+            let v = c.value(c.args[b0 + p], first + t, 32)?
+            for e in 0..each { right[t / 4 * deep + at + e] = tile_number(v >> (e * size * 8), s.t3) }
+        }
+    }
+    let wide = real && !packed
+    let sums: [f64; 128] = [0.0; 128]
+    if !wide { for r in 0..16 { for q in 0..8 { let x = 0.0; for k in 0..deep { x += left[r * deep + k] * right[q * deep + k] }; sums[r * 8 + q] = x } } }
+    for t in 0..32 {
+        for h in 0..2 {
+            let row = t / 4 + h * 8
+            if packed {
+                let old = c.value(c.args[c0 + h], first + t, 32)?
+                let v: u64 = 0
+                for e in 0..2 { v |= real_bits(sums[row * 8 + t % 4 * 2 + e] + real_of(old >> (e * 16) & 0xffff, TF16), TF16) << (e * 16) }
+                c.keep(c.args[s.from + h], first + t, v, TB32)?
+                continue
+            }
+            for e in 0..2 {
+                let old = c.value(c.args[c0 + h * 2 + e], first + t, 32)?
+                let q = t % 4 * 2 + e
+                let sum = sums[row * 8 + q]
+                let v = if wide { real_bits(add_as_tensor_cores(real_of(old, TF32), left[row * deep..(row + 1) * deep], right[q * deep..(q + 1) * deep]), TF32) } else { low_bits(sum.to_i64().to_u64().wrapping_add(old), 32) }
+                c.keep(c.args[s.from + h * 2 + e], first + t, v, TB32)?
+            }
+        }
+    }
+}
+/// The power of 2 that `v` starts with, far below all others for 0.
+priv fn first_bit(v: f64) -> i64 { if v == 0.0 { -1000 } else { (v.to_bits() >> 52 & 2047).to_i64() - 1023 } }
+priv fn two_to(e: i64) -> f64 { std.f64.from_bits((e + 1023).to_u64() << 52) }
+/// Adds the products of `a` and `b` to `c` the way a 4090 does, to the last bit: 8 at a time, in line with the largest,
+/// and without what is below 24 bits after its first one or doesn't fit into a float. See `tensor_bound`.
+priv fn add_as_tensor_cores(c: f64, a: [f64], b: [f64]) -> f64 {
+    let sum = c
+    let i: u64 = 0
+    while i < a.len() {
+        let top = first_bit(sum)
+        for j in i..i + 8 { if a[j] != 0.0 && b[j] != 0.0 { top = std.num.max(top, first_bit(a[j]) + first_bit(b[j])) } }
+        i += 8
+        if top == -1000 { continue }
+        let unit = two_to(top - 24)
+        let all = (sum / unit).trunc()
+        for j in i - 8..i { all += (a[j] * b[j] / unit).trunc() }
+        all *= unit
+        let place = two_to(first_bit(all) - 23)
+        sum = if all == 0.0 { 0.0 } else { (all / place).trunc() * place }
+    }
+    sum
+}
+priv fn tile_number(v: u64, t: u64) -> f64 { if is_real(t) { real_of(low_bits(v, 16), t) } else { whole_of(low_bits(v, 8), t).to_f64() } }
+
+// ---- Whether the paper card itself is right ----
+
+/// A kernel around `body`, which finds the addresses of what it is given and of its answers in %d0 and %d1.
+priv fn small_kernel(body: str) -> str {
+    ".version 7.0\n.target sm_80\n.address_size 64\n.extern .shared .align 16 .b8 stage[];\n.visible .entry go(.param .b64 go_0, .param .b64 go_1)\n{\n.reg .b32 %r<40>;\n.reg .b64 %d<9>;\n.reg .f32 %f<9>;\n.reg .pred %p<5>;\nld.param.u64 %d0, [go_0];\nld.param.u64 %d1, [go_1];\nmov.u32 %r0, %tid.x;\nmov.u32 %r1, stage;\nmad.lo.s32 %r2, %r0, 4, %r1;\nmul.wide.u32 %d2, %r0, 4;\nadd.s64 %d3, %d1, %d2;\nadd.s64 %d2, %d0, %d2;\n$body\nret;\n}\n"
+}
+/// What each of `threads` threads of one group leaves in the answers, given the words 0, 1, 2 and so on.
+priv fn small_run(body: str, threads: u64) -> Vec<u32> fails { Fault } {
+    let c = PtxCard.read_text(small_kernel(body))?
+    c.limit = 10000
+    let words: Vec<u32> = []
+    for i: u32 in 0..256 { words.push(i) }
+    let a = c.give_words(words)
+    let b = c.room(threads * 4)
+    c.launch((1, 1, 1), (threads, 1, 1), 4096, [a, b])?
+    c.words(b, threads)?
+}
+/// What it complains about, or nothing.
+priv fn small_fault(body: str, threads: u64) -> str { try { let _ = small_run(body, threads)?; "" } catch { Fault { what } => what } }
+
+/// Runs a case as `--bench-cuda` does, but here.
+pub fn CudaCase.on_paper(t: CudaCase) needs { std.test.Asserts } fails { Fault } {
+    let c = PtxCard.new(t.program.text)?
+    let given: Vec<u64> = []
+    for g in t.given { given.push(match g { .Words(w) => c.give_words(w), .Room(n) => c.room(n * 4) }) }
+    let answers = given[t.out]
+    for v in t.counts { given.push(v.to_u64()) }
+    c.launch((t.x, t.y, 1), (t.program.threads, 1, 1), t.program.shared, given)?
+    let why = t.wrong(t.answers(c.floats(answers, t.words_wanted())?))
+    if why is .Some(w) { dbg("${t.program.name}: $w") }
+    assert why is .None
+}
+test "what --bench-cuda runs is right on the paper NVIDIA card" { for t in sum_cases() { t.on_paper()? } }
+
+test "the paper NVIDIA card notices what a real one lets pass" {
+    let put = "st.shared.u32 [%r2], %r0;"
+    let next = "add.s32 %r3, %r0, 1; and.b32 %r3, %r3, 63; mad.lo.s32 %r3, %r3, 4, %r1; ld.shared.u32 %r4, [%r3]; st.global.u32 [%d3], %r4;"
+    let fine = small_run("$put bar.sync 0; $next", 64)?
+    for i in 0..64 { assert fine[i].to_u64() == (i + 1) % 64 }
+    let near = small_run("$put bar.warp.sync 0xffffffff; ${next.replace("63", "31")}", 32)?
+    for i in 0..32 { assert near[i].to_u64() == (i + 1) % 32 }
+    let copy = "mad.lo.s32 %r5, %r0, 16, %r1; mul.wide.u32 %d4, %r0, 16; add.s64 %d4, %d0, %d4; cp.async.cg.shared.global [%r5], [%d4], 16; cp.async.commit_group;"
+    let look = "ld.shared.u32 %r4, [%r5+4]; st.global.u32 [%d3], %r4;"
+    let fine = small_run("$copy cp.async.wait_group 0; $look", 32)?
+    for i in 0..32 { assert fine[i].to_u64() == i * 4 + 1 }
+    for (body, why) in [
+        ("$put $next", "without a barrier"),
+        ("$put bar.warp.sync 0xffffffff; $next", "before it is written"),
+        ("$put bar.sync 0; $next st.shared.u32 [%r2], %r4;", "read and written without a barrier"),
+        ("st.shared.u32 [%r1], %r0;", "written twice"),
+        ("bar.sync 0; $next", "before it is written"),
+        ("st.global.u32 [%d3], %r9;", "a register nobody set"),
+        ("st.global.u32 [%d3+2], %r0;", "isn't a multiple of 4"),
+        ("st.global.u32 [%d3+256], %r0;", "outside every buffer"),
+        ("st.global.u32 [%d1], %r0;", "written by two threads"),
+        ("ld.global.u32 %r4, [%d3];", "nobody wrote it"),
+        ("add.s32 %r4, %r2, 4096; st.shared.u32 [%r4], %r0;", "of 4096 bytes of shared memory"),
+        ("setp.eq.s32 %p0, %r0, 5; @%p0 bar.sync 0;", "some threads may skip"),
+        ("setp.eq.s32 %p0, %r0, 5; @%p0 bra out; bar.sync 0; out:", "part ways at a barrier"),
+        ("setp.lt.s32 %p0, %r0, 32; @%p0 bra out; bar.sync 0; out:", "others never reach"),
+        ("setp.eq.s32 %p0, %r0, 5; @%p0 shfl.sync.idx.b32 %r4, %r0, 0, 31, -1;", "is here"),
+        ("again: bra again;", "never ends"),
+        ("mov.u16 %r4, %r0;", "a register of 32 bits"),
+        ("add.foo.s32 %r4, %r0, 1;", "doesn't know .foo"),
+        ("$copy $look", "while a copy to it is under way"),
+        ("$copy", "nobody waited for"),
+        ("$copy cp.async.wait_group 1; $look", "while a copy to it is under way"),
+    ] {
+        let got = small_fault(body, 64)
+        if !got.contains(why) { dbg("$body: $got") }
+        assert got.contains(why)
+    }
+}
+
+test "arithmetic on the paper NVIDIA card" {
+    for (body, want) in [
+        ("mov.b32 %r3, -7; shr.s32 %r4, %r3, 1;", 0xfffffffcu32), ("mov.b32 %r3, -7; shr.u32 %r4, %r3, 28;", 15), ("shl.b32 %r4, 3, 32;", 0),
+        ("mov.b32 %r3, 0x80000000; sub.s32 %r4, %r3, 1;", 0x7fffffff), ("mul.hi.u32 %r4, -1, -1;", 0xfffffffe), ("mul.hi.s32 %r4, -1, 5;", 0xffffffff),
+        ("mul.wide.s32 %d4, -3, 5; shr.u64 %d4, %d4, 32; cvt.u32.u64 %r4, %d4;", 0xffffffff), ("div.s32 %r4, -7, 2;", 0xfffffffd), ("rem.s32 %r4, -7, 2;", 0xffffffff),
+        ("bfe.s32 %r4, 0xf0, 4, 4;", 0xffffffff), ("bfe.u32 %r4, 0xabcd, 4, 8;", 0xbc), ("bfi.b32 %r4, 0x5, 0xffff, 4, 4;", 0xff5f), ("clz.b32 %r4, 0x00ff0000;", 8), ("popc.b32 %r4, 0xf0f0;", 8),
+        ("lop3.b32 %r4, 0xff00ff00, 0xf0f0f0f0, 0xcccccccc, 0xe8;", 0xfcc0fcc0), ("prmt.b32 %r4, 0x33221100, 0x776655f4, 0xc740;", 0xff77f400),
+        ("shf.l.wrap.b32 %r4, 0x80000001, 0x2, 1;", 5), ("shf.r.wrap.b32 %r4, 0x80000001, 0x3, 1;", 0xc0000000), ("brev.b32 %r4, 1;", 0x80000000),
+        ("cvt.rni.s32.f32 %r4, 0f40200000;", 2), ("cvt.rni.s32.f32 %r4, 0f40600000;", 4), ("cvt.rzi.s32.f32 %r4, 0fC0200000;", 0xfffffffe), ("cvt.rni.sat.s8.f32 %r4, 0f43C80000;", 127), ("cvt.rzi.u32.f32 %r4, 0fBF800000;", 0),
+        ("cvt.rn.f32.s32 %f1, -3; mov.b32 %r4, %f1;", 0xc0400000), ("fma.rn.f32 %f1, 0f3F800001, 0f3F800001, 0fBF800002; mov.b32 %r4, %f1;", 0x28800000),
+        ("setp.lt.u32 %p0, -1, 1; selp.b32 %r4, 7, 8, %p0;", 8), ("setp.lt.s32 %p0, -1, 1; selp.b32 %r4, 7, 8, %p0;", 7), ("setp.neu.f32 %p0, 0f7FC00000, 0f00000000; selp.b32 %r4, 7, 8, %p0;", 7),
+        ("add.rn.ftz.f32 %f1, 0f00000001, 0f00000000; mov.b32 %r4, %f1;", 0), ("min.f32 %f1, 0f7FC00000, 0f3F800000; mov.b32 %r4, %f1;", 0x3f800000),
+    ] {
+        let got = small_run("$body st.global.b32 [%d3], %r4;", 1)?[0]
+        if got != want { dbg("$body: $got") }
+        assert got == want
+    }
+}
+
+test "tiles on the paper NVIDIA card" {
+    // Every thread puts 16 bytes in place, the numbers 0 to 255 of 16 bits, 8 to a row, then loads tiles of them.
+    let put = "mad.lo.s32 %r5, %r0, 16, %r1; mul.lo.s32 %r6, %r0, 8; mad.lo.s32 %r7, %r6, 0x10001, 0x10000; st.shared.b32 [%r5], %r7; add.s32 %r7, %r7, 0x20002; st.shared.b32 [%r5+4], %r7; add.s32 %r7, %r7, 0x20002; st.shared.b32 [%r5+8], %r7; add.s32 %r7, %r7, 0x20002; st.shared.b32 [%r5+12], %r7; bar.sync 0;"
+    let plain = small_run("$put ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r8, %r9, %r10, %r11}, [%r5]; st.global.b32 [%d3], %r9;", 32)?
+    let turned = small_run("$put ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r8, %r9, %r10, %r11}, [%r5]; st.global.b32 [%d3], %r9;", 32)?
+    for t: u32 in 0..32 {
+        let (row, col) = (t / 4, t % 4 * 2)
+        let a = 64 + row * 8 + col
+        assert plain[t.to_u64()] == a | (a + 1) << 16
+        let b = 64 + col * 8 + row
+        assert turned[t.to_u64()] == b | (b + 8) << 16
+    }
+}
+
+/// Room for `n` bytes at an address of the caller's choosing, with nothing known in it.
+pub fn PtxCard.room_at(mut c: PtxCard, at: u64, n: u64) {
+    c.next = at
+    let _ = c.room(n)
+}
+/// Puts words where there is room already.
+pub fn PtxCard.put(mut c: PtxCard, at: u64, words: [u32]) fails { Fault } {
+    let (a, i) = c.find(at, words.len() * 4)?
+    for k in 0..words.len() { for j: u64 in 0..4 { c.areas[a].bytes[i + k * 4 + j] = (words[k] >> (j * 8).to_u32()).to_u8(); c.areas[a].known[i + k * 4 + j] = true } }
+}
+/// Gives two cards each other's memory, so that several programs can work on the same.
+pub fn PtxCard.trade(mut a: PtxCard, mut b: PtxCard) { std.mem.swap(mut a.areas, mut b.areas) }
+/// Takes the room at `at` away.
+pub fn PtxCard.forget(mut c: PtxCard, at: u64) {
+    for i in 0..c.areas.len() { if c.areas[i].base == at { c.areas[i] = Area { base: 0, bytes: [], known: [], by: [], when: [] } } }
+}
+/// Copies bytes, and with them whether anybody wrote them.
+pub fn PtxCard.carry(mut c: PtxCard, from: u64, to: u64, size: u64) fails { Fault } {
+    let ((a, i), (b, j)) = (c.find(from, size)?, c.find(to, size)?)
+    if a == b && i < j + size && j < i + size { broken<()>("a copy onto itself")? }
+    for k in 0..size { c.areas[b].bytes[j + k] = c.areas[a].bytes[i + k]; c.areas[b].known[j + k] = c.areas[a].known[i + k] }
+}

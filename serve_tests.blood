@@ -1,0 +1,115 @@
+namespace blama
+
+test "a new request goes where it shares most, then to the place free the longest" {
+    let places: Vec<Place> = [Place { seen: [1, 2, 3, 4], used: 3 }, Place { seen: [1, 2, 9], used: 1 }, Place { seen: [], used: 2 }]
+    assert best_place(places, [1, 2, 3, 7]) == .Some(0)
+    assert best_place(places, [1, 2, 9, 7]) == .Some(1)
+    assert best_place(places, [5, 6]) == .Some(1)
+    // The last token doesn't count, so the first two share as much.
+    assert best_place(places, [1, 2, 3]) == .Some(1)
+    places[0].taker = 7
+    assert best_place(places, [1, 2, 3, 7]) == .Some(1)
+    places[1].taker = 8
+    places[2].taker = 9
+    assert best_place(places, [1, 2, 3, 7]) is .None
+}
+
+/// A server with the small Glimmer on a paper card, which `Follower` does the work of. `most` is how many conversations it may have.
+pub fn paper_desk(most: u64) -> (Desk, Vec<u8>, Follower) needs { Cudas } fails { Fault, GpuFailure } {
+    let (m, d) = small_glimmer()
+    for i: u64 in 0..512 { m.vocab.text.push(std.slice.to_vec(std.bytes.of_str("$i ").view_of())); m.vocab.kind.push(1) }
+    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, .Token)?
+    let f = Follower.new()?
+    f.follow(mut g.c)?
+    f.memory.put(g.work.at + g.spots.packed * 4, Vec.filled(g.spots.tops - g.spots.packed, 0x5a5a5a5au32))?
+    let mem = Memory.new(m, [])
+    mem.cuda = [move g]
+    (Desk { seat: Seat { model: move m, mem: move mem, places: [Place {}], most, room: 64, effort: .Low, guess: true, guesses: 7 }, open: [] }, move d, move f)
+}
+
+/// Has it answer `asks`, of which the later ones come in after `late` steps. Answers every reply's tokens, how many batches it took, and the most
+/// conversations in one of them. With `rules`, the replies have to keep to those.
+priv fn answered(most: u64, asks: Vec<Vec<u32>>, late: u64, rules: str = "") -> (Vec<Vec<u32>>, u64, u64) needs { Cudas, Call, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Fault, GpuFailure } {
+    let (k, d, f) = paper_desk(most)?
+    let made: Vec<Vec<u32>> = [[] for _a in asks]
+    let (steps, batches, crowd, over): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    while over < asks.len() {
+        if steps == 0 || steps == late {
+            for i in (if steps == 0 { 0u64 } else { 1 })..(if steps == 0 { 1u64 } else { asks.len() }) {
+                let reply = Reply.plain(k.seat.model, asks[i], 5, 0)
+                if rules != "" { reply.ear = Listener.new(k.seat.model, false, [], false, [begin(rules) catch { BadGrammar { why } => fail GpuFailure { what: why } }]) }
+                k.open.push(Open { id: http.ConnId { slot: i.to_u32(), gen: 1 }, reply: move reply, live: i % 2 == 0 })
+            }
+        }
+        let before: Vec<Option<Due>> = []
+        let read: Vec<u64> = []
+        for i in 0..k.open.len() {
+            before.push(if k.open[i].reply.place is .Some(_) { .Some(k.open[i].reply.due()) } else { .None })
+            read.push(k.open[i].reply.at)
+        }
+        let runs = f.runs
+        let sent = k.work(d, [], "small")?
+        f.follow(mut k.seat.mem.cuda[0].c)?
+        if f.runs > runs { batches += 1 }
+        // Reading from paper gives zeros, so what the card really found is put in their place.
+        let g = k.seat.mem.cuda[0].work.at
+        let spots = k.seat.mem.cuda[0].spots
+        let together: u64 = 0
+        for i in 0..before.len() {
+            if k.open[i].reply.at == read[i] || k.open[i].reply.at < k.open[i].reply.ids.len() { continue }
+            if before[i] == .Some(.Round) {
+                let (n, from) = (k.open[i].reply.ahead.guess.len() + 1, k.open[i].reply.ahead.base)
+                let each: u64 = if rules == "" { 1 } else { TOPS }
+                let rows = f.memory.floats(g + (spots.tops + from * 2 * each) * 4, n * 2 * each)?
+                k.open[i].reply.learn(mut k.seat, rows, each, from)?
+                together += 1
+            } else if before[i] != .Some(.Known) { k.open[i].reply.next.all = f.memory.floats(g + spots.scores * 4, 512)? }
+        }
+        crowd = std.num.max(crowd, together)
+        for s in sent {
+            if !s.last { continue }
+            let i = s.id.slot.to_u64()
+            for o in k.open { if o.id == s.id { made[i] = std.slice.to_vec(o.reply.ids[o.reply.asked..]) } }
+            assert if i % 2 == 0 { s.bytes.ends_with("data: [DONE]\n\n") } else { s.bytes.starts_with("200 ") && s.bytes.contains("\"completion_tokens\":5") }
+            k.drop_reply(s.id)
+            over += 1
+        }
+        steps += 1
+        assert steps < 1000
+    }
+    (made, batches, crowd)
+}
+
+/// The first repeats itself, so there is something to guess.
+priv fn three_asks() -> Vec<Vec<u32>> {
+    let first = some_words(5, 7)
+    first.append_copy(some_words(5, 7))
+    [first, some_words(60, 4), some_words(200, 9)]
+}
+
+test "a server on the paper NVIDIA card gives several people what each would get alone" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let ((alone, one_by_one, single), (both, at_once, crowd)) = (answered(1, three_asks(), 3)?, answered(4, three_asks(), 3)?)
+        dbg("$one_by_one batches one after the other, $at_once together, $crowd conversations at most")
+        assert both == alone && single <= 1 && crowd == 3 && at_once < one_by_one
+        for m in both { assert m.len() == 5 }
+    } }
+}
+
+test "a server on the paper NVIDIA card has a third person wait for one of two places" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let ((alone, _, _), (two, _, pair)) = (answered(1, three_asks(), 3)?, answered(2, three_asks(), 3)?)
+        assert two == alone && pair == 2
+    } }
+}
+
+test "replies with a form keep to it on the paper NVIDIA card, next to others too" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        // Every token is a number. The likeliest without rules isn't always one that begins with 1.
+        let rules = "root ::= (\"1\" [0-9]* \" \")+"
+        let ((alone, _, _), (both, _, crowd)) = (answered(1, three_asks(), 3, rules)?, answered(4, three_asks(), 3, rules)?)
+        dbg(both.clone())
+        assert both == alone && crowd == 3
+        for m in both { assert m.len() == 5; for id in m { assert "$id".starts_with("1") } }
+    } }
+}

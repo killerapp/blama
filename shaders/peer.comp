@@ -1,0 +1,38 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// What pane.comp does, a number of the result at a time and in ordinary whole numbers, from the same bytes. This is
+// what its answers are held against when blama starts, so that they may differ by next to nothing.
+layout(constant_id = 0) const uint APART = 0;
+layout(set = 0, binding = 0) readonly buffer Bits { uint u[]; };
+layout(set = 1, binding = 0) readonly buffer Blocks { uint d[]; };
+// As for pane.comp.
+layout(push_constant) uniform P { uint cols, rows, from, x, y, count, padded; };
+
+ivec4 bytes(uint t) { return ivec4(int(t) << 24, int(t) << 16, int(t) << 8, int(t)) >> 24; }
+
+void main() {
+    uint r = gl_WorkGroupID.x * 8 + gl_LocalInvocationID.x % 8;
+    uint v = gl_WorkGroupID.y * 8 + gl_LocalInvocationID.x / 8;
+    if (r >= rows || v >= count) return;
+    uint blocks = cols / 256;
+    uint totals = x + padded * (cols / 4);
+    float total = 0.0;
+    for (uint b = 0; b < blocks; b++) {
+        uint at = (from + r * blocks + b) * 68;
+        uint vec = x + v * (cols / 4) + b * 64;
+        int sum = 0;
+        for (uint i = 0; i < 64; i++) {
+            ivec4 both = bytes(d[at + 4 + i]) * bytes(u[vec + i]);
+            sum += both.x + both.y + both.z + both.w;
+        }
+        float scale = uintBitsToFloat(d[at]);
+        total += float(sum) * scale * w[totals + (v * blocks + b) * 2];
+        if (APART != 0) {
+            uint apart = u[totals + (padded * 2 + v) * blocks + b];
+            uint k = apart & 255;
+            total += uintBitsToFloat(apart & 0xffffff00u) * scale * float(bytes(d[at + 4 + k / 4])[k % 4]);
+        }
+    }
+    w[y + v * rows + r] = total;
+}

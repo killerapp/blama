@@ -1,0 +1,90 @@
+namespace blama
+
+// Multiplying a Glimmer's weights on an NVIDIA card, with the programs of cuda_read.blood, cuda_few.blood and
+// cuda_round.blood.
+
+/// The weight step's programs on the card.
+pub struct Weighers { priv rounds: Bytes8, priv weigh: Vec<(u64, Weigh, Kernel)>, priv round: Vec<(Rounding, Kernel)> }
+
+/// A program that gets vectors of `cols` numbers ready, and whether they go through the feed-forward gate on the way.
+@derive(Copy, Eq)
+priv struct Rounding { cols: u64, gated: bool, how: Step8 }
+/// `vote_program`, `round_program`, or `ready_program` for so many vectors.
+@derive(Copy, Eq)
+priv enum Step8 { Vote, Round, Ready(u64) }
+priv fn Rounding.program(r: Rounding, rounds: Bytes8) -> Program {
+    match r.how { .Vote => vote_program(r.cols, rounds, r.gated), .Round => round_program(r.cols, rounds, r.gated), .Ready(most) => ready_program(r.cols, rounds, r.gated, most) }
+}
+/// What gets `n` vectors ready, one after the other.
+priv fn steps8(n: u64, rounds: Bytes8) -> Vec<Step8> {
+    if rounds != .Token && n <= READIED { [.Ready(if n <= 16 { 16 } else { READIED })] } else if rounds.kept() > 0 { [.Vote, .Round] } else { [.Round] }
+}
+
+/// The programs that `weigh_plan` asks for with matrices of these columns and rows and any number of vectors up to
+/// 2,048, each with its columns.
+pub fn weighs_for(all: [(u64, u64)], cores: u64, shared: u64, rounds: Bytes8) -> Vec<(u64, Weigh)> {
+    let have: Vec<(u64, Weigh)> = []
+    for (cols, rows) in all { for n: u64 in 1..2049 {
+        for p in weigh_plan(rows, n, cores, shared, rounds) { if !have.contains((cols, p.weigh)) { have.push((cols, p.weigh)) } }
+    } }
+    have
+}
+
+/// Has the programs compiled for matrices of these columns and rows, with vectors rounded by `rounds`. Vectors of `gated`
+/// numbers can go through the feed-forward gate on the way.
+pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64)>, gated: u64, rounds: Bytes8) -> Weighers needs { Cudas } fails { GpuFailure } {
+    let w = Weighers { rounds, weigh: [], round: [] }
+    for (cols, weigh) in weighs_for(all, c.cores, c.shared, w.rounds) { w.weigh.push((cols, weigh, c.load(weigh.program(cols, w.rounds))?)) }
+    let seen: Vec<(u64, bool)> = []
+    for (cols, _) in all { for gate in [false, true] {
+        if seen.contains((cols, gate)) || (gate && cols != gated) { continue }
+        seen.push((cols, gate))
+        let steps: Vec<Step8> = []
+        for n: u64 in [1u64, READIED, READIED + 1] { for how in steps8(n, w.rounds) { if !steps.contains(how) { steps.push(how) } } }
+        for how in steps {
+            let r = Rounding { cols, gated: gate, how }
+            w.round.push((r, c.load(r.program(w.rounds))?))
+        }
+    } }
+    w
+}
+
+/// Where rounded vectors go, from address `vectors` on, and where that ends.
+@derive(Copy)
+pub struct Packed { pub vectors: u64, pub about: u64, pub apart: u64, pub columns: u64, pub end: u64 }
+
+pub fn Packed.at(from: u64, cols: u64, n: u64, rounds: Bytes8) -> Packed {
+    let (padded, blocks) = (padded_vectors(n), cols / 256)
+    let about = from + padded * cols
+    let apart = about + padded * blocks * rounds.wide()
+    let columns = apart + padded * 4 * if rounds == .Token { 1 } else { blocks }
+    Packed { vectors: from, about, apart, columns, end: columns + blocks * 4 * rounds.kept() }
+}
+
+/// Rounds the `n` vectors at `x`, which are `stride` floats apart, to 8 bits at `packed`, and multiplies `j` by them. The
+/// results go to `y`, all rows of the first vector and then of the next. All three are addresses on the card, and
+/// `packed` is a multiple of 16. With `gated`, each vector has its feed-forward gates right after it and goes through them first; the
+/// numbers at `x` stay as they are.
+pub fn Cuda.weigh(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, y: u64, n: u64, packed: u64, gated: bool = false) needs { Cudas } fails { GpuFailure } {
+    assert packed % 16 == 0 && x % 16 == 0 && stride % 4 == 0
+    let to = Packed.at(packed, j.cols, n, w.rounds)
+    for how in steps8(n, w.rounds) {
+        let k: Option<Kernel> = .None
+        for (r, kernel) in w.round { if r == (Rounding { cols: j.cols, gated, how }) { k = .Some(kernel) } }
+        let .Some(k) = k else { fail GpuFailure { what: "no program to round ${j.cols} columns" } }
+        match how {
+            .Vote => c.run(k, [x, to.columns], [n.to_u32(), stride.to_u32()], j.cols / 256, 1)?,
+            .Round => c.run(k, [x, to.vectors, to.about, to.apart, to.columns], [stride.to_u32()], n, 1)?,
+            .Ready(_) => c.run(k, [x, to.vectors, to.about, to.apart, to.columns], [n.to_u32(), stride.to_u32()], j.cols / 256, 1)?,
+        }
+    }
+    for p in weigh_plan(j.rows, n, c.cores, c.shared, w.rounds) {
+        let found = false
+        for (cols, weigh, kernel) in w.weigh {
+            if cols != j.cols || weigh != p.weigh { continue }
+            c.run(kernel, [j.weights(), j.scales(), to.vectors, to.about, to.apart, to.columns, y], p.counts(j.rows, n), p.x, p.y)?
+            found = true
+        }
+        if !found { fail GpuFailure { what: "no program for ${j.cols} columns and $n vectors" } }
+    }
+}

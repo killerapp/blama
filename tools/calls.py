@@ -117,6 +117,24 @@ def main(blama, template):
             assert code == 400 and json.loads(text)['error']['message'], text
         print('calls: stop texts end a reply')
 
+        # Its likeliest words are no JSON, but the second likeliest are, and the form asks for nothing after the last bracket.
+        kind = {'type': 'object', 'properties': {'ok': {'type': 'boolean'}, 'n': {'type': 'integer', 'maximum': 9}}, 'required': ['ok', 'n']}
+        thinks = [*message('self', 'Hm', ' {', first=True), EOM]
+        recite(model, [*thinks, *message('user', '{"ok":', ' maybe', ', "n":', ' 7', '}', ' Bye.'), EOT, 'true'], {len(thinks) + 7: len(thinks) + 13})
+        with Server(blama, model) as s:
+            assert s.chat() == ('{"ok": maybe, "n": 7} Bye.', 'Hm {', [], 'stop')
+            for form in ({'response_format': {'type': 'json_schema', 'json_schema': {'name': 'x', 'strict': True, 'schema': kind}}}, {'response_format': {'type': 'json_object', 'schema': kind}}, {'json_schema': kind}):
+                said, thought, calls, why = s.chat(**form)
+                v = json.loads(said)
+                assert thought == 'Hm {' and why == 'stop' and type(v['ok']) is bool and type(v['n']) is int and v['n'] <= 9, (form, said)
+            assert s.chat(grammar='root ::= "no" | "nor"', max_tokens=40)[0] in ('no', 'nor')
+            # It never ends a text that may go on, so only the start can be checked.
+            assert s.chat(response_format={'type': 'json_object'}, max_tokens=40)[0].startswith('{')
+            for bad, why in (({'response_format': {'type': 'xml'}}, 'xml'), ({'grammar': 'root ::= "a'}, 'grammar'), ({'json_schema': {'$ref': '#/nowhere'}}, 'nowhere'), ({'json_schema': kind, 'tools': [TIME]}, 'tools')):
+                code, text = s.post('/v1/chat/completions', {'messages': [{'role': 'user', 'content': 'hi'}], **bad})
+                assert code == 400 and why in json.loads(text)['error']['message'], (bad, code, text)
+        print('calls: replies keep to a JSON schema or a grammar')
+
         # A streamed reply that waits behind another one with a long prompt.
         with Server(blama, model) as s:
             ask = lambda text: s.post('/v1/chat/completions', {'messages': [{'role': 'user', 'content': text}], 'stream': True})[1]

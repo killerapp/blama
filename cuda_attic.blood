@@ -1,0 +1,331 @@
+namespace blama
+
+// Conversations put away in the computer's own memory, so that going back to one copies it to the card instead of reading it
+// again. An NVIDIA card copies by itself, in order with its other steps, so nothing here waits for it. What must be waited for
+// is noted where it happens.
+//
+// Layers without a window need everything from the conversation's start. Of those with one, only what is in sight where the
+// conversation may be taken up again counts: where its last prompt ended, because the next one often leaves out the thoughts
+// that came after that, and where it stopped.
+
+/// Tokens in a page of the layers without a window.
+pub const PAGE: u64 = 1024
+/// Bytes it may take unless somebody says otherwise.
+pub const ATTIC: u64 = 4 << 30
+/// Fewer tokens than this are read again as quickly.
+pub const WORTH_SAVING: u64 = 512
+/// Bringing a conversation back must spare the card at least this many tokens.
+pub const WORTH_BRINGING: u64 = 128
+
+/// `count` tokens from the conversation's token `from` on, in `pages`.
+pub struct Stretch { pub from: u64, pub count: u64, pub pages: Vec<u64> }
+
+/// A conversation put away. The model has read `ids`, and its last prompt ended after `asked` of them.
+pub struct Stowed {
+    pub id: u64, pub ids: Vec<u32>, pub asked: u64
+    /// When it was last put away or brought back.
+    used: u64
+    /// Layers without a window, those with one, once for each place where it can be taken up again, and the drafter.
+    all: Vec<u64>, near: Vec<Stretch>, draft: Stretch
+}
+
+/// Room for conversations: pages that are all the same size.
+pub struct Attic {
+    pub talks: Vec<Stowed>
+    /// Bytes it may take at most.
+    pub limit: u64
+    /// How many tokens of the layers without a window go on a page.
+    tokens: u64
+    pages: Vec<Near_>, free: Vec<u64>, size: u64, clock: u64
+}
+
+/// An attic that takes up to `limit` bytes, or none with 0.
+pub fn Attic.new(limit: u64, tokens: u64 = PAGE) -> Attic { Attic { talks: [], limit, tokens, pages: [], free: [], size: 0, clock: 0 } }
+/// Bytes it has set aside.
+pub fn Attic.held(s: Attic) -> u64 { s.pages.len() * s.size }
+
+/// How many tokens `a` and `b` begin with that are the same.
+pub fn same_start(a: [u32], b: [u32]) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n += 1 }
+    n
+}
+
+/// The keys and values that a kind of layer has, and how many tokens of them go on a page.
+priv struct Sort { layers: Vec<(Span_, Span_)>, each: u64, tokens: u64 }
+priv fn Attic.sort(s: Attic, layers: Vec<(Span_, Span_)>, each: u64) -> Sort {
+    Sort { tokens: if layers.len() == 0 { std.u64.MAX } else { s.size / (layers.len() * 2 * each) }, layers: layers.clone(), each }
+}
+priv fn Sort.pages(o: Sort, count: u64) -> u64 { if o.layers.len() == 0 { 0 } else { (count + o.tokens - 1) / o.tokens } }
+
+/// The layers of `t` without a window.
+priv fn CudaTalk.whole_layers(t: CudaTalk) -> Vec<(Span_, Span_)> {
+    let (out, j): (Vec<(Span_, Span_)>, u64) = ([], 0)
+    for y in t.layers { if j < t.past.layers.len() && t.past.layers[j].0.at == y.0.at { j += 1 } else { out.push(y) } }
+    out
+}
+
+/// Copies `count` tokens from place `at` of these layers to `pages`, beginning with page number `from`.
+priv fn Cuda.lay_away(mut c: Cuda, s: Attic, o: Sort, at: u64, count: u64, pages: Vec<u64>, from: u64) needs { Cudas } fails { GpuFailure } {
+    for p in from..pages.len() {
+        let first = p * o.tokens
+        let n = std.num.min(o.tokens, count - first)
+        for j in 0..o.layers.len() {
+            c.keep(o.layers[j].0, (at + first) * o.each, s.pages[pages[p]], j * 2 * o.tokens * o.each, n * o.each)?
+            c.keep(o.layers[j].1, (at + first) * o.each, s.pages[pages[p]], (j * 2 + 1) * o.tokens * o.each, n * o.each)?
+        }
+    }
+}
+/// Copies the first `count` tokens that `pages` have to the front of these layers, from token `skip` on.
+priv fn Cuda.take_out(mut c: Cuda, s: Attic, o: Sort, skip: u64, count: u64, pages: Vec<u64>) needs { Cudas } fails { GpuFailure } {
+    if count == 0 || o.layers.len() == 0 { return }
+    for p in skip / o.tokens..o.pages(count) {
+        let first = p * o.tokens
+        let start = std.num.max(first, skip)
+        let n = std.num.min(first + o.tokens, count) - start
+        for j in 0..o.layers.len() {
+            c.bring(s.pages[pages[p]], (j * 2 * o.tokens + start - first) * o.each, o.layers[j].0, start * o.each, n * o.each)?
+            c.bring(s.pages[pages[p]], ((j * 2 + 1) * o.tokens + start - first) * o.each, o.layers[j].1, start * o.each, n * o.each)?
+        }
+    }
+}
+
+/// Where conversation `r` can be taken up for a prompt that shares its first `n` tokens: how many of them are there, and with
+/// which stretch of the layers with a window.
+priv fn Stowed.reach(r: Stowed, n: u64, window: u64) -> (u64, u64) {
+    let (best, which): (u64, u64) = (0, 0)
+    for i in 0..r.near.len() {
+        let y = r.near.get_view(i)
+        let .Some(y) = y else { break }
+        let at = std.num.min(n, y.from + y.count)
+        if at > best && (y.from == 0 || at >= y.from + window) { best = at; which = i }
+    }
+    (best, which)
+}
+
+/// The conversation that spares the most reading for the prompt `ids`, whose last token has to be read in any case, and how
+/// many tokens it spares.
+pub fn Attic.best(s: Attic, ids: [u32], window: u64) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    let most: u64 = 0
+    for r in s.talks {
+        let n = std.num.min(same_start(r.ids, ids), ids.len().saturating_sub(1))
+        let (left, _) = r.reach(n, window)
+        if left > most { most = left; best = .Some((r.id, left)) }
+    }
+    best
+}
+
+priv fn Attic.at(s: Attic, id: u64) -> Option<u64> { for i in 0..s.talks.len() { if s.talks[i].id == id { return .Some(i) } }; .None }
+/// Forgets conversation number `i` of the list. Its pages are free, though the card may still copy from them: whatever it is told
+/// to write there comes later.
+priv fn Attic.forget(mut s: Attic, i: u64) {
+    let rest: Vec<Stowed> = []
+    let all: Vec<Stowed> = []
+    std.mem.swap(mut all, mut s.talks)
+    let n: u64 = 0
+    for r in move all {
+        if n != i { rest.push(move r) } else {
+            s.free.append_copy(r.all)
+            s.free.append_copy(r.draft.pages)
+            for y in r.near { s.free.append_copy(y.pages) }
+        }
+        n += 1
+    }
+    s.talks = move rest
+}
+
+/// Gets `count` pages free, by setting some aside or by forgetting the conversations unused for the longest, but never
+/// `sparing`. False if that isn't enough.
+priv fn Cuda.clear_pages(mut c: Cuda, mut s: Attic, count: u64, sparing: Option<u64>) -> bool needs { Cudas } fails { GpuFailure } {
+    while s.free.len() < count {
+        if (s.pages.len() + 1) * s.size <= s.limit {
+            // This takes a moment, but only until there are enough.
+            let more: Option<Near_> = try { .Some(c.near(s.size)?) } catch { GpuFailure { .. } => .None }
+            if move more is .Some(p) { s.free.push(s.pages.len()); s.pages.push(move p); continue }
+            // The computer has no more to give, so what there is must do.
+            s.limit = s.pages.len() * s.size
+        }
+        let oldest: Option<u64> = .None
+        for i in 0..s.talks.len() {
+            if sparing is .Some(id) && s.talks[i].id == id { continue }
+            if oldest is .Some(o) && s.talks[o].used <= s.talks[i].used { continue }
+            oldest = .Some(i)
+        }
+        let .Some(i) = oldest else { return false }
+        s.forget(i)
+    }
+    true
+}
+priv fn Stowed.takes(r: Stowed) -> u64 {
+    let n = r.all.len() + r.draft.pages.len()
+    for y in r.near { n += y.pages.len() }
+    n
+}
+priv fn Attic.hand_out(mut s: Attic, count: u64) -> Vec<u64> {
+    let from = s.free.len() - count
+    let out = std.slice.to_vec(s.free[from..s.free.len()])
+    s.free.truncate(from)
+    out
+}
+
+/// What of the layers with a window is saved of a conversation of `len` tokens whose last prompt ended after `asked`: for each stretch
+/// where it begins, how many tokens it has, and the slot it is in if the card no longer has it.
+priv fn CudaPast.stretches(p: CudaPast, len: u64, asked: u64) -> Vec<(u64, u64, Option<u64>)> {
+    if p.layers.len() == 0 { return [(0, len, .None)] }
+    let (f, span) = (p.forget.kept.from, p.forget.span())
+    // With `--remember-all`, one can go back to any point.
+    if p.forget.most == std.u64.MAX { return [(f, len - f, .None)] }
+    let end = std.num.max(f, len.saturating_sub(span))
+    let out: Vec<(u64, u64, Option<u64>)> = []
+    if p.forget.sees(f, asked) {
+        let from = std.num.max(f, asked.saturating_sub(span))
+        if asked >= end { return [(from, len - from, .None)] }
+        out.push((from, asked - from, .None))
+    } else {
+        for m in p.forget.marks { if m.at == asked && m.slot != UNSAVED { out.push((m.from, m.at - m.from, .Some(m.slot))) } }
+    }
+    out.push((end, len - end, .None))
+    out
+}
+
+/// What of the drafter's memory is worth saving likewise: where it begins, and how many tokens it has.
+priv fn DraftPast.worth(d: DraftPast, len: u64, asked: u64) -> (u64, u64) {
+    let from = std.num.max(d.kept.from, asked.saturating_sub(d.window + MARGIN))
+    if from >= std.num.min(len, d.kept.from + d.kept.held) { (0, 0) } else { (from, std.num.min(len, d.kept.from + d.kept.held) - from) }
+}
+
+/// Puts a copy of the conversation `t` in the attic. `ids` are its tokens, and its last prompt ended after `asked` of them. What it was
+/// before in the attic goes, but not the conversation `sparing`. False if there is no room for it.
+pub fn Cuda.put_away(mut c: Cuda, mut s: Attic, mut t: CudaTalk, ids: Vec<u32>, asked: u64, sparing: Option<u64>) -> bool needs { Cudas } fails { GpuFailure } {
+    let len = ids.len()
+    if s.limit == 0 || len == 0 { return false }
+    assert t.untidy is .None && asked <= len
+    c.put_back(mut t.past)?
+    let (whole, each) = (t.whole_layers(), t.past.each)
+    if s.size == 0 {
+        s.size = s.tokens * std.num.max(whole.len(), 1) * 2 * each
+        if s.size > s.limit { s.limit = 0; return false }
+    }
+    let (all, near) = (s.sort(whole, each), s.sort(t.past.layers, each))
+    let stretches = t.past.stretches(len, asked)
+    // The drafter goes on from either place too, if it still remembers that.
+    let (drafts, drafted) = if t.draft.len() > 0 { (s.sort(t.draft[0].layers, t.draft[0].each), t.draft[0].worth(len, asked)) } else { (s.sort([], 1), (0u64, 0u64)) }
+    if all.tokens == 0 || near.tokens == 0 || drafts.tokens == 0 { return false }
+
+    // An older copy of the same conversation is of no use any more. Where nothing changed since, its pages are kept.
+    let like: Option<u64> = .None
+    let kept: Vec<u64> = []
+    let old: Vec<u64> = []
+    for r in s.talks { if same_start(r.ids, ids) + MARGIN >= r.asked && sparing != .Some(r.id) { old.push(r.id) } }
+    if t.stowed is .Some((id, same)) && old.contains(id) && s.at(id) is .Some(i) {
+        let good = std.num.min(std.num.min(same, s.talks[i].ids.len()), len) / all.tokens
+        if whole.len() > 0 { while kept.len() < good { kept.push(s.talks[i].all[kept.len()]) } }
+        like = .Some(id)
+    }
+    let need = all.pages(len) - kept.len() + drafts.pages(drafted.1)
+    for (_, n, _) in stretches { need += near.pages(n) }
+    // Those pages leave with the new copy, or stay where they are if there is no room.
+    let spared: u64 = if sparing is .Some(id) && s.at(id) is .Some(i) { s.talks[i].takes() } else { 0 }
+    if need + kept.len() + spared > s.limit / s.size { return false }
+    if like is .Some(id) && s.at(id) is .Some(i) { s.talks[i].all = std.slice.to_vec(s.talks[i].all[kept.len()..s.talks[i].all.len()]) }
+    for id in old { if s.at(id) is .Some(i) { s.forget(i) } }
+    if !c.clear_pages(mut s, need, sparing)? {
+        s.free.append_copy(kept)
+        t.stowed = .None
+        return false
+    }
+
+    let good = kept.len()
+    kept.append_copy(s.hand_out(all.pages(len) - good))
+    c.lay_away(s, all, 0, len, kept, good)?
+    let out: Vec<Stretch> = []
+    for (from, count, slot) in stretches {
+        let pages = s.hand_out(near.pages(count))
+        if slot is .Some(k) { c.move_slot(s, near, t.past, k, count, pages)? } else { c.lay_away(s, near, from - t.past.forget.kept.from, count, pages, 0)? }
+        out.push(Stretch { from, count, pages })
+    }
+    let draft = Stretch { from: drafted.0, count: drafted.1, pages: s.hand_out(drafts.pages(drafted.1)) }
+    if draft.count > 0 { c.lay_away(s, drafts, draft.from - t.draft[0].kept.from, draft.count, draft.pages, 0)? }
+    s.clock += 1
+    let id = s.clock
+    s.talks.push(Stowed { id, ids: ids.clone(), asked, used: s.clock, all: kept, near: out, draft })
+    t.stowed = .Some((id, len))
+    true
+}
+
+/// Copies what slot `k` has to `pages`. Both are in the computer's memory, so this waits until the card has filled the slot.
+priv fn Cuda.move_slot(mut c: Cuda, s: Attic, o: Sort, p: CudaPast, k: u64, count: u64, pages: Vec<u64>) needs { Cudas } fails { GpuFailure } {
+    c.finish()?
+    let span = p.forget.span() * p.each
+    for q in 0..pages.len() {
+        let first = q * o.tokens
+        let n = std.num.min(o.tokens, count - first)
+        for j in 0..o.layers.len() * 2 { c.pass_on(p.slots[k], j * span + first * o.each, s.pages[pages[q]], j * o.tokens * o.each, n * o.each) }
+    }
+}
+
+/// Brings the first `n` tokens of conversation `id` back from the attic in place of `t`, which must have room for them. The number
+/// is one that `best` gave.
+pub fn Cuda.fetch(mut c: Cuda, mut s: Attic, mut t: CudaTalk, id: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+    let i = s.at(id) ?? s.talks.len()
+    assert n <= t.room
+    s.clock += 1
+    s.talks[i].used = s.clock
+    let each = t.past.each
+    let (all, near) = (s.sort(t.whole_layers(), each), s.sort(t.past.layers, each))
+    let (left, which) = s.talks[i].reach(n, t.past.window)
+    assert left == n
+    // Whatever the card has of this very copy stays where it is.
+    let same: u64 = if t.stowed is .Some((was, same)) && was == id { std.num.min(same, n) } else { 0 }
+    c.take_out(s, all, same, n, s.talks[i].all)?
+    let from = s.talks[i].near[which].from
+    c.take_out(s, near, 0, n - from, s.talks[i].near[which].pages)?
+    t.past.forget.restart(from, n - from)
+    if t.draft.len() > 0 {
+        let (first, count) = (s.talks[i].draft.from, s.talks[i].draft.count)
+        // Without it the drafter starts afresh, and guesses worse for a while.
+        let kept = if first < n && n <= first + count { Kept { from: first, held: n - first } } else { Kept { from: n, held: 0 } }
+        c.take_out(s, s.sort(t.draft[0].layers, t.draft[0].each), 0, kept.held, s.talks[i].draft.pages)?
+        t.draft[0].kept = kept
+    }
+    t.untidy = .None
+    t.stowed = .Some((id, n))
+}
+
+/// Gets the memory ready for the prompt `ids`. It has read `seen`, whose last prompt ended after `asked` tokens. If `ids` is about
+/// something else, that conversation is put away, and one that `ids` goes on with is brought back. Answers
+/// how many tokens of `ids` are there then. If that isn't what `seen` begins with, `seen` is changed to it.
+pub fn Memory.turn_up(mut mem: Memory, mut seen: Vec<u32>, asked: u64, ids: [u32]) -> u64 needs { Cudas } fails { GpuFailure } {
+    let same = std.num.min(same_start(seen, ids), ids.len().saturating_sub(1))
+    if mem.cuda.len() == 0 || mem.cuda[0].attic.limit == 0 { return same }
+    let who = mem.cuda[0].now
+    // How far the card alone would get.
+    let trial = mem.cuda[0].talks[who].past.forget.clone()
+    let left = if same >= mem.len { mem.len } else { trial.rewind(same) }
+    let found = mem.cuda[0].attic.best(ids, mem.cuda[0].shape.window)
+    if found is .Some((_, n)) && n < left + WORTH_BRINGING { found = .None }
+    let len = std.num.min(seen.len(), mem.len)
+    // A prompt that holds the last one goes on with it, even if thoughts are left out.
+    let ended = std.num.min(asked, len)
+    if len >= left + WORTH_SAVING && (left + MARGIN < ended || found is .Some(_)) {
+        mem.cuda[0].c.use_here()?
+        mem.cuda[0].tidy_up(who)?
+        let told = std.slice.to_vec(seen[0..len])
+        let _ = mem.cuda[0].stow(told, ended, if found is .Some((id, _)) { .Some(id) } else { .None })?
+    }
+    let .Some((id, n)) = found else { return same }
+    mem.cuda[0].recall_talk(id, n)?
+    mem.len = n
+    seen = std.slice.to_vec(ids[0..n])
+    n
+}
+/// `Cuda.put_away` and `Cuda.fetch` for the conversation it is at.
+pub fn CudaModel.stow(mut g: CudaModel, ids: Vec<u32>, asked: u64, sparing: Option<u64>) -> bool needs { Cudas } fails { GpuFailure } {
+    g.c.put_away(mut g.attic, mut g.talks[g.now], ids, asked, sparing)?
+}
+pub fn CudaModel.recall_talk(mut g: CudaModel, id: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+    g.c.use_here()?
+    g.grow(g.now, n)?
+    g.c.fetch(mut g.attic, mut g.talks[g.now], id, n)?
+}

@@ -1,0 +1,33 @@
+namespace blama
+
+// Small numbers for the drafter's steps on NVIDIA cards, with their answers worked out plainly.
+
+priv fn lay_case() -> CudaCase {
+    let (width, n, stride): (u64, u64, u64) = (272, 3, 600)
+    let x = mixed_up(mut 5, width * n, 2.0)
+    let want: Vec<(u64, f32)> = []
+    for t in 0..n { for i in 0..width { want.push((t * stride + i, x[t * width + i])) } }
+    CudaCase { program: lay_program(width), given: [.Words(bits_of(x)), .Room(n * stride)], counts: [stride.to_u32()], x: parts_of(width), y: n, out: 1, want, slack: 0.0 }
+}
+
+priv fn blend_case() -> CudaCase {
+    let (width, n, stride): (u64, u64, u64) = (544, 4, 150)
+    let (x, fixed, own) = (mixed_up(mut 7, width * n, 2.0), mixed_up(mut 8, width * 2, 1.0), mixed_up(mut 9, stride * n, 1.0))
+    let want: Vec<(u64, f32)> = []
+    for t in 0..n { for i in 0..width {
+        let sum = (fixed[i] + own[t * stride + i / GROUP]) * x[t * width + i]
+        if t > 0 { sum += (fixed[width + i] + own[t * stride + width / GROUP + i / GROUP]) * x[(t - 1) * width + i] }
+        want.push((t * width + i, sum))
+    } }
+    CudaCase {
+        program: blend_program(width), given: [.Words(bits_of(x)), .Room(n * width), .Words(bits_of(fixed)), .Words(bits_of(own))], counts: [stride.to_u32()],
+        x: parts_of(width), y: n, out: 1, want, slack: 1e-5,
+    }
+}
+
+/// All steps that only a drafter needs.
+pub fn draft_cases() -> Vec<CudaCase> {
+    let all = [lay_case(), blend_case()]
+    for t in half_cases() { all.push(t.clone()) }
+    all
+}

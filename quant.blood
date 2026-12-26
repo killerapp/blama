@@ -2,23 +2,23 @@ namespace blama
 
 /// The ggml tensor formats this engine reads.
 @derive(Copy, Eq)
-pub enum Kind { F32, F16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, BF16 }
+pub enum Kind { F32, F16, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, BF16 }
 
 pub fn Kind.from_ggml(t: u32) -> Option<Kind> {
     match t {
-        0 => .Some(.F32), 1 => .Some(.F16), 2 => .Some(.Q4_0), 6 => .Some(.Q5_0),
+        0 => .Some(.F32), 1 => .Some(.F16), 2 => .Some(.Q4_0), 3 => .Some(.Q4_1), 6 => .Some(.Q5_0),
         8 => .Some(.Q8_0), 12 => .Some(.Q4_K), 13 => .Some(.Q5_K), 14 => .Some(.Q6_K), 30 => .Some(.BF16), _ => .None,
     }
 }
 
 /// Weights per block.
 pub fn Kind.span(k: Kind) -> u64 {
-    match k { .F32 | .F16 | .BF16 => 1, .Q4_0 | .Q5_0 | .Q8_0 => 32, .Q4_K | .Q5_K | .Q6_K => 256 }
+    match k { .F32 | .F16 | .BF16 => 1, .Q4_0 | .Q4_1 | .Q5_0 | .Q8_0 => 32, .Q4_K | .Q5_K | .Q6_K => 256 }
 }
 
 /// Bytes per block.
 pub fn Kind.size(k: Kind) -> u64 {
-    match k { .F32 => 4, .F16 | .BF16 => 2, .Q4_0 => 18, .Q5_0 => 22, .Q8_0 => 34, .Q4_K => 144, .Q5_K => 176, .Q6_K => 210 }
+    match k { .F32 => 4, .F16 | .BF16 => 2, .Q4_0 => 18, .Q4_1 => 20, .Q5_0 => 22, .Q8_0 => 34, .Q4_K => 144, .Q5_K => 176, .Q6_K => 210 }
 }
 
 /// A weight matrix inside the mapped file: `rows` rows of `cols` weights.
@@ -48,6 +48,8 @@ pub fn Steps.push(mut s: Steps, x: [f32], span: u64) {
         let peak: f32 = 0.0
         let size: f32 = 0.0
         for v in x[b..b + span] { if v.abs() > size { size = v.abs(); peak = v } }
+        // Numbers this small count as zero, or what they are multiplied by would be too large for a float.
+        if size < 1e-30 { size = 0.0 }
         // ggml keeps the 32-wide scale as a half float; the 256-wide one is exact and signed.
         let up: f32 = if size == 0.0 { 0.0 } else if span == 32 { 1.0 / (size / 127.0) } else { -127.0 / peak }
         s.scale.push(if size == 0.0 { 0.0 } else if span == 32 { (size / 127.0).to_f16().to_f32() } else { 1.0 / up })
@@ -180,6 +182,21 @@ priv fn row_q4_0(w: [u8], q: [i8], sums: [i32], scale: [f32]) -> f32 {
     acc.reduce_add() - 8.0 * off
 }
 
+/// Blocks with a scale and an offset of their own, so the weights are never negative.
+@overflow(wrap)
+priv fn row_q4_1(w: [u8], q: [i8], sums: [i32], scale: [f32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let low = std.simd.u8x16.splat(15)
+    let more: f32 = 0.0
+    for b in 0..scale.len() {
+        let at = b * 20
+        let raw = std.simd.u8x16.load(w, at + 4)
+        acc = gather(acc, usdot(pair(raw & low, (raw >> std.simd.u8x16.splat(4)) & low), q, b * 32), half(w, at) * scale[b])
+        more += half(w, at + 2) * scale[b] * (sums[b * 2] + sums[b * 2 + 1]).to_f32()
+    }
+    acc.reduce_add() + more
+}
+
 @overflow(wrap)
 priv fn row_q5_0(w: [u8], q: [i8], sums: [i32], scale: [f32]) -> f32 {
     let acc = std.simd.f32x8.splat(0.0)
@@ -298,6 +315,7 @@ pub fn dot_row(kind: Kind, w: [u8], cols: u64, x: Steps, v: u64) -> f32 {
     match kind {
         .Q8_0 => row_q8_0(w, q, sums, scale),
         .Q4_0 => row_q4_0(w, q, sums, scale),
+        .Q4_1 => row_q4_1(w, q, sums, scale),
         .Q5_0 => row_q5_0(w, q, sums, scale),
         .Q4_K => row_q4_k(w, q, sums, scale),
         .Q5_K => row_q5_k(w, q, sums, scale),
@@ -329,6 +347,13 @@ pub fn read_row(d: [u8], t: Tensor, r: u64, mut out: Vec<f32>) {
                 for i: u64 in 0..32 {
                     let raw = w[at + 2 + i].to_i32()
                     out.push((if raw > 127 { raw - 256 } else { raw }).to_f32() * s)
+                }
+            }
+            .Q4_1 => {
+                let (s, m) = (half(w, at), half(w, at + 2))
+                for i: u64 in 0..32 {
+                    let two = w[at + 4 + i % 16]
+                    out.push((if i < 16 { two & 15 } else { two >> 4 }).to_f32() * s + m)
                 }
             }
             .Q4_0 | .Q5_0 => {
