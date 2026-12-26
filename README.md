@@ -47,7 +47,17 @@ A picture is stretched to whole squares of 28 by 28 pixels, each of which become
 
 With `--gpu`, the card looks at pictures too. Their weights, 1.6 GB, stay in the computer's memory and cross to the card layer by layer for each picture, so that they take about 65 MB there instead of room for the conversation. Working on a picture takes the memory that is there for reading prompts; only with more than about 1,500 tokens for a picture does blama set aside more. On matrix hardware, blama compares its answers to a few questions with those of ordinary shaders at the start, and uses those if they differ. Without `--gpu` the processor does it, which is slow for Glimmer.
 
-Cards with 8-bit matrix hardware look at pictures in 8 bits, as llama.cpp does with CUDA. The card makes bytes of a layer's weights when they arrive, 256 to a scale, and rounds the vectors as `--bulk fine` does (see below). That takes about 55 MB more. `--bulk off` goes back to 16 bits. Neither its speed nor what it does to answers has been measured on a real card yet.
+With `--image-exact N`, a card with 8-bit matrix hardware looks in 16 bits for the first N layers only and in 8 for the others. The card makes bytes of a layer's weights when they arrive, 256 to a scale, and rounds the vectors as `--bulk fine` does (see below). That takes about 55 MB more. On an RTX 4090, `--image-exact 0` looked at a 20-second video in 4.3 seconds instead of 6.7, but what the model got differed by 43% of its size, though its answers stayed right. So all layers are in 16 bits unless you say otherwise.
+
+How much rounding moves was measured with Glimmer 1.0's picture file, whose picture part has the same shape, its weights brought to Q4_1 and Q8_0 with plain rounding, in an emulation on a processor. The numbers say how far the results are from those of unrounded vectors, as a share of their size:
+
+| | Page of small print, 484 tokens | Frame of a video, almost empty, 252 tokens |
+|---|---|---|
+| All 50 layers in 8 bits | 5.0% | 17.1% |
+| The first 10 in 16 bits | 2.7% | 6.6% |
+| Rounded 32 numbers to a scale, as llama.cpp does with CUDA | 3.3% | 14.1% |
+
+Empty areas move most. Their patches are all alike, so small differences probably decide which of them become the few heavy ones that such models make.
 
 Measured once on an RTX 4090 with Meta's INT4 Glimmer, from asking about a new picture to the first token, in seconds:
 

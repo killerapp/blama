@@ -7,7 +7,7 @@ namespace blama
 // Glimmer 1.5, stay in the computer's memory. Each layer's cross to the card when they're needed, over the ones
 // before them.
 //
-// On 8-bit matrix hardware the layers are done in 8 bits, as llama.cpp's CUDA code does them, with pane.comp: the card
+// With `--image-exact`, 8-bit matrix hardware does all but the first layers in 8 bits with pane.comp: the card
 // makes bytes of a layer's weights with glaze.comp, and pack.comp rounds the vectors.
 
 /// Patches that go through a feed-forward step at once.
@@ -84,8 +84,8 @@ priv fn Eyes.sights(e: Eyes, s: Sheaf) -> (Sights, u64) {
     (Sights { x: 0, a, q, k: q + one, v: q + one * 2, mixed: q + one * 3, up, angles, fours, packed, shards }, end)
 }
 
-/// Whether pane.comp can do the layers, which takes blocks of 256 columns, and nobody turned it off.
-priv fn Eyes.bytes(e: Eyes) -> bool { e.rough != .Never && e.width % 256 == 0 && e.hidden % 256 == 0 }
+/// Whether pane.comp is wanted for some layers and can do them, which takes blocks of 256 columns.
+priv fn Eyes.bytes(e: Eyes) -> bool { e.exact < e.layers.len() && e.width % 256 == 0 && e.hidden % 256 == 0 }
 
 /// The floats that pack.comp and vote.comp write for `n` vectors.
 priv fn rounded_size(n: u64, cols: u64) -> u64 { n * (cols / 4 + cols / 256 * 3) + cols / 256 }
@@ -192,7 +192,7 @@ pub fn Gpu.watch_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.
         panes: [], glazes: [], melt: 0, made: 0, pack: 0, pack_joint: 0, vote: 0, cores: CORES,
     }]
     if g.d.tiles is .Some(_) { g.ask_pictures(e, d)? }
-    if g.d.tiles is .Some(t) { if e.bytes() && t.deep > 0 && (g.d.real || e.rough == .Always) { g.add_panes(e, d, t)? } }
+    if g.d.tiles is .Some(t) { if e.bytes() && t.deep > 0 { g.add_panes(e, d, t)? } }
 }
 
 /// A shader can keep to every rule and still come out wrong on some driver. So what runs on matrix hardware has to
@@ -612,7 +612,7 @@ priv fn Gpu.see_some(mut g: Gpu, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<
         let y = e.layers.get_view(l)
         let .Some(y) = y else { break }
         g.bring(d, l, [(y.q, at[0]), (y.k, at[1]), (y.v, at[2]), (y.o, at[3]), (y.up, at[4]), (y.down, at[5])])
-        g.melt(y)
+        if l >= e.exact { g.melt(y) }
         let sent: u64 = 0
         for i in 0..looks.len() {
             // A card that draws the screen, too, shouldn't be busy with one list for long.
@@ -680,7 +680,7 @@ priv fn Gpu.see_layer(mut g: Gpu, e: Eyes, y: EyeLayer, l: u64, s: Sights, p: Ga
     g.level(e, x, s.a, on.attn, n)
     g.d.mark("picture norms")
     g.d.settle()
-    let quick = g.gaze[0].panes.len() > 0
+    let quick = l >= e.exact && g.gaze[0].panes.len() > 0
     if quick { g.pane(y, s, [(0, s.q), (1, s.k), (2, s.v)], s.a, n, true) } else {
         g.gaze_mul(y.q, sets[0], s.a, s.q, n)
         g.gaze_mul(y.k, sets[1], s.a, s.k, n)
