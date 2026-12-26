@@ -351,8 +351,11 @@ pub fn Gpu.vet(mut g: Gpu, role: Role, all: Vec<Question>, n: u64) -> f64 needs 
     let far: f64 = 0.0
     for i in 0..all.len() {
         if !g.suits(role, all[i].t, all[i].set) { continue }
-        // Fewer vectors than there is room for, down to the fewest it is used for.
-        for v in if n == 1 { [1u64, 2, 3] } else { [n, std.num.max(n - 1, MANY), MANY] } {
+        // Fewer vectors than there is room for, down to the fewest it is used for. The end of a prompt can have up to `FEW`, however
+        // few a round of guesses has.
+        let sizes: Vec<u64> = if n == 1 { [1, 2, 3] } else { [n, std.num.max(n - 1, MANY), MANY] }
+        if n > 1 && n < FEW { sizes.push(FEW) }
+        for v in sizes {
             far = std.num.max(far, g.ask(all[i], v)?)
             if far > SLACK { return far }
         }

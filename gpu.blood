@@ -11,7 +11,7 @@ priv const SPLIT: u64 = 1 << 32
 /// Up to this many, a workgroup takes more rows and only these vectors.
 pub const FEW: u64 = 16
 /// Most of the likeliest tokens the card can pick out by itself. Asking for more takes all scores.
-pub const TOPS: u64 = 40
+pub const TOPS: u64 = 64
 /// Most numbers a head of a drafter has.
 pub const MOST_HEAD: u64 = 256
 /// How many scores one workgroup looks through for the highest; best.comp's CHUNK.
@@ -761,13 +761,8 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
         return []
     }
     let from: u64 = if all { 0 } else { n - 1 }
-    let count = n - from
-    assert count <= SCORED
-    g.mul(m.out, g.out, p.a + from * s.width, p.scores, count)
-    if glimmer {
-        g.step("weights")
-        g.spread(g.finals, 0, [(count * s.words).to_u32(), p.scores.to_u32(), 0, s.logit_scale.to_bits(), s.logit_cap.to_bits()], count * s.words)
-    }
+    let count = std.num.min(n - from, SCORED)
+    g.score(m, from, count)
     let few = std.num.min(g.brief, s.words)
     if few > 0 {
         assert few == 1 || few <= TOPS
@@ -779,6 +774,23 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
     }
     g.inform(m, start, n)?
     g.fetch(p.scores, count * s.words)?
+}
+
+/// Leaves the scores for `count` tokens, from the `from`th of the batch just read on, in `at.scores`.
+priv fn Gpu.score(mut g: Gpu, m: Model, from: u64, count: u64) needs { Native } {
+    assert count <= SCORED
+    let (s, p) = (m.shape, g.at)
+    g.mul(m.out, g.out, p.a + from * s.width, p.scores, count)
+    if s.family == .MuseGlimmer {
+        g.step("weights")
+        g.spread(g.finals, 0, [(count * s.words).to_u32(), p.scores.to_u32(), 0, s.logit_scale.to_bits(), s.logit_cap.to_bits()], count * s.words)
+    }
+}
+
+/// The scores for `count` tokens, from the `from`th on, of the batch that `read` read last with `all`.
+pub fn Gpu.scores_of(mut g: Gpu, m: Model, from: u64, count: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
+    g.score(m, from, count)
+    g.fetch(g.at.scores, count * m.shape.words)?
 }
 
 /// Finds the `n` highest of each of `count` vectors of `width` numbers. `lists` is room for the first
