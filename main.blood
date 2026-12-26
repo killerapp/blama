@@ -331,7 +331,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     }
     let after = After { tops: Tops { ids: [], scores: [] }, all: std.slice.to_vec(scores[scores.len() - words..scores.len()]) }
     while made < limit {
-        if after.all.len() > 0 { ear.guide(m, mut after.all.items.slice_mut(0, words)) }
+        if after.all.len() > 0 { let _ = ear.guide(m, mut after.all.items.slice_mut(0, words)) }
         let next = if after.all.len() > 0 { taste.pick(after.all) } else { taste.choose(after.tops) }
         if ids_only { line.push(" $next") }
         if m.vocab.stops.contains(next) { break }

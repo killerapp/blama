@@ -249,15 +249,18 @@ pub struct Listener {
     priv thought: bool
     /// The tool that the current message, or the last one, is for.
     pub tool: str
+    /// What the answer has to look like, followed as it is written, or nothing.
+    priv form: Vec<Follow>
 }
 
-pub fn Listener.new(m: Model, chat: bool, tools: Vec<str>, must: bool) -> Listener {
+pub fn Listener.new(m: Model, chat: bool, tools: Vec<str>, must: bool, move form: Vec<Follow> = []) -> Listener {
     let labelled = chat && m.shape.family == .MuseGlimmer
-    Listener { labelled, in_label: labelled, label: std.bytes.Bytes.new(), part: if labelled { .Nothing } else { .Answer }, tools: tools.clone(), must, lead: "", thought: false, tool: "" }
+    Listener { labelled, in_label: labelled, label: std.bytes.Bytes.new(), part: if labelled { .Nothing } else { .Answer }, tools: tools.clone(), must, lead: "", thought: false, tool: "", form: move form }
 }
 
 /// Appends what `id` prints to `out`, and says which part of the reply it belongs to.
 pub fn Listener.hear(mut s: Listener, m: Model, id: u32, mut out: std.bytes.Bytes) -> Part {
+    if s.shapes() { s.follow(m, id) }
     if !s.labelled { m.vocab.decode(id, mut out); return .Answer }
     let name = m.vocab.text[id.to_u64()].view_of()
     if name == std.bytes.of_str("<|start|>").view_of() { s.in_label = true; s.lead = "assistant"; s.label.clear(); s.part = .Nothing; return .Nothing }
@@ -281,14 +284,17 @@ pub fn Listener.hear(mut s: Listener, m: Model, id: u32, mut out: std.bytes.Byte
 pub fn Listener.guides(s: Listener) -> bool { s.labelled && s.in_label }
 
 /// While a label is being written, rules out every token that would make it one that doesn't
-/// exist, such as a tool that wasn't offered.
-pub fn Listener.guide(s: Listener, m: Model, mut scores: [f32]) {
-    if !s.guides() { return }
+/// exist, such as a tool that wasn't offered. In an answer with a form, rules out what doesn't keep to it. False if that is all.
+pub fn Listener.guide(mut s: Listener, m: Model, mut scores: [f32]) -> bool {
+    if s.shapes() { return s.shape(m, mut scores) }
+    if !s.guides() { return true }
     let whole: Vec<str> = []
     // After a call, only more calls can follow.
     if s.tool == "" {
         if !s.must || !s.thought { whole.push("${s.lead} to=self") }
-        if !s.must { whole.push("${s.lead} to=commentary"); whole.push("${s.lead} to=user") }
+        // With a form, the first words to the user are the whole answer.
+        if !s.must && s.form.len() == 0 { whole.push("${s.lead} to=commentary") }
+        if !s.must { whole.push("${s.lead} to=user") }
     }
     for t in s.tools { whole.push("${s.lead} to=$t") }
     let so_far = s.label.view_of()
@@ -300,7 +306,7 @@ pub fn Listener.guide(s: Listener, m: Model, mut scores: [f32]) {
         if v.len() < so_far.len() || v[0..so_far.len()] != so_far { continue }
         if v.len() == so_far.len() { ends = true } else { rest.push(std.slice.to_vec(v[so_far.len()..v.len()])) }
     }
-    if rest.len() == 0 && !ends { return }
+    if rest.len() == 0 && !ends { return true }
     for id in 0..scores.len() {
         let t = m.vocab.text[id].view_of()
         let fits = false
@@ -311,4 +317,48 @@ pub fn Listener.guide(s: Listener, m: Model, mut scores: [f32]) {
         }
         if !fits { scores[id] = std.f32.NEG_INFINITY }
     }
+    true
+}
+
+/// Whether the next token belongs to an answer that has a form to keep to.
+pub fn Listener.shapes(s: Listener) -> bool { s.form.len() > 0 && !s.in_label && s.part == .Answer }
+/// Whether the answer has its whole form, and nothing can follow it.
+pub fn Listener.complete(s: Listener) -> bool { s.form.len() > 0 && s.part == .Answer && s.form[0].over() }
+
+/// Whether `id` may come next in such an answer.
+priv fn Follow.allows(mut f: Follow, v: Vocab, id: u32) -> bool {
+    if v.stops.contains(id) { return f.done }
+    let k = v.kind[id.to_u64()]
+    // What prints nothing, or stands for something else, has no place in it.
+    if k == 2 || k == 3 || k == 5 { return false }
+    let t = v.text[id.to_u64()].view_of()
+    f.fits(if k == 6 && t.len() == 2 { t[1..2] } else { t })
+}
+priv fn Listener.follow(mut s: Listener, m: Model, id: u32) {
+    if m.vocab.kind[id.to_u64()] == 3 || m.vocab.stops.contains(id) { return }
+    let b = std.bytes.Bytes.new()
+    m.vocab.decode(id, mut b)
+    let _ = s.form[0].go(b.view_of())
+}
+
+/// Leaves only those of the likeliest tokens that keep to the form. False if none does, and then a choice needs the scores of all.
+pub fn Listener.sift(mut s: Listener, m: Model, mut tops: Tops) -> bool {
+    if !s.shapes() { return true }
+    let left = Tops { ids: [], scores: [] }
+    for i in 0..tops.ids.len() { if s.form[0].allows(m.vocab, tops.ids[i]) { left.ids.push(tops.ids[i]); left.scores.push(tops.scores[i]) } }
+    tops = move left
+    tops.ids.len() > 0
+}
+
+/// Rules out all tokens but some of the likeliest that keep to the form. False if there is none at all.
+priv fn Listener.shape(mut s: Listener, m: Model, mut scores: [f32]) -> bool {
+    let best = tops_of(scores, 64)
+    if s.sift(m, mut best) {
+        for i in 0..scores.len() { scores[i] = std.f32.NEG_INFINITY }
+        for i in 0..best.ids.len() { scores[best.ids[i].to_u64()] = best.scores[i] }
+        return true
+    }
+    let any = false
+    for i in 0..scores.len() { if i < m.vocab.kind.len() && s.form[0].allows(m.vocab, i.to_u32()) { any = true } else { scores[i] = std.f32.NEG_INFINITY } }
+    any
 }

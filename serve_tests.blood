@@ -28,15 +28,17 @@ pub fn paper_desk(most: u64) -> (Desk, Vec<u8>, Follower) needs { Cudas } fails 
 }
 
 /// Has it answer `asks`, of which the later ones come in after `late` steps. Answers every reply's tokens, how many batches it took, and the most
-/// conversations in one of them.
-priv fn answered(most: u64, asks: Vec<Vec<u32>>, late: u64) -> (Vec<Vec<u32>>, u64, u64) needs { Cudas, Call, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Fault, GpuFailure } {
+/// conversations in one of them. With `rules`, the replies have to keep to those.
+priv fn answered(most: u64, asks: Vec<Vec<u32>>, late: u64, rules: str = "") -> (Vec<Vec<u32>>, u64, u64) needs { Cudas, Call, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.test.Asserts } fails { Fault, GpuFailure } {
     let (k, d, f) = paper_desk(most)?
     let made: Vec<Vec<u32>> = [[] for _a in asks]
     let (steps, batches, crowd, over): (u64, u64, u64, u64) = (0, 0, 0, 0)
     while over < asks.len() {
         if steps == 0 || steps == late {
             for i in (if steps == 0 { 0u64 } else { 1 })..(if steps == 0 { 1u64 } else { asks.len() }) {
-                k.open.push(Open { id: http.ConnId { slot: i.to_u32(), gen: 1 }, reply: Reply.plain(k.seat.model, asks[i], 5, 0), live: i % 2 == 0 })
+                let reply = Reply.plain(k.seat.model, asks[i], 5, 0)
+                if rules != "" { reply.ear = Listener.new(k.seat.model, false, [], false, [begin(rules) catch { BadGrammar { why } => fail GpuFailure { what: why } }]) }
+                k.open.push(Open { id: http.ConnId { slot: i.to_u32(), gen: 1 }, reply: move reply, live: i % 2 == 0 })
             }
         }
         let before: Vec<Option<Due>> = []
@@ -57,8 +59,9 @@ priv fn answered(most: u64, asks: Vec<Vec<u32>>, late: u64) -> (Vec<Vec<u32>>, u
             if k.open[i].reply.at == read[i] || k.open[i].reply.at < k.open[i].reply.ids.len() { continue }
             if before[i] == .Some(.Round) {
                 let (n, from) = (k.open[i].reply.ahead.guess.len() + 1, k.open[i].reply.ahead.base)
-                let rows = f.memory.floats(g + (spots.tops + from * 2) * 4, n * 2)?
-                k.open[i].reply.learn(mut k.seat, rows, 1, from)?
+                let each: u64 = if rules == "" { 1 } else { TOPS }
+                let rows = f.memory.floats(g + (spots.tops + from * 2 * each) * 4, n * 2 * each)?
+                k.open[i].reply.learn(mut k.seat, rows, each, from)?
                 together += 1
             } else if before[i] != .Some(.Known) { k.open[i].reply.next.all = f.memory.floats(g + spots.scores * 4, 512)? }
         }
@@ -97,5 +100,16 @@ test "a server on the paper NVIDIA card has a third person wait for one of two p
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
         let ((alone, _, _), (two, _, pair)) = (answered(1, three_asks(), 3)?, answered(2, three_asks(), 3)?)
         assert two == alone && pair == 2
+    } }
+}
+
+test "replies with a form keep to it on the paper NVIDIA card, next to others too" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        // Every token is a number. The likeliest without rules isn't always one that begins with 1.
+        let rules = "root ::= (\"1\" [0-9]* \" \")+"
+        let ((alone, _, _), (both, _, crowd)) = (answered(1, three_asks(), 3, rules)?, answered(4, three_asks(), 3, rules)?)
+        dbg(both.clone())
+        assert both == alone && crowd == 3
+        for m in both { assert m.len() == 5; for id in m { assert "$id".starts_with("1") } }
     } }
 }

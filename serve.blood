@@ -48,6 +48,11 @@ pub struct Ask {
     pub parallel_tool_calls: Option<bool> = .None
     pub reasoning_effort: Option<str> = .None
     pub chat_template_kwargs: std.json.Value = .Null
+    /// What the answer has to look like, all three as llama-server takes them: OpenAI's way to ask for JSON, a JSON schema, or rules
+    /// as grammar.blood reads them.
+    pub response_format: std.json.Value = .Null
+    pub json_schema: std.json.Value = .Null
+    pub grammar: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -182,7 +187,7 @@ priv fn words(v: std.json.Value, mut sent: Vec<Sent>) -> str fails { BadChat } {
 priv const MIXED: str = "messages can hold text, pictures and videos only"
 
 /// A conversation ready for a model. `sent` are its pictures and videos, which have marks in the prompt.
-priv struct Request { priv prompt: str, priv tools: Vec<Tool>, priv must: bool, priv sent: Vec<Sent> }
+priv struct Request { priv prompt: str, priv tools: Vec<Tool>, priv must: bool, priv sent: Vec<Sent>, priv form: Vec<Follow> }
 
 priv fn read_request(m: Model, ask: Ask, usual: Effort, today: str) -> Request fails { BadChat } {
     let turns: Vec<Turn> = []
@@ -248,7 +253,31 @@ priv fn read_request(m: Model, ask: Ask, usual: Effort, today: str) -> Request f
         let .Some(e) = Effort.named(word) else { fail BadChat { why: "reasoning_effort can be low, medium, high or xhigh, not $word" } }
         effort = e
     }
-    Request { prompt: chat_prompt(m, turns, tools, effort, today)?, tools, must, sent }
+    let form = form_of(ask)?
+    if form.len() > 0 && tools.len() > 0 { fail BadChat { why: "response_format, json_schema and grammar can't be used with tools" } }
+    Request { prompt: chat_prompt(m, turns, tools, effort, today)?, tools, must, sent, form: move form }
+}
+
+/// The rules a request sets for its answer, if it does.
+priv fn form_of(ask: Ask) -> Vec<Follow> fails { BadChat } {
+    let schema = ask.json_schema.clone()
+    let rules = ask.grammar.clone() ?? ""
+    if !(schema is .Null) && rules != "" { fail BadChat { why: "json_schema and grammar can't be used together" } }
+    let f = ask.response_format.clone()
+    if !(f is .Null) {
+        if !(f is .Object { .. }) { fail BadChat { why: "response_format must be an object" } }
+        let kind = if (f.get("type") ?? std.json.Value.Null) is .Str { value } { value.clone() } else { "" }
+        let any = std.json.object().finish()
+        if kind == "json_object" { if has(f, "schema") || schema is .Null || schema == any { schema = f.get("schema") ?? any } }
+        else if kind == "json_schema" { schema = (if has(f, "json_schema") { f.get("json_schema") ?? any } else { f.clone() }).get("schema") ?? any }
+        else if kind != "" && kind != "text" { fail BadChat { why: "the type of response_format can be text, json_object or json_schema, not $kind" } }
+    }
+    try {
+        if schema is .Null { return if rules == "" { [] } else { [begin(rules)?] } }
+        // One that says nothing asks for any object.
+        let text = if schema == std.json.object().finish() { schema_rules(std.json.decode<std.json.Value>("{\"type\":\"object\"}") ?? std.json.Value.Null)? } else { schema_rules(schema)? }
+        [begin(text)?]
+    } catch { BadGrammar { why } => fail BadChat { why } }
 }
 
 /// Tokens a reply may have when the request doesn't say.
@@ -315,7 +344,7 @@ pub fn Reply.new(mut s: Seat, ask: Ask, now: u64, stamp: u64, today: str) -> Rep
     for t in q.tools { names.push(t.name.clone()) }
     let plain = Reply.plain(s.model, ids, room(ask.max_completion_tokens ?? ask.max_tokens ?? -1), now)
     Reply {
-        scenes, looks, taste, ear: Listener.new(s.model, true, names, q.must), stops: stops_of(ask.stop)?, stamp, usage, tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true,
+        scenes, looks, taste, ear: Listener.new(s.model, true, names, q.must, move q.form), stops: stops_of(ask.stop)?, stamp, usage, tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true,
         ..move plain
     }
 }
@@ -379,7 +408,7 @@ pub fn Reply.due(r: Reply) -> Due {
     if r.ahead.knows(r.ids) { .Known } else { .Round }
 }
 /// How many of the likeliest tokens it chooses from, or 0 for all.
-priv fn Reply.wants(r: Reply) -> u64 { if r.ear.guides() { 0 } else { r.taste.needs_top() } }
+priv fn Reply.wants(r: Reply) -> u64 { if r.ear.guides() { 0 } else if r.ear.shapes() { TOPS } else { r.taste.needs_top() } }
 
 /// Takes place `p`, and finds out how much of its conversation is there already, or in the attic. What the place had goes there if it
 /// was about something else.
@@ -426,10 +455,16 @@ priv fn Reply.read_on(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], most: u64
     r.has_read(mut s, to)
 }
 
+/// Leaves only the likeliest tokens that keep to the answer's form. Where none does, all have to be looked at, while the card still has their scores.
+priv fn Reply.sift(mut r: Reply, mut s: Seat) needs { Native, CudaCall } fails { GpuFailure } {
+    if r.next.tops.ids.len() > 0 && !r.ear.sift(s.model, mut r.next.tops) { r.next = r.ahead.after(s.model, mut s.mem, 0)? }
+}
+
 /// Finds out what follows its last token, by itself. Costs nothing if that was guessed.
 priv fn Reply.go_on(mut r: Reply, mut s: Seat, d: [u8]) needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     s.mem.turn_to(r.place ?? 0)
     r.next = r.ahead.read(s.model, d, mut s.mem, r.ids, r.wants())?
+    r.sift(mut s)?
     r.has_read(mut s, r.ids.len())
 }
 
@@ -447,6 +482,7 @@ pub fn Reply.learn(mut r: Reply, mut s: Seat, move rows: Vec<f32>, each: u64, fr
     s.mem.turn_to(r.place ?? 0)
     r.ahead.take(move rows, each, from)
     r.next = r.ahead.after(s.model, mut s.mem, r.wants())?
+    r.sift(mut s)?
     r.has_read(mut s, r.ids.len())
 }
 
@@ -469,7 +505,8 @@ priv fn Reply.step(mut r: Reply, m: Model, mut out: str) -> Part {
 
 priv fn Reply.write_one(mut r: Reply, m: Model, mut out: str) -> Part {
     if r.made >= r.limit { r.why = "length"; return .Nothing }
-    if r.next.all.len() > 0 { r.ear.guide(m, mut r.next.all.items.slice_mut(0, r.next.all.len())) }
+    // The answer's form may ask for something that no token of the model can write.
+    if r.next.all.len() > 0 && !r.ear.guide(m, mut r.next.all.items.slice_mut(0, r.next.all.len())) { r.why = "stop"; return .Nothing }
     let next = if r.next.all.len() > 0 { r.taste.pick(r.next.all) } else { r.taste.choose(r.next.tops) }
     r.made += 1
     if m.vocab.stops.contains(next) {
@@ -495,7 +532,8 @@ priv fn Reply.write_one(mut r: Reply, m: Model, mut out: str) -> Part {
         r.held.push_bytes(rest)
     }
     r.ids.push(next)
-    if r.made >= r.limit { r.why = "length" }
+    // With its form complete, there is nothing left to say.
+    if r.ear.complete() { r.why = "stop" } else if r.made >= r.limit { r.why = "length" }
     part
 }
 
