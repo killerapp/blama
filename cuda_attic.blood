@@ -7,6 +7,10 @@ namespace blama
 // Layers without a window need everything from the conversation's start. Of those with one, only what is in sight where the
 // conversation may be taken up again counts: where its last prompt ended, because the next one often leaves out the thoughts
 // that came after that, and where it stopped.
+//
+// Chats of one app begin alike, with its instructions and tools. So the system message of a prompt is put away as well, as a conversation
+// of its own, once the card has read it, and a new chat with the same one is taken up from there. The idea is llama.blood's, which keeps one
+// copy of the text that its agents share.
 
 /// Tokens in a page of the layers without a window.
 pub const PAGE: u64 = 1024
@@ -16,6 +20,8 @@ pub const ATTIC: u64 = 4 << 30
 pub const WORTH_SAVING: u64 = 512
 /// Bringing a conversation back must spare the card at least this many tokens.
 pub const WORTH_BRINGING: u64 = 128
+/// Most beginnings to keep that no other prompt has had yet. An app that writes the time into its instructions never begins the same way twice.
+pub const UNTRIED: u64 = 4
 
 /// `count` tokens from the conversation's token `from` on, in `pages`.
 pub struct Stretch { pub from: u64, pub count: u64, pub pages: Vec<u64> }
@@ -25,6 +31,8 @@ pub struct Stowed {
     pub id: u64, pub ids: Vec<u32>, pub asked: u64
     /// When it was last put away or brought back.
     used: u64
+    /// Whether it is only the beginning of conversations, and whether a prompt has begun with it since.
+    pub begins: bool = false, pub tried: bool = false
     /// Layers without a window, those with one, once for each place where it can be taken up again, and the drafter.
     all: Vec<u64>, near: Vec<Stretch>, draft: Stretch
 }
@@ -196,8 +204,9 @@ priv fn DraftPast.worth(d: DraftPast, len: u64, asked: u64) -> (u64, u64) {
 }
 
 /// Puts a copy of the conversation `t` in the attic. `ids` are its tokens, and its last prompt ended after `asked` of them. What it was
-/// before in the attic goes, but not the conversation `sparing`. False if there is no room for it.
-pub fn Cuda.put_away(mut c: Cuda, mut s: Attic, mut t: CudaTalk, ids: Vec<u32>, asked: u64, sparing: Option<u64>) -> bool needs { Cudas } fails { GpuFailure } {
+/// before in the attic goes, but not the conversation `sparing`. False if there is no room for it. With `begins`, `ids` are only the first
+/// of its tokens, which other conversations may begin with too.
+pub fn Cuda.put_away(mut c: Cuda, mut s: Attic, mut t: CudaTalk, ids: Vec<u32>, asked: u64, sparing: Option<u64>, begins: bool = false) -> bool needs { Cudas } fails { GpuFailure } {
     let len = ids.len()
     if s.limit == 0 || len == 0 { return false }
     assert t.untidy is .None && asked <= len
@@ -217,7 +226,8 @@ pub fn Cuda.put_away(mut c: Cuda, mut s: Attic, mut t: CudaTalk, ids: Vec<u32>, 
     let like: Option<u64> = .None
     let kept: Vec<u64> = []
     let old: Vec<u64> = []
-    for r in s.talks { if same_start(r.ids, ids) + MARGIN >= r.asked && sparing != .Some(r.id) { old.push(r.id) } }
+    // Beginnings and the conversations that have them don't replace each other.
+    if !begins { for r in s.talks { if !r.begins && same_start(r.ids, ids) + MARGIN >= r.asked && sparing != .Some(r.id) { old.push(r.id) } } }
     if t.stowed is .Some((id, same)) && old.contains(id) && s.at(id) is .Some(i) {
         let good = std.num.min(std.num.min(same, s.talks[i].ids.len()), len) / all.tokens
         if whole.len() > 0 { while kept.len() < good { kept.push(s.talks[i].all[kept.len()]) } }
@@ -232,7 +242,7 @@ pub fn Cuda.put_away(mut c: Cuda, mut s: Attic, mut t: CudaTalk, ids: Vec<u32>, 
     for id in old { if s.at(id) is .Some(i) { s.forget(i) } }
     if !c.clear_pages(mut s, need, sparing)? {
         s.free.append_copy(kept)
-        t.stowed = .None
+        if !begins { t.stowed = .None }
         return false
     }
 
@@ -249,8 +259,9 @@ pub fn Cuda.put_away(mut c: Cuda, mut s: Attic, mut t: CudaTalk, ids: Vec<u32>, 
     if draft.count > 0 { c.lay_away(s, drafts, draft.from - t.draft[0].kept.from, draft.count, draft.pages, 0)? }
     s.clock += 1
     let id = s.clock
-    s.talks.push(Stowed { id, ids: ids.clone(), asked, used: s.clock, all: kept, near: out, draft })
-    t.stowed = .Some((id, len))
+    s.talks.push(Stowed { id, ids: ids.clone(), asked, used: s.clock, all: kept, near: out, draft, begins })
+    // Of a beginning, only the front is this conversation's, and its own copy may have more of it.
+    if !begins { t.stowed = .Some((id, len)) }
     true
 }
 
@@ -299,6 +310,7 @@ pub fn Cuda.fetch(mut c: Cuda, mut s: Attic, mut t: CudaTalk, id: u64, n: u64) n
 pub fn Memory.turn_up(mut mem: Memory, mut seen: Vec<u32>, asked: u64, ids: [u32]) -> u64 needs { Cudas } fails { GpuFailure } {
     let same = std.num.min(same_start(seen, ids), ids.len().saturating_sub(1))
     if mem.cuda.len() == 0 || mem.cuda[0].attic.limit == 0 { return same }
+    mem.cuda[0].attic.notice(ids)
     let who = mem.cuda[0].now
     // How far the card alone would get.
     let trial = mem.cuda[0].talks[who].past.forget.clone()
@@ -320,6 +332,58 @@ pub fn Memory.turn_up(mut mem: Memory, mut seen: Vec<u32>, asked: u64, ids: [u32
     seen = std.slice.to_vec(ids[0..n])
     n
 }
+/// Puts the beginning `ids` of the conversation it is at in the attic, unless it is there already. The card must have read all of it just now,
+/// so that its layers with a window still have what they saw at its end.
+pub fn Memory.keep_beginning(mut mem: Memory, ids: Vec<u32>) needs { Cudas } fails { GpuFailure } {
+    if mem.cuda.len() == 0 || mem.cuda[0].attic.limit == 0 || ids.len() < WORTH_SAVING { return }
+    let who = mem.cuda[0].now
+    let f = mem.cuda[0].talks[who].past.forget.clone()
+    if mem.cuda[0].talks[who].past.layers.len() > 0 && !f.sees(f.kept.from, ids.len()) { return }
+    if mem.cuda[0].attic.has_beginning(ids) { return }
+    mem.cuda[0].c.use_here()?
+    mem.cuda[0].tidy_up(who)?
+    mem.cuda[0].stow_beginning(ids)?
+}
+/// Whether the beginning `ids` is there. If so, it counts as just used.
+pub fn Attic.has_beginning(mut s: Attic, ids: Vec<u32>) -> bool {
+    for i in 0..s.talks.len() {
+        if !s.talks[i].begins || s.talks[i].ids != ids { continue }
+        s.clock += 1
+        s.talks[i].used = s.clock
+        return true
+    }
+    false
+}
+pub fn CudaModel.stow_beginning(mut g: CudaModel, ids: Vec<u32>) needs { Cudas } fails { GpuFailure } {
+    g.attic.make_room_to_try()
+    let _ = g.c.put_away(mut g.attic, mut g.talks[g.now], ids, ids.len(), .None, true)?
+}
+/// Notes which beginnings the prompt `ids` has, whether they come from here or the card still has them.
+pub fn Attic.notice(mut s: Attic, ids: [u32]) {
+    for i in 0..s.talks.len() {
+        if !s.talks[i].begins || same_start(s.talks[i].ids, ids) < s.talks[i].ids.len() { continue }
+        s.clock += 1
+        s.talks[i].used = s.clock
+        s.talks[i].tried = true
+    }
+}
+/// Forgets the oldest beginnings that no other prompt had, until one more may come.
+pub fn Attic.make_room_to_try(mut s: Attic) {
+    loop {
+        let oldest: Option<u64> = .None
+        let count: u64 = 0
+        for i in 0..s.talks.len() {
+            if !s.talks[i].begins || s.talks[i].tried { continue }
+            count += 1
+            if oldest is .Some(o) && s.talks[o].used <= s.talks[i].used { continue }
+            oldest = .Some(i)
+        }
+        let .Some(i) = oldest else { return }
+        if count < UNTRIED { return }
+        s.forget(i)
+    }
+}
+
 /// `Cuda.put_away` and `Cuda.fetch` for the conversation it is at.
 pub fn CudaModel.stow(mut g: CudaModel, ids: Vec<u32>, asked: u64, sparing: Option<u64>) -> bool needs { Cudas } fails { GpuFailure } {
     g.c.put_away(mut g.attic, mut g.talks[g.now], ids, asked, sparing)?
