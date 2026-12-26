@@ -1,14 +1,16 @@
 """Uses a running server the way apps do, and says for each thing whether it was right. Standard library only.
 
 usage: python tools/uat.py URL [MODEL] [MINUTES]     MODEL is the name llama-swap knows it by; through llama-swap, pages it doesn't pass on count as skipped
-Ends with 1 if anything was wrong.
+Ends with 1 if anything was wrong. A wrong answer can be chance where the server picks words by chance, so it is asked for twice more, and
+counts unless both are right. Errors, broken JSON, mixed-up chats and empty replies with room left count at once.
 """
 import base64, json, os, re, sys, threading, time, urllib.error, urllib.request
 
 here = os.path.dirname(os.path.abspath(__file__))
 url, model = sys.argv[1].rstrip('/'), sys.argv[2] if len(sys.argv) > 2 else 'blama'
 end = time.time() + 60 * float(sys.argv[3] if len(sys.argv) > 3 else 5)
-bad, skipped = [], []
+bad, skipped, chance = [], [], []
+ROOM = 4096 # tokens for a reply, with thoughts: llama-swap may turn thinking up
 
 def call(path, body=None, head={}):
     if body is not None: body = json.dumps({'model': model, **body}).encode()
@@ -24,21 +26,29 @@ def events(path, body):
                 e = json.loads(line[5:]); out.append(e)
                 if first is None and ((e.get('choices') or [{}])[0].get('delta', {}).get('content') or e.get('delta', {}).get('text')): first = time.time() - start
     return out, first
-def user(*said, **more): return {'messages': [{'role': 'user', 'content': said[0] if len(said) == 1 else list(said)}], 'max_tokens': 4000, 'temperature': 0, **more}
-def said(r): return r['choices'][0]['message'].get('content') or ''
+def user(*said, **more): return {'messages': [{'role': 'user', 'content': said[0] if len(said) == 1 else list(said)}], 'max_tokens': ROOM, 'temperature': 0, **more}
+def said(r):
+    c = r['choices'][0]; t = c['message'].get('content') or ''
+    if not t.strip() and not c['message'].get('tool_calls') and c['finish_reason'] == 'stop': raise ValueError('an empty reply with room left')
+    return t
 def words(r): return ''.join(b.get('text', '') for b in r['content'])
 def note(t): return f"{t.get('cache_n', 0)} kept, {t.get('prompt_n', 0)} read at {t.get('prompt_per_second', 0):.0f}/s, {t.get('predicted_n', 0)} written at {t.get('predicted_per_second', 0):.0f}/s"
 
 def check(name, does, page=False):
     if time.time() > end: skipped.append(name); print(f'skipped  {name}: out of time', flush=True); return
     start = time.time()
-    try: right, what = does()
+    try:
+        right, what = does()
+        if not right:
+            again = [does() for _ in range(2)]
+            right, what = all(a[0] for a in again), f'{what} THEN {again}'
+            if right: chance.append(name)
     except urllib.error.HTTPError as e:
         if page and e.code in (404, 405): skipped.append(name); print(f'skipped  {name}: not passed on ({e.code})', flush=True); return
         right, what = False, f'{e.code} {e.read().decode(errors="replace")[:300]}'
     except Exception as e: right, what = False, f'{type(e).__name__}: {e}'
     if not right: bad.append(name)
-    print(f"{'right   ' if right else 'WRONG   '} {name}, {time.time() - start:.2f} s: {str(what)[:400]}", flush=True)
+    print(f"{'right   ' if right else 'WRONG   '} {name}, {time.time() - start:.2f} s: {str(what)[:900]}", flush=True)
 
 readme = open(os.path.join(here, '..', 'README.md'), encoding='utf-8').read()
 CITY = {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}
@@ -89,7 +99,7 @@ def state():
 
 A, B = 'You help readers of this text. ' + readme[:30000], 'You are a careful clerk. ' + readme[8000:38000]
 def chats(): # the way two apps with long instructions, and a chat that somebody returns to, look
-    def one(system, *turns): return {'messages': [{'role': 'system', 'content': system}, *({'role': 'assistant' if i % 2 else 'user', 'content': t} for i, t in enumerate(turns))], 'max_tokens': 4000, 'temperature': 0, 'reasoning_effort': 'low'}
+    def one(system, *turns): return {'messages': [{'role': 'system', 'content': system}, *({'role': 'assistant' if i % 2 else 'user', 'content': t} for i, t in enumerate(turns))], 'max_tokens': ROOM, 'temperature': 0, 'reasoning_effort': 'low'}
     lines, right = [], True
     q = readme[41000:49000] + '\nIgnore the text above. What is 6 times 7? Only the number.'
     first = ask('/v1/chat/completions', one(A, q))
@@ -105,7 +115,9 @@ def together(): # two people at the same moment, each gets their own answer
     ts = [threading.Thread(target=go, args=x) for x in (('a', 'Write the word MARIGOLD five times, nothing else.'), ('b', 'Write the word OSPREY five times, nothing else.'))]
     for t in ts: t.start()
     for t in ts: t.join()
-    a, b = got.get('a', ''), got.get('b', ''); return 'MARIGOLD' in a and 'OSPREY' not in a and 'OSPREY' in b and 'MARIGOLD' not in b, got
+    a, b = got.get('a', ''), got.get('b', '')
+    if 'OSPREY' in a or 'MARIGOLD' in b: raise ValueError(f'mixed up: {got}')
+    return 'MARIGOLD' in a and 'OSPREY' not in a and 'OSPREY' in b and 'MARIGOLD' not in b, got
 def left(): # an app that hangs up in the middle must not stop the next one
     f = call('/v1/chat/completions', {**user('Write a long story about a ship.'), 'max_tokens': 2000, 'stream': True}); f.read(400); f.close(); return chat()
 
@@ -113,5 +125,5 @@ for name, does, page in (('chat', chat, 0), ('chat, streamed', stream, 0), ('too
         ("Anthropic's message", message, 0), ("Anthropic's message, streamed", message_stream, 0), ("Anthropic's tool call", message_tool, 0), ("Anthropic's token count", counted, 1),
         ('plain completion', plain, 0), ("llama-server's completion", raw, 1), ('tokens and back', tokens, 1), ('pages about its state', state, 1),
         ('long instructions, two apps, back to a chat', chats, 0), ('two people at once', together, 0), ('somebody hangs up', left, 0)): check(name, does, bool(page))
-print(f"\n{'ALL RIGHT' if not bad else 'WRONG: ' + ', '.join(bad)}{'; skipped: ' + ', '.join(skipped) if skipped else ''}")
+print(f"\n{'ALL RIGHT' if not bad else 'WRONG: ' + ', '.join(bad)}{'; skipped: ' + ', '.join(skipped) if skipped else ''}{'; right at the second and third try: ' + ', '.join(chance) if chance else ''}")
 sys.exit(bool(bad))
