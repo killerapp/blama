@@ -24,7 +24,7 @@ def events(path, body):
                 e = json.loads(line[5:]); out.append(e)
                 if first is None and ((e.get('choices') or [{}])[0].get('delta', {}).get('content') or e.get('delta', {}).get('text')): first = time.time() - start
     return out, first
-def user(*said, **more): return {'messages': [{'role': 'user', 'content': said[0] if len(said) == 1 else list(said)}], 'max_tokens': 600, 'temperature': 0, **more}
+def user(*said, **more): return {'messages': [{'role': 'user', 'content': said[0] if len(said) == 1 else list(said)}], 'max_tokens': 4000, 'temperature': 0, **more}
 def said(r): return r['choices'][0]['message'].get('content') or ''
 def words(r): return ''.join(b.get('text', '') for b in r['content'])
 def note(t): return f"{t.get('cache_n', 0)} kept, {t.get('prompt_n', 0)} read at {t.get('prompt_per_second', 0):.0f}/s, {t.get('predicted_n', 0)} written at {t.get('predicted_per_second', 0):.0f}/s"
@@ -89,7 +89,7 @@ def state():
 
 A, B = 'You help readers of this text. ' + readme[:30000], 'You are a careful clerk. ' + readme[8000:38000]
 def chats(): # the way two apps with long instructions, and a chat that somebody returns to, look
-    def one(system, *turns): return {'messages': [{'role': 'system', 'content': system}, *({'role': 'assistant' if i % 2 else 'user', 'content': t} for i, t in enumerate(turns))], 'max_tokens': 300, 'temperature': 0, 'reasoning_effort': 'low'}
+    def one(system, *turns): return {'messages': [{'role': 'system', 'content': system}, *({'role': 'assistant' if i % 2 else 'user', 'content': t} for i, t in enumerate(turns))], 'max_tokens': 4000, 'temperature': 0, 'reasoning_effort': 'low'}
     lines, right = [], True
     q = readme[41000:49000] + '\nIgnore the text above. What is 6 times 7? Only the number.'
     first = ask('/v1/chat/completions', one(A, q))
