@@ -16,7 +16,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 | Graphics cards | any with Vulkan 1.1 and 16-bit storage, for every number format above. Layers that don't fit stay on the CPU |
 | LoRA | one GGUF LoRA on top of the model, on the CPU or a card |
 | Running | several threads, conversation memory, temperature / top-k / top-p |
-| Serving | `GET /v1/models`, `POST /v1/chat/completions` with or without streaming, `POST /apply-template`, and `GET /health`, on this machine only |
+| Serving | chats as OpenAI and as Anthropic have them, plain completions, all with or without streaming, counting tokens, and llama-server's pages about its state, on this machine only (see "The API") |
 | Tool calls | with Muse Glimmer 1.5, several at once, in the shape llama-server returns them |
 | Fixed forms | replies that keep to a JSON schema or a grammar (`response_format`, `json_schema`, `grammar`), asked for as with llama-server |
 
@@ -278,6 +278,29 @@ A server with `--cuda --at-once 4` answers up to four conversations at the same 
 
 With `--gpu` or on the processor there is room for one conversation, and requests wait for each other.
 
+### The API
+
+`--serve PORT` answers these, in the shapes llama-server uses:
+
+| | |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI's chat |
+| `POST /v1/messages` | Anthropic's messages, with thinking, tools, pictures and streaming |
+| `POST /v1/completions` | text that goes on from a `prompt`: text, a list of tokens, or a list of both |
+| `POST /completion` | the same as llama-server has it, with `n_predict` and `return_tokens` |
+| `POST /v1/messages/count_tokens`, `/v1/chat/completions/input_tokens` | how many tokens such a request has, without answering it |
+| `POST /tokenize`, `/detokenize`, `/apply-template` | text to tokens and back, and the prompt a chat becomes |
+| `GET /health`, `/v1/models`, `/props` | whether it is ready, and what the model is and can do |
+| `GET /slots`, `/metrics` | what each conversation is doing, without its text, and the totals since the start, for Prometheus |
+
+`/v1/health`, `/models`, `/chat/completions`, `/chat/completions/input_tokens` and `/completions` (for `/completion`) work too, as in llama-server.
+
+- **Messages.** `system`, `tools`, `tool_choice`, `stop_sequences`, `temperature`, `top_p`, `top_k` and `max_tokens` (4,096 unless set) are used. `output_config` can set the `effort`, where `max` means `xhigh`, and a JSON schema as the `format`. `thinking` only counts when it is `disabled`, which means the least effort: Glimmer always thinks a little, and a `budget_tokens` is ignored. Tools that Anthropic runs itself, such as its web search, are refused. A reply that a stop text ended says `stop_sequence`, as Anthropic's does; llama-server says `end_turn`.
+- **Completions.** One prompt and one answer in a request. `echo`, `suffix`, `logprobs`, and `n` or `best_of` above 1 are refused. The prompt goes to the model as it is, without its chat format.
+- **State.** `n_ctx` is what `--ctx` says, or without it the length the model was trained for, since the room grows as needed. `/metrics` has those of llama-server's numbers that blama knows, and both pages are there without an option.
+
+There is no Responses API, no embeddings and no reranking yet.
+
 ### Behind llama-swap
 
 ```yaml
@@ -303,6 +326,8 @@ Send one of these to `/v1/chat/completions`, as you would to llama-server:
 Tokens that don't fit are never chosen, so a reply that ends with `stop` fits, as far as the rules below go. One that ends with `length` was cut off. Glimmer still thinks first, freely, and guessing ahead goes on. The model isn't told about the schema, so say in a message what you want.
 
 Members come in the order of the schema. As in llama.cpp, `minimum` and `maximum` count only for whole numbers, `multipleOf`, `uniqueItems` and `not` are ignored, and a date only looks like one (February 31 passes). A `pattern` that can't be turned into rules allows any text. None of this goes together with `tools`.
+
+Measured on an RTX 4090 with the drafter, seven requests for JSON, with the same requests to llama.cpp's CUDA build (b13678) for comparison: the six replies that ended all fit, and the seventh, a story, ran into its limit of 1,500 tokens. Without the story, blama wrote 235 tokens a second without a schema and 237 with one; llama.cpp wrote 184 and 166. With it, that was 209 and 215 against 165 and 138. A round took 29.2 ms without and 28.8 with a schema. Without a schema, none of the replies had the shape that was wanted. `python tools/shapes.py MINUTES ./blama model.gguf --cuda` measures it, and with `URL` in place of the program and what follows, on a server that runs already.
 
 ### Thinking
 
@@ -338,7 +363,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 
 `tools/back.py` times going back to an earlier conversation through the server, and compares the replies with those of a server that keeps none: `python tools/back.py OUT.txt 10 ./blama model.gguf --cuda`.
 
-`tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming, JSON schemas and refusals. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
+`tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming, JSON schemas, refusals, and the other ways to ask, such as Anthropic's messages. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
 
 ## Files
 
@@ -369,6 +394,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `shaders/`: the GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
 - `chat.blood`: conversation formats
 - `grammar.blood`, `schema.blood`: rules that a reply has to keep to, and making them from a JSON schema
-- `serve.blood`, `main.blood`: the API and the command line
+- `serve.blood`, `main.blood`: the server with OpenAI's chat, and the command line
+- `api.blood`: the other ways to ask it, such as Anthropic's messages and plain completions, and the pages about its state
 
 llama.cpp is MIT licensed. The number formats and Glimmer's structure were worked out from its source.

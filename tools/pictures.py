@@ -86,6 +86,13 @@ def ask(port, *urls, text='What is this?'):
     m = a['choices'][0]['message']
     return 200, (m.get('reasoning_content') or '') + (m['content'] or ''), a['timings']['cache_n'], a['usage']['prompt_tokens']
 
+def letter(port, url, text='What is this?'):
+    """The same as Anthropic's messages, and how many tokens that is by the count beforehand."""
+    kind, data = url.removeprefix('data:').split(';base64,')
+    body = {'messages': [{'role': 'user', 'content': [{'type': 'image', 'source': {'type': 'base64', 'media_type': kind, 'data': data}}, {'type': 'text', 'text': text}]}], 'max_tokens': 12, 'temperature': 0}
+    a, n = post(port, '/v1/messages', body), post(port, '/v1/messages/count_tokens', body)['input_tokens']
+    return 200, ''.join(b.get('thinking') or b['text'] for b in a['content']), a['usage']['cache_read_input_tokens'], n
+
 def served(command, use):
     with socket.socket() as s: s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
     with subprocess.Popen([*command, str(port)], stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as server:
@@ -140,16 +147,17 @@ if __name__ == '__main__':
         # The same reply over the API, without looking at the picture twice.
         see = ['--mmproj', at('eyes0.gguf')]
         url = lambda n: 'data:image/png;base64,' + base64.b64encode(open(at(f'{n}.png'), 'rb').read()).decode()
-        def talk(port): return [ask(port, url(0)), ask(port, url(0)), ask(port, url(1)), ask(port, 'data:image/png;base64,AAAA'), ask(port, 'https://example.com/a.png'), ask(port, url(1), url(0)), ask(port, url(0), text='\U0010fffe What \U0010fffe1\U0010fffe is this?')]
+        def talk(port): return [ask(port, url(0)), ask(port, url(0)), ask(port, url(1)), ask(port, 'data:image/png;base64,AAAA'), ask(port, 'https://example.com/a.png'), ask(port, url(1), url(0)), ask(port, url(0), text='\U0010fffe What \U0010fffe1\U0010fffe is this?'), letter(port, url(0))]
         reel = 'data:video/mp4;base64,' + base64.b64encode(open(at(films[0]), 'rb').read()).decode()
         def watch(port): return [ask(port, reel), ask(port, url(1)), ask(port, reel), ask(port, reel, url(0)), ask(port, 'data:video/mp4;base64,AAAA'), ask(port, 'https://example.com/a.mp4')]
-        one, again, other, broken, far, two, odd = served([blama, at('text.gguf'), *see, *options, '--serve'], talk)
+        one, again, other, broken, far, two, odd, claude = served([blama, at('text.gguf'), *see, *options, '--serve'], talk)
         check('API: the same picture is read once', one[0] == 200 and one[:2] == again[:2] and one[2] == 0 and again[2] > 4)
         check('API: another picture is read anew', other[0] == 200 and other[2] < again[2])
         check('API: refuses damaged and distant pictures', broken[0] == far[0] == 400, f' ({broken[1]}; {far[1]})')
         # The first picture has 4 pieces, the second 30, and each a token before and after.
         check('API: two pictures in one message', two[0] == 200 and one[3] - 6 == other[3] - 32 == two[3] - 38)
         check('API: a mark in the text is no picture', odd[0] == 200 and odd[3] < one[3] + 20)
+        check('API: the same picture in one of Anthropic\'s messages', claude[:2] == one[:2] and claude[3] == one[3])
         first, _, back, both, broken, _ = served([blama, at('text.gguf'), *see, *options, '--serve'], watch)
         check('API: a video gives the same reply when it comes back', first[0] == 200 and first[:2] == back[:2])
         check('API: a video and a picture in one message', both[0] == 200 and both[3] == first[3] + 6)

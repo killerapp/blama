@@ -204,12 +204,13 @@ priv fn Vocab.join_scored(v: Vocab, b: [u8], mut out: Vec<u32>) {
     }
 }
 
-/// Text to tokens. Special tokens written out in `s` are recognised.
-pub fn Vocab.encode(v: Vocab, s: str, first: bool) -> Vec<u32> {
+/// Text to tokens. Special tokens written out in `s` are recognised, unless `special` is false.
+pub fn Vocab.encode(v: Vocab, s: str, first: bool, special: bool = true) -> Vec<u32> {
     let b: [u8] = s
     let parts: Vec<(u64, u64, u32)> = []
     if b.len() > 0 { parts.push((0, b.len(), std.u32.MAX)) }
     for id in v.special {
+        if !special { break }
         let name = v.text[id.to_u64()].view_of()
         if name.len() == 0 { continue }
         let next: Vec<(u64, u64, u32)> = []
