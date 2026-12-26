@@ -1,0 +1,120 @@
+namespace blama
+
+test "two conversations on the paper NVIDIA card don't disturb each other" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        // The third is taken up in turns by both cards, and closed again.
+        let (p, q) = (Pair.new()?, Pair.new()?)
+        assert p.g.open_talk(8)? == 1
+        assert p.g.open_talk(8)? == 2
+        p.g.talks[1].past.forget.most = 40
+        p.f.follow(mut p.g.c)?
+        let at: [u64; 2] = [0, 0]
+        // Enough that one grows, and one moves what it remembers.
+        for (who, n) in [(0u64, 20u64), (1, 7), (0, 13), (1, 30), (0, 1), (0, 9), (1, 2), (0, 2)] {
+            p.g.now = who
+            if who == 1 && at[1] > 0 && p.g.talks.len() == 3 { p.g.now = 0; p.g.close_talk(2)?; p.g.now = who }
+            let ids = some_words(at[who] + who * 200, n)
+            let got = p.on_card(ids, at[who], false, false)?
+            if who == 0 { assert got == q.on_card(ids, at[0], false, false)? }
+            else {
+                let want = p.m.read(p.d, mut p.mem, ids, false)?
+                assert off_on_average(got, want) < 0.06
+            }
+            at[who] += n
+        }
+        assert p.g.talks.len() == 2 && p.g.talks[0].past.forget.kept.from > 0 && p.g.talks[1].room >= 39
+    } }
+}
+
+test "conversations read together on the paper NVIDIA card get what they get alone" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        // With one scale a token, its rounding doesn't depend on the others in its batch, so scores are as good as equal.
+        let (p, q) = (Pair.new()?, Pair.new()?)
+        p.g.round_by(.Token)?
+        q.g.round_by(.Token)?
+        for who: u64 in 1..3 {
+            assert p.g.open_talk(8)? == who
+            assert q.g.open_talk(8)? == who
+        }
+        for t in mut p.g.talks { t.past.forget.most = 60 }
+        for t in mut q.g.talks { t.past.forget.most = 60 }
+        p.f.follow(mut p.g.c)?
+        q.f.follow(mut q.g.c)?
+        let at: [u64; 3] = [17, 4, 30]
+        for who: u64 in 0..3 {
+            p.g.now = who
+            q.g.now = who
+            let first = some_words(who * 150, at[who])
+            assert p.on_card(first, 0, false, false)? == q.on_card(first, 0, false, false)?
+        }
+        // Rounds of different lengths, one with branches, and one that only two take part in. The last ones move what the third remembers.
+        let rounds: Vec<Vec<(u64, u64, Vec<u64>)>> = [
+            [(0, 5, [0, 0, 1, 0, 3]), (1, 1, []), (2, 16, [])], [(2, 9, []), (0, 7, [])], [(1, 20, []), (2, 12, [0, 0, 1, 2, 3, 4, 5, 0, 7, 8, 9, 10]), (0, 2, [])],
+        ]
+        let (tipped, seen): (u64, u64) = (0, 0)
+        for round in rounds {
+            let ids: Vec<u32> = []
+            let bunches: Vec<Bunch> = []
+            for (who, n, before) in round { ids.append_copy(some_words(at[who] * 7 + who * 90, n)); bunches.push(Bunch { who, start: at[who], n, before: before.clone() }) }
+            let _ = p.g.read_together(p.m, p.d, [], ids, bunches)?
+            p.f.follow(mut p.g.c)?
+            let from: u64 = 0
+            for b in bunches {
+                let got = p.f.memory.floats(p.g.work.at + p.g.spots.scores * 4 + from * 512 * 4, b.n * 512)?
+                q.g.now = b.who
+                q.g.before = b.before.clone()
+                let want = q.on_card(std.slice.to_vec(ids[from..from + b.n]), b.start, true, false)?
+                q.g.before = []
+                for t in 0..b.n {
+                    let off = off_on_average(std.slice.to_vec(got[t * 512..(t + 1) * 512]), std.slice.to_vec(want[t * 512..(t + 1) * 512]))
+                    assert off < 0.06
+                    if off > 0.001 { tipped += 1 }
+                    seen += 1
+                }
+                from += b.n
+                at[b.who] += b.n
+            }
+        }
+        dbg("$tipped of $seen tokens had a number tip to the next step")
+        assert tipped * 5 < seen && p.g.talks[2].past.forget.kept.from > 0
+    } }
+}
+
+test "what neighbours on the paper NVIDIA card read doesn't change a bit of a conversation" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let all: Vec<Vec<u32>> = []
+        let firsts: Vec<f32> = []
+        // The same lengths each time, but the first two read something else.
+        for other in [0u64, 211] {
+            let p = Pair.new()?
+            p.g.round_by(.Token)?
+            for who: u64 in 1..3 { assert p.g.open_talk(8)? == who }
+            for t in mut p.g.talks { t.past.forget.most = 60 }
+            p.f.follow(mut p.g.c)?
+            let at: [u64; 3] = [17, 4, 30]
+            for who: u64 in 0..3 {
+                p.g.now = who
+                let _ = p.on_card(some_words(who * 150 + (if who < 2 { other } else { 0 }), at[who]), 0, false, false)?
+            }
+            let bits: Vec<u32> = []
+            for lengths in [[16u64, 16, 16], [5, 1, 12]] {
+                let ids: Vec<u32> = []
+                let bunches: Vec<Bunch> = []
+                for who: u64 in 0..3 {
+                    ids.append_copy(some_words(at[who] * 7 + who * 90 + (if who < 2 { other } else { 0 }), lengths[who]))
+                    bunches.push(Bunch { who, start: at[who], n: lengths[who], before: [] })
+                    at[who] += lengths[who]
+                }
+                let _ = p.g.read_together(p.m, p.d, [], ids, bunches)?
+                p.f.follow(mut p.g.c)?
+                let from = lengths[0] + lengths[1]
+                for v in p.f.memory.floats(p.g.work.at + p.g.spots.scores * 4 + from * 512 * 4, lengths[2] * 512)? { bits.push(v.to_bits()) }
+firsts.push(p.f.memory.floats(p.g.work.at + p.g.spots.scores * 4, 1)?[0])
+            }
+            all.push(move bits)
+        }
+        assert all[0] == all[1]
+        // Their own scores did change.
+        assert firsts[0] != firsts[2] && firsts[1] != firsts[3]
+    } }
+}

@@ -95,3 +95,27 @@ test "a likeliest token counts as sure by its own reading's chance" {
     }
     assert weigh(a, b).swung == 2
 }
+
+test "a reading's neighbours read something else, and are as long" {
+    let ids: Vec<u32> = [(i * 3).to_u32() for i in 0..500u64]
+    let (a, b) = (neighbours(ids, 3, 37), neighbours(ids, 3, 59))
+    assert a.len() == 3
+    for p in 0..3u64 { assert a[p].len() == 500 && a[p][0] != ids[0] && a[p][0] != b[p][0] && a[p][0] != a[(p + 1) % 3][0] }
+    assert alike_to_the_bit([1, 2, 3], [1, 5, 3]) == 2
+}
+
+test "conversations side by side are read to the end, and what is wrong is forgotten each time" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let p = Pair.new()?
+        let mem = Memory.new(p.m, [])
+        // Nobody does what this card is told, so all scores are zeros, but each step goes on from the right place.
+        mem.cuda = [CudaModel.open(Cuda.on_paper(), p.m, p.d, 128, 32, false, .Token)?]
+        for who: u64 in 1..3 { assert mem.cuda[0].open_talk(8)? == who }
+        let ids = some_words(5, 130)
+        for people in [1u64, 3] {
+            let c = p.m.sit_among(p.d, mut mem, ids, neighbours(ids, people - 1, 37), 12, [])?
+            assert c.prints.len() == 130 && c.notes.len() == 130 * NOTE && mem.who() == 0
+            for who in 0..people { assert mem.cuda[0].talks[who].past.forget.kept.place(130) is .Some(_) }
+        }
+    } }
+}

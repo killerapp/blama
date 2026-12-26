@@ -47,6 +47,11 @@ pub fn Cuda.make_way(mut c: Cuda, mut p: CudaPast, start: u64, n: u64) -> u64 ne
     berth.at
 }
 
+/// Gives back the computer's memory that `p` saved something in.
+pub fn Cuda.drop_slots(mut c: Cuda, move p: CudaPast) needs { Cudas } fails { GpuFailure } {
+    for s in move p.slots { c.drop_near(move s)? }
+}
+
 /// Moves `count` tokens of `each` bytes from place `from` to the front.
 pub fn Cuda.slide(mut c: Cuda, keys: Span_, values: Span_, from: u64, count: u64, each: u64) needs { Cudas } fails { GpuFailure } {
     assert from >= count

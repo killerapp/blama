@@ -48,9 +48,8 @@ pub fn Cuda.join(mut c: Cuda, s: Splitter, d: [u8], parts: [Tensor]) -> Joined n
 }
 
 /// One layer's weights by the vectors they are multiplied by: the queries, keys, values and attention gate; what puts the
-/// heads together; the two halves of the feed-forward step's first part; and its second part. What it remembers is
-/// kept as 16-bit floats: token after token, for each its heads of keys, or of values, one after the other.
-pub struct Stored { pub looks: Joined, pub o: Joined, pub feeds: Joined, pub down: Joined, pub keys: Span_, pub values: Span_ }
+/// heads together; the two halves of the feed-forward step's first part; and its second part.
+pub struct Stored { pub looks: Joined, pub o: Joined, pub feeds: Joined, pub down: Joined }
 
 /// Where each step keeps its numbers in the working memory, counted in floats. For every token, `looked` has its
 /// queries, keys, values and gate next to each other, and `fed` its two halves of the feed-forward step.
@@ -87,13 +86,13 @@ pub fn spots(s: Shape, batch: u64, room: u64) -> (Spots, u64) {
     let fed = next; next += batch * s.hidden * 2
     let o = next; next += batch * s.width
     let angles = next; next += batch * s.head
-    let scores = next; next += SCORED * s.words
+    let scores = next; next += ABREAST * s.words
     // Vectors rounded to 8 bits, and three words for every 256 of their numbers.
     let packed = next
     let most = std.num.max(std.num.max(s.width, s.hidden), all)
     next += batch * (most / 4 + (most / 256 + 1) * 3)
-    let tops = next; next += SCORED * TOPS * 2
-    let lists = next; next += SCORED * lists_size(s.words, TOPS)
+    let tops = next; next += ABREAST * TOPS * 2
+    let lists = next; next += ABREAST * lists_size(s.words, TOPS)
     // What `Cuda.look` finds in its first step: a head and four more numbers for every query of every piece. A prompt
     // has one piece. Fewer queries have as many as make `CROWD` groups, of up to 32 queries each.
     let look = next; next += std.num.max(batch * s.heads + s.kv_heads * 32, CROWD * 32) * (s.head + 4)
@@ -130,9 +129,8 @@ pub fn cuda_size(m: Model, batch: u64, room: u64, most: u64) -> u64 {
     sum
 }
 
-/// Puts layer `y` on the card, with room for `room` remembered tokens.
-pub fn Cuda.store(mut c: Cuda, by: Splitter, s: Shape, d: [u8], y: Layer, room: u64) -> Stored needs { Cudas } fails { GpuFailure } {
+/// Puts layer `y` on the card.
+pub fn Cuda.store(mut c: Cuda, by: Splitter, d: [u8], y: Layer) -> Stored needs { Cudas } fails { GpuFailure } {
     let .Some(gate) = y.attn_gate else { fail GpuFailure { what: "a layer without an attention gate" } }
-    let kv = s.kv_heads * s.head * 2
-    Stored { looks: c.join(by, d, [y.q, y.k, y.v, gate])?, o: c.join(by, d, [y.o])?, feeds: c.join(by, d, [y.up, y.gate])?, down: c.join(by, d, [y.down])?, keys: c.span(room * kv)?, values: c.span(room * kv)? }
+    Stored { looks: c.join(by, d, [y.q, y.k, y.v, gate])?, o: c.join(by, d, [y.o])?, feeds: c.join(by, d, [y.up, y.gate])?, down: c.join(by, d, [y.down])? }
 }

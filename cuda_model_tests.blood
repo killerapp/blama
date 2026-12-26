@@ -7,7 +7,7 @@ test "a pass's numbers don't overlap" {
         let next: u64 = 0
         for (at, size) in [
             (p.x, batch * 6656), (p.a, batch * 6656), (p.looked, batch * (4096 + 256 + 256 + 4096)), (p.mixed, batch * 4096), (p.fed, batch * 39936),
-            (p.o, batch * 6656), (p.angles, batch * 128), (p.scores, SCORED * 202048),
+            (p.o, batch * 6656), (p.angles, batch * 128), (p.scores, ABREAST * 202048),
         ] {
             assert at == next
             next += size
