@@ -13,7 +13,7 @@ pub fn Ptx.leap(mut k: Ptx, on: Val, unless: bool) -> u64 {
 pub fn Ptx.land(mut k: Ptx, place: u64) { k.code.push("past$place:\n") }
 
 /// The most threads, up to 256, that can share `lots` things evenly.
-priv fn even_threads(lots: u64) -> u64 {
+pub fn even_threads(lots: u64) -> u64 {
     let n: u64 = 1
     while n < 256 && lots % (n * 2) == 0 { n *= 2 }
     n
@@ -21,7 +21,7 @@ priv fn even_threads(lots: u64) -> u64 {
 
 /// The sum of what all `threads` have in `x`, for everyone. Uses 32 bytes of shared memory at `off`, which nobody may use
 /// for anything else since the last time everyone met.
-priv fn Ptx.total(mut k: Ptx, x: Val, me: Val, stage: Val, threads: u64, off: i64) -> Val {
+pub fn Ptx.total(mut k: Ptx, x: Val, me: Val, stage: Val, threads: u64, off: i64) -> Val {
     let bits: Vec<i64> = []
     let bit: u64 = 1
     while bit < std.num.min(threads, 32) { bits.push(bit.to_i64()); bit *= 2 }
@@ -42,11 +42,11 @@ priv fn Ptx.total(mut k: Ptx, x: Val, me: Val, stage: Val, threads: u64, off: i6
 }
 
 /// 1 / the root-mean-square of `width` numbers whose squares add up to `sum`.
-priv fn Ptx.unit(mut k: Ptx, sum: Val, width: u64, eps: f32) -> Val {
+pub fn Ptx.unit(mut k: Ptx, sum: Val, width: u64, eps: f32) -> Val {
     let mean = k.reals("div.rn.f32", [sum, .Float(width.to_f32())])
     k.reals("div.rn.f32", [.Float(1.0), k.reals("sqrt.rn.f32", [k.reals("add.rn.f32", [mean, .Float(eps)])])])
 }
-priv fn Ptx.squares(mut k: Ptx, sum: Val, v: [Val; 4]) { for x in v { k.op("fma.rn.f32", sum, [x, x, sum]) } }
+pub fn Ptx.squares(mut k: Ptx, sum: Val, v: [Val; 4]) { for x in v { k.op("fma.rn.f32", sum, [x, x, sum]) } }
 
 /// norm.comp: scales each vector to unit root-mean-square and then by fixed numbers. x is the vector. Takes the vectors,
 /// where they go (which may be the same place) and the fixed numbers. Vectors lie side by side.

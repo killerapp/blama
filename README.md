@@ -8,7 +8,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 
 | | |
 |---|---|
-| Model families | `llama` (Llama-style models such as SmolLM2), `muse-glimmer` (Muse Glimmer 1.0 and 1.5) |
+| Model families | `llama` (Llama-style models such as SmolLM2), `muse-glimmer` (Muse Glimmer 1.0 and 1.5), and on the processor only, `nemotron_h` (NVIDIA's hybrid Mamba-2 Nemotron; see below) |
 | Pictures | with Muse Glimmer and its picture file (`--mmproj`), over the API and with `--image`: PNG, JPEG, GIF, WebP and BMP |
 | Videos | with the same picture file, over the API and with `--video`: what ffmpeg reads, without the sound |
 | Number formats | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q4_K, Q5_K, Q6_K |
@@ -23,6 +23,12 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 ## What doesn't
 
 Sound (Glimmer can't hear), pictures and videos that a request only links to, mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
+
+## Hybrid Nemotron (being built)
+
+Nemotron 3 Nano 4B and Nemotron Nano 9B v2 are mostly Mamba-2 layers, with a few that attend. blama runs their maths on the processor (`nemotron.blood`), which `tools/nemotron.py` compares with llama.cpp on small random models: with unpacked weights the scores agree to under 0.001 of their spread. It has not been run on NVIDIA's own files, and blama doesn't have their tokenizer or chat format checked yet.
+
+For CUDA, the Mamba-2 programs are written (`cuda_mamba.blood`) and right on the pretend card. Nothing starts them yet: the engine around them (weights, order of steps, attention, feed-forward, memory) is still Glimmer's alone, so `--cuda` and `--gpu` are refused for these models.
 
 ## Use
 
