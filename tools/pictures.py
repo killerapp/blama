@@ -145,7 +145,7 @@ if __name__ == '__main__':
                 shown = f'{i}.png' if still else films[i - len(SIZES)]
                 def look(*more, file='eyes'):
                     r = run(blama, at('text.gguf'), '--mmproj', at(f'{file}{n}.gguf'), '--image' if still else '--video', at(shown), '--image-max-tokens', str(MOST), '--dump', at('out'), *more)
-                    if '--cuda' in more and b'CUDA looks at pictures' not in r.stderr: sys.exit(r.stderr.decode(errors='replace'))
+                    if '--cuda' in more and b'Ichor looks at pictures' not in r.stderr: sys.exit(r.stderr.decode(errors='replace'))
                     return np.fromfile(at('out'), np.float32).reshape(-1, TEXT)
                 w, h = SIZES[i] if still else FILMS[i - len(SIZES)][:2]
                 own, name = look(), f'{shape[5].name}{shape[6]} {w}x{h}{"" if still else " video"}'
