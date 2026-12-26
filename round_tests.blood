@@ -33,6 +33,10 @@ test "round.comp's shape 3 is right on paper" { round_way(3) }
 test "round.comp's shape 4 is right on paper" { round_way(4) }
 test "round.comp's shape 5 is right on paper" { round_way(5) }
 test "round.comp's shape 6 is right on paper" { round_way(6) }
+test "round.comp's shape 7, with spare words, is right on paper" { round_way(7) }
+test "round.comp's shape 8, with spare words, is right on paper" { round_way(8) }
+test "round.comp's shape 9, with spare words, is right on paper" { round_way(9) }
+test "round.comp's shape 10, with spare words, is right on paper" { round_way(10) }
 
 test "round.comp is right on paper for the ends of Glimmer's largest weights" {
     for (i, cols, rows) in [(0u64, 6656u64, 19968u64), (2, 19968, 6656)] {
