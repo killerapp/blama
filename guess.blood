@@ -15,7 +15,7 @@ priv const SURE: u64 = 32
 /// little time and never changes the reply.
 pub struct Ahead {
     priv on: bool
-    /// How many tokens a drafter guesses at once.
+    /// How many tokens are guessed at once, at most.
     priv count: u64
     guess: Vec<u32>
     /// Which token of the batch each one follows, if guesses branch. The first is the sure token.
@@ -78,7 +78,7 @@ pub fn Ahead.prepare(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<
     a.taken = []
     a.before = []
     a.guess = if !a.on || !mem.on_card() || most < 2 { [] }
-        else if !mem.has_drafter() { repeat_of(ids) }
+        else if !mem.has_drafter() { repeat_of(ids, a.count) }
         else {
             let count = std.num.min(std.num.min(a.count, most - 1), if mem.cuda.len() > 0 { CUDA_ROUND - 1 } else { GUESSES })
             if mem.noting() {
@@ -142,11 +142,12 @@ pub fn Ahead.after(a: Ahead, m: Model, mut mem: Memory, want: u64) -> After need
 }
 
 /// What followed the last time the text went like it does now: the longest match wins, and the latest
-/// of equals. A longer match gives more guesses. The model never writes a picture, so guesses end before one.
-pub fn repeat_of(ids: Vec<u32>) -> Vec<u32> {
+/// of equals. Gives `most` guesses at most, and more than 7 only after a longer match. The model never writes a picture, so guesses
+/// end before one.
+pub fn repeat_of(ids: Vec<u32>, most: u64) -> Vec<u32> {
     let (best, from) = match_of(ids)
     if best < ALIKE { return [] }
-    let count: u64 = if best < 8 { 7 } else { GUESSES }
+    let count = std.num.min(most, if best < 8 { 7 } else { GUESSES })
     let out = std.slice.to_vec(ids[from..std.num.min(from + count, ids.len())])
     for i in 0..out.len() { if out[i] >= PICTURED { out.truncate(i); break } }
     out

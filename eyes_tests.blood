@@ -27,7 +27,7 @@ test "patches go window by window, and are joined two by two" {
 }
 
 test "guesses stop before a picture" {
-    assert repeat_of([1, 2, 3, 4, PICTURED | 5, 6, 1, 2, 3]) == [4]
+    assert repeat_of([1, 2, 3, 4, PICTURED | 5, 6, 1, 2, 3], 15) == [4]
     let ids: Vec<u32> = [i.to_u32() for i in 0..60]
     ids[40] = PICTURED
     ids.append_copy([i.to_u32() for i in 0..32])

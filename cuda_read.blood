@@ -309,8 +309,9 @@ priv fn Reading.block(mut r: Reading, block: Val, half: i64, more: u64) {
 /// `weights`, `scales`, `vectors`, `about`, `apart`, `columns` and the results, and takes four counts: how many rows
 /// there are, the first row to do and the one after the last, and how many vectors. It takes at least as many
 /// rows as a group makes, and room for as many vectors in `vectors`, `about` and `apart`. Row r of vector v
-/// goes to float v * rows + r of the results.
-pub fn read_program(cols: u64, rounds: Bytes8, t: Group) -> Program {
+/// goes to float v * rows + r of the results. Groups next to each other in x do the same rows for other vectors, so those that run at once
+/// fetch the same weights, most of them from the card's own cache. `turned` has them the other way round, to time that.
+pub fn read_program(cols: u64, rounds: Bytes8, t: Group, turned: bool = false) -> Program {
     assert cols % 256 == 0 && cols > 0 && rounds.kept() <= 2
     let k = Ptx.new()
     let threads = t.threads().to_i64()
@@ -319,7 +320,7 @@ pub fn read_program(cols: u64, rounds: Bytes8, t: Group) -> Program {
     let a = tall * 128
     let (weights, scales, vectors, about, apart, columns, out) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4), k.address(5), k.address(6))
     let (rows, from, to, count) = (k.count(7), k.count(8), k.count(9), k.count(10))
-    let (me, gx, gy, stage) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"), k.stage())
+    let (me, gx, gy, stage) = (k.given("%tid.x"), k.given(if turned { "%ctaid.y" } else { "%ctaid.x" }), k.given(if turned { "%ctaid.x" } else { "%ctaid.y" }), k.stage())
     let zero = k.words("and.b32", [from, .Num(1)])
     // The last rows and vectors are moved back until they fill a group, and what was there already isn't stored.
     let row_want = k.times(gy, tall, from)
