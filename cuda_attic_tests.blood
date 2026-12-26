@@ -14,7 +14,10 @@ priv fn codes(ids: Vec<u32>) -> Vec<u32> {
 }
 
 /// A conversation with two layers that remember everything, three with a window and a drafter with two, on the paper card.
-priv struct Desk_ { priv c: Cuda, priv f: Follower, priv t: CudaTalk, priv s: Attic, priv ids: Vec<u32>, priv asked: u64, priv fetched: u64, priv stowed: u64, priv early: u64 }
+priv struct Desk_ { priv c: Cuda, priv f: Follower, priv t: CudaTalk, priv s: Attic, priv ids: Vec<u32>, priv asked: u64, priv fetched: u64, priv stowed: u64, priv early: u64
+    /// How many tokens of the next prompt are its system message.
+    priv system: u64 = 0
+}
 
 priv fn Desk_.new(limit: u64, whole: bool) -> Desk_ needs { Cudas } fails { GpuFailure, Fault } {
     let c = Cuda.on_paper()
@@ -59,6 +62,7 @@ priv fn Desk_.ask(mut k: Desk_, prompt: Vec<u32>, reply: u64) -> u64 needs { Cud
     let (len, asked) = (k.ids.len(), k.asked)
     let (cuda, ids) = (k.t.past.forget.clone(), k.ids.clone())
     let left = if same >= len { len } else { cuda.rewind(same) }
+    k.s.notice(prompt)
     let found = k.s.best(prompt, WINDOW)
     if found is .Some((_, n)) && n <= left { found = .None }
     if left + 5 < asked || found is .Some(_) {
@@ -82,6 +86,14 @@ priv fn Desk_.ask(mut k: Desk_, prompt: Vec<u32>, reply: u64) -> u64 needs { Cud
     while at < prompt.len() {
         let to = std.num.min(at + 24, prompt.len())
         k.read(std.slice.to_vec(prompt[at..to]))?
+        // As in `Memory.keep_beginning`.
+        let first = std.slice.to_vec(prompt[0..k.system])
+        if at < k.system && k.system <= to && !k.s.has_beginning(first) {
+            assert k.t.past.forget.sees(k.t.past.forget.kept.from, k.system)
+            k.s.make_room_to_try()
+            let _ = k.c.put_away(mut k.s, mut k.t, first, k.system, .None, true)?
+            k.check()
+        }
         at = to
     }
     k.t.past.forget.mark(prompt.len())
@@ -160,6 +172,119 @@ test "a conversation that goes on keeps its pages in the attic" {
         let i = if k.s.talks[0].ids.len() == 260 { 0u64 } else { 1 }
         assert k.s.talks[i].ids.len() == 260 && k.s.talks[i].all[0..6].to_vec() == pages[0..6].to_vec()
     } }
+}
+
+/// A system message of `n` tokens, number `which`, and a question of its own after it.
+priv fn chat_with(which: u64, n: u64, question: u64, more: u64) -> Vec<u32> {
+    let out: Vec<u32> = [((i * 13 + which * 7) % 499).to_u32() for i in 0..n]
+    out.push((500 + question).to_u32())
+    for i in 0..more { out.push(((question + 3) * 29 % 400 + i).to_u32()) }
+    out
+}
+
+test "chats that begin alike share their beginning, on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, CudaCall } {
+        for whole in [false, true] {
+            let k = Desk_.new(1 << 20, whole)?
+            // It ends in the middle of a batch, and before what comes after it makes the layers with a window forget.
+            k.system = 205
+            // Every token looked at is compared, so a wrong copy fails in `read`.
+            for q in 0..6u64 { assert k.ask(chat_with(1, 205, q, 60 + q * 30), 30)? == if q == 0 { 0 } else { 205 } }
+            let (begins, tried): (u64, u64) = (0, 0)
+            for r in k.s.talks { if r.begins { begins += 1; assert r.ids.len() == 205 }; if r.tried { tried += 1 } }
+            assert begins == 1 && tried == 1
+            // The chats are there too, and go on where they were.
+            let fourth = chat_with(1, 205, 3, 150)
+            fourth.append_copy([9, 8, 7])
+            assert k.ask(fourth, 3)? == 356
+            // Another one doesn't take the first one's.
+            k.system = 150
+            assert k.ask(chat_with(2, 150, 1, 40), 5)? == 0
+            assert k.ask(chat_with(2, 150, 2, 40), 5)? == 150
+            k.system = 205
+            assert k.ask(chat_with(1, 205, 9, 20), 5)? == 205
+        }
+        // Room for one and a half long chats: beginnings go like anything else.
+        let k = Desk_.new(60 << 10, false)?
+        for i in 0..40u64 { k.system = 100 + i % 3 * 50; let _ = k.ask(chat_with(i % 3, k.system, i % 11, 30 + i * 7 % 150), 10)? }
+    } }
+}
+
+test "beginnings that never come again don't push the others out, on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, Sys, CudaCall } {
+        let k = Desk_.new(4 << 20, false)?
+        k.system = 200
+        for i in 0..2u64 { let _ = k.ask(chat_with(1, 200, i, 30), 5)? }
+        for i in 0..12u64 { assert k.ask(chat_with(10 + i, 200, i, 30), 5)? == 0 }
+        let (begins, tried): (u64, u64) = (0, 0)
+        for r in k.s.talks { if r.begins { begins += 1; if r.tried { tried += 1 } } }
+        assert begins == UNTRIED + 1 && tried == 1
+        assert k.ask(chat_with(1, 200, 5, 30), 5)? == 200
+    } }
+}
+
+test "a new chat reads the same bits after a shared beginning as after reading it, on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let (p, q) = (Pair.new()?, Pair.new()?)
+        p.g.attic = Attic.new(1 << 24, 8)
+        let begin = some_words(0, 16)
+        // The first chat goes on after it, and its own copy stays as it was.
+        let _ = p.on_card(begin, 0, false, false)?
+        let _ = p.on_card(some_words(200, 10), 16, false, false)?
+        p.g.stow_beginning(begin)?
+        assert p.g.talks[0].stowed is .None && p.g.attic.talks.len() == 1
+        // Somebody else's.
+        let _ = p.g.talks[0].past.forget.rewind(0)
+        let _ = p.on_card(some_words(300, 11), 0, false, false)?
+        let prompt = begin.clone()
+        prompt.append_copy(some_words(400, 12))
+        let .Some((id, n)) = p.g.attic.best(prompt, 9) else { fail GpuFailure { what: "not in the attic" } }
+        assert n == 16
+        p.g.recall_talk(id, n)?
+        let _ = q.on_card(begin, 0, false, false)?
+        for (from, count) in [(16u64, 11u64), (27, 1)] {
+            let part = std.slice.to_vec(prompt[from..from + count])
+            assert p.on_card(part, from, count == 1, false)? == q.on_card(part, from, count == 1, false)?
+        }
+    } }
+}
+
+test "a server's new chats start after the system message they share" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        for most in [1u64, 2] {
+            let (k, d, _f) = paper_desk(most)?
+            k.seat.mem.cuda[0].attic = Attic.new(256 << 20)
+            // The second is short, so nothing is kept of its system message. The others share one of 600 tokens.
+            let asks: Vec<(Vec<u32>, u64)> = [(chat_with(1, 600, 0, 90), 600), (chat_with(2, 100, 0, 30), 100), (chat_with(1, 600, 1, 40), 600), (chat_with(1, 600, 2, 200), 600),
+                // Two apps take turns, each with new chats.
+                (chat_with(3, 700, 0, 300), 700), (chat_with(1, 600, 3, 400), 600), (chat_with(3, 700, 1, 300), 700)]
+            let reused: Vec<u64> = []
+            for i in 0..asks.len() {
+                let reply = Reply.plain(k.seat.model, asks[i].0, 5, 0)
+                assert reply.system == 0
+                reply.system = asks[i].1
+                let id = http.ConnId { slot: i.to_u32(), gen: 1 }
+                k.open.push(Open { id, reply: move reply, live: true })
+                let steps: u64 = 0
+                while k.open.len() > 0 {
+                    let was = k.open[0].reply.reused
+                    for s in k.work(d, [], "small")? { if s.last { reused.push(was); k.drop_reply(s.id) } }
+                    steps += 1
+                    assert steps < 1000
+                }
+            }
+            assert reused == [0, 0, 600, 600, 0, 600, 700]
+        }
+    } }
+}
+
+test "a system message ends with Glimmer's first end label" {
+    let (m, _d) = small_glimmer()
+    assert system_length(m, [5, 6, 7]) == 0
+    m.vocab.ids.insert(std.bytes.of_str("<|eot|>"), 6)
+    assert system_length(m, [5, 6, 7, 6]) == 2 && system_length(m, [5, 7]) == 0 && system_length(m, []) == 0
+    m.shape.family = .Llama
+    assert system_length(m, [5, 6, 7]) == 0
 }
 
 test "a pass goes on after the attic as if nothing had come between, on the paper NVIDIA card" {

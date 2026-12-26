@@ -131,6 +131,8 @@ pub struct Reply {
     /// The prompt's `asked` tokens, then the `made` ones written so far. The model has read `at` of
     /// them.
     ids: Vec<u32>, at: u64, asked: u64, priv made: u64, priv limit: u64, reused: u64
+    /// How many of them are the system message, which other chats may begin with too, or 0.
+    system: u64
     /// Its pictures and videos, and where they are in the prompt.
     priv scenes: Vec<Scene>, priv looks: Vec<Framed>
     /// Tells replies apart, and which of the model's conversations it has, once there is one for it.
@@ -378,10 +380,19 @@ priv fn Reply.new(mut s: Seat, ask: Ask, move q: Request, now: u64, stamp: u64) 
 /// One that goes on from the tokens `ids`, for up to `limit` more, and takes the likeliest each time. Nothing in it is a label.
 pub fn Reply.plain(m: Model, ids: Vec<u32>, limit: u64, now: u64) -> Reply {
     Reply {
-        asked: ids.len(), ids: ids.clone(), scenes: [], looks: [], at: 0, reused: 0, limit, made: 0, key: std.sync.next_unique_id(), place: .None,
+        asked: ids.len(), ids: ids.clone(), system: system_length(m, ids), scenes: [], looks: [], at: 0, reused: 0, limit, made: 0, key: std.sync.next_unique_id(), place: .None,
         taste: Taste {}, ear: Listener.new(m, false, [], false), next: After { tops: Tops { ids: [], scores: [] }, all: [] }, ahead: Ahead.new(false, 0), held: std.bytes.Bytes.new(), began: now, ready: now, stops: [], tail: "", stamp: 0, why: "", halt: "", usage: false,
         tools: [], many: true, call: "", calls: [], told: 0,
     }
+}
+
+/// How many of the tokens `ids` are the system message that begins a prompt for Glimmer, with the label that ends it, or 0. Nothing a message
+/// says can hold that label.
+pub fn system_length(m: Model, ids: Vec<u32>) -> u64 {
+    if m.shape.family != .MuseGlimmer { return 0 }
+    let .Some(end) = m.vocab.find("<|eot|>") else { return 0 }
+    for i in 0..ids.len() { if ids[i] == end { return i + 1 } }
+    0
 }
 
 /// Turns what was written to a tool into a call. Answers the text itself if it isn't a whole call,
@@ -479,6 +490,7 @@ priv fn Reply.read_on(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], most: u64
         return
     }
     r.next = After { tops: Tops { ids: [], scores: [] }, all: s.model.read(d, mut s.mem, r.ids[r.at..to], false, std.slice.to_vec(r.ids[to..std.num.min(to + stride, r.ids.len())]))? }
+    if r.at < r.system && r.system <= to { s.mem.keep_beginning(std.slice.to_vec(r.ids[0..r.system]))? }
     r.has_read(mut s, to)
 }
 
