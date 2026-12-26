@@ -277,9 +277,32 @@ priv fn Gpu.add_panes(mut g: Gpu, e: Eyes, d: [u8], t: TileShape) needs { Native
             g.pour(s.up, n * t.cols)
             g.gaze[0].panes = [good[i]]
             g.pane(y, s, [(part, to[0])], s.up, n, joint)
+            g.d.settle()
+            // The same bytes in ordinary whole numbers, which leaves no room for doubt.
+            let from: u64 = 0
+            for j in 0..part { from += y.parts()[j].rows * (y.parts()[j].cols / 256) }
+            let peer = g.d.pipeline(PEER_SPV, [if joint { 2 } else { 1 }])?
+            g.d.run(peer, g.gaze[0].base, g.gaze[0].made,
+                [t.cols.to_u32(), t.rows.to_u32(), from.to_u32(), s.packed.to_u32(), to[1].to_u32(), n.to_u32(), ((n + 15) / 16 * 16).to_u32()], (t.rows + 7) / 8, (n + 7) / 8)
+            let got = g.handed(to[0], n * t.rows)?
+            let want = g.handed(to[1], n * t.rows)?
+            let how = "part ${part}, ${if joint { "one column" } else { "one number" }} apart, ${t.rows} by ${t.cols} weights"
+            if apart_most(got, want, t.rows) > 0.001 {
+                right = false
+                std.sys.Stdio.eprintln("blama: 8-bit pictures: ${good[i].tall} by ${good[i].wide}, ${how}: ${first_off(got, want, t.rows)}")
+                continue
+            }
+            if i > 0 { continue }
+            // The bytes themselves, next to the weights they were made of. That is rounding, which is small for each row.
             let plain: u64 = g.d.pipeline(MANY_SPV, [t.kind.ggml(), 8, 2, 8])?
             g.d.run(plain, g.gaze[0].base, g.gaze[0].parts[part], [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), s.up.to_u32(), to[1].to_u32(), n.to_u32()], (t.rows + 63) / 64, (n + 63) / 64)
-            right = g.alike(to[0], to[1], n * t.rows, 0.1)?
+            let full = g.handed(to[1], n * t.rows)?
+            let off = apart_usual(want, full, t.rows)
+            if !(off <= 0.1) {
+                std.sys.Stdio.eprintln("blama: this card gets the bytes for pictures wrong, so it looks at them in 16 bits: ${how}, off by ${off * 100.0}% of a row; ${first_off(want, full, t.rows)}")
+                g.gaze[0].panes = []
+                return
+            }
         } }
         g.gaze[0].panes = []
         good[i].rate = if right { good[i].rate } else { 0.0 }
@@ -386,25 +409,70 @@ priv fn Gpu.pour(mut g: Gpu, at: u64, n: u64) needs { Native } {
     g.d.hand_over()
 }
 
-/// Whether `n` numbers at `a` are those at `b`, but for what rounding does: no more than `most` of their usual size.
-priv fn Gpu.alike(mut g: Gpu, a: u64, b: u64, n: u64, most: f64 = 0.05) -> bool needs { Native } fails { GpuFailure } {
-    let both: Vec<Vec<f32>> = []
-    for at in [a, b] {
-        g.d.hand_over()
-        g.d.carry(g.work, at * 4, g.gaze[0].stage, 0, n * 4)
-        g.d.finish()?
-        let out: Vec<f32> = Vec.filled(n, 0.0)
-        g.gaze[0].stage.read_f32(0, mut out.items.slice_mut(0, n))
-        both.push(out)
+/// The `n` numbers at `at` in the working buffer.
+priv fn Gpu.handed(mut g: Gpu, at: u64, n: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
+    g.d.hand_over()
+    g.d.carry(g.work, at * 4, g.gaze[0].stage, 0, n * 4)
+    g.d.finish()?
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    g.gaze[0].stage.read_f32(0, mut out.items.slice_mut(0, n))
+    out
+}
+
+/// Whether `n` numbers at `a` are those at `b`, but for what rounding does: no more than a twentieth of their usual size.
+priv fn Gpu.alike(mut g: Gpu, a: u64, b: u64, n: u64) -> bool needs { Native } fails { GpuFailure } {
+    let got = g.handed(a, n)?
+    let want = g.handed(b, n)?
+    apart_most(got, want, 1) <= 0.05
+}
+
+/// The usual size of what row `r` gives, in results of `rows` numbers for each vector.
+priv fn row_size(all: Vec<f32>, r: u64, rows: u64) -> f64 {
+    let sum: f64 = 0.0
+    for v in 0..all.len() / rows { let x = all[v * rows + r].to_f64(); sum += x * x }
+    std.f64.sqrt(sum / (all.len() / rows).to_f64())
+}
+
+/// How far a number is from the right one at most, as a share of what its row usually gives. A few rows of real
+/// weights are far larger than the others, so what is little for them can be more than all the others have.
+priv fn apart_most(got: Vec<f32>, want: Vec<f32>, rows: u64) -> f64 {
+    let most: f64 = 0.0
+    for r in 0..rows {
+        let size = row_size(want, r, rows)
+        for v in 0..want.len() / rows {
+            let off = (got[v * rows + r].to_f64() - want[v * rows + r].to_f64()).abs()
+            if off == 0.0 { continue }
+            // Not a number is never close.
+            if !(off <= most * size) { most = if off / size >= 0.0 { off / size } else { 1.0e30 } }
+        }
     }
-    let (far, all): (f32, f64) = (0.0, 0.0)
-    for i in 0..n {
-        let off = (both[0][i] - both[1][i]).abs()
-        // Not a number is never close.
-        if !(off <= far) { far = off }
-        all += both[1][i].to_f64() * both[1][i].to_f64()
+    most
+}
+
+/// The same for the usual distance, in the row where that is the most.
+priv fn apart_usual(got: Vec<f32>, want: Vec<f32>, rows: u64) -> f64 {
+    let off: Vec<f32> = []
+    for i in 0..want.len() { off.push(got[i] - want[i]) }
+    let most: f64 = 0.0
+    for r in 0..rows {
+        let (far, size) = (row_size(off, r, rows), row_size(want, r, rows))
+        if far == 0.0 { continue }
+        if !(far <= most * size) { most = if far / size >= 0.0 { far / size } else { 1.0e30 } }
     }
-    far.to_f64() <= (all / n.to_f64()).sqrt() * most
+    most
+}
+
+/// Tells how many numbers are off, and what the first few are and should be.
+priv fn first_off(got: Vec<f32>, want: Vec<f32>, rows: u64) -> str {
+    let sizes: Vec<f64> = []
+    for r in 0..rows { sizes.push(row_size(want, r, rows)) }
+    let (count, some): (u64, str) = (0, "")
+    for i in 0..want.len() {
+        if (got[i].to_f64() - want[i].to_f64()).abs() <= sizes[i % rows] * 0.001 { continue }
+        count += 1
+        if count <= 6 { some = "$some; row ${i % rows}, vector ${i / rows}: ${got[i]}, should be ${want[i]}" }
+    }
+    "$count of ${want.len()} off$some"
 }
 
 priv fn tuck_level(mut all: Vec<f32>, l: Level) -> u64 { let at = tuck(mut all, l.by); let _ = tuck(mut all, l.more); at }

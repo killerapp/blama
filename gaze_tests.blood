@@ -218,3 +218,16 @@ test "pane.comp is right on paper with an RTX 4090's tiles, one number apart" {
 test "pane.comp is right on paper with an RTX 4090's tiles, one column apart" {
     for shape in PANES { for g in 0..3 { assert pane_wrong(shape, 2, g, 3, 3 - g) == "" } }
 }
+
+test "a row of heavy weights doesn't make right answers look wrong" {
+    // Two rows by three vectors, the second row a thousand times as large and off by a thousandth of itself.
+    let want: Vec<f32> = [1.0, 1000.0, -1.0, 1000.0, 1.0, -1000.0]
+    let got: Vec<f32> = [1.0, 1001.0, -1.0, 999.0, 1.0, -1001.0]
+    assert apart_most(got, want, 2) < 0.0011
+    assert apart_usual(got, want, 2) < 0.0011
+    // And the same mistake in the small row is as large as its numbers.
+    got = [2.0, 1000.0, -1.0, 1000.0, 1.0, -1000.0]
+    assert apart_most(got, want, 2) > 0.9
+    assert apart_usual(got, want, 2) > 0.5
+    assert apart_most([0.0 / 0.0, 1.0], [1.0, 1.0], 1) > 1.0
+}
