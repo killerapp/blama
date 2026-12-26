@@ -545,7 +545,8 @@ pub fn Memory.watch(mut mem: Memory) needs { Native, CudaCall } fails { GpuFailu
     if mem.looker.len() > 0 { mem.looker[0].watch()? }
 }
 /// The same as `spent`, for looking at pictures.
-pub fn Memory.spent_looking(mut mem: Memory) -> Vec<(str, u64)> needs { Native } {
+pub fn Memory.spent_looking(mut mem: Memory) -> Vec<(str, u64)> needs { Native, CudaCall } fails { GpuFailure } {
+    if mem.cuda.len() > 0 && mem.cuda[0].gaze.len() > 0 { return mem.spent()? }
     if mem.looker.len() > 0 { return mem.looker[0].spent() }
     if mem.gpu.len() > 0 { mem.gpu[0].spent() } else { [] }
 }

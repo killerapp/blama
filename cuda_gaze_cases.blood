@@ -1,0 +1,145 @@
+namespace blama
+
+// The programs of cuda_gaze.blood with numbers to work on and the answers plain sums give, for `cuda_cases` and for
+// `CudaGaze.prove`.
+
+/// The vectors of `x`, `width` numbers each, as the weight step wants them: every one filled up with zeros. Only places
+/// that a program writes count, so the gaps are left out.
+priv fn spread_out(x: Vec<f32>, width: u64) -> Vec<(u64, f32)> {
+    let long = (width + 255) / 256 * 256
+    [(i / width * long + i % width, x[i]) for i in 0..x.len()]
+}
+/// About `few` of them, with the last.
+priv fn some_places(all: Vec<(u64, f32)>, few: u64) -> Vec<(u64, f32)> {
+    let step = all.len() / few | 1
+    let out: Vec<(u64, f32)> = []
+    let i: u64 = 0
+    while i < all.len() { out.push(all[i]); i += step }
+    out.push(all[all.len() - 1])
+    out
+}
+/// Words that hold `n` vectors of `width` numbers in 16 bits.
+priv fn small_room(width: u64, n: u64) -> u64 { (width + 255) / 256 * 128 * n }
+/// As much as rounding to 16 bits moves a number, and a little more.
+priv const ROUNDED: f32 = 0.0006
+
+pub fn level_case(width: u64, n: u64, small: bool) -> CudaCase {
+    let seed: u64 = 31
+    let (x, by) = (mixed_up(mut seed, width * n, 3.0), mixed_up(mut seed, width * 2, 2.0))
+    // Far from 0 on average, as real ones are.
+    for i in 0..x.len() { x[i] += 1.5 }
+    let want: Vec<f32> = []
+    for t in 0..n {
+        let (sum, square): (f64, f64) = (0.0, 0.0)
+        for i in 0..width { sum += x[t * width + i].to_f64() }
+        let mean = sum / width.to_f64()
+        for i in 0..width { let v = x[t * width + i].to_f64() - mean; square += v * v }
+        let k = 1.0 / std.f64.sqrt(square / width.to_f64() + 1.0e-5)
+        for i in 0..width { want.push(((x[t * width + i].to_f64() - mean) * k * by[i].to_f64() + by[width + i].to_f64()).to_f32()) }
+    }
+    CudaCase {
+        program: level_program(width, 1e-5, small), given: [.Words(bits_of(x)), .Room(if small { small_room(width, n) } else { width * n }), .Words(bits_of(by))], counts: [], x: n, y: 1, out: 1,
+        want: if small { some_places(spread_out(want, width), 300) } else { some_of(want, 300) }, slack: if small { ROUNDED } else { 3e-6 }, halves: small,
+    }
+}
+
+pub fn gain_case(width: u64, n: u64) -> CudaCase {
+    let seed: u64 = 32
+    let (x, made, more) = (mixed_up(mut seed, width * n, 3.0), mixed_up(mut seed, width * n, 2.0), mixed_up(mut seed, width, 1.0))
+    let want = [x[i] + (made[i] + more[i % width]) for i in 0..x.len()]
+    CudaCase { program: gain_program(width), given: [.Words(bits_of(x)), .Words(bits_of(made)), .Words(bits_of(more))], counts: [], x: parts_of(width), y: n, out: 0, want: some_of(want, 300), slack: 1e-6 }
+}
+
+pub fn gelu_case(width: u64, n: u64) -> CudaCase {
+    let seed: u64 = 33
+    let (x, more) = (mixed_up(mut seed, width * n, 6.0), mixed_up(mut seed, width, 1.0))
+    let want = [gelu(x[i] + more[i % width]) for i in 0..x.len()]
+    CudaCase {
+        program: gelu_program(width), given: [.Words(bits_of(x)), .Words(bits_of(more)), .Room(small_room(width, n))], counts: [], x: parts_of(width), y: n, out: 2,
+        want: some_places(spread_out(want, width), 600), slack: ROUNDED, halves: true,
+    }
+}
+
+/// Vectors that lie three times their length apart, as queries, keys and values do.
+pub fn turn_case(width: u64, head: u64, n: u64, turned: bool, scale: f32) -> CudaCase {
+    let seed: u64 = 34
+    let (x, more, angles) = (mixed_up(mut seed, width * 3 * n, 3.0), mixed_up(mut seed, width, 1.0), some_turns(head, n))
+    let want: Vec<f32> = []
+    for t in 0..n { for i in 0..width {
+        let pair = i / 2 * 2
+        let (a, b) = ((x[t * width * 3 + pair] + more[pair]).to_f64(), (x[t * width * 3 + pair + 1] + more[pair + 1]).to_f64())
+        let (sin, cos): (f64, f64) = if turned { (angles[t * head + pair % head].to_f64(), angles[t * head + pair % head + 1].to_f64()) } else { (0.0, 1.0) }
+        want.push(((if i % 2 == 0 { a * cos - b * sin } else { a * sin + b * cos }) * scale.to_f64()).to_f32())
+    } }
+    CudaCase {
+        program: turn_program(width, head, turned, scale), given: [.Words(bits_of(x)), .Words(bits_of(more)), .Words(bits_of(angles)), .Room(width * n / 2)], counts: [(width * 3).to_u32()],
+        x: parts_of(width), y: n, out: 3, want: some_of(want, 600), slack: ROUNDED, halves: true,
+    }
+}
+
+pub fn fours_case(width: u64, n: u64, join: bool) -> CudaCase {
+    let seed: u64 = 35
+    let x = mixed_up(mut seed, width * n * 4, 3.0)
+    let fours = [(i * 7 % (n * 4)) for i in 0..n * 4]
+    let want: Vec<f32> = []
+    for t in 0..n { for i in 0..width {
+        if join { for p in 0..4 { want.push(x[fours[t * 4 + p] * width + i]) } }
+        else { let sum: f32 = 0.0; for p in 0..4 { sum += x[fours[t * 4 + p] * width + i] }; want.push(sum * 0.25) }
+    } }
+    CudaCase {
+        program: fours_program(width, join), given: [.Words(bits_of(x)), .Words(bits_of([f.to_f32() for f in fours])), .Room(if join { small_room(width * 4, n) } else { width * n })], counts: [],
+        x: if join { width / even_threads(width) } else { parts_of(width) }, y: n, out: 2, want: if join { some_places(spread_out(want, width * 4), 600) } else { some_of(want, 600) }, slack: ROUNDED, halves: join,
+    }
+}
+
+/// A window of `count` patches after `from` others. Checks `few` patches' answers, for one head after the other.
+pub fn gaze_case(width: u64, head: u64, from: u64, count: u64, few: u64) -> CudaCase {
+    let seed: u64 = 36
+    let n = from + count
+    // What 16 bits hold exactly, so that only the program rounds.
+    let (q, keys, values) = (rough(mut seed, n * width, 2.0), rough(mut seed, n * width, 2.0), rough(mut seed, n * width, 3.0))
+    let long = (width + 255) / 256 * 256
+    let want: Vec<(u64, f32)> = []
+    for f in 0..few {
+        let t = from + (if f + 1 == few { count - 1 } else { f * 37 % count })
+        let h = f % (width / head)
+        let (all, sum): (Vec<f64>, f64) = (Vec.filled(head, 0.0), 0.0)
+        let scores: Vec<f64> = []
+        let top: f64 = -1.0e30
+        for p in from..n {
+            let s: f64 = 0.0
+            for i in h * head..(h + 1) * head { s += q[t * width + i].to_f64() * keys[p * width + i].to_f64() }
+            scores.push(s)
+            top = std.num.max(top, s)
+        }
+        for p in from..n {
+            let e = (scores[p - from] - top).exp()
+            sum += e
+            for i in 0..head { all[i] += e * values[p * width + h * head + i].to_f64() }
+        }
+        for i in 0..head { want.push((t * long + h * head + i, (all[i] / sum).to_f32())) }
+    }
+    CudaCase {
+        program: gaze_program(width, head), given: [.Words(half_words(q)), .Words(half_words(keys)), .Words(half_words(values)), .Room(small_room(width, n))], counts: [from.to_u32(), count.to_u32()],
+        x: (count + 63) / 64, y: width / head, out: 3, want, slack: 0.002, halves: true,
+    }
+}
+
+/// Small ones with Glimmer's head of 96 numbers and others.
+pub fn gaze_cases() -> Vec<CudaCase> {
+    [
+        level_case(384, 3, true), level_case(1536, 3, true), level_case(1536, 2, false), gain_case(1536, 3),
+        gelu_case(320, 3), gelu_case(8960, 2), turn_case(384, 96, 3, true, 0.125), turn_case(256, 32, 3, false, 1.0),
+        fours_case(1536, 3, true), fours_case(1536, 3, false), fours_case(80, 5, true),
+        gaze_case(384, 96, 3, 70, 12), gaze_case(256, 64, 0, 16, 16), gaze_case(256, 32, 5, 129, 16), gaze_case(256, 128, 1, 64, 16), gaze_case(256, 32, 2, 3, 24),
+    ]
+}
+/// Sizes like Glimmer's, for a real card: its weights for 4,096 patches, and all of them seeing each other.
+pub fn long_gaze_cases() -> Vec<CudaCase> {
+    let all: Vec<CudaCase> = [gaze_case(1536, 96, 0, 4096, 40), gaze_case(1536, 96, 0, 1024, 40)]
+    for tall: u64 in [64u64, 16] {
+        all.push(half_case(Halving { kind: .Q4_1, cols: 1536, tall, wide: 32 }, 8960, 1024, 60))
+        all.push(half_case(Halving { kind: .Q8_0, cols: 8960, tall, wide: 32 }, 1536, 1024, 60))
+    }
+    all
+}

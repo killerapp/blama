@@ -11,7 +11,7 @@ namespace blama
 // makes bytes of a layer's weights with glaze.comp, and pack.comp rounds the vectors.
 
 /// Patches that go through a feed-forward step at once.
-priv const PORTION: u64 = 1024
+pub const PORTION: u64 = 1024
 /// Pairs of buffers that `Gpu.watch_pictures` takes.
 pub const GAZE_SETS: u64 = 11
 /// Pieces of a buffer that shaders use on their own start at multiples of this, the most Vulkan lets a card ask for.
@@ -27,7 +27,7 @@ priv const PANES: [StreamShape; 3] = [.{ group: 256, tall: 128, wide: 128, pitch
 /// How many patches go to the card in one list of commands.
 priv const ERRAND: u64 = 16384
 /// Room is made for at least this many pairs of frames at once, since the weights cross once for all of them.
-priv const REELED: u64 = 8
+pub const REELED: u64 = 8
 
 /// Where numbers are in the working buffer while pictures are looked at, counted in floats. `x`, `angles` and
 /// `fours` hold those of all pictures, the others of one at a time.
@@ -65,7 +65,7 @@ pub struct Gaze {
 priv struct EyeNorms { attn: u64, ffn: u64, q: u64, k: u64, v: u64, o: u64, up: u64, down: u64 }
 
 /// The largest side of the last three matrices.
-priv fn Eyes.joint(e: Eyes) -> u64 { std.num.max(e.width * 4, std.num.max(e.joins[0].rows, std.num.max(e.joins[1].rows, e.joins[2].rows))) }
+pub fn Eyes.joint(e: Eyes) -> u64 { std.num.max(e.width * 4, std.num.max(e.joins[0].rows, std.num.max(e.joins[1].rows, e.joins[2].rows))) }
 
 /// Where numbers go for such pictures, and how many floats that takes.
 priv fn Eyes.sights(e: Eyes, s: Sheaf) -> (Sights, u64) {
@@ -105,7 +105,7 @@ priv fn Eyes.desk(e: Eyes) -> u64 {
 /// Whether these pictures can be looked at in one go.
 pub fn Eyes.holds(e: Eyes, s: Sheaf) -> bool { s.one <= std.num.max(e.patches(), 256) && e.sights(s).1 <= e.desk() }
 
-priv fn EyeLayer.parts(y: EyeLayer) -> [Tensor; 6] { [y.q, y.k, y.v, y.o, y.up, y.down] }
+pub fn EyeLayer.parts(y: EyeLayer) -> [Tensor; 6] { [y.q, y.k, y.v, y.o, y.up, y.down] }
 
 /// Where the parts of a layer go, with room for the largest of each, and how many bytes one step's weights take.
 priv fn Eyes.slots(e: Eyes) -> ([u64; 6], u64) {
@@ -475,7 +475,7 @@ priv fn first_off(got: Vec<f32>, want: Vec<f32>, rows: u64) -> str {
     "$count of ${want.len()} off$some"
 }
 
-priv fn tuck_level(mut all: Vec<f32>, l: Level) -> u64 { let at = tuck(mut all, l.by); let _ = tuck(mut all, l.more); at }
+pub fn tuck_level(mut all: Vec<f32>, l: Level) -> u64 { let at = tuck(mut all, l.by); let _ = tuck(mut all, l.more); at }
 
 priv fn Gpu.gaze_mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { Native } {
     let pipe: u64 = 0
@@ -538,9 +538,9 @@ priv struct Gazed { walk: Walk, from: u64, n: u64, fours: u64, plain: u64, token
 
 /// What a picture of a certain size starts from, but for its pixels: the vectors of its places, how far its
 /// queries and keys turn, and which patches are joined.
-priv struct Ground { wide: u64, high: u64, pooled: bool, places: Vec<f32>, angles: Vec<f32>, fours: Vec<f32> }
+pub struct Ground { pub wide: u64, pub high: u64, pub pooled: bool, pub places: Vec<f32>, pub angles: Vec<f32>, pub fours: Vec<f32> }
 
-priv fn Eyes.ground(e: Eyes, p: Shown, o: Walk) -> Ground needs { std.tasks.Tasks } {
+pub fn Eyes.ground(e: Eyes, p: Shown, o: Walk) -> Ground needs { std.tasks.Tasks } {
     let w = e.width
     let n = o.at.len()
     let blends = e.blends(p, o)

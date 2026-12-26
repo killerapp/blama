@@ -4,6 +4,7 @@ usage: python tools/pictures.py BLAMA [--llama FOLDER] [blama options, such as -
 
 Compares blama's processor with whatever the options choose, such as a graphics card. With --llama, also with
 llama.cpp: FOLDER is its source, built in build/, and a C++ compiler is needed for tools/seen.cpp.
+With --cuda, the text model is one that blama puts on an NVIDIA card, and CUDA has to look at the pictures itself.
 Then asks for the same picture and video over the API, and wants the reply the command line gives. Needs ffmpeg.
 """
 import base64, json, os, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
@@ -11,6 +12,7 @@ import numpy as np
 from PIL import Image
 from gguf import GGMLQuantizationType as T, GGUFWriter
 from gguf.quants import dequantize
+import compare
 from compare import tensor, write
 
 SPECIAL = ['<|start|>', '<|message|>', '<|eot|>', '<|eom|>', '<|image_start|>', '<|image_end|>', '<|vid_start|>', '<|vid_frame_separator|>', '<|vid_end|>']
@@ -56,6 +58,14 @@ def eyes(path, W, H, heads, layers, side, t, version, full=False, seed=3):
         mat(p + 'attn_v', W, W, fine); mat(p + 'ffn_up', H, W, t); mat(p + 'ffn_down', W, H, fine); norm(p + 'ln1'); norm(p + 'ln2')
     join('mm.0', 320, 4 * W); join('mm.1', 320, 320); join('mm.2', TEXT, 320)
     w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+
+def even(rng, rows, cols, t):
+    # Q4_K whose blocks have one scale and one offset, as Glimmer's do and as blama's CUDA steps want them.
+    if t != T.Q4_K: return tensor(rng, rows, cols, t)
+    b = tensor(rng, rows, cols, t).reshape(rows, cols // 256, 144)
+    s = rng.integers(20, 63, b.shape[:2] + (1,), dtype=np.uint8)
+    b[:, :, 4:8] = b[:, :, 8:12] = s | (s >> 4) << 6; b[:, :, 12:16] = (s & 15) * 17
+    return b.reshape(rows, -1)
 
 def picture(path, w, h, seed):
     # Soft shapes with a little noise, so that both shrinking and stretching have something to do.
@@ -113,7 +123,10 @@ if __name__ == '__main__':
             global bad
             bad += not right
             print(f'{what}{note}{"" if right else "  WRONG"}', flush=True)
-        write(at('text.gguf'), 'muse-glimmer', T.F32, False, TEXT, 512, 4, 2, 64, 5, special=SPECIAL)
+        if '--cuda' in options:
+            compare.tensor = even
+            write(at('text.gguf'), 'muse-glimmer', T.Q4_K, False, TEXT, 512, 4, 2, 128, 5, words=512, special=SPECIAL)
+        else: write(at('text.gguf'), 'muse-glimmer', T.F32, False, TEXT, 512, 4, 2, 64, 5, special=SPECIAL)
         if llama:
             lib = os.path.join(llama, 'build', 'bin')
             run('c++', '-O2', '-o', at('seen'), os.path.join(os.path.dirname(os.path.abspath(__file__)), 'seen.cpp'), *('-I' + os.path.join(llama, p) for p in ('include', 'ggml/include', 'tools/mtmd', 'vendor')),
@@ -131,7 +144,8 @@ if __name__ == '__main__':
                 still = i < len(SIZES)
                 shown = f'{i}.png' if still else films[i - len(SIZES)]
                 def look(*more, file='eyes'):
-                    run(blama, at('text.gguf'), '--mmproj', at(f'{file}{n}.gguf'), '--image' if still else '--video', at(shown), '--image-max-tokens', str(MOST), '--dump', at('out'), *more)
+                    r = run(blama, at('text.gguf'), '--mmproj', at(f'{file}{n}.gguf'), '--image' if still else '--video', at(shown), '--image-max-tokens', str(MOST), '--dump', at('out'), *more)
+                    if '--cuda' in more and b'CUDA looks at pictures' not in r.stderr: sys.exit(r.stderr.decode(errors='replace'))
                     return np.fromfile(at('out'), np.float32).reshape(-1, TEXT)
                 w, h = SIZES[i] if still else FILMS[i - len(SIZES)][:2]
                 own, name = look(), f'{shape[5].name}{shape[6]} {w}x{h}{"" if still else " video"}'

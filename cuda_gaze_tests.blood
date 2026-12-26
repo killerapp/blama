@@ -1,0 +1,143 @@
+namespace blama
+
+test "the steps for pictures are right on the paper NVIDIA card, 1" { assert cases_right(gaze_cases(), 0) }
+test "the steps for pictures are right on the paper NVIDIA card, 2" { assert cases_right(gaze_cases(), 1) }
+test "the steps for pictures are right on the paper NVIDIA card, 3" { assert cases_right(gaze_cases(), 2) }
+test "the steps for pictures are right on the paper NVIDIA card, 4" { assert cases_right(gaze_cases(), 3) }
+
+/// Glimmer's sizes, for NVIDIA's own assembler to look at where `BLAMA_PTX` names a folder.
+test "the texts of the steps for pictures" {
+    provide { std.sys.Host } {
+        let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
+        let n: u64 = 0
+        for p in [
+            level_program(1536, 1e-5, true), level_program(1536, 1e-5, false), gain_program(1536), gelu_program(8960), turn_program(1536, 96, true, 0.1), turn_program(1536, 96, false, 1.0),
+            fours_program(1536, true), fours_program(1536, false), gaze_program(1536, 96), gaze_program(1536, 64), gaze_program(1536, 128), gaze_program(1536, 32), line_up_program(.Q8_0, 1536), line_up_program(.Q4_1, 1536),
+            half_program(Halving { kind: .Q8_0, cols: 8960, tall: 64, wide: 32 }), half_program(Halving { kind: .Q4_1, cols: 1536, tall: 64, wide: 32 }), half_program(Halving { kind: .Q4_1, cols: 1536, tall: 16, wide: 32 }),
+            half_program(Halving { kind: .BF16, cols: 6144, tall: 64, wide: 32 }), lower_program(1184, 1536),
+        ] {
+            std.sys.write_text("$to/gaze-$n.ptx", p.text)?
+            n += 1
+        }
+    }
+}
+
+/// Appends a random matrix to `d`, whose numbers get smaller with its columns, so that results stay about as large as vectors.
+priv fn some_matrix(mut seed: u64, mut d: Vec<u8>, kind: Kind, rows: u64, cols: u64) -> Tensor {
+    let at = d.len()
+    if kind == .F32 { for v in mixed_up(mut seed, rows * cols, 1.7 / std.f32.sqrt(cols.to_f32())) { put_word(mut d, v.to_bits()) } }
+    else if kind == .BF16 {
+        let x = mixed_up(mut seed, rows * cols, 1.7 / std.f32.sqrt(cols.to_f32()))
+        for i in 0..x.len() / 2 { put_word(mut d, x[i * 2].to_bits() >> 16 | x[i * 2 + 1].to_bits() >> 16 << 16) }
+    } else {
+        for _b in 0..rows * cols / 32 {
+            // Numbers around 0, about as large as the others.
+            let one = 1.7 / std.f32.sqrt(cols.to_f32()) / (if kind == .Q8_0 { 127.0f32 } else { 7.5 })
+            let heads: Vec<f32> = if kind == .Q8_0 { [one] } else { [one, one * -7.5] }
+            for h in heads { let b = h.to_f16().to_bits(); d.push((b & 255).to_u8()); d.push((b >> 8).to_u8()) }
+            for _i: u64 in 0..(if kind == .Q8_0 { 32u64 } else { 16 }) { seed = random_step(seed); d.push((seed >> 7 & 255).to_u8()) }
+        }
+    }
+    Tensor { kind, at, cols, rows }
+}
+priv fn some_level(mut seed: u64, width: u64) -> Level { Level { by: [1.0 + v for v in mixed_up(mut seed, width, 0.3)], more: mixed_up(mut seed, width, 0.2) } }
+
+/// A picture part with random weights: `layers` layers in format `kind`, windows of `side` by `side` patches. Then its file.
+priv fn small_eyes(width: u64, hidden: u64, head: u64, layers: u64, side: u64, kind: Kind, pooled: bool) -> (Eyes, Vec<u8>) {
+    let (seed, d): (u64, Vec<u8>) = (41, [])
+    let fine: Kind = if kind == .F32 { .F32 } else { .Q8_0 }
+    let all: Vec<EyeLayer> = []
+    for _l in 0..layers {
+        all.push(EyeLayer {
+            q: some_matrix(mut seed, mut d, kind, width, width), k: some_matrix(mut seed, mut d, kind, width, width), v: some_matrix(mut seed, mut d, fine, width, width), o: some_matrix(mut seed, mut d, kind, width, width),
+            up: some_matrix(mut seed, mut d, kind, hidden, width), down: some_matrix(mut seed, mut d, fine, width, hidden),
+            q_more: mixed_up(mut seed, width, 0.2), k_more: mixed_up(mut seed, width, 0.2), v_more: mixed_up(mut seed, width, 0.2), o_more: mixed_up(mut seed, width, 0.2), up_more: mixed_up(mut seed, hidden, 0.2), down_more: mixed_up(mut seed, width, 0.2),
+            attn_norm: some_level(mut seed, width), ffn_norm: some_level(mut seed, width),
+        })
+    }
+    let last: Kind = if kind == .F32 { .F32 } else { .BF16 }
+    let joins = [some_matrix(mut seed, mut d, last, 320, width * 4), some_matrix(mut seed, mut d, last, 320, 320), some_matrix(mut seed, mut d, last, 256, 320)]
+    let e = Eyes {
+        layers: move all, width, hidden, heads: width / head, head, eps: 1e-5, patch: 4, side, cells: mixed_up(mut seed, width * 96, 0.2), cell: 96, spots: mixed_up(mut seed, side * side * width, 1.0), turned: false,
+        first: some_level(mut seed, width), last: some_level(mut seed, width), joins, most: 20, film: FilmRules { tokens: 4, frames: 8, pooled }, scratch: "", exact: std.u64.MAX,
+    }
+    (move e, move d)
+}
+/// A picture of `wide` by `high` patches of 4 pixels.
+priv fn small_picture(wide: u64, high: u64, seed: u64) -> Shown {
+    let (rgb, seed): (Vec<u8>, u64) = ([], seed)
+    for i in 0..wide * high * 48 { seed = random_step(seed); rgb.push(((seed >> 9 & 127) + i / 48 % 128).to_u8()) }
+    Shown.still(wide, high, rgb)
+}
+priv fn in_full_one(t: Tensor, d: Vec<u8>, mut all: Vec<u8>) -> Tensor {
+    let (at, row): (u64, Vec<f32>) = (all.len(), [])
+    for r in 0..t.rows { read_row(d, t, r, mut row) }
+    for v in row { put_word(mut all, v.to_bits()) }
+    Tensor { kind: .F32, at, cols: t.cols, rows: t.rows }
+}
+/// The same weights as 32-bit floats, since the processor rounds vectors to 8 bits before packed ones.
+priv fn in_full(e: Eyes, d: Vec<u8>) -> (Eyes, Vec<u8>) {
+    let (out, all) = (e.clone(), d.slice(0, 0))
+    for y in mut out.layers {
+        y.q = in_full_one(y.q, d, mut all); y.k = in_full_one(y.k, d, mut all); y.v = in_full_one(y.v, d, mut all); y.o = in_full_one(y.o, d, mut all); y.up = in_full_one(y.up, d, mut all); y.down = in_full_one(y.down, d, mut all)
+    }
+    for i in 0..3 { out.joins[i] = in_full_one(out.joins[i], d, mut all) }
+    (move out, move all)
+}
+
+/// Looks at `many` on the paper card and on the processor, and answers the largest difference next to how far the
+/// processor's numbers spread.
+priv fn gazed_apart(e: Eyes, d: Vec<u8>, many: Vec<Shown>) -> f64 needs { Cudas, Call, std.tasks.Tasks, std.test.Asserts } fails { Fault, GpuFailure } {
+    assert e.not_for_cuda() is .None
+    let c = Cuda.on_paper()
+    let v = c.watch_pictures(e)?
+    let f = Follower.new()?
+    // Whatever was there before mustn't matter.
+    f.follow(mut c)?
+    f.memory.put(v.work.at, Vec.filled(v.work.size / 4, 0x7e007e00u32))?
+    let blank = v.see(mut c, e, d, many)?
+    assert blank.len() == many.len()
+    f.follow(mut c)?
+    let (full, plain) = in_full(e, d)
+    let tokens: u64 = 0
+    for p in many { tokens += p.tokens() }
+    let row = e.joins[2].rows
+    let got = f.memory.floats(v.work.at + tokens * e.joined() * 2, tokens * row)?
+    let (want, most): (Vec<f32>, f64) = ([], 0.0)
+    for p in many { want.append_copy(full.see(plain, p)) }
+    let sum: f64 = 0.0
+    for x in want { sum += x.to_f64() * x.to_f64() }
+    let spread = std.f64.sqrt(sum / want.len().to_f64())
+    for i in 0..want.len() {
+        let off = (got[i].to_f64() - want[i].to_f64()).abs()
+        if !(off <= most) { most = if off >= 0.0 { off } else { 1.0e30 } }
+    }
+    dbg("pictures: off by ${most / spread} of the spread at most, ${f.runs} steps")
+    most / spread
+}
+
+test "a picture on the paper NVIDIA card gives what the processor sees" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        // The limit of tools/pictures.py, which holds Vulkan against the processor.
+        let (e, d) = small_eyes(256, 512, 64, 2, 4, .Q4_1, false)
+        assert gazed_apart(e, d, [small_picture(6, 4, 5)])? < 0.005
+    } }
+}
+test "pictures of other formats and sizes together on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let (e, d) = small_eyes(384, 768, 96, 1, 3, .Q8_0, false)
+        assert gazed_apart(e, d, [small_picture(4, 4, 6), small_picture(2, 6, 7)])? < 0.005
+    } }
+}
+test "two pairs of a video's frames on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let (e, d) = small_eyes(256, 512, 32, 2, 4, .F32, true)
+        let many: Vec<Shown> = []
+        for seed: u64 in [8u64, 9] {
+            let (a, b) = (small_picture(4, 8, seed), small_picture(4, 8, seed + 20))
+            a.rgb.append_copy(b.rgb)
+            many.push(Shown { pair: true, pooled: true, ..a })
+        }
+        assert gazed_apart(e, d, many)? < 0.005
+    } }
+}

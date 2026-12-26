@@ -1,0 +1,710 @@
+namespace blama
+
+// Looking at pictures on an NVIDIA card through CUDA: what `Eyes.see` does, as gaze.blood does it through Vulkan. All of
+// it is in 16 bits, but for pixels, which get 32. As there, the weights stay in the computer's memory, and each
+// layer's cross to the card when they are needed, once for all pictures that are looked at together.
+
+/// Columns as the weight step wants them, in blocks of 256. What a row lacks is zeros.
+priv fn filled_up(cols: u64) -> u64 { (cols + 255) / 256 * 256 }
+/// Rows and vectors that a group of the weight step makes: the first where that keeps all cores of an RTX 4090 busy.
+priv const GAZE_SHAPES: [(u64, u64); 2] = [(64, 32), (16, 32)]
+/// Patches one group answers for, and how many it looks at at a time.
+priv const GAZERS: u64 = 64
+/// Pieces of memory that the driver copies to begin at multiples of this.
+priv const APART: u64 = 256
+
+// ---- Programs ----
+
+/// level.comp: shifts and scales vectors to mean 0 and variance 1, then multiplies them by fixed numbers and adds those that
+/// follow them. x is the vector. Takes the vectors, where they go and the fixed numbers. With `small`, the results
+/// have 16 bits and lie as the weight step wants them.
+pub fn level_program(width: u64, eps: f32, small: bool) -> Program {
+    assert width % 4 == 0
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (src, dst, by) = (k.address(0), k.address(1), k.address(2))
+    let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    let stage = k.stage()
+    let mine = k.times(me, 4, .Num(0))
+    let from = k.reach(src, k.times(t, width.to_i64(), mine), 4)
+    let all: Vec<[Val; 4]> = []
+    for i in 0..width / 4 / threads { all.push(k.load4(from, (i * threads * 16).to_i64())) }
+    let sum = k.reals("mov.f32", [.Float(0.0)])
+    for v in all { for x in v { k.op("add.rn.f32", sum, [sum, x]) } }
+    let mean = k.reals("div.rn.f32", [k.total(sum, me, stage, threads, 0), .Float(width.to_f32())])
+    let square = k.reals("mov.f32", [.Float(0.0)])
+    for i in 0..all.len() { for e in 0..4 {
+        all[i][e] = k.reals("sub.rn.f32", [all[i][e], mean])
+        k.op("fma.rn.f32", square, [all[i][e], all[i][e], square])
+    } }
+    let spread = k.reals("div.rn.f32", [k.total(square, me, stage, threads, 32), .Float(width.to_f32())])
+    let scale = k.reals("div.rn.f32", [.Float(1.0), k.reals("sqrt.rn.f32", [k.reals("add.rn.f32", [spread, .Float(eps)])])])
+    let to = if small { k.reach(dst, k.times(t, filled_up(width).to_i64(), mine), 2) } else { k.reach(dst, k.times(t, width.to_i64(), mine), 4) }
+    let weights = k.reach(by, me, 16)
+    for i in 0..all.len() {
+        let off = (i * threads * 16).to_i64()
+        let (w, more) = (k.load4(weights, off), k.load4(weights, off + (width * 4).to_i64()))
+        for e in 0..4 { w[e] = k.reals("add.rn.f32", [k.reals("mul.rn.f32", [k.reals("mul.rn.f32", [all[i][e], scale]), w[e]]), more[e]]) }
+        if small { k.store_small(to, off / 2, w) } else { k.store4(to, off, w) }
+    }
+    k.done("picture norms", threads, 64, 3, 0)
+}
+priv fn Ptx.store_small(mut k: Ptx, base: Val, off: i64, what: [Val; 4]) {
+    let small = [k.small(what[0]), k.small(what[1]), k.small(what[2]), k.small(what[3])]
+    k.line("st.global.v4.b16 ${spot_text(base, off)}, ${braced(small)}")
+}
+
+/// Where the steps below begin: x is a part of the vector (see `parts_of`), y the vector. Answers the vector's number and the
+/// place in it of the thread's four numbers.
+priv fn Ptx.four_of(mut k: Ptx, threads: u64) -> (Val, Val) {
+    let (me, x, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    (t, k.times(k.times(x, threads.to_i64(), me), 4, .Num(0)))
+}
+
+/// Adds what a step made, and fixed numbers, to the running vectors. Takes those, what was made and the fixed numbers.
+pub fn gain_program(width: u64) -> Program {
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (x, made, more) = (k.address(0), k.address(1), k.address(2))
+    let (t, i) = k.four_of(threads)
+    let at = k.times(t, width.to_i64(), i)
+    let to = k.reach(x, at, 4)
+    let (v, a, b) = (k.load4(to, 0), k.load4(k.reach(made, at, 4), 0), k.load4(k.reach(more, i, 4), 0))
+    for e in 0..4 { v[e] = k.reals("add.rn.f32", [v[e], k.reals("add.rn.f32", [a[e], b[e]])]) }
+    k.store4(to, 0, v)
+    k.done("adding what a picture's layer made", threads, 0, 3, 0)
+}
+
+/// Adds fixed numbers, multiplies each by the chance that a normally distributed one is below it, as `gelu` does, and leaves
+/// that for the weight step. Takes the vectors, the fixed numbers and where the results go.
+pub fn gelu_program(width: u64) -> Program {
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (x, more, dst) = (k.address(0), k.address(1), k.address(2))
+    let (t, i) = k.four_of(threads)
+    let (v, b) = (k.load4(k.reach(x, k.times(t, width.to_i64(), i), 4), 0), k.load4(k.reach(more, i, 4), 0))
+    for e in 0..4 {
+        let y = k.reals("add.rn.f32", [v[e], b[e]])
+        let z = k.reals("mul.rn.f32", [k.reals("abs.f32", [y]), .Float(0.70710678)])
+        let s = k.reals("div.rn.f32", [.Float(1.0), k.reals("fma.rn.f32", [z, .Float(0.5), .Float(1.0)])])
+        let p = k.reals("mov.f32", [.Float(0.17087277)])
+        for c in [-0.82215223f32, 1.48851587, -1.13520398, 0.27886807, -0.18628806, 0.09678418, 0.37409196, 1.00002368, -1.26551223] { p = k.reals("fma.rn.f32", [p, s, .Float(c)]) }
+        let less = k.reals("sub.rn.f32", [p, k.reals("mul.rn.f32", [z, z])])
+        let tail = k.reals("mul.rn.f32", [k.reals("mul.rn.f32", [s, .Float(0.5)]), k.exp(less)])
+        let rest = k.reals("sub.rn.f32", [.Float(1.0), tail])
+        v[e] = k.reals("mul.rn.f32", [y, k.reals("selp.f32", [tail, rest, k.asks("setp.lt.f32", [y, .Float(0.0)])])])
+    }
+    k.store_small(k.reach(dst, k.times(t, filled_up(width).to_i64(), i), 2), 0, v)
+    k.done("a picture's feed-forward step", threads, 0, 3, 0)
+}
+
+/// Gets queries, keys or values ready for `gaze_program`: adds fixed numbers, turns pairs by the patch's place if `turned`,
+/// multiplies them by `scale`, and leaves them in 16 bits side by side. Takes the vectors, the fixed numbers, a sine and a cosine for each
+/// pair of a head of every patch, and where the results go. Then floats from one vector to the next.
+pub fn turn_program(width: u64, head: u64, turned: bool, scale: f32) -> Program {
+    assert width % head == 0 && head % 4 == 0
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (x, more, angles, dst, stride) = (k.address(0), k.address(1), k.address(2), k.address(3), k.count(4))
+    let (t, i) = k.four_of(threads)
+    let (v, b) = (k.load4(k.reach(x, k.words("mad.lo.s32", [t, stride, i]), 4), 0), k.load4(k.reach(more, i, 4), 0))
+    for e in 0..4 { v[e] = k.reals("add.rn.f32", [v[e], b[e]]) }
+    if turned {
+        let turn = k.load4(k.reach(angles, k.times(t, head.to_i64(), k.words("rem.u32", [i, .Num(head.to_i64())])), 4), 0)
+        for p: u64 in 0..2 {
+            let (a, b, sin, cos) = (v[p * 2], v[p * 2 + 1], turn[p * 2], turn[p * 2 + 1])
+            v[p * 2] = k.reals("sub.rn.f32", [k.reals("mul.rn.f32", [a, cos]), k.reals("mul.rn.f32", [b, sin])])
+            v[p * 2 + 1] = k.reals("add.rn.f32", [k.reals("mul.rn.f32", [a, sin]), k.reals("mul.rn.f32", [b, cos])])
+        }
+    }
+    if scale != 1.0 { for e in 0..4 { v[e] = k.reals("mul.rn.f32", [v[e], .Float(scale)]) } }
+    k.store_small(k.reach(dst, k.times(t, width.to_i64(), i), 2), 0, v)
+    k.done("a picture's queries and keys", threads, 0, 4, 1)
+}
+
+/// Makes one vector of four patches': their average, or with `join` one four times as long, with the first number of all four,
+/// then the second and so on, left for the weight step. Takes the patches, four numbers of patches for every vector
+/// to make, as floats, and where those go.
+pub fn fours_program(width: u64, join: bool) -> Program {
+    let lots = if join { width } else { width / 4 }
+    let threads = even_threads(lots)
+    let k = Ptx.new()
+    let (x, fours, dst) = (k.address(0), k.address(1), k.address(2))
+    let (t, i) = k.four_of(threads)
+    let which = k.load4(k.reach(fours, t, 16), 0)
+    let from: Vec<Val> = []
+    for f in which { from.push(k.words("mul.lo.s32", [k.words("cvt.rzi.u32.f32", [f]), .Num(width.to_i64())])) }
+    if join {
+        let nth = k.words("shr.u32", [i, .Num(2)])
+        let v: [Val; 4] = [.Num(0), .Num(0), .Num(0), .Num(0)]
+        for e in 0..4 { v[e] = k.real(); k.load("ld.global.f32", v[e], k.reach(x, k.add(from[e], nth), 4), 0) }
+        k.store_small(k.reach(dst, k.times(t, filled_up(width * 4).to_i64(), i), 2), 0, v)
+    } else {
+        let sum = k.load4(k.reach(x, k.add(from[0], i), 4), 0)
+        for p in 1..4 { let v = k.load4(k.reach(x, k.add(from[p], i), 4), 0); for e in 0..4 { sum[e] = k.reals("add.rn.f32", [sum[e], v[e]]) } }
+        for e in 0..4 { sum[e] = k.reals("mul.rn.f32", [sum[e], .Float(0.25)]) }
+        k.store4(k.reach(dst, k.times(t, width.to_i64(), i), 4), 0, sum)
+    }
+    k.done("joining patches", threads, 0, 3, 0)
+}
+
+/// gaze.comp: attention between the patches of a picture, where every one of a window sees all others. x is 64 patches of
+/// the window, y the head. Takes queries, keys and values as `turn_program` leaves them, with queries divided by the square root of `head`,
+/// and where the answers go, which are left for the weight step. Then the window's first patch and how many it has.
+///
+/// It works as `look_program` does, but a group goes through the whole window by itself, so nothing has to be put
+/// together after it.
+pub fn gaze_program(width: u64, head: u64) -> Program {
+    assert head % 32 == 0 && head <= 128 && width % head == 0
+    let k = Ptx.new()
+    let (q, keys, values, dst) = (k.address(0), k.address(1), k.address(2), k.address(3))
+    let (from, count) = (k.count(4), k.count(5))
+    let (me, x, h) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let stage = k.stage()
+    // Sixteen bytes more for each row, so that the eight rows of a tile load don't all lie in the same bank.
+    let row = (head * 2 + 16).to_i64()
+    let share_row = (GAZERS * 2 + 16).to_i64()
+    let lot = GAZERS.to_i64()
+    // Shared memory: keys, values, queries, each query's share of each patch, and a number of each warp for each query.
+    let (at_values, at_asked, at_shares) = (lot * row, lot * row * 2, lot * row * 3)
+    let at_best = at_shares + lot * share_row
+
+    let warp = k.words("shr.u32", [me, .Num(5)])
+    let lane = k.words("and.b32", [me, .Num(31)])
+    // The tensor cores give a thread two neighbouring columns of rows `nth` and `nth` + 8.
+    let nth = k.words("shr.u32", [lane, .Num(2)])
+    let pair = k.words("shl.b32", [k.words("and.b32", [lane, .Num(3)]), .Num(1)])
+    let leads = k.asks("setp.eq.s32", [pair, .Num(0)])
+    let first = k.times(x, lot, .Num(0))
+    let start = k.times(h, head.to_i64(), .Num(0))
+
+    // Copies go to shared memory 16 bytes at a time. A thread has these pieces of rows.
+    let pieces: Vec<(Val, Val, Val)> = []
+    for j in 0..head / 32 {
+        let i = k.add(me, .Num((j * 256).to_i64()))
+        let (r, part) = (k.words("div.u32", [i, .Num((head / 8).to_i64())]), k.words("rem.u32", [i, .Num((head / 8).to_i64())]))
+        pieces.push((r, k.times(part, 8, start), k.times(r, row, k.times(part, 16, stage))))
+    }
+    let fetch = Gazing { pieces, from, last: k.words("sub.s32", [count, .Num(1)]), width: width.to_i64() }
+
+    // Where a thread's row of a tile begins.
+    let which = k.words("shr.u32", [lane, .Num(3)])
+    let below = k.times(k.words("and.b32", [which, .Num(1)]), 8, k.words("and.b32", [lane, .Num(7)]))
+    let beside = k.times(k.words("shr.u32", [which, .Num(1)]), 16, stage)
+    let left = k.times(below, row, beside)
+    let right_keys = k.times(k.times(warp, 8, k.words("and.b32", [lane, .Num(7)])), row, k.times(which, 16, stage))
+    // Every warp makes the scores of eight patches for all queries. Then two share four parts of the head's numbers, one with
+    // the first 32 queries and one with the others.
+    let half = k.words("and.b32", [warp, .Num(1)])
+    let later = k.asks("setp.eq.s32", [half, .Num(1)])
+    let quarter = k.words("shr.u32", [warp, .Num(1)])
+    let left_shares = k.times(k.times(half, 32, below), share_row, beside)
+    let right_values = k.times(below, row, k.times(quarter, (head / 2).to_i64(), stage))
+    let tiles = head / 32
+
+    let (top, sum, mixed): (Vec<Val>, Vec<Val>, Vec<Val>) = ([], [], [])
+    for _r: u64 in 0..8 { top.push(k.reals("mov.f32", [.Float(LEAST_)])); sum.push(k.reals("mov.f32", [.Float(0.0)])) }
+    for _i in 0..tiles * 8 { mixed.push(k.reals("mov.f32", [.Float(0.0)])) }
+
+    let p = k.words("mov.b32", [.Num(0)])
+    k.gazed_at(fetch, q, first, at_asked)
+    k.gazed_at(fetch, keys, p, 0)
+    let best = k.times(nth, 32, stage)
+    let mine_best = k.times(warp, 4, best)
+    let share_at = k.times(nth, share_row, k.times(k.times(warp, 8, pair), 2, stage))
+    let round = k.label()
+    k.fetched()
+    k.meet()
+    // Nobody needs the last values any more. The new ones are asked for now, though the scores come first.
+    k.gazed_at(fetch, values, p, at_values)
+    let scores: Vec<Val> = []
+    for _i: u64 in 0..16 { scores.push(k.reals("mov.f32", [.Float(0.0)])) }
+    for d in 0..head / 32 {
+        let b = [k.word(), k.word(), k.word(), k.word()]
+        k.tiles(b, right_keys, (d * 64).to_i64(), false)
+        for a: u64 in 0..4 {
+            let c = [scores[a * 4], scores[a * 4 + 1], scores[a * 4 + 2], scores[a * 4 + 3]]
+            for e: u64 in 0..2 { k.tensor_half(c, k.asked_tile(left, at_asked, a, d * 2 + e, row), [b[e * 2], b[e * 2 + 1]], c) }
+        }
+    }
+    // Past the window's end, the last patch comes again. That doesn't change the best score, and its share is 0.
+    let at0 = k.add(k.times(warp, 8, pair), p)
+    let there = [k.asks("setp.lt.s32", [at0, count]), k.asks("setp.lt.s32", [k.add(at0, .Num(1)), count])]
+    for r in 0..8 {
+        let most = k.pool("max.f32", k.reals("max.f32", [scores[r * 2], scores[r * 2 + 1]]), [1, 2])
+        k.only(leads, "st.shared.f32 ${spot_text(mine_best, at_best + (r * 256).to_i64())}, ${most.text()}")
+    }
+    k.fetched()
+    k.meet()
+    // Everyone is done with the keys.
+    k.op("add.s32", p, [p, .Num(lot)])
+    k.gazed_at(fetch, keys, p, 0)
+    let less: Vec<Val> = []
+    for r in 0..8 {
+        let high = k.reals("max.f32", [top[r], k.eight("max.f32", best, at_best + (r * 256).to_i64())])
+        less.push(k.exp(k.reals("sub.rn.f32", [top[r], high])))
+        k.op("mov.f32", top[r], [high])
+        k.op("mul.rn.f32", sum[r], [sum[r], less[r]])
+        let halves: Vec<Val> = []
+        for c in 0..2 {
+            let e = k.reals("selp.f32", [k.exp(k.reals("sub.rn.f32", [scores[r * 2 + c], high])), .Float(0.0), there[c]])
+            k.op("add.rn.f32", sum[r], [sum[r], e])
+            let s = k.half()
+            k.op("cvt.rn.f16.f32", s, [e])
+            halves.push(s)
+        }
+        k.line("st.shared.v2.b16 ${spot_text(share_at, at_shares + (r * 8).to_i64() * share_row)}, ${braced(halves)}")
+    }
+    k.meet()
+    let fade: Vec<Val> = []
+    for r in 0..4 { fade.push(k.reals("selp.f32", [less[r + 4], less[r], later])) }
+    for i in 0..mixed.len() { k.op("mul.rn.f32", mixed[i], [mixed[i], fade[i / 4 / tiles * 2 + i % 4 / 2]]) }
+    for d in 0..GAZERS / 16 {
+        let shares: Vec<[Val; 4]> = []
+        for a: u64 in 0..2 {
+            let to = [k.word(), k.word(), k.word(), k.word()]
+            k.tiles(to, left_shares, at_shares + (a * 16).to_i64() * share_row + (d * 32).to_i64(), false)
+            shares.push(to)
+        }
+        for c in 0..tiles {
+            let b = [k.word(), k.word()]
+            k.line("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 ${braced(b)}, ${spot_text(right_values, at_values + (d * 16).to_i64() * row + (c * 16).to_i64())}")
+            for a in 0..2 {
+                let m = (a * tiles + c) * 4
+                let to = [mixed[m], mixed[m + 1], mixed[m + 2], mixed[m + 3]]
+                k.tensor_half(to, shares[a], b, to)
+            }
+        }
+    }
+    k.again(round, k.asks("setp.lt.s32", [p, count]))
+    // The last keys asked for were one lot too many.
+    k.fetched()
+
+    for r in 0..8 {
+        let all = k.pool("add.rn.f32", sum[r], [1, 2])
+        k.only(leads, "st.shared.f32 ${spot_text(mine_best, at_best + (r * 256).to_i64())}, ${all.text()}")
+    }
+    k.meet()
+    let whole = k.times(half, 1024, best)
+    let answer = k.add(first, k.times(half, 32, nth))
+    let column = k.add(start, k.times(quarter, (head / 4).to_i64(), pair))
+    for r in 0..4 {
+        let all = k.eight("add.rn.f32", whole, at_best + (r * 256).to_i64())
+        let t = k.add(answer, .Num((r * 8).to_i64()))
+        let real = k.asks("setp.lt.s32", [t, count])
+        let to = k.reach(dst, k.times(k.words("add.s32", [t, from]), filled_up(width).to_i64(), column), 2)
+        for c in 0..tiles {
+            let m = (r / 2 * tiles + c) * 4 + r % 2 * 2
+            let two = [k.small(k.reals("div.rn.f32", [mixed[m], all])), k.small(k.reals("div.rn.f32", [mixed[m + 1], all]))]
+            k.only(real, "st.global.v2.b16 ${spot_text(to, (c * 16).to_i64())}, ${braced(two)}")
+        }
+    }
+    k.done("attention between patches", 256, (at_best + lot * 32).to_u64(), 4, 2)
+}
+
+/// A thread's part of fetching 64 patches of one head: for each of its pieces the patch among them, the place in its vector, and where
+/// it goes in shared memory.
+priv struct Gazing { pieces: Vec<(Val, Val, Val)>, from: Val, last: Val, width: i64 }
+
+/// Starts to copy the patches from the window's patch `p` on to `off` in shared memory. Past the last one, that is copied again.
+priv fn Ptx.gazed_at(mut k: Ptx, f: Gazing, base: Val, p: Val, off: i64) {
+    for (r, within, to) in f.pieces {
+        let t = k.words("add.s32", [k.words("min.s32", [k.words("add.s32", [p, r]), f.last]), f.from])
+        k.fetch16(to, off, k.reach(base, k.times(t, f.width, within), 2), 0)
+    }
+}
+
+// ---- Memory ----
+
+/// Where numbers are in the working memory while pictures are looked at, in bytes. `x`, `angles` and `fours` hold those of all pictures,
+/// the others of one at a time. `made` is for what the weight step makes, `looks` for queries, keys and values one after
+/// the other, and `packed` for vectors on their way to the weight step.
+@derive(Copy)
+priv struct GazeSpots { x: u64, made: u64, looks: u64, packed: u64, up: u64, angles: u64, fours: u64 }
+
+/// Where numbers go for `all` patches of `tokens` tokens, up to `one` of them in a picture, and how many bytes that takes.
+priv fn Eyes.gaze_spots(e: Eyes, all: u64, one: u64, tokens: u64) -> (GazeSpots, u64) {
+    let made = all * e.width * 4
+    let looks = made + one * std.num.max(e.width * 3, e.cell) * 4
+    let packed = looks + one * e.width * 6
+    let up = packed + std.num.max(one * filled_up(e.width), PORTION * filled_up(e.hidden)) * 2
+    let angles = up + PORTION * e.hidden * 4
+    let fours = angles + all * e.head * 4
+    // At the end the tokens' vectors lie at the start, and what the last three matrices make of them behind.
+    (GazeSpots { x: 0, made, looks, packed, up, angles, fours }, std.num.max(fours + all * 8, tokens * e.joined() * 6))
+}
+/// The largest side of the last three matrices, filled up.
+pub fn Eyes.joined(e: Eyes) -> u64 { filled_up(std.num.max(e.joint(), std.num.max(e.joins[1].cols, e.joins[2].cols))) }
+
+/// How many bytes the working memory has: enough for the largest picture, and for several pairs of a video's frames.
+priv fn Eyes.gaze_desk(e: Eyes) -> u64 {
+    let (n, frame) = (e.patches(), e.film.tokens * (if e.film.pooled { 16 } else { 4 }))
+    std.num.max(e.gaze_spots(n, n, n / 4).1, e.gaze_spots(frame * REELED, frame, e.film.tokens * REELED).1)
+}
+
+/// Whether the weight step takes this format, and whether `line_up_program` has to go first.
+priv fn gazes_well(t: Tensor) -> bool { t.cols % 32 == 0 && t.rows % 4 == 0 && (lines_up(t.kind) || t.kind == .BF16 || t.kind == .F16 || t.kind == .F32) }
+priv fn lines_up(kind: Kind) -> bool { kind == .Q8_0 || kind == .Q4_1 }
+/// Bytes of a matrix with its rows filled up, as `half_program` takes it.
+priv fn lined_size(t: Tensor) -> u64 { t.rows * (filled_up(t.cols) / 256) * half_block(t.kind) }
+
+/// Why the card can't look at pictures through CUDA with this file, or nothing if it can.
+pub fn Eyes.not_for_cuda(e: Eyes) -> Option<str> {
+    if e.width % 4 != 0 || e.hidden % 4 != 0 || e.cell % 4 != 0 || e.width % 16 != 0 { return .Some("the picture file has an odd shape") }
+    if e.head % 32 != 0 || e.head > 128 { return .Some("the picture file has heads of ${e.head} numbers") }
+    for y in e.layers { for t in y.parts() { if !gazes_well(t) { return .Some("the picture file has weights in a format or shape that blama's CUDA steps don't do") } } }
+    for t in e.joins { if !gazes_well(t) { return .Some("the picture file has weights in a format or shape that blama's CUDA steps don't do") } }
+    .None
+}
+
+/// Where the parts of a layer go, as they are in the file and lined up, with room for the largest of each. Then how many bytes one step's weights take
+/// either way.
+priv fn Eyes.gaze_places(e: Eyes) -> ([u64; 6], [u64; 6], u64, u64) {
+    let most: [(u64, u64); 6] = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+    for y in e.layers { let p = y.parts(); for i in 0..6 { let (raw, lined) = crossing(p[i]); most[i] = (std.num.max(most[i].0, raw), std.num.max(most[i].1, lined)) } }
+    let (raws, lines): ([u64; 6], [u64; 6]) = ([0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0])
+    let (raw, lined): (u64, u64) = (0, 0)
+    for i in 0..6 { raws[i] = raw; lines[i] = lined; raw += most[i].0; lined += most[i].1 }
+    for t in e.joins { let (a, b) = crossing(t); raw = std.num.max(raw, a); lined = std.num.max(lined, b) }
+    (raws, lines, raw, lined)
+}
+/// Bytes that `t` takes when it has crossed to the card, and lined up if it has to be.
+priv fn crossing(t: Tensor) -> (u64, u64) {
+    let lined = (lined_size(t) + APART - 1) / APART * APART
+    if lines_up(t.kind) { ((t.size() + APART - 1) / APART * APART, lined) } else { (lined, 0) }
+}
+
+/// Bytes of the card that looking at pictures takes.
+pub fn Eyes.cuda_size(e: Eyes) -> u64 {
+    let (_, _, raw, lined) = e.gaze_places()
+    e.gaze_desk() + raw + lined + (e.layers.len() * (e.width * 9 + e.hidden) + e.width * 4 + e.joint() + e.cells.len()) * 4
+}
+
+// ---- Looking ----
+
+/// Has the card that this model is on look at pictures, too. `d` is the picture file. If it can't, or gets something wrong, nothing is left of it.
+pub fn CudaModel.watch_pictures(mut g: CudaModel, e: Eyes, d: [u8]) needs { Cudas } fails { GpuFailure } {
+    if e.not_for_cuda() is .Some(why) { fail GpuFailure { what: why } }
+    // On Windows, a card that is too full doesn't refuse, but gets very slow.
+    let size = e.cuda_size()
+    if g.c.held + size > g.c.memory / 10 * 9 { fail GpuFailure { what: "it takes ${size / 1048576} MB, more than the model leaves of the card" } }
+    let v = g.c.watch_pictures(e)?
+    let why = try { v.prove(mut g.c, e, d)?; "" } catch { GpuFailure { what } => what }
+    if why != "" { v.close(mut g.c)?; fail GpuFailure { what: why } }
+    g.gaze.push(move v)
+}
+
+@derive(Copy)
+priv struct GazeNorms { attn: u64, ffn: u64, q: u64, k: u64, v: u64, o: u64, up: u64, down: u64 }
+
+/// What a card needs to look at pictures through CUDA.
+pub struct CudaGaze {
+    /// The working memory, biases and norms, the weights of the patches, and those that change: as they came, and lined up.
+    pub work: Span_, priv fixed: Span_, priv cells: Span_, priv raw: Span_, priv lined: Span_
+    priv raws: [u64; 6], priv lines: [u64; 6]
+    /// Two halves of the computer's memory that weights and pictures cross from in turns, and when the card is done with each.
+    priv stage: Near_, priv lot: u64, priv turn: u64, priv done: [Moment_; 2]
+    /// Addresses of each layer's fixed numbers, of those of the first and last norm, and of zeros.
+    priv norms: Vec<GazeNorms>, priv first: u64, priv last: u64, priv none: u64
+    priv weigh: Vec<(Halving, Kernel)>, priv line_up: Vec<(Kind, u64, Kernel)>, priv pixels: Kernel
+    /// The norm that leaves 32 bits, and the one that leaves 16.
+    priv level: Kernel, priv level_small: Kernel, priv gain: Kernel, priv gelu: Kernel, priv bend: [Kernel; 2]
+    priv queries: Kernel, priv keys: Kernel, priv values: Kernel, priv look: Kernel, priv pool: Kernel, priv join: Kernel
+}
+
+/// Gets the card ready to look at pictures. The working memory, by far the largest part, is set aside last, when nothing else can fail.
+pub fn Cuda.watch_pictures(mut c: Cuda, e: Eyes) -> CudaGaze needs { Cudas } fails { GpuFailure } {
+    if e.not_for_cuda() is .Some(why) { fail GpuFailure { what: why } }
+    let (raws, lines, raw, lined) = e.gaze_places()
+    let numbers: Vec<f32> = []
+    let places: Vec<[u64; 8]> = []
+    for y in e.layers {
+        places.push([tuck_level(mut numbers, y.attn_norm), tuck_level(mut numbers, y.ffn_norm), tuck(mut numbers, y.q_more), tuck(mut numbers, y.k_more), tuck(mut numbers, y.v_more), tuck(mut numbers, y.o_more), tuck(mut numbers, y.up_more), tuck(mut numbers, y.down_more)])
+    }
+    let first = tuck_level(mut numbers, e.first)
+    let last = tuck_level(mut numbers, e.last)
+    let none = tuck(mut numbers, Vec.filled(e.joint(), 0.0))
+    let fixed = c.span(numbers.len() * 4)?
+    c.write_f32(fixed, 0, numbers)?
+    let cells = c.span(e.cells.len() * 4)?
+    c.write_f32(cells, 0, e.cells)?
+    let norms: Vec<GazeNorms> = []
+    for p in places {
+        let at = [fixed.at + i * 4 for i in p]
+        norms.push(GazeNorms { attn: at[0], ffn: at[1], q: at[2], k: at[3], v: at[4], o: at[5], up: at[6], down: at[7] })
+    }
+    let (weigh, line_up): (Vec<(Halving, Kernel)>, Vec<(Kind, u64, Kernel)>) = ([], [])
+    let every: Vec<Tensor> = [e.joins[0], e.joins[1], e.joins[2]]
+    for y in e.layers { for t in y.parts() { every.push(t) } }
+    for t in every {
+        let known = false
+        for (s, _) in weigh { known = known || (s.kind == t.kind && s.cols == filled_up(t.cols)) }
+        if !known { for (tall, wide) in GAZE_SHAPES { let s = Halving { kind: t.kind, cols: filled_up(t.cols), tall, wide }; weigh.push((s, c.load(half_program(s))?)) } }
+        known = !lines_up(t.kind)
+        for (kind, cols, _) in line_up { known = known || (kind == t.kind && cols == t.cols) }
+        if !known { line_up.push((t.kind, t.cols, c.load(line_up_program(t.kind, t.cols))?)) }
+    }
+    let scale = 1.0 / std.f32.sqrt(e.head.to_f32())
+    CudaGaze {
+        fixed, cells, raw: c.span(raw)?, lined: c.span(lined)?, raws, lines,
+        stage: c.near(raw * 2)?, lot: raw, turn: 0, done: [c.moment()?, c.moment()?],
+        norms, first: fixed.at + first * 4, last: fixed.at + last * 4, none: fixed.at + none * 4,
+        weigh, line_up, pixels: c.load(lower_program(e.cell, e.width))?,
+        level: c.load(level_program(e.width, e.eps, false))?, level_small: c.load(level_program(e.width, e.eps, true))?, gain: c.load(gain_program(e.width))?,
+        gelu: c.load(gelu_program(e.hidden))?, bend: [c.load(gelu_program(e.joins[0].rows))?, c.load(gelu_program(e.joins[1].rows))?],
+        queries: c.load(turn_program(e.width, e.head, true, scale))?, keys: c.load(turn_program(e.width, e.head, true, 1.0))?, values: c.load(turn_program(e.width, e.head, false, 1.0))?,
+        look: c.load(gaze_program(e.width, e.head))?, pool: c.load(fours_program(e.width, false))?, join: c.load(fours_program(e.width, true))?,
+        work: c.span(e.gaze_desk())?,
+    }
+}
+
+/// Gives back the memory it took.
+pub fn CudaGaze.close(move v: CudaGaze, mut c: Cuda) needs { Cudas } fails { GpuFailure } {
+    for s in [v.work, v.fixed, v.cells, v.raw, v.lined] { c.drop_span(s)? }
+    let none = Near_ { at: 0, size: 0 }
+    std.mem.swap(mut none, mut v.stage)
+    c.drop_near(move none)?
+}
+
+/// The half of the stage to fill next, once the card is done with it.
+priv fn CudaGaze.next_half(mut v: CudaGaze, c: Cuda) -> u64 needs { Cudas } fails { GpuFailure } {
+    v.turn = 1 - v.turn
+    c.wait_for(v.done[v.turn])?
+    v.turn * v.lot
+}
+/// Puts `numbers` at byte `to` of the working memory.
+priv fn CudaGaze.send(mut v: CudaGaze, mut c: Cuda, to: u64, numbers: [f32]) needs { Cudas } fails { GpuFailure } {
+    let i: u64 = 0
+    while i < numbers.len() {
+        let n = std.num.min(numbers.len() - i, v.lot / 4)
+        let half = v.next_half(c)?
+        c.lay(v.stage, half, numbers[i..i + n])
+        c.bring(v.stage, half, v.work, to + i * 4, n * 4)?
+        c.set_moment(v.done[v.turn])?
+        i += n
+    }
+}
+/// Brings matrices of the file `d` over, each to its places in `raw` and `lined`, and answers their addresses for `weigh_16`.
+priv fn CudaGaze.bring(mut v: CudaGaze, mut c: Cuda, d: [u8], weights: [(Tensor, u64, u64)]) -> Vec<u64> needs { Cudas } fails { GpuFailure } {
+    let half = v.next_half(c)?
+    let out: Vec<u64> = []
+    for (t, raw, lined) in weights {
+        let (each, cut) = (t.stride(), !lines_up(t.kind) && t.cols % 256 != 0)
+        let size = if cut { lined_size(t) } else { t.size() }
+        if cut {
+            // Rows of floats are filled up here.
+            let none: Vec<f32> = Vec.filled(size / 4, 0.0)
+            c.lay(v.stage, half + raw, none)
+            for r in 0..t.rows { c.lay_bytes(v.stage, half + raw + r * (size / t.rows), d[t.at + r * each..t.at + (r + 1) * each]) }
+        } else { c.lay_bytes(v.stage, half + raw, d[t.at..t.at + size]) }
+        c.bring(v.stage, half + raw, v.raw, raw, size)?
+        out.push(if lines_up(t.kind) { v.lined.at + lined } else { v.raw.at + raw })
+    }
+    c.set_moment(v.done[v.turn])?
+    c.mark("picture weights crossing")?
+    for (t, raw, lined) in weights {
+        if !lines_up(t.kind) { continue }
+        if t.cols % 256 != 0 { c.fill(v.lined, lined, 0, lined_size(t) / 4)? }
+        for (kind, cols, kernel) in v.line_up { if kind == t.kind && cols == t.cols { c.run(kernel, [v.raw.at + raw, v.lined.at + lined], [(t.rows * (t.cols / 32)).to_u32()], (t.rows * (t.cols / 32) + 255) / 256, 1)? } }
+    }
+    c.mark("picture weights lining up")?
+    out
+}
+
+/// Multiplies `t`, whose weights `bring` left at `at`, by the `n` vectors at `x`. Results are `stride` floats apart from `to` on.
+priv fn CudaGaze.weigh_16(v: CudaGaze, mut c: Cuda, t: Tensor, at: u64, x: u64, to: u64, stride: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+    let big = GAZE_SHAPES[0]
+    let shape = if (t.rows + big.0 - 1) / big.0 * ((n + big.1 - 1) / big.1) >= 2 * c.cores { big } else { GAZE_SHAPES[1] }
+    for (s, kernel) in v.weigh {
+        if s != (Halving { kind: t.kind, cols: filled_up(t.cols), tall: shape.0, wide: shape.1 }) { continue }
+        c.run(kernel, [at, x, to], [t.rows.to_u32(), n.to_u32(), stride.to_u32()], (n + shape.1 - 1) / shape.1, (t.rows + shape.0 - 1) / shape.0)?
+        return
+    }
+    fail GpuFailure { what: "no step for a picture's matrix of ${t.rows} by ${t.cols}" }
+}
+/// Makes room at `at` in the working memory for `n` vectors of `width` numbers in 16 bits. Where they don't fill whole blocks,
+/// zeros have to follow each.
+priv fn CudaGaze.clear(v: CudaGaze, mut c: Cuda, at: u64, width: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+    if width % 256 != 0 { c.fill(v.work, at, 0, n * filled_up(width) / 2)? }
+}
+
+/// One of the pictures that are looked at together: where its patches and its tokens start, and what of `fours` is for averages and
+/// for joining.
+priv struct CudaGazed { walk: Walk, from: u64, n: u64, fours: u64, plain: u64, tokens: u64 }
+
+/// What the language model sees of a few pictures, as `Eyes.see` answers it for each. `d` is the picture file.
+pub fn CudaGaze.see(mut v: CudaGaze, mut c: Cuda, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Cudas } fails { GpuFailure } {
+    // A server's threads take turns.
+    c.use_here()?
+    let out: Vec<Vec<f32>> = []
+    while out.len() < many.len() {
+        // As many as there is room for. A single one always fits.
+        let (n, all, one, tokens): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        while out.len() + n < many.len() {
+            let p = many.get_view(out.len() + n)
+            let .Some(p) = p else { break }
+            let size = p.wide * p.high
+            let next = (all + size, std.num.max(one, size), tokens + p.tokens())
+            if e.gaze_spots(next.0, next.1, next.2).1 > v.work.size { break }
+            all = next.0
+            one = next.1
+            tokens = next.2
+            n += 1
+        }
+        if n == 0 { fail GpuFailure { what: "a picture is too large for the room there is" } }
+        for s in move v.see_some(mut c, e, d, many.slice(out.len(), out.len() + n), e.gaze_spots(all, one, tokens).0)? { out.push(move s) }
+    }
+    out
+}
+
+priv fn CudaGaze.see_some(mut v: CudaGaze, mut c: Cuda, e: Eyes, d: [u8], many: Vec<Shown>, s: GazeSpots) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Cudas } fails { GpuFailure } {
+    let (w, at) = (e.width, v.work.at)
+    let looks: Vec<CudaGazed> = []
+    let (n, tokens): (u64, u64) = (0, 0)
+    for p in many {
+        let size = p.wide * p.high
+        looks.push(CudaGazed { walk: Walk.of(p.wide, p.high, e.side), from: n, n: size, fours: s.fours + n * 8, plain: s.fours + n * 8 + size * 4, tokens })
+        n += size
+        tokens += p.tokens()
+    }
+    // Frames of a video are all of one size, so most of what they start from is the same.
+    let grounds: Vec<Ground> = []
+    for i in 0..many.len() {
+        let p = many[i]
+        let l = looks[i]
+        if grounds.len() == 0 || grounds[0].wide != p.wide || grounds[0].high != p.high || grounds[0].pooled != p.pooled { grounds = [e.ground(p, l.walk)] }
+        let x = s.x + l.from * w * 4
+        v.send(mut c, x, grounds[0].places)?
+        v.send(mut c, s.made, e.pixels(p, l.walk))?
+        v.send(mut c, s.angles + l.from * e.head * 4, grounds[0].angles)?
+        v.send(mut c, l.fours, grounds[0].fours)?
+        c.run(v.pixels, [v.cells.at, at + s.made, at + s.looks], [l.n.to_u32(), 1, e.cell.to_u32()], (w + 15) / 16, (l.n + 3) / 4)?
+        c.run(v.gain, [at + x, at + s.looks, v.none], [], parts_of(w), l.n)?
+        c.run(v.level, [at + x, at + x, v.first], [], l.n, 1)?
+        c.mark("picture pixels")?
+    }
+    for l in 0..e.layers.len() {
+        let y = e.layers.get_view(l)
+        let .Some(y) = y else { break }
+        let parts = y.parts()
+        let weights = v.bring(mut c, d, [(parts[i], v.raws[i], v.lines[i]) for i in 0..6])?
+        for p in looks { v.see_layer(mut c, e, y, l, weights, s, p)? }
+    }
+
+    // Patches become tokens, which end up one after the other at the start of the working memory. Those of a
+    // picture never reach the patches of a later one.
+    let long = filled_up(w * 4)
+    for i in 0..many.len() {
+        let l = looks[i]
+        let (x, size) = (at + s.x + l.from * w * 4, many[i].tokens())
+        c.run(v.level, [x, x, v.last], [], l.n, 1)?
+        v.clear(mut c, s.packed, w * 4, size)?
+        if many[i].pooled {
+            c.run(v.pool, [x, at + l.fours, at + s.made], [], parts_of(w), size * 4)?
+            c.run(v.join, [at + s.made, at + l.plain, at + s.packed], [], w / even_threads(w), size)?
+        } else { c.run(v.join, [x, at + l.fours, at + s.packed], [], w / even_threads(w), size)? }
+        c.carry(v.work, s.packed, v.work, l.tokens * long * 2, size * long * 2)?
+        c.mark("picture norms")?
+    }
+    // What the matrices take and what they make lie one after the other.
+    let made = tokens * e.joined() * 2
+    for i in 0..3 {
+        let t = e.joins[i]
+        let weights = v.bring(mut c, d, [(t, 0, 0)])?
+        v.weigh_16(mut c, t, weights[0], at, at + made, t.rows, tokens)?
+        c.mark("picture weights")?
+        if i == 2 { break }
+        v.clear(mut c, 0, t.rows, tokens)?
+        c.run(v.bend[i], [at + made, v.none, at], [], parts_of(t.rows), tokens)?
+        c.mark("picture feed-forward")?
+    }
+    let row = e.joins[2].rows
+    let all = c.read_f32(v.work, made, tokens * row)?
+    [std.slice.to_vec(all[looks[i].tokens * row..(looks[i].tokens + many[i].tokens()) * row]) for i in 0..many.len()]
+}
+
+/// Takes the patches of one picture through layer `l`, whose weights are at `weights`.
+priv fn CudaGaze.see_layer(v: CudaGaze, mut c: Cuda, e: Eyes, y: EyeLayer, l: u64, weights: Vec<u64>, s: GazeSpots, p: CudaGazed) needs { Cudas } fails { GpuFailure } {
+    let (w, n, at) = (e.width, p.n, v.work.at)
+    let (x, angles, made, packed, looks) = (at + s.x + p.from * w * 4, at + s.angles + p.from * e.head * 4, at + s.made, at + s.packed, at + s.looks)
+    let on = v.norms[l]
+    let each = parts_of(w)
+    v.clear(mut c, s.packed, w, n)?
+    c.run(v.level_small, [x, packed, on.attn], [], n, 1)?
+    c.mark("picture norms")?
+    let some = [(y.q, v.queries, on.q), (y.k, v.keys, on.k), (y.v, v.values, on.v)]
+    for i in 0..3 { v.weigh_16(mut c, some[i].0, weights[i], packed, made + i * w * 4, w * 3, n)? }
+    c.mark("picture weights")?
+    for i in 0..3 { c.run(some[i].1, [made + i * w * 4, some[i].2, angles, looks + i * n * w * 2], [(w * 3).to_u32()], each, n)? }
+    c.mark("picture queries and keys")?
+    let from: u64 = 0
+    let ends: Vec<u64> = if e.sees_all(l) { [n] } else { p.walk.ends.clone() }
+    v.clear(mut c, s.packed, w, n)?
+    for end in ends {
+        c.run(v.look, [looks, looks + n * w * 2, looks + n * w * 4, packed], [from.to_u32(), (end - from).to_u32()], (end - from + GAZERS - 1) / GAZERS, e.heads)?
+        from = end
+    }
+    c.mark(if e.sees_all(l) { "picture attention, all" } else { "picture attention, windows" })?
+    v.weigh_16(mut c, y.o, weights[3], packed, made, w, n)?
+    c.mark("picture weights")?
+    c.run(v.gain, [x, made, on.o], [], each, n)?
+    c.mark("picture norms")?
+    let t: u64 = 0
+    while t < n {
+        let some = std.num.min(n - t, PORTION)
+        v.clear(mut c, s.packed, w, some)?
+        c.run(v.level_small, [x + t * w * 4, packed, on.ffn], [], some, 1)?
+        c.mark("picture norms")?
+        v.weigh_16(mut c, y.up, weights[4], packed, at + s.up, e.hidden, some)?
+        c.mark("picture weights")?
+        v.clear(mut c, s.packed, e.hidden, some)?
+        c.run(v.gelu, [at + s.up, on.up, packed], [], parts_of(e.hidden), some)?
+        c.mark("picture feed-forward")?
+        v.weigh_16(mut c, y.down, weights[5], packed, made + t * w * 4, w, some)?
+        c.mark("picture weights")?
+        t += some
+    }
+    c.run(v.gain, [x, made, on.down], [], each, n)?
+    c.mark("picture norms")?
+}
+
+/// How far a sum of the weight step may be off, next to the size of all its products together. 16 bits have 11 digits, and
+/// tensor cores cut off what they can't hold.
+priv const OFF_16: f64 = 0.002
+
+/// Tries the programs on this card before anything depends on them: with numbers whose answers are known, and then every
+/// format's own weights on made-up vectors, next to plain sums. Fails if one is wrong.
+pub fn CudaGaze.prove(mut v: CudaGaze, mut c: Cuda, e: Eyes, d: [u8]) needs { Cudas } fails { GpuFailure } {
+    for t in gaze_cases() { let _ = c.try_case(t, 1)? }
+    c.stop_timing()
+    let (asked, seed): (Vec<(Kind, u64)>, u64) = ([], 29)
+    let y = e.layers.get_view(0)
+    let .Some(y) = y else { return }
+    let n: u64 = 40
+    for t in [y.q, y.k, y.v, y.o, y.up, y.down, e.joins[0], e.joins[1], e.joins[2]] {
+        if asked.contains((t.kind, t.cols)) { continue }
+        asked.push((t.kind, t.cols))
+        let long = filled_up(t.cols)
+        let x = [(a * 256.0).round() / 256.0 for a in mixed_up(mut seed, t.cols * n, 2.0)]
+        // The vectors, and behind them the answers of both shapes.
+        let halves: Vec<u8> = Vec.filled(n * long * 2, 0)
+        for r in 0..n { for i in 0..t.cols { let b = x[r * t.cols + i].to_f16().to_bits(); halves[(r * long + i) * 2] = (b & 255).to_u8(); halves[(r * long + i) * 2 + 1] = (b >> 8).to_u8() } }
+        c.write(v.work, 0, halves)?
+        let at = v.bring(mut c, d, [(t, 0, 0)])?
+        for (s, kernel) in v.weigh {
+            if s.kind != t.kind || s.cols != long { continue }
+            c.run(kernel, [at[0], v.work.at, v.work.at + halves.len()], [t.rows.to_u32(), n.to_u32(), t.rows.to_u32()], (n + s.wide - 1) / s.wide, (t.rows + s.tall - 1) / s.tall)?
+            let got = c.read_f32(v.work, halves.len(), n * t.rows)?
+            for r in [0u64, 1, t.rows / 2, t.rows - 1] {
+                let row: Vec<f32> = []
+                read_row(d, t, r, mut row)
+                for a in [0u64, n - 1] {
+                    let (sum, size): (f64, f64) = (0.0, 0.0)
+                    for i in 0..t.cols { let p = row[i].to_f64() * x[a * t.cols + i].to_f64(); sum += p; size += p.abs() }
+                    // Written so that what is no number counts as wrong.
+                    if !((got[a * t.rows + r].to_f64() - sum).abs() <= OFF_16 * size) { fail GpuFailure { what: "the weight step for pictures is wrong on this card (${t.rows} by ${t.cols}, row $r: ${got[a * t.rows + r]}, should be $sum)" } }
+                }
+            }
+        }
+    }
+}
