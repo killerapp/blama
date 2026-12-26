@@ -47,7 +47,17 @@ A picture is stretched to whole squares of 28 by 28 pixels, each of which become
 
 With `--gpu`, the card looks at pictures too. Their weights, 1.6 GB, stay in the computer's memory and cross to the card layer by layer for each picture, so that they take about 65 MB there instead of room for the conversation. Working on a picture takes the memory that is there for reading prompts; only with more than about 1,500 tokens for a picture does blama set aside more. On matrix hardware, blama compares its answers to a few questions with those of ordinary shaders at the start, and uses those if they differ. Without `--gpu` the processor does it, which is slow for Glimmer.
 
-With `--image-exact N`, a card with 8-bit matrix hardware looks in 16 bits for the first N layers only and in 8 for the others. The card makes bytes of a layer's weights when they arrive, 256 to a scale, and rounds the vectors as `--bulk fine` does (see below). That takes about 55 MB more. On an RTX 4090, `--image-exact 0` looked at a 20-second video in 4.3 seconds instead of 6.7, but what the model got differed by 43% of its size, though its answers stayed right. So all layers are in 16 bits unless you say otherwise.
+With `--image-exact N`, a card with 8-bit matrix hardware looks in 16 bits for the first N layers only and in 8 for the others. The card makes bytes of a layer's weights when they arrive, 256 to a scale, and rounds the vectors as `--bulk fine` does (see below). That takes about 55 MB more. It is faster, but moves what the model gets, so all layers are in 16 bits unless you say otherwise. Measured once on an RTX 4090 with Meta's INT4 Glimmer 1.5 and a 20-second video:
+
+| | Looking at the video | What the model gets, apart from 16 bits |
+|---|---|---|
+| 16 bits | 6.8 s | |
+| `--image-exact 20` | 5.2 s | 12% |
+| `--image-exact 10` | 4.7 s | 19% |
+| `--image-exact 5` | 4.4 s | 23% |
+| `--image-exact 0` | 4.2 s | 43% |
+
+What it said about the video was right each time. Of 12 questions about a page of small print and numbers (`tools/hard`), it got all right in 16 bits, with 10 and with 0, as llama.cpp did, so that page is too easy to tell them apart. For more speed, 10 is a good start.
 
 How much rounding moves was measured with Glimmer 1.0's picture file, whose picture part has the same shape, its weights brought to Q4_1 and Q8_0 with plain rounding, in an emulation on a processor. The numbers say how far the results are from those of unrounded vectors, as a share of their size:
 
