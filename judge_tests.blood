@@ -119,3 +119,21 @@ test "conversations side by side are read to the end, and what is wrong is forgo
         }
     } }
 }
+
+/// Passes without checking anything when Vulkan offers no card.
+test "a card reads a text the same 512 tokens at a time as 32 at a time" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        if cards.len() == 0 { return }
+        let (m, _r, d) = small_pair()
+        let mem = Memory.new(m, [Gpu.open(m, d, .None, .Some(0), 256, 0, [])?])
+        // One batch of 512, whose scores come in 16 parts, and one of 45 in 2.
+        assert mem.stride() == BATCH
+        let ids: Vec<u32> = [((i * 37 + i * i % 11) % 300).to_u32() for i in 0..BATCH + 45]
+        let small = m.sit(d, mut mem, ids, SCORED, [])?
+        let large = m.sit(d, mut mem, ids, mem.stride(), small)?
+        let v = weigh(small, large)
+        dbg(v.line())
+        assert (v.after - v.before).abs() < 0.001 && v.apart.abs() < 0.0001 && v.same > 0.98
+    } }
+}

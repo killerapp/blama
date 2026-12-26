@@ -423,7 +423,7 @@ test "the highest numbers are found on the card" {
             if cards.len() == 0 { return }
             // Fewer than one workgroup looks through, exactly as many, and a few times that and some more.
             for width: u64 in [300u64, 4096, 13001] {
-                for best: u64 in [1u64, 16, 40] {
+                for best: u64 in [1u64, 16, TOPS] {
                     // Few different numbers, so that many are equal.
                     for many: u64 in [17u64, 100000] { find_best(width, best, many, mut seed)? }
                 }

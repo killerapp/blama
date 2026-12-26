@@ -362,8 +362,8 @@ priv fn Seat.take_in(mut s: Seat, q: Request) -> (Vec<u32>, Vec<Framed>, Vec<Sce
 /// `now` counts nanoseconds from any start, `stamp` seconds from 1970.
 priv fn Reply.new(mut s: Seat, ask: Ask, move q: Request, now: u64, stamp: u64) -> Reply needs { std.sys.Process, std.sys.Fs } fails { BadChat } {
     let (ids, looks, scenes) = s.take_in(q)?
-    // The card hands back the likeliest `TOPS` tokens, so that is the most to choose from.
-    let k = ask.top_k ?? 0
+    // The card hands back the likeliest `TOPS` tokens, so that is the most to choose from. Unasked, it is as many as in llama-server.
+    let k = ask.top_k ?? 40
     let top_k = if k <= 0 { TOPS } else { std.num.min(k.to_u64(), TOPS) }
     let start = ask.seed ?? 1
     let seed = if start < 0 { random_step(now) } else { start.to_u64() }

@@ -8,7 +8,7 @@ test "the small steps' texts" {
         let n: u64 = 0
         for p in [
             rows_program(6656, 1e-5), norm_program(6656, 1e-5), join_program(6656, true, 1e-8, 1e-5), join_program(6656, false, 1e-8, 1e-5), heads_program(h), heads_program(Heading { keep: true, ..h }), heads_program(Heading { keep: true, apart: true, ..h }),
-            swish_program(19968), finals_program(202048, 0.196, 20.0), best_program(202048, 1, false), best_program(202048, 40, false), best_program(202048, 40, true),
+            swish_program(19968), finals_program(202048, 0.196, 20.0), best_program(202048, 1, false), best_program(202048, TOPS, false), best_program(202048, TOPS, true),
             lower_program(6656, 16), lower_program(6656, 4), raise_program(16, 4096), raise_program(4, 256),
         ] {
             std.sys.write_text("$to/steps-$n.ptx", p.text)?
@@ -54,7 +54,7 @@ test "the small steps are right on the paper NVIDIA card, 3" { assert cases_righ
 test "the small steps are right on the paper NVIDIA card, 4" { assert cases_right(step_cases(), 3) }
 
 test "the likeliest tokens' places are right on the paper NVIDIA card" {
-    for (t, width, best, lists) in [(lists_case(9000, 1), 9000u64, 1u64, true), (lists_case(5000, 40), 5000, 40, true), (choose_case(9000, 40), 9000, 40, false)] {
+    for (t, width, best, lists) in [(lists_case(9000, 1), 9000u64, 1u64, true), (lists_case(5000, TOPS), 5000, TOPS, true), (choose_case(9000, TOPS), 9000, TOPS, false)] {
         let (card, at) = t.run_on_paper()?
         let parts: u64 = if lists { (width + BEST_PART - 1) / BEST_PART } else { 1 }
         let got: Vec<u32> = []
