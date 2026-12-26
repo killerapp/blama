@@ -11,9 +11,9 @@ namespace blama
 /// How many places are marked.
 pub const MARKS: u64 = 4
 /// A new prompt may part from the old one a little before the old one's end, so this many tokens more are saved.
-priv const MARGIN: u64 = 128
+const MARGIN: u64 = 128
 /// Stands for no slot.
-priv const UNSAVED: u64 = std.u64.MAX
+const UNSAVED: u64 = std.u64.MAX
 
 /// A place in the conversation to go back to: the tokens from `from` up to `at` are saved in `slot`, or not yet.
 @derive(Copy, Eq, Hash)
@@ -46,7 +46,7 @@ pub fn Forget.new(window: u64, whole: bool) -> Forget {
 pub fn Forget.span(f: Forget) -> u64 { f.window + f.margin }
 
 /// Whether the token after `n` finds all it may look at in a memory that starts at `from`.
-priv fn Forget.sees(f: Forget, from: u64, n: u64) -> bool { n >= from && (from == 0 || n - from >= f.window) }
+fn Forget.sees(f: Forget, from: u64, n: u64) -> bool { n >= from && (from == 0 || n - from >= f.window) }
 
 /// Takes the conversation back to its first `n` tokens, or to fewer if what is needed there is gone. Answers how
 /// many are left. The rest has to be read again.
@@ -83,6 +83,9 @@ pub fn Forget.rewind(mut f: Forget, n: u64) -> u64 {
     if left < n { f.mark(n) }
     left
 }
+
+/// Starts anew with `held` tokens from the conversation's token `from` on, which are at the front of the memory.
+pub fn Forget.restart(mut f: Forget, from: u64, held: u64) { f.kept = Kept { from, held }; f.marks = []; f.back = .None }
 
 /// Marks the conversation's first `at` tokens as a point to go back to. They may still have to be read.
 pub fn Forget.mark(mut f: Forget, at: u64) {

@@ -85,7 +85,7 @@ Audio isn't possible: Glimmer has no part that hears, and Meta's page for it say
 ./blama model.gguf -p "Hello" --cuda        # through CUDA, on NVIDIA cards
 ```
 
-`--cuda` is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan. Pictures still go through Vulkan on the same card, which takes about 700 MB next to CUDA with `--image-max-tokens 4096` and about 230 with the usual 1,024. Where Vulkan can't, or that doesn't fit, blama says so and the processor looks at them, which is slow. This hasn't been tried on a real card yet.
+`--cuda` is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan. Pictures still go through Vulkan on the same card, which takes about 700 MB next to CUDA with `--image-max-tokens 4096` and about 230 with the usual 1,024. Where Vulkan can't, or that doesn't fit, blama says so and the processor looks at them, which is slow. On an RTX 4090 with `--image-max-tokens 4096`, the first token came 0.85 to 2.66 seconds after a question about one of three test pictures, and the card's memory reached 19,509 MiB at most.
 
 It has been timed once on an RTX 4090, on 25 December 2026, with Glimmer 1.5 and its drafter. Tokens a second, one run each:
 
@@ -226,6 +226,16 @@ What forgetting costs:
 
 `--remember-all` turns it off. That suits conversations whose earlier parts change often, if the card has the memory.
 
+### Going back to an earlier conversation
+
+A card only has room for a few conversations, so when no place is free for it, a prompt from another chat, or an app that asks for a title in between, used to mean reading everything again on the way back. With `--serve` and `--cuda`, blama first copies the conversation to the computer's own memory, and copies it back when a prompt goes on with it (`cuda_attic.blood`). Of the layers with a window, only what they can see from the end of the last prompt and from the end of the conversation is kept, and the drafter's memory comes along.
+
+- **What it takes:** about 14 MB for every 1,024 tokens, plus up to 190 MB for the layers with a window, plus what the drafter remembers. Without a drafter that makes roughly 270 MB for 11,700 tokens. `--cache-ram N` sets how many MB all of them may take together (4,096 unless you say otherwise, 0 for none, as with llama-server's option of that name). The memory is taken as it is needed, and is not given back before blama ends. The conversation unused for the longest goes first.
+- **What it saves:** on an RTX 4090 with the drafter, a reply in a conversation of 9,500 tokens began after 38 and 45 ms instead of 1.8 seconds, and in one of 5,800 after 42 ms instead of 1.1 seconds. About 25 ms of that went into reading the 16 or so new tokens. The first time a conversation is put away took 33 ms more, probably because the memory is set aside then.
+- **What it doesn't do:** conversations of fewer than 512 tokens are read again. A conversation can be taken up at the end of its last prompt, or anywhere after that as far as the prompt is the same. If something earlier was changed, all of it is read again, except in short conversations of up to about 2,000 tokens. `--gpu` without `--cuda` doesn't have this yet, and nothing outlasts blama itself.
+
+Replies can be worded differently than after rereading, as with any two ways to cut a prompt into batches: the numbers of a batch are rounded together. In the test above, 4 of 9 were. Saving itself changes nothing. `cuda_attic_tests.blood` follows every copy on a card made of Blood code, through 180 prompts in up to four mixed conversations, and compares conversations that came back with ones that were never interrupted: what the model and the drafter remember and the scores of the next batch are the same to the bit.
+
 ### With a LoRA
 
 ```sh
@@ -293,6 +303,8 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 
 `tools/forget.py` holds a long conversation with a small random model through the server, changes earlier parts of it, and wants the replies of a server that has just started.
 
+`tools/back.py` times going back to an earlier conversation through the server, and compares the replies with those of a server that keeps none: `python tools/back.py OUT.txt 10 ./blama model.gguf --cuda`.
+
 `tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming and refusals. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
 
 ## Files
@@ -313,6 +325,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `cuda_model.blood`, `cuda_pass.blood`: a Glimmer's weights and working numbers on such a card, and a whole pass through it
 - `cuda_read.blood`, `cuda_few.blood`, `cuda_round.blood`, `cuda_plan.blood`, `cuda_weigh.blood`: multiplying by its weights there, for many tokens and for a few, rounding vectors to 8 bits for that, and choosing between them. The first two follow ninfer's `fq4_gemm.cu` ([JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows), Apache License 2.0, in `LICENSE-ninfer`), rewritten as PTX and changed
 - `cuda_look.blood`, `cuda_steps.blood`, `cuda_past.blood`, `cuda_bend.blood`: attention there, the small steps between, what is remembered, and LoRAs
+- `cuda_talk.blood`, `cuda_attic.blood`: all that belongs to one conversation there, and conversations put away in the computer's memory
 - `cuda_draft.blood`, `cuda_half.blood`: the drafter there, and multiplying by its weights in 16 bits
 - `origin.blood`: recognising Meta's INT4 Glimmer by its weights
 - `trial.blood`: asking the card questions with known answers, and timing the variants

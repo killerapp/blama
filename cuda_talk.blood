@@ -5,7 +5,8 @@ namespace blama
 // conversation's may as well be parts of a larger piece.
 
 /// What a drafter remembers of a conversation: keys and values of each of its layers, and which part of the text those are.
-pub struct DraftPast { pub layers: Vec<(Span_, Span_)>, pub kept: Kept }
+/// `each` is how many bytes a token's keys take in one, and it looks back `window` tokens.
+pub struct DraftPast { pub layers: Vec<(Span_, Span_)>, pub kept: Kept, pub each: u64, pub window: u64 }
 
 pub struct CudaTalk {
     /// How many tokens it has. While `Memory` is at this one, its own `len` counts instead.
@@ -20,6 +21,8 @@ pub struct CudaTalk {
     pub untidy: Option<(u64, Vec<u64>)>
     /// One if there is a drafter.
     pub draft: Vec<DraftPast>
+    /// Its copy in the computer's memory, and how many of its first tokens are still those of that copy. See cuda_attic.blood.
+    pub stowed: Option<(u64, u64)> = .None
 }
 
 /// Bytes of a token's keys in one layer. Its values take as many.

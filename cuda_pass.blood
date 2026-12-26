@@ -30,6 +30,8 @@ pub struct CudaModel {
     pub talks: Vec<CudaTalk>
     /// Which of them it reads and guesses for. See `Memory.turn_to`.
     pub now: u64
+    /// Conversations in the computer's memory. It takes none until `limit` is set.
+    pub attic: Attic
     /// Whether layers with a window remember everything too.
     whole: bool
     /// How many it reads at once at most.
@@ -107,7 +109,7 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     }
     let stages: Vec<(Near_, Moment_)> = []
     for _i: u64 in 0..2 { stages.push((c.near(batch * (s.width + s.head) * 4)?, c.moment()?)) }
-    CudaModel { c: Cuda.on_paper(), shape: s, talks: move talks, now: 0, whole, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, benders: c.benders(m, batch)? }
+    CudaModel { c: Cuda.on_paper(), shape: s, talks: move talks, now: 0, attic: Attic.new(0), whole, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, benders: c.benders(m, batch)? }
 }
 
 /// The columns and rows of every matrix the weight step works on.
@@ -188,6 +190,8 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
         for b in parts { assert b.who != a.who }
         g.tidy_up(a.who)?
         g.grow(a.who, a.start + a.n)?
+        // From here on it differs from its copy in the attic.
+        if g.talks[a.who].stowed is .Some((id, same)) { g.talks[a.who].stowed = .Some((id, std.num.min(same, a.start))) }
         let part = Berthed { who: a.who, start: a.start, n: a.n, first, rolling: g.c.make_way(mut g.talks[a.who].past, a.start, a.n)?, far: .None, near: .None }
         if a.before.len() > 0 { part.far = .Some(sights_of(a.before, a.n, false, 0)); part.near = .Some(sights_of(a.before, a.n, false, s.window)) }
         let deep = depths_of(a.before, a.n)

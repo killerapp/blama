@@ -1,7 +1,7 @@
 namespace blama
 
 /// The small drafter of rollback_tests.blood with heads that CUDA's attention takes, and fixed numbers that all differ.
-priv fn draft_pair() -> (Model, Drafter, Vec<u8>) {
+pub fn draft_pair() -> (Model, Drafter, Vec<u8>) {
     let (m, r, d) = small_pair(512, 128)
     r.window = 10
     r.fuse_norm = near_one(1, 512)

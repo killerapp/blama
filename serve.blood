@@ -74,9 +74,9 @@ pub struct Cards { pub object: str, pub data: Vec<Card> }
 pub struct Seat { pub model: Model, pub mem: Memory, pub places: Vec<Place>, pub most: u64, pub room: u64, pub effort: Effort, pub guess: bool, pub guesses: u64, pub eyes: Option<Eyes> = .None, priv clock: u64 = 0, priv refused: u64 = 0 }
 
 /// A conversation in the model's memory, number so and so of `CudaModel.talks`: the tokens behind it, the reply that has it now, or 0, and
-/// when one last had it.
+/// when one last had it. Its last prompt was the first `asked` of those tokens.
 @derive(Eq, Show)
-pub struct Place { pub seen: Vec<u32> = [], pub taker: u64 = 0, pub used: u64 = 0 }
+pub struct Place { pub seen: Vec<u32> = [], pub asked: u64 = 0, pub taker: u64 = 0, pub used: u64 = 0 }
 
 /// How many tokens of `ids` come first in `seen` too. The last never counts: it is always read again, because its scores are what
 /// comes next.
@@ -120,7 +120,7 @@ priv fn Seat.place_for(mut s: Seat, ids: Vec<u32>, key: u64) -> Option<u64> need
 pub struct Reply {
     /// The prompt's `asked` tokens, then the `made` ones written so far. The model has read `at` of
     /// them.
-    ids: Vec<u32>, at: u64, asked: u64, priv made: u64, priv limit: u64, priv reused: u64
+    ids: Vec<u32>, at: u64, asked: u64, priv made: u64, priv limit: u64, reused: u64
     /// Its pictures and videos, and where they are in the prompt.
     priv scenes: Vec<Scene>, priv looks: Vec<Framed>
     /// Tells replies apart, and which of the model's conversations it has, once there is one for it.
@@ -379,15 +379,18 @@ pub fn Reply.due(r: Reply) -> Due {
 /// How many of the likeliest tokens it chooses from, or 0 for all.
 priv fn Reply.wants(r: Reply) -> u64 { if r.ear.guides() { 0 } else { r.taste.needs_top() } }
 
-/// Takes place `p`, and finds out how much of its conversation is there already.
-priv fn Reply.sit(mut r: Reply, mut s: Seat, p: u64) needs { std.sys.Clock } {
+/// Takes place `p`, and finds out how much of its conversation is there already, or in the attic. What the place had goes there if it
+/// was about something else.
+priv fn Reply.sit(mut r: Reply, mut s: Seat, p: u64) needs { std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
     // Waiting for a place isn't reading.
     r.began = std.sys.Clock.now()
     r.place = .Some(p)
     r.ahead = Ahead.new(s.guess, s.guesses)
     s.places[p].taker = r.key
     s.mem.turn_to(p)
-    r.at = s.mem.rewind(s.model, shared(s.places[p].seen, r.ids))
+    let same = s.mem.turn_up(mut s.places[p].seen, s.places[p].asked, r.ids)?
+    s.places[p].asked = r.asked
+    r.at = s.mem.rewind(s.model, same)
     s.places[p].seen.truncate(r.at)
     r.reused = r.at
 }
@@ -655,7 +658,7 @@ pub fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Vec<Sending> 
         if k.open[i].reply.place is .Some(_) { continue }
         k.busy = [k.open[i].id]
         let .Some(p) = k.seat.place_for(k.open[i].reply.ids, k.open[i].reply.key)? else { break }
-        k.open[i].reply.sit(mut k.seat, p)
+        k.open[i].reply.sit(mut k.seat, p)?
     }
     // Then whatever takes no work from the card. The next batch replaces the scores that some of it may need, so all of this comes before any.
     let out: Vec<Sending> = []
