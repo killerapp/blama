@@ -252,6 +252,15 @@ pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: Bytes8, with: Option
     CudaCase { program, given, counts: run.counts(rows, count), x: run.x, y: run.y, out: 6, want, slack: 0.0001, weights: ((run.to - run.from) * cols * count).to_f64() / 1000000000.0 }
 }
 
+/// The same with large groups, and those next to each other doing other rows for the same vectors.
+pub fn turned_case(rows: u64, cols: u64, count: u64, rounds: Bytes8) -> CudaCase {
+    let c = weigh_case(rows, cols, count, rounds, .Some(.Read(LARGE)))
+    c.program = read_program(cols, rounds, LARGE, true)
+    c.program.name = "$rows by $cols weights, $count tokens, the same vectors side by side"
+    std.mem.swap(mut c.x, mut c.y)
+    c
+}
+
 /// Small weight steps, for the pretend card and to begin with on a real one.
 pub fn weigh_cases() -> Vec<CudaCase> {
     let all: Vec<CudaCase> = []
@@ -264,7 +273,7 @@ pub fn weigh_cases() -> Vec<CudaCase> {
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 21
+pub const WEIGH_TIMINGS: u64 = 23
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
@@ -284,6 +293,9 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         // the weights twice as often.
         17 => weigh_case(rows, cols, 32, one, .Some(.Few(Sheet { wide: 2, down: 1, parts: 8 }))), 18 => weigh_case(rows, cols, 128, one, .Some(.Few(Sheet { wide: 2, down: 8, parts: 1 }))),
         // Prompts are read 1,024 tokens at a time, and small groups do the rows that would leave cores idle.
-        19 => weigh_case(rows, cols, 1024, one), _ => weigh_case(rows, cols, 1024, one, .Some(.Read(SMALL))),
+        19 => weigh_case(rows, cols, 1024, one), 20 => weigh_case(rows, cols, 1024, one, .Some(.Read(SMALL))),
+        // Whether fetching weights holds reading back. Turned round, 128 cores work on 128 different sets of rows at once instead of 8, and all
+        // weights go by before a set comes up again. The last has so few weights (29 MB) that they stay in a 4090's cache of 72 MB.
+        21 => turned_case(rows, cols, 2048, one), _ => weigh_case(8192, cols, 2048, one),
     }
 }

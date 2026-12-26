@@ -73,6 +73,12 @@ test "getting vectors ready for --bench-cuda is right" { for i: u64 in 0..4 { as
 
 test "the weight steps of --bench-cuda are right" { for t in weigh_cases() { t.on_paper()? } }
 
+test "large groups are right with rows and vectors the other way round" {
+    let t = turned_case(LARGE.rows() + 10, 768, LARGE.vectors() * 2 + 3, .Blocks(1))
+    assert t.x == 2 && t.y == 3
+    t.on_paper()?
+}
+
 test "a plan does every row once" {
     for rows: u64 in [16u64, 64, 100, 128, 256, 4096, 6656, 8704, 39936, 202048] { for count: u64 in [1u64, 8, 9, 16, 32, 33, 199, 200, 512, 1000, 2048] { for shared: u64 in [101376u64, 98304] {
         let next: u64 = 0
