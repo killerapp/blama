@@ -391,35 +391,67 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 
 ## Files
 
+The program is in `src/`, its tests are in `tests/` with the same folders, and `package.blood` at the top is where a build starts.
+
+### `src/`
+
+- `main.blood`: the command line
+
+### `src/server/`: what apps talk to
+
+- `serve.blood`: the server with OpenAI's chat
+- `api.blood`: the other ways to ask it, such as Anthropic's messages and plain completions, and the pages about its state
+- `responses.blood`: OpenAI's Responses, which newer agents use
+- `chat.blood`: conversation formats
+- `grammar.blood`, `schema.blood`: rules that a reply has to keep to, and making them from a JSON schema
+- `tools.blood`: read-only file tools a model may call, not connected to anything yet
+- `stand_in.blood`: llama-server's options that are passed over
+
+### `src/model/`: the model on the processor, and what every engine shares
+
 - `quant.blood`: number formats and matrix multiplication
 - `tokenizer.blood`, `unicode_table.blood`: text to tokens and back
 - `model.blood`: loading, the transformer itself, choosing tokens
+- `forget.blood`: what layers that only look back so far may forget, and going back to earlier text
+- `guess.blood`: guessing tokens ahead
+- `origin.blood`: recognising Meta's INT4 Glimmer by its weights
+- `judge.blood`: comparing 8-bit readings of a text with 16-bit ones
+
+### `src/vision/`: pictures and videos
+
 - `eyes.blood`: loading Glimmer's picture part, preparing pictures, and looking at them on the processor
 - `gaze.blood`: looking at them on a graphics card
 - `film.blood`: taking videos apart with ffmpeg
-- `gpu.blood`: the transformer on a graphics card
-- `forget.blood`: what layers that only look back so far may forget, and going back to earlier text
-- `guess.blood`: guessing tokens ahead
-- `draft.blood`: Glimmer's drafter, on the GPU
-- `judge.blood`: comparing 8-bit readings of a text with 16-bit ones
-- `layout.blood`: the variants of the matrix steps for one vector and for a few
-- `ptx.blood`, `cuda.blood`: the base of Ichor, the CUDA engine: writing programs for NVIDIA cards in PTX, and calling CUDA's driver (only used with `--cuda`)
+
+### `src/cuda/`: Ichor, the CUDA engine (only used with `--cuda`)
+
+- `ptx.blood`, `cuda.blood`: the base: writing programs for NVIDIA cards in PTX, and calling CUDA's driver
 - `cuda_model.blood`, `cuda_pass.blood`: a Glimmer's weights and working numbers on such a card, and a whole pass through it
 - `cuda_read.blood`, `cuda_few.blood`, `cuda_round.blood`, `cuda_plan.blood`, `cuda_weigh.blood`: multiplying by its weights there, for many tokens and for a few, rounding vectors to 8 bits for that, and choosing between them. The first two follow ninfer's `fq4_gemm.cu` ([JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows), Apache License 2.0, in `LICENSE-ninfer`), rewritten as PTX and changed
 - `cuda_look.blood`, `cuda_steps.blood`, `cuda_past.blood`, `cuda_bend.blood`: attention there, the small steps between, what is remembered, and LoRAs
 - `cuda_talk.blood`, `cuda_attic.blood`: all that belongs to one conversation there, and conversations put away in the computer's memory
 - `cuda_draft.blood`, `cuda_half.blood`: the drafter there, and multiplying by its weights in 16 bits
-- `origin.blood`: recognising Meta's INT4 Glimmer by its weights
+- `cuda_gaze.blood`: pictures and videos there
+- `cuda_bench.blood`, `cuda_*_cases.blood`: questions with known answers that a card is checked with
+
+### `src/vulkan/`: the older engine, not supported
+
+- `vulkan.blood`: calling the Vulkan driver
+- `gpu.blood`: the transformer on a graphics card
+- `draft.blood`: Glimmer's drafter, on the GPU
+- `recall.blood`, `prompt.blood`: attention for a few new tokens, and reading a prompt many tokens at once
+- `layout.blood`, `round.blood`: the variants of the matrix steps for one vector and for a few, and the shapes of the 8-bit step
 - `trial.blood`: asking the card questions with known answers, and timing the variants
 - `race.blood`: choosing between them, and the notes that later starts read
-- `vulkan.blood`: calling the Vulkan driver
-- `round.blood`: the shapes of the 8-bit step for rounds of guesses
-- `tools.blood`: read-only file tools a model may call, not connected to anything yet
-- `shaders/`: the GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
-- `chat.blood`: conversation formats
-- `grammar.blood`, `schema.blood`: rules that a reply has to keep to, and making them from a JSON schema
-- `serve.blood`, `main.blood`: the server with OpenAI's chat, and the command line
-- `api.blood`: the other ways to ask it, such as Anthropic's messages and plain completions, and the pages about its state
+- `bench.blood`, `recall_bench.blood`, `prompt_bench.blood`: timing those steps
+- `spirv.blood`: the compiled shaders
+
+### Elsewhere
+
+- `shaders/`: the Vulkan engine's GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
+- `tools/`: checks and measurements written in Python
+- `docs/`: [the documentation](docs/README.md)
+- `site/`: the website
 
 ## License
 

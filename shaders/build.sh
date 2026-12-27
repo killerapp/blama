@@ -22,4 +22,4 @@ for name in mul fast crowd many tensor norm join heads attend focus each lay con
         echo "]"
     } >> "$out"
 done
-mv "$out" ../spirv.blood
+mv "$out" ../src/vulkan/spirv.blood
