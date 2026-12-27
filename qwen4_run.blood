@@ -1,0 +1,527 @@
+namespace blama
+
+// Qwen 4 (llama.cpp's `qwen4exp`) computed on the processor, one token at a time. It is the answer
+// a card has to match, written to be read and not to be fast. Follows llama.cpp's
+// src/models/qwen4exp.cpp. The block that drafts the next tokens (MTP) is left out.
+
+/// Where one matrix is: `rows` rows of `cols` numbers, the experts' stacked one after another.
+@derive(Copy)
+priv struct Weight { part: u64, elem: u32, at: u64, cols: u64, rows: u64 }
+
+/// A model ready to run. It holds no weights: `files` gives the parts' bytes to each call.
+pub struct Qwen4Run {
+    pub facts: Qwen4
+    pub parts: Parts
+    eps: f32
+    base: f32
+    /// How many numbers of a head are turned by position.
+    turned: u64
+    eos: u64
+    ngram: u64
+    each: u64
+    filter: u64
+    /// Cells in one of the picker's blocks.
+    pool: u64
+    multipliers: Vec<u64> = []
+    starts: Vec<u64> = []
+    sizes: Vec<u64> = []
+}
+
+/// What one layer keeps of the tokens it has read.
+priv struct LayerPast {
+    /// Delta net: the last few inputs of its filter.
+    recent: Vec<f32> = []
+    /// N-gram table: the last few inputs of its filter, which the same layer keeps beside the other.
+    recalled: Vec<f32> = []
+    /// Delta net: a square matrix for each value head.
+    state: Vec<f32> = []
+    /// Attention: keys, values, the picker's keys, and one pooled picker's key for each full block.
+    keys: Vec<f32> = []
+    values: Vec<f32> = []
+    raw: Vec<f32> = []
+    pooled: Vec<f32> = []
+}
+
+pub struct Qwen4Past {
+    pub tokens: Vec<u32> = []
+    held: Vec<LayerPast> = []
+}
+
+pub fn Qwen4Past.new(m: Qwen4Run) -> Qwen4Past {
+    let p = Qwen4Past {}
+    for _il in 0..m.facts.layers { p.held.push(LayerPast {}) }
+    p
+}
+
+/// `d` is the first part and `parts` has all of them added.
+pub fn Qwen4Run.load(d: [u8], move parts: Parts) -> Qwen4Run fails { Unsupported } {
+    let facts = Qwen4.load(d, parts)?
+    let ple = facts.ple_layer is .Some(_)
+    let turned = count_of(d, "qwen4exp.rope.dimension_count")?
+    if turned % 2 != 0 || turned > facts.head || turned > facts.index_width { fail Unsupported { what: "$turned numbers turned by position" } }
+    if facts.value_heads % facts.key_heads != 0 || facts.heads % facts.kv_heads != 0 { fail Unsupported { what: "heads that don't divide" } }
+    if ple && count_of(d, "qwen4exp.ple.ngram_size")? != 0 {
+        let looked = (count_of(d, "qwen4exp.ple.ngram_size")? - 1) * count_of(d, "qwen4exp.ple.heads_per_ngram")?
+        if looked * facts.ple_width != facts.width { fail Unsupported { what: "an n-gram table that gives ${looked * facts.ple_width} numbers for a width of ${facts.width}" } }
+    }
+    let m = Qwen4Run {
+        facts, parts, turned,
+        pool: pool_of(d)?,
+        eps: gguf.get_f32(d, "qwen4exp.attention.layer_norm_rms_epsilon") ?? 1e-6,
+        base: gguf.get_f32(d, "qwen4exp.rope.freq_base") ?? 10000.0,
+        eos: if ple { count_of(d, "qwen4exp.ple.eos_token_id")? } else { 0 },
+        ngram: if ple { count_of(d, "qwen4exp.ple.ngram_size")? } else { 0 },
+        each: if ple { count_of(d, "qwen4exp.ple.heads_per_ngram")? } else { 0 },
+        filter: if ple { count_of(d, "qwen4exp.ple.conv_kernel")? } else { 0 },
+    }
+    if ple {
+        m.multipliers = numbers(d, "qwen4exp.ple.layer_multipliers")?
+        if m.multipliers.len() < m.ngram { fail Unsupported { what: "too few n-gram multipliers" } }
+        m.starts = numbers(d, "qwen4exp.ple.head_offsets")?
+        m.sizes = numbers(d, "qwen4exp.ple.head_vocab_sizes")?
+    }
+    for name in m.parts.names {
+        let .Some(h) = m.parts.held.get_cloned(name) else { continue }
+        if Kind.from_ggml(h.elem) is .None && Coded.from_ggml(h.elem) is .None { fail Unsupported { what: "number format ${h.elem} (tensor $name)" } }
+    }
+    m
+}
+
+/// The one size of block all the picking layers share.
+priv fn pool_of(d: [u8]) -> u64 fails { Unsupported } {
+    let pool: u64 = 0
+    for r in numbers(d, "qwen4exp.attention.compress_ratios")? {
+        if r == 0 { continue }
+        if pool != 0 && r != pool { fail Unsupported { what: "blocks of both $pool and $r tokens" } }
+        pool = r
+    }
+    if pool == 1 || pool > 4096 { fail Unsupported { what: "blocks of $pool tokens" } }
+    std.num.max(pool, 2)
+}
+
+priv fn Qwen4Run.has(m: Qwen4Run, name: str) -> bool { m.parts.held.contains(name) }
+
+/// Every tensor asked for here was checked when the model was loaded.
+priv fn Qwen4Run.weight(m: Qwen4Run, name: str) -> Weight {
+    let h = m.parts.held.get_cloned(name) ?? InPart { part: 0, elem: 0, dims: [0, 0, 0, 0], at: 0, bytes: 0 }
+    let dims = h.dims
+    Weight { part: h.part, elem: h.elem, at: h.at, cols: dims[0], rows: dims[1] * dims[2] * dims[3] }
+}
+
+/// Appends row `r` of `w` to `out`.
+priv fn weight_row(files: [[u8]], w: Weight, r: u64, mut out: Vec<f32>) {
+    let d = files[w.part]
+    if Kind.from_ggml(w.elem) is .Some(kind) {
+        read_row(d, Tensor { kind, at: w.at, cols: w.cols, rows: w.rows }, r, mut out)
+    } else if Coded.from_ggml(w.elem) is .Some(p) {
+        let stride = w.cols / p.span() * p.size()
+        unpack_row(p, d[w.at + r * stride..w.at + (r + 1) * stride], w.cols, mut out)
+    }
+}
+
+priv fn Qwen4Run.row(m: Qwen4Run, files: [[u8]], name: str, r: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    weight_row(files, m.weight(name), r, mut out)
+    out
+}
+
+/// All of a tensor, row after row.
+priv fn Qwen4Run.all(m: Qwen4Run, files: [[u8]], name: str) -> Vec<f32> {
+    let w = m.weight(name)
+    let out: Vec<f32> = []
+    for r in 0..w.rows { weight_row(files, w, r, mut out) }
+    out
+}
+
+priv fn dot_long(a: [f32], b: [f32]) -> f32 {
+    let s: f64 = 0.0
+    for i in 0..a.len() { s += (a[i] * b[i]).to_f64() }
+    s.to_f32()
+}
+
+priv fn rows_times(files: [[u8]], w: Weight, first: u64, x: [f32], mut out: [f32]) {
+    let row: Vec<f32> = []
+    for i in 0..out.len() {
+        row.clear()
+        weight_row(files, w, first + i, mut row)
+        out[i] = dot_long(row.view_of(), x)
+    }
+}
+
+/// Rows `first..first + count` of a matrix, each times `x`. Long ones are shared between threads.
+priv fn Qwen4Run.some(m: Qwen4Run, files: [[u8]], name: str, first: u64, count: u64, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let w = m.weight(name)
+    let out: Vec<f32> = Vec.filled(count, 0.0)
+    if count * w.cols < 100_000 {
+        rows_times(files, w, first, x, mut out.items.slice_mut(0, count))
+    } else {
+        let each = std.num.max(count / (std.tasks.Tasks.width() * 4), 16)
+        std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, count), each) { c, mut part =>
+            rows_times(files, w, first + c * each, x, mut part)
+        }
+    }
+    out
+}
+
+priv fn Qwen4Run.times(m: Qwen4Run, files: [[u8]], name: str, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    m.some(files, name, 0, m.weight(name).rows, x)
+}
+
+priv fn logistic(v: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-v)) }
+priv fn silu(v: f32) -> f32 { v * logistic(v) }
+priv fn softplus(v: f32) -> f32 { if v > 20.0 { v } else { std.f32.ln(1.0 + std.f32.exp(v)) } }
+
+/// Divides each run of `width` numbers by its root mean square, then multiplies by `by`.
+priv fn normed(x: [f32], width: u64, by: [f32], eps: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for g in 0..x.len() / width {
+        let s: f64 = 0.0
+        for v in x[g * width..(g + 1) * width] { s += (v * v).to_f64() }
+        let k = 1.0 / std.f32.sqrt((s / width.to_f64()).to_f32() + eps)
+        for i in g * width..(g + 1) * width { out.push(x[i] * k * by[i % by.len()]) }
+    }
+    out
+}
+
+/// Turns the first `rot` numbers of each run of `width` by the position `pos`.
+priv fn turn_by(mut x: Vec<f32>, width: u64, rot: u64, pos: u64, base: f32) {
+    let half = rot / 2
+    for g in 0..x.len() / width {
+        for i in 0..half {
+            let angle = pos.to_f32() * std.f32.pow(base, -2.0 * i.to_f32() / rot.to_f32())
+            let (s, c) = (std.f32.sin(angle), std.f32.cos(angle))
+            let (a, b) = (x[g * width + i], x[g * width + half + i])
+            x[g * width + i] = a * c - b * s
+            x[g * width + half + i] = a * s + b * c
+        }
+    }
+}
+
+/// The hyper-connection streams mixed into one, and how much of the answer goes back to each.
+priv fn Qwen4Run.mix(m: Qwen4Run, files: [[u8]], at: str, res: [f32]) -> (Vec<f32>, Vec<f32>) needs { std.tasks.Tasks } {
+    let n = m.facts.width
+    let hc = m.facts.streams
+    let low = m.facts.mixer
+    let norm = m.all(files, "${at}_norm.weight")
+    let x = normed(res, n, norm.view_of(), m.eps)
+    let down: Vec<f32> = []
+    let back: Vec<f32> = []
+    if m.has("${at}_down_inject.weight") {
+        let both = m.times(files, "${at}_down_inject.weight", x.view_of())
+        for i in 0..low { down.push(both[i]) }
+        for i in low..low + hc { back.push(both[i]) }
+    } else {
+        down = m.times(files, "${at}_down.weight", x.view_of())
+        if m.has("${at}_inject.weight") { back = m.times(files, "${at}_inject.weight", x.view_of()) }
+    }
+    let share = 1.0 / hc.to_f32()
+    for i in 0..down.len() { down[i] = silu(down[i] * share) }
+    for i in 0..back.len() { back[i] = back[i] * share }
+    let gate = m.times(files, "${at}_up.weight", down.view_of())
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for s in 0..hc { for i in 0..n { out[i] += x[s * n + i] * logistic(gate[s * n + i]) } }
+    for i in 0..n { out[i] = out[i] * share }
+    (out, back)
+}
+
+/// Adds a block's answer to every stream, each with its own weight.
+priv fn combine(mut res: Vec<f32>, out: [f32], back: [f32]) {
+    let n = out.len()
+    for s in 0..back.len() {
+        let w = 2.0 * logistic(back[s])
+        for i in 0..n { res[s * n + i] += out[i] * w }
+    }
+}
+
+/// `down(silu(gate x) * up x)`, from the rows of one expert or of the shared one.
+priv fn Qwen4Run.gated(m: Qwen4Run, files: [[u8]], gate: str, up: str, down: str, e: u64, inner: u64, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let g = m.some(files, gate, e * inner, inner, x)
+    let u = m.some(files, up, e * inner, inner, x)
+    for i in 0..inner { g[i] = silu(g[i]) * u[i] }
+    m.some(files, down, e * m.facts.width, m.facts.width, g.view_of())
+}
+
+/// The experts the router picks, and the one that always takes part.
+priv fn Qwen4Run.experts(m: Qwen4Run, files: [[u8]], b: str, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let chances = m.times(files, "$b.ffn_gate_inp.weight", x)
+    softmax(mut chances)
+    let taken: Vec<u64> = []
+    let sum: f32 = 0.0
+    for _k in 0..m.facts.used {
+        let best: u64 = 0
+        let top: f32 = -1.0
+        for e in 0..chances.len() {
+            let free = true
+            for t in taken { if t == e { free = false } }
+            if free && chances[e] > top { top = chances[e]; best = e }
+        }
+        taken.push(best)
+        sum += chances[best]
+    }
+    let out: Vec<f32> = Vec.filled(m.facts.width, 0.0)
+    for e in taken {
+        let y = m.gated(files, "$b.ffn_gate_exps.weight", "$b.ffn_up_exps.weight", "$b.ffn_down_exps.weight", e, m.facts.expert_width, x)
+        let w = chances[e] / std.num.max(sum, 0.00006103515625)
+        for i in 0..out.len() { out[i] += y[i] * w }
+    }
+    let y = m.gated(files, "$b.ffn_gate_shexp.weight", "$b.ffn_up_shexp.weight", "$b.ffn_down_shexp.weight", 0, m.facts.shared_width, x)
+    let share = logistic(m.times(files, "$b.ffn_gate_inp_shexp.weight", x)[0])
+    for i in 0..out.len() { out[i] += y[i] * share }
+    out
+}
+
+/// A layer that keeps a gated delta net's state.
+priv fn Qwen4Run.delta(m: Qwen4Run, files: [[u8]], b: str, x: [f32], mut h: LayerPast) -> Vec<f32> needs { std.tasks.Tasks } {
+    let size = m.facts.state
+    let asks = size * m.facts.key_heads
+    let heads = m.facts.value_heads
+    let values = size * heads
+    let channels = 2 * asks + values
+    let qkv: Vec<f32> = []
+    let z: Vec<f32> = []
+    if m.has("$b.attn_qkv_gate.weight") {
+        let all = m.times(files, "$b.attn_qkv_gate.weight", x)
+        for i in 0..channels { qkv.push(all[i]) }
+        for i in channels..channels + values { z.push(all[i]) }
+    } else {
+        qkv = m.times(files, "$b.attn_qkv.weight", x)
+        z = m.times(files, "$b.attn_gate.weight", x)
+    }
+    let beta: Vec<f32> = []
+    let alpha: Vec<f32> = []
+    if m.has("$b.ssm_beta_alpha.weight") {
+        let both = m.times(files, "$b.ssm_beta_alpha.weight", x)
+        for i in 0..heads { beta.push(both[i]) }
+        for i in heads..2 * heads { alpha.push(both[i]) }
+    } else {
+        beta = m.times(files, "$b.ssm_beta.weight", x)
+        alpha = m.times(files, "$b.ssm_alpha.weight", x)
+    }
+    let shift = m.all(files, "$b.ssm_dt.bias")
+    let decay = m.all(files, "$b.ssm_a")
+
+    // The filter looks at this token and the few before it, each channel on its own.
+    let back = m.facts.filter - 1
+    if h.recent.len() == 0 { h.recent = Vec.filled(back * channels, 0.0) }
+    h.recent.append_copy(qkv)
+    let filter = m.all(files, "$b.ssm_conv1d.weight")
+    let y: Vec<f32> = Vec.with_capacity(channels)
+    for c in 0..channels {
+        let s: f32 = 0.0
+        for k in 0..m.facts.filter { s += filter[c * m.facts.filter + k] * h.recent[k * channels + c] }
+        y.push(silu(s))
+    }
+    let kept: Vec<f32> = []
+    for i in channels..h.recent.len() { kept.push(h.recent[i]) }
+    h.recent = kept
+
+    // Queries and keys are brought to length one, head by head.
+    for g in 0..2 * m.facts.key_heads {
+        let s: f64 = 0.0
+        for i in g * size..(g + 1) * size { s += (y[i] * y[i]).to_f64() }
+        let k = 1.0 / std.f32.sqrt(s.to_f32() + m.eps)
+        for i in g * size..(g + 1) * size { y[i] = y[i] * k }
+    }
+    if h.state.len() == 0 { h.state = Vec.filled(size * size * heads, 0.0) }
+    let norm = m.all(files, "$b.ssm_norm.weight")
+    let answer: Vec<f32> = Vec.with_capacity(values)
+    for v in 0..heads {
+        let ask = (v % m.facts.key_heads) * size
+        let q = y[ask..ask + size]
+        let k = y[asks + ask..asks + ask + size]
+        let new = y[2 * asks + v * size..2 * asks + (v + 1) * size]
+        let fade = std.f32.exp(softplus(alpha[v] + shift[v]) * decay[v])
+        let step = logistic(beta[v])
+        let heard: Vec<f32> = Vec.with_capacity(size)
+        for j in 0..size {
+            let at = v * size * size + j * size
+            for i in at..at + size { h.state[i] = h.state[i] * fade }
+            let change = (new[j] - dot_long(h.state[at..at + size], k)) * step
+            for i in 0..size { h.state[at + i] += change * k[i] }
+            heard.push(dot_long(h.state[at..at + size], q) / std.f32.sqrt(size.to_f32()))
+        }
+        let out = normed(heard.view_of(), size, norm.view_of(), m.eps)
+        for i in 0..size { answer.push(out[i] * logistic(z[v * size + i])) }
+    }
+    m.times(files, "$b.ssm_out.weight", answer.view_of())
+}
+
+/// A layer that attends to the blocks of earlier tokens its picker scores highest, and to the
+/// tokens after the last full block.
+priv fn Qwen4Run.picking(m: Qwen4Run, files: [[u8]], b: str, x: [f32], pos: u64, pool: u64, mut h: LayerPast) -> Vec<f32> needs { std.tasks.Tasks } {
+    let head = m.facts.head
+    let heads = m.facts.heads
+    let kv = m.facts.kv_heads
+    let wide = m.facts.index_width
+
+    // The picker's keys, pooled when a block fills up.
+    let raw = m.times(files, "$b.indexer.k_proj.weight", x)
+    h.raw.append_copy(raw)
+    let blocks = (pos + 1) / pool
+    if (pos + 1) % pool == 0 {
+        let first = (blocks - 1) * pool
+        let mean: Vec<f32> = Vec.filled(wide, 0.0)
+        for c in first..first + pool { for i in 0..wide { mean[i] += h.raw[c * wide + i] } }
+        for i in 0..wide { mean[i] = mean[i] / pool.to_f32() }
+        let by = m.all(files, "$b.indexer.k_norm.weight")
+        let key = normed(mean.view_of(), wide, by.view_of(), m.eps)
+        turn_by(mut key, wide, m.turned, first, m.base)
+        h.pooled.append_copy(key)
+    }
+    let by = m.all(files, "$b.indexer.q_norm.weight")
+    let probe = normed(m.times(files, "$b.indexer.q_proj.weight", x).view_of(), wide, by.view_of(), m.eps)
+    turn_by(mut probe, wide, m.turned, pos, m.base)
+    let scores: Vec<f32> = []
+    for c in 0..blocks {
+        let s: f32 = 0.0
+        for g in 0..m.facts.index_heads {
+            s += std.num.max(dot_long(probe[g * wide..(g + 1) * wide], h.pooled[c * wide..(c + 1) * wide]), 0.0)
+        }
+        scores.push(s / std.f32.sqrt(wide.to_f32()))
+    }
+    let picked: Vec<bool> = Vec.filled(blocks, false)
+    for _k in 0..std.num.min(blocks, m.facts.budget / pool) {
+        let best: u64 = 0
+        let top: f32 = -1.0
+        for c in 0..blocks { if !picked[c] && scores[c] > top { top = scores[c]; best = c } }
+        picked[best] = true
+    }
+    let cells: Vec<u64> = []
+    for c in 0..blocks { if picked[c] { for i in c * pool..(c + 1) * pool { cells.push(i) } } }
+    for i in blocks * pool..pos + 1 { cells.push(i) }
+
+    // Queries come with their gates, head by head.
+    let asks: Vec<f32> = []
+    let gates: Vec<f32> = []
+    let new_keys: Vec<f32> = []
+    let new_values: Vec<f32> = []
+    let both: Vec<f32> = []
+    if m.has("$b.attn_qkv.weight") {
+        let all = m.times(files, "$b.attn_qkv.weight", x)
+        for i in 0..2 * head * heads { both.push(all[i]) }
+        for i in 0..head * kv { new_keys.push(all[2 * head * heads + i]) }
+        for i in 0..head * kv { new_values.push(all[2 * head * heads + head * kv + i]) }
+    } else {
+        both = m.times(files, "$b.attn_q.weight", x)
+        new_keys = m.times(files, "$b.attn_k.weight", x)
+        new_values = m.times(files, "$b.attn_v.weight", x)
+    }
+    for g in 0..heads {
+        for i in 0..head { asks.push(both[2 * head * g + i]) }
+        for i in 0..head { gates.push(both[2 * head * g + head + i]) }
+    }
+    let q_by = m.all(files, "$b.attn_q_norm.weight")
+    let k_by = m.all(files, "$b.attn_k_norm.weight")
+    let q = normed(asks.view_of(), head, q_by.view_of(), m.eps)
+    let k = normed(new_keys.view_of(), head, k_by.view_of(), m.eps)
+    turn_by(mut q, head, m.turned, pos, m.base)
+    turn_by(mut k, head, m.turned, pos, m.base)
+    h.keys.append_copy(k)
+    h.values.append_copy(new_values)
+
+    let answer: Vec<f32> = Vec.filled(head * heads, 0.0)
+    let scale = 1.0 / std.f32.sqrt(head.to_f32())
+    for g in 0..heads {
+        let group = g / (heads / kv)
+        let ask = q[g * head..(g + 1) * head]
+        let w: Vec<f32> = Vec.with_capacity(cells.len())
+        for c in cells {
+            let at = (c * kv + group) * head
+            w.push(dot_long(ask, h.keys[at..at + head]) * scale)
+        }
+        softmax(mut w)
+        for n in 0..cells.len() {
+            let at = (cells[n] * kv + group) * head
+            for i in 0..head { answer[g * head + i] += w[n] * h.values[at + i] }
+        }
+    }
+    for i in 0..answer.len() { answer[i] = answer[i] * logistic(gates[i]) }
+    m.times(files, "$b.attn_output.weight", answer.view_of())
+}
+
+/// The rows of the n-gram table that the last token and the ones before it point to.
+@overflow(wrap)
+priv fn Qwen4Run.grams(m: Qwen4Run, tokens: [u32]) -> Vec<u64> {
+    let at = tokens.len() - 1
+    // An end of text, or the start, cuts off everything before it.
+    let context: Vec<u64> = [tokens[at].to_u64()]
+    let cut = false
+    for s in 1..m.ngram {
+        let t = if cut || s > at { m.eos } else { tokens[at - s].to_u64() }
+        if t == m.eos { cut = true }
+        context.push(t)
+    }
+    let out: Vec<u64> = []
+    for n in 2..m.ngram + 1 {
+        let mixed = context[0] * m.multipliers[0]
+        for j in 1..n { mixed = mixed ^ (context[j] * m.multipliers[j]) }
+        for g in 0..m.each {
+            let head = (n - 2) * m.each + g
+            out.push(mixed % m.sizes[head] + m.starts[head])
+        }
+    }
+    out
+}
+
+/// Adds what the n-gram table has to say to every stream.
+priv fn Qwen4Run.recall(m: Qwen4Run, files: [[u8]], b: str, tokens: [u32], mut res: Vec<f32>, mut h: LayerPast) needs { std.tasks.Tasks } {
+    let n = m.facts.width
+    let hc = m.facts.streams
+    let all = hc * n
+    let found: Vec<f32> = []
+    for r in m.grams(tokens) { found.append_copy(m.row(files, "per_layer_token_embd.weight", r)) }
+    if m.has("per_layer_token_embd.scale") {
+        let s = m.all(files, "per_layer_token_embd.scale")[0]
+        for i in 0..found.len() { found[i] = found[i] * s }
+    }
+    let key_by = m.all(files, "$b.ple_norm_key.weight")
+    let ask_by = m.all(files, "$b.ple_norm_query.weight")
+    let conv_by = m.all(files, "$b.ple_norm_conv.weight")
+    let key = normed(m.times(files, "$b.ple_key.weight", found.view_of()).view_of(), n, key_by.view_of(), m.eps)
+    let ask = normed(res.view_of(), n, ask_by.view_of(), m.eps)
+    let value = m.times(files, "$b.ple_value.weight", found.view_of())
+    let gated: Vec<f32> = Vec.with_capacity(all)
+    for s in 0..hc {
+        let dot = dot_long(key[s * n..(s + 1) * n], ask[s * n..(s + 1) * n]) / std.f32.sqrt(n.to_f32())
+        let size = std.f32.sqrt(std.num.max(if dot < 0.0 { -dot } else { dot }, 0.000001))
+        let gate = logistic(if dot > 0.0 { size } else if dot < 0.0 { -size } else { 0.0 })
+        for i in 0..n { gated.push(value[i] * gate) }
+    }
+    // A filter over this token and every `ngram`th one before it, each channel on its own.
+    let back = (m.filter - 1) * m.ngram
+    if h.recalled.len() == 0 { h.recalled = Vec.filled(back * all, 0.0) }
+    h.recalled.append_copy(normed(gated.view_of(), n, conv_by.view_of(), m.eps))
+    let filter = m.all(files, "$b.ple_conv1d.weight")
+    for c in 0..all {
+        let s: f32 = 0.0
+        for k in 0..m.filter { s += filter[c * m.filter + k] * h.recalled[k * m.ngram * all + c] }
+        res[c] += gated[c] + silu(s)
+    }
+    let kept: Vec<f32> = []
+    for i in all..h.recalled.len() { kept.push(h.recalled[i]) }
+    h.recalled = kept
+}
+
+/// Reads one more token and answers a score for every word that could come next.
+pub fn Qwen4Run.read(m: Qwen4Run, files: [[u8]], mut past: Qwen4Past, token: u32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let pos = past.tokens.len()
+    past.tokens.push(token)
+    let n = m.facts.width
+    let word = m.row(files, "token_embd.weight", token.to_u64())
+    let res: Vec<f32> = []
+    for _s in 0..m.facts.streams { res.append_copy(word) }
+    for il in 0..m.facts.layers {
+        let b = "blk.$il"
+        if m.facts.ple_layer is .Some(at) && at == il { m.recall(files, b, past.tokens.view_of(), mut res, mut past.held[il]) }
+        let (x, back) = m.mix(files, "$b.hc_attn", res.view_of())
+        let y = if m.facts.sparse[il] { m.picking(files, b, x.view_of(), pos, m.pool, mut past.held[il]) }
+                else { m.delta(files, b, x.view_of(), mut past.held[il]) }
+        combine(mut res, y.view_of(), back.view_of())
+        let (x2, back2) = m.mix(files, "$b.hc_ffn", res.view_of())
+        let z = m.experts(files, b, x2.view_of())
+        combine(mut res, z.view_of(), back2.view_of())
+    }
+    let (last, _none) = m.mix(files, "output_hc", res.view_of())
+    let out = if m.has("output.weight") { "output.weight" } else { "token_embd.weight" }
+    m.times(files, out, last.view_of())
+}

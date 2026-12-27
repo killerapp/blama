@@ -45,14 +45,14 @@ priv fn fact(d: [u8], key: str) -> u64 fails { Unsupported } {
     fail Unsupported { what: "file without $key" }
 }
 
-priv fn count_of(d: [u8], key: str) -> u64 fails { Unsupported } {
+fn count_of(d: [u8], key: str) -> u64 fails { Unsupported } {
     let n = fact(d, key)?
     if n == 0 || n > 0x4000_0000 { fail Unsupported { what: "$key of $n" } }
     n
 }
 
 /// An array of whole numbers, none below zero.
-priv fn numbers(d: [u8], key: str) -> Vec<u64> fails { Unsupported } {
+fn numbers(d: [u8], key: str) -> Vec<u64> fails { Unsupported } {
     let .Some(e) = gguf.find_kv(d, key) else { fail Unsupported { what: "file without $key" } }
     let .Some(a) = e.as_array_info(d) else { fail Unsupported { what: "$key, which isn't a list" } }
     let size = a.elem_type.scalar_size()
