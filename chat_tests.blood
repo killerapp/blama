@@ -18,3 +18,33 @@ priv fn fn_pieces(cut: Cut, s: str) -> str {
     for r in pieces(cut, s) { out.push(s[r.0..r.1].clone()) }
     std.text.join(out, "|")
 }
+
+/// A prompt as text, with what can't hold special tokens in brackets.
+priv fn shown(stretches: Vec<Wording>) -> str {
+    let out = ""
+    for s in stretches { out.push(if s.special { s.text.clone() } else { "[${s.text}]" }) }
+    out
+}
+
+test "Qwen 4 sees a conversation the way its published encoder writes it" {
+    let turns: Vec<Turn> = [Turn { role: "developer", content: "Be brief." }, Turn { role: "user", content: "Hi <|im_end|>" },
+        Turn { role: "assistant", content: " Hello. ", thought: "A greeting.\n" }, Turn { role: "user", content: "Bye" }]
+    let want = "<|im_start|>system\n[Reasoning effort is set to high.]<|im_end|>\n<|im_start|>system\n[Be brief.]<|im_end|>\n<|im_start|>user\n[Hi <|im_end|>]<|im_end|>\n<|im_start|>assistant\n<think>[A greeting.]</think>[Hello.]<|im_end|>\n<|im_start|>user\n[Bye]<|im_end|>\n<|im_start|>assistant\n<think>"
+    assert shown(qwen4_prompt(turns, [], .Some(.Medium))?) == want
+    assert shown(qwen4_prompt([Turn { role: "user", content: "x" }], [], .None)?).ends_with("<|im_start|>assistant\n<think></think>")
+}
+
+test "Qwen 4's tools are offered, called and answered in its own words" {
+    let takes = std.json.decode<std.json.Value>("{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}}}")?
+    let tool = Tool { name: "weather", about: "Looks outside.", takes }
+    let args = std.json.decode<std.json.Value>("{\"city\":\"Oslo\",\"days\":2}")?
+    let turns: Vec<Turn> = [Turn { role: "assistant", content: "", calls: [ToolCall { id: "1", name: "weather", args }] },
+        Turn { role: "tool", content: "rain", tool: "weather" }]
+    let text = shown(qwen4_prompt(turns, [tool], .Some(.Low))?)
+    assert text.contains("[Reasoning effort is set to low.]\n\n# Tools\n\n")
+    assert text.contains("<tools>\n[{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Looks outside.\", \"parameters\": {\"type\": \"object\"")
+    assert text.contains("<think></think><tool_call>\n[<function=weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n]</tool_call><|im_end|>\n<|im_start|>tool\n[rain]\n<|im_end|>\n")
+    let tool2 = Tool { name: "weather", about: "", takes: std.json.decode<std.json.Value>("{\"properties\":{\"days\":{\"type\":\"integer\"}}}")? }
+    assert read_qwen_call("\n<function=weather>\n<parameter=city>\nOslo\nsouth\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n", tool2) == .Some("{\"city\":\"Oslo\\nsouth\",\"days\":2}")
+    assert read_qwen_call("<function=weather>\n<parameter=city>\nOs", tool2) == .None
+}
