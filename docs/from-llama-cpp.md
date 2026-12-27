@@ -79,6 +79,6 @@ models:
 
 ## What you gain, and what you give up
 
-On one RTX 4090, blama read prompts 1.5 to 1.9 times as fast as llama.cpp build b13729 and wrote 1.2 to 1.5 times as fast. That is [six runs on one computer](status.md#speed), so try your own prompts. You give up everything a mature project has: other models, other cards, Macs, years of testing, and people who can help.
+On one RTX 4090, blama read prompts 1.5 to 1.9 times as fast as llama.cpp build b13729 and wrote 1.2 to 1.5 times as fast at temperature 0, and 1.2 to 1.3 times at Glimmer's own 1.0. That is [a few runs on one computer](status.md#speed), so try your own prompts. You give up everything a mature project has: other models, other cards, Macs, years of testing, and people who can help.
 
 llama.cpp is MIT licensed. blama follows its file format, tokenizer rules and arithmetic, and wouldn't exist without it.

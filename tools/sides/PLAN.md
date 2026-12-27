@@ -29,6 +29,22 @@ A first go that morning ran while a narration was being recorded on the same com
 
 llama.cpp's log, from one more start with `-lv 4`, says that all 53 layers of the model and all 6 of the drafter were on the card, as were the memory of the conversation, in 16 bits, and the picture part, with flash attention on. Only 721 MiB of the model stayed with the processor, which is the size of its table of tokens. llama.cpp still used 8 to 16 processor cores while it read prompts. The log doesn't say what for. Threads that wait for the card would look like that, but nobody has checked.
 
+### At other temperatures, and with more thinking
+
+All of the above was asked at temperature 0 and with little thinking (`low`), the same for both engines. The same day, a build of the main branch with Blood 0.0.25 (`aacefd7`) played `writing` and `people` ten times at two more temperatures, half with each engine first. That build is as fast as `72bc69a`: writing, five times in both orders, was within about 4% for every task.
+
+| Tokens a second, blama and llama.cpp | temperature 0.8 | 1.0, Glimmer's own |
+|---|---|---|
+| code | 168 and 133 | 163 and 128 |
+| a story | 90 and 67 | 85 and 64 |
+| an explanation | 117 and 87 | 114 and 90 |
+| a table | 288 and 241 | 284 and 237 |
+| 4 people together | 234 and 196 | 234 and 193 |
+
+So with the temperature that apps get when they name none, blama wrote 1.2 to 1.3 times as fast. In every order its median was ahead, but at 1.0 single tries of code and tables overlapped. With 4 people, the longest wait for a first token was no shorter than llama.cpp's.
+
+`thinking` asks four short questions with known answers. Both engines had all of them right at `low` and at `xhigh`. Until the answer began, blama took 0.2 to 0.7 s at `low` and 0.9 to 1.7 s at `xhigh`, and llama.cpp 0.4 to 0.5 s and 1.7 to 2.4 s. Each was played only twice, and the questions are too easy to show what more thinking is good for.
+
 The rows of `people` ask different things: one person asks for code, the second for a story, which is slower for both engines. So compare the engines within a row, not one row with the next. By the speeds in `writing`, blama would have needed about 1.8 times as long to answer the four one after the other, and llama.cpp 1.9 times. So llama.cpp gains a little more from sharing, from a lower start.
 
 Every scene asks for something with a known answer where it can, so speed bought with mistakes shows up.

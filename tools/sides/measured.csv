@@ -21,6 +21,34 @@ people,"2 at once, all together",tokens/s,higher,173,121,blama,163 to 177,114 to
 people,"2 at once, longest wait for a first token",s,lower,0.13,0.19,blama,0.13 to 0.15,0.18 to 0.23,6,72bc69a,b13729,2026-12-27,yes,
 people,"4 at once, all together",tokens/s,higher,263,204,blama,253 to 277,189 to 211,6,72bc69a,b13729,2026-12-27,yes,
 people,"4 at once, longest wait for a first token",s,lower,0.29,0.28,not clear,0.29 to 0.33,0.27 to 0.30,6,72bc69a,b13729,2026-12-27,yes,
+writing,"writing: code, temperature 0.8",tokens/s,higher,168,133,blama,158 to 200,117 to 150,10,aacefd7,b13729,2026-12-27,yes,
+writing,"writing: story, temperature 0.8",tokens/s,higher,90,67,blama,83 to 96,61 to 72,10,aacefd7,b13729,2026-12-27,yes,
+writing,"writing: explaining, temperature 0.8",tokens/s,higher,117,87,blama,109 to 126,84 to 102,10,aacefd7,b13729,2026-12-27,yes,
+writing,"writing: table, temperature 0.8",tokens/s,higher,288,241,blama,265 to 324,205 to 258,10,aacefd7,b13729,2026-12-27,yes,
+people,"1 at once, all together, temperature 0.8",tokens/s,higher,160,122,not clear,138 to 176,98 to 140,10,aacefd7,b13729,2026-12-27,yes,
+people,"1 at once, longest wait for a first token, temperature 0.8",s,lower,0.07,0.18,blama,0.06 to 0.11,0.15 to 0.20,10,aacefd7,b13729,2026-12-27,yes,
+people,"2 at once, all together, temperature 0.8",tokens/s,higher,156,119,blama,150 to 179,108 to 129,10,aacefd7,b13729,2026-12-27,yes,
+people,"2 at once, longest wait for a first token, temperature 0.8",s,lower,0.14,0.20,blama,0.13 to 0.17,0.18 to 0.29,10,aacefd7,b13729,2026-12-27,yes,
+people,"4 at once, all together, temperature 0.8",tokens/s,higher,234,196,blama,218 to 251,187 to 204,10,aacefd7,b13729,2026-12-27,yes,
+people,"4 at once, longest wait for a first token, temperature 0.8",s,lower,0.29,0.28,same,0.29 to 0.38,0.27 to 0.29,10,aacefd7,b13729,2026-12-27,yes,
+writing,"writing: code, temperature 1.0",tokens/s,higher,163,128,not clear,128 to 179,118 to 141,10,aacefd7,b13729,2026-12-27,yes,Glimmer's own temperature; what both servers use when an app says nothing
+writing,"writing: story, temperature 1.0",tokens/s,higher,85,64,blama,69 to 91,60 to 68,10,aacefd7,b13729,2026-12-27,yes,Glimmer's own temperature; what both servers use when an app says nothing
+writing,"writing: explaining, temperature 1.0",tokens/s,higher,114,90,blama,107 to 128,83 to 99,10,aacefd7,b13729,2026-12-27,yes,Glimmer's own temperature; what both servers use when an app says nothing
+writing,"writing: table, temperature 1.0",tokens/s,higher,284,237,not clear,237 to 303,212 to 259,10,aacefd7,b13729,2026-12-27,yes,Glimmer's own temperature; what both servers use when an app says nothing
+people,"1 at once, all together, temperature 1.0",tokens/s,higher,156,120,not clear,147 to 173,94 to 158,10,aacefd7,b13729,2026-12-27,yes,Glimmer's own temperature; what both servers use when an app says nothing
+people,"1 at once, longest wait for a first token, temperature 1.0",s,lower,0.06,0.17,blama,0.06 to 0.07,0.15 to 0.20,10,aacefd7,b13729,2026-12-27,yes,Glimmer's own temperature; what both servers use when an app says nothing
+people,"2 at once, all together, temperature 1.0",tokens/s,higher,155,114,blama,148 to 161,110 to 127,10,aacefd7,b13729,2026-12-27,yes,Glimmer's own temperature; what both servers use when an app says nothing
+people,"2 at once, longest wait for a first token, temperature 1.0",s,lower,0.13,0.20,not clear,0.12 to 0.17,0.17 to 0.24,10,aacefd7,b13729,2026-12-27,yes,Glimmer's own temperature; what both servers use when an app says nothing
+people,"4 at once, all together, temperature 1.0",tokens/s,higher,234,193,blama,225 to 237,183 to 203,10,aacefd7,b13729,2026-12-27,yes,Glimmer's own temperature; what both servers use when an app says nothing
+people,"4 at once, longest wait for a first token, temperature 1.0",s,lower,0.29,0.28,not clear,0.28 to 0.38,0.26 to 0.29,10,aacefd7,b13729,2026-12-27,yes,Glimmer's own temperature; what both servers use when an app says nothing
+thinking,"question 1: seconds until the answer begins, effort low, temperature 1.0",s,lower,0.24,0.44,blama,0.21 to 0.26,0.39 to 0.49,2,aacefd7,b13729,2026-12-27,yes,played twice only; all answers right on both engines at both efforts; the questions are easy
+thinking,"question 1: seconds until the answer begins, effort xhigh, temperature 1.0",s,lower,0.86,1.90,not clear,0.59 to 1.13,0.61 to 3.20,2,aacefd7,b13729,2026-12-27,yes,played twice only; all answers right on both engines at both efforts; the questions are easy
+thinking,"question 2: seconds until the answer begins, effort low, temperature 1.0",s,lower,0.28,0.40,blama,0.28 to 0.28,0.37 to 0.43,2,aacefd7,b13729,2026-12-27,yes,played twice only; all answers right on both engines at both efforts; the questions are easy
+thinking,"question 2: seconds until the answer begins, effort xhigh, temperature 1.0",s,lower,1.74,2.44,blama,1.37 to 2.11,2.35 to 2.52,2,aacefd7,b13729,2026-12-27,yes,played twice only; all answers right on both engines at both efforts; the questions are easy
+thinking,"question 3: seconds until the answer begins, effort low, temperature 1.0",s,lower,0.65,0.53,not clear,0.46 to 0.84,0.42 to 0.64,2,aacefd7,b13729,2026-12-27,yes,played twice only; all answers right on both engines at both efforts; the questions are easy
+thinking,"question 3: seconds until the answer begins, effort xhigh, temperature 1.0",s,lower,0.92,2.08,blama,0.68 to 1.15,1.46 to 2.71,2,aacefd7,b13729,2026-12-27,yes,played twice only; all answers right on both engines at both efforts; the questions are easy
+thinking,"question 4: seconds until the answer begins, effort low, temperature 1.0",s,lower,0.32,0.47,blama,0.25 to 0.39,0.40 to 0.53,2,aacefd7,b13729,2026-12-27,yes,played twice only; all answers right on both engines at both efforts; the questions are easy
+thinking,"question 4: seconds until the answer begins, effort xhigh, temperature 1.0",s,lower,1.20,1.74,not clear,0.61 to 1.79,1.55 to 1.92,2,aacefd7,b13729,2026-12-27,yes,played twice only; all answers right on both engines at both efforts; the questions are easy
 pictures,"first token, new picture of 224 by 224",s,lower,0.18,0.22,blama,0.18 to 0.19,0.21 to 0.23,6,72bc69a,b13729,2026-12-27,yes,
 pictures,right about how many squares,right,higher,18 of 18,18 of 18,same,,,18,72bc69a,b13729,2026-12-27,yes,
 pictures,"first token, new picture of 448 by 448",s,lower,0.26,0.28,not clear,0.26 to 0.29,0.28 to 0.31,6,72bc69a,b13729,2026-12-27,yes,
