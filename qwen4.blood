@@ -5,7 +5,10 @@ namespace blama
 // src/models/qwen4exp.cpp and the shapes ggml-org's conversion of Qwen4-35B-A3B logged.
 
 pub struct Qwen4 {
+    /// Without the drafting head's block.
     pub layers: u64
+    /// Whether the file also holds the block that drafts the next tokens (MTP).
+    pub drafts: bool
     pub width: u64
     pub words: u64
     /// For each layer, whether it looks back through attention that picks what to look at (QSA).
@@ -103,13 +106,19 @@ pub fn Qwen4.load(d: [u8], p: Parts) -> Qwen4 fails { Unsupported } {
     p.done()?
     let arch = gguf.get_str(d, "general.architecture") ?? ""
     if arch != "qwen4exp" { fail Unsupported { what: "model family $arch" } }
-    let layers = count_of(d, "qwen4exp.block_count")?
+    let blocks = count_of(d, "qwen4exp.block_count")?
+    // The last block may be the drafting head's, which `block_count` counts too.
+    let nextn = if gguf.find_kv(d, "qwen4exp.nextn_predict_layers") is .Some(_) { fact(d, "qwen4exp.nextn_predict_layers")? } else { 0 }
+    if nextn >= blocks || nextn > 1 { fail Unsupported { what: "$nextn drafting blocks among $blocks" } }
+    let layers = blocks - nextn
     let width = count_of(d, "qwen4exp.embedding_length")?
-    if layers > 512 { fail Unsupported { what: "$layers layers" } }
+    if blocks > 512 { fail Unsupported { what: "$blocks layers" } }
     let ratios = numbers(d, "qwen4exp.attention.compress_ratios")?
-    if ratios.len() < layers { fail Unsupported { what: "compress_ratios for ${ratios.len()} of $layers layers" } }
+    if ratios.len() < blocks { fail Unsupported { what: "compress_ratios for ${ratios.len()} of $blocks layers" } }
     let sparse: Vec<bool> = []
-    for il in 0..layers { sparse.push(ratios[il] != 0) }
+    for il in 0..blocks { sparse.push(ratios[il] != 0) }
+    let drafts = nextn == 1 && p.held.contains("blk.$layers.nextn.eh_proj.weight")
+    if drafts && !sparse[layers] { fail Unsupported { what: "a drafting block without attention of the picking kind" } }
     let ple: Vec<u64> = if gguf.find_kv(d, "qwen4exp.ple.layers") is .Some(_) { numbers(d, "qwen4exp.ple.layers")? } else { [] }
     if ple.len() > 1 { fail Unsupported { what: "more than one layer with an n-gram table" } }
     if ple.len() == 1 && (ple[0] >= layers || sparse[ple[0]]) { fail Unsupported { what: "n-gram table in layer ${ple[0]}" } }
@@ -132,7 +141,7 @@ pub fn Qwen4.load(d: [u8], p: Parts) -> Qwen4 fails { Unsupported } {
         }
     }
     let q = Qwen4 {
-        layers, width, words: 0, sparse,
+        layers, drafts, width, words: 0, sparse,
         experts: count_of(d, "qwen4exp.expert_count")?,
         used: count_of(d, "qwen4exp.expert_used_count")?,
         expert_width: count_of(d, "qwen4exp.expert_feed_forward_length")?,
@@ -176,7 +185,7 @@ pub fn Qwen4.load(d: [u8], p: Parts) -> Qwen4 fails { Unsupported } {
         t.has(p, "per_layer_token_embd.weight", [q.ple_width, q.ple_rows])?
         if p.held.contains("per_layer_token_embd.scale") { t.has(p, "per_layer_token_embd.scale", [1])? }
     }
-    for il in 0..layers {
+    for il in 0..if drafts { blocks } else { layers } {
         let b = "blk.$il"
         for side in ["hc_attn", "hc_ffn"] {
             t.norm(p, "$b.${side}_norm.weight", n, hc)?
@@ -219,6 +228,14 @@ pub fn Qwen4.load(d: [u8], p: Parts) -> Qwen4 fails { Unsupported } {
             t.norm(p, "$b.ple_norm_query.weight", n, hc)?
             t.norm(p, "$b.ple_norm_conv.weight", n, hc)?
             t.has(p, "$b.ple_conv1d.weight", [ple_filter, 1, wide])?
+        }
+        if il >= layers {
+            t.has(p, "$b.nextn.eh_proj.weight", [2 * n, n])?
+            t.has(p, "$b.nextn.enorm.weight", [n])?
+            t.has(p, "$b.nextn.hnorm.weight", [wide])?
+            t.norm(p, "$b.nextn.hc_head_norm.weight", n, hc)?
+            t.has(p, "$b.nextn.hc_head_down.weight", [wide, low])?
+            t.has(p, "$b.nextn.hc_head_up.weight", [low, wide])?
         }
         // The experts are three-dimensional: each has its own matrix.
         t.has(p, "$b.ffn_gate_inp.weight", [n, q.experts])?

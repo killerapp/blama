@@ -70,22 +70,25 @@ priv fn Written.part(s: Written, from: u64, to: u64, no: u32, of: u32, facts: bo
 }
 
 /// A tiny_qwen4 Qwen 4 of 4 layers, the last one sparse and the second reading the n-gram table.
-priv fn tiny_qwen4(merged: bool) -> Written {
+priv fn tiny_qwen4(merged: bool, drafts: bool = false) -> Written {
     let s = Written {}
     put_text(mut s.keys, "general.architecture")
     s.keys.push_u32_le(8)
     put_text(mut s.keys, "qwen4exp")
     s.pairs += 1
-    let facts: Vec<(str, u32)> = [("block_count", 4), ("embedding_length", 8), ("expert_count", 3), ("expert_used_count", 2),
+    let facts: Vec<(str, u32)> = [("embedding_length", 8), ("expert_count", 3), ("expert_used_count", 2),
         ("expert_feed_forward_length", 6), ("expert_shared_feed_forward_length", 10), ("attention.head_count", 2),
         ("attention.head_count_kv", 1), ("attention.key_length", 4), ("ssm.state_size", 4), ("ssm.group_count", 2),
         ("ssm.time_step_rank", 3), ("ssm.conv_kernel", 4), ("hyper_connection.count", 4), ("hyper_connection.low_rank", 5),
         ("attention.indexer.head_count", 2), ("attention.indexer.key_length", 3), ("attention.indexer.top_k", 8),
         ("embedding_length_per_layer_input", 2), ("ple.conv_kernel", 4), ("ple.ngram_size", 3), ("ple.heads_per_ngram", 1)]
+    if drafts { s.fact("qwen4exp.nextn_predict_layers", 1) }
+    let blocks: u64 = if drafts { 5 } else { 4 }
+    s.fact("qwen4exp.block_count", blocks.to_u32())
     for (k, v) in facts {
         s.fact("qwen4exp.$k", v)
     }
-    s.list("qwen4exp.attention.compress_ratios", [0, 0, 0, 4])
+    if drafts { s.list("qwen4exp.attention.compress_ratios", [0, 0, 0, 4, 4]) } else { s.list("qwen4exp.attention.compress_ratios", [0, 0, 0, 4]) }
     s.list("qwen4exp.ple.layers", [1])
     s.list("qwen4exp.ple.head_offsets", [0, 20])
     s.list("qwen4exp.ple.head_vocab_sizes", [20, 30])
@@ -95,7 +98,7 @@ priv fn tiny_qwen4(merged: bool) -> Written {
     s.add("output_hc_down.weight", [32, 5])
     s.add("output_hc_up.weight", [5, 32])
     s.add("per_layer_token_embd.weight", [2, 64])
-    for il in 0..4 {
+    for il in 0..blocks {
         let b = "blk.$il"
         for side in ["hc_attn", "hc_ffn"] {
             s.add("$b.${side}_norm.weight", [8, 4])
@@ -103,7 +106,15 @@ priv fn tiny_qwen4(merged: bool) -> Written {
             if merged { s.add("$b.${side}_down_inject.weight", [32, 9]) }
             else { s.add("$b.${side}_down.weight", [32, 5]); s.add("$b.${side}_inject.weight", [32, 4]) }
         }
-        if il == 3 {
+        if il == 4 {
+            s.add("$b.nextn.eh_proj.weight", [16, 8])
+            s.add("$b.nextn.enorm.weight", [8])
+            s.add("$b.nextn.hnorm.weight", [32])
+            s.add("$b.nextn.hc_head_norm.weight", [32])
+            s.add("$b.nextn.hc_head_down.weight", [32, 5])
+            s.add("$b.nextn.hc_head_up.weight", [5, 32])
+        }
+        if il >= 3 {
             s.add("$b.attn_q.weight", [8, 16])
             s.add("$b.attn_k.weight", [8, 4])
             s.add("$b.attn_v.weight", [8, 4])
@@ -232,4 +243,9 @@ test "Qwen 4 takes a whole piece that is in the vocabulary, without merging its 
     let older = little_vocab("qwen35")
     assert Vocab.load(four.view_of())?.encode("ab", false) == [2]
     assert Vocab.load(older.view_of())?.encode("ab", false) == [0, 1]
+}
+
+test "a Qwen 4 file with its drafting head has one more block" {
+    let q = read(tiny_qwen4(true, true))?
+    assert q.layers == 4 && q.drafts
 }
