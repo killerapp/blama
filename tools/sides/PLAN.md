@@ -25,6 +25,8 @@ Measured on 27 December 2026 on one RTX 4090: blama `72bc69a` with Ichor against
 | `gaps` | embeddings, the Responses API, several answers, chances of tokens, sound | llama.cpp | blama refused all five. llama.cpp took three, and can do embeddings with a flag of its own |
 | `families` | which model files each engine takes | llama.cpp | not run. blama only takes Glimmer and plain Llama models |
 
+**These times may be off.** A narration was being recorded on the same computer until about 12:50 UTC, which covers `reading`, `writing`, `back`, `newchat` and `people`, and a film was being built there at a time that isn't known. Nobody logged how busy the processor was, so it can't be said whether that slowed either engine, or which one more. The other scenes ran from 12:49:47 to 12:53:03. Right and wrong answers aren't touched by this. `sides.py` now notes the processor's load before each engine starts and during each scene, and says so if it was busy.
+
 The rows of `people` ask different things: one person asks for code, the second for a story, which is slower for both engines. So compare the engines within a row, not one row with the next. By the speeds in `writing`, blama would have needed about 1.7 times as long to answer the four one after the other, and llama.cpp almost 2 times. So llama.cpp gains a little more from sharing, from a lower start.
 
 Every scene asks for something with a known answer where it can, so speed bought with mistakes shows up.
@@ -65,7 +67,7 @@ Copy `example.json` to `my.json` and put in the paths. Python 3.11 or newer is e
 
 ## Runs that need Vaskin's yes
 
-Each needs its own, typed, naming the run. A and B were made on 27 December 2026 and took about 5 and 3 minutes. C was begun that day. D hasn't been made.
+Each needs its own, typed, naming the run. A and B were made on 27 December 2026 and took about 5 and 3 minutes. C was made that day too, with a break while another job had the card. D hasn't been made.
 
 | Run | Card | What |
 |---|---|---|

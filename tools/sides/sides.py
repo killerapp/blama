@@ -13,7 +13,7 @@ On a computer with an NVIDIA card, CONFIG.json has to name llama-swap (or say "l
 nothing starts while a model is loaded there, and the run ends at once when one is asked for. --no-card is for tests on the processor.
 PLAN.md says what each scene shows, and what has to be agreed before a run.
 """
-import argparse, base64, csv, http.client, json, os, random, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, zlib
+import argparse, base64, csv, ctypes, http.client, json, os, random, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, zlib
 
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, '..'))
@@ -34,6 +34,21 @@ def smi(what):
     """A number of the first card, in MiB, or nothing where there is none."""
     try: return int(subprocess.run(['nvidia-smi', f'--query-gpu=memory.{what}', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=10, **QUIET).stdout.split()[0])
     except (OSError, ValueError, IndexError, subprocess.TimeoutExpired): return None
+
+def processor():
+    """How long all of the processor's threads were idle, and how long they were there, since the computer started. Nothing where that can't be asked."""
+    if os.name == 'nt':
+        idle, kernel, own = (ctypes.c_uint64() for _ in range(3))
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(own)): return None
+        return idle.value, kernel.value + own.value # the kernel's time has the idle time in it
+    try:
+        with open('/proc/stat', encoding='ascii') as f: n = [int(x) for x in f.readline().split()[1:9]]
+        return n[3] + n[4], sum(n)
+    except (OSError, ValueError, IndexError): return None
+
+def in_use(before, after):
+    """The share of the processor that all programs used between two looks, in %."""
+    return None if not before or not after or after[1] == before[1] else 100 * (1 - (after[0] - before[0]) / (after[1] - before[1]))
 
 class Watch:
     """Holds the turn for the card, notes the most memory used, and ends the server as soon as somebody else wants the card."""
@@ -98,7 +113,7 @@ class Engine:
         self.watch.check()
         body = {'model': self.name, 'messages': turns, 'max_tokens': room, 'temperature': 0, 'stream': True, 'reasoning_effort': 'low', 'chat_template_kwargs': {'reasoning_effort': 'low'}, **more}
         r = urllib.request.Request(self.url + '/v1/chat/completions', json.dumps(body).encode(), {'Content-Type': 'application/json'})
-        start, first, said, times, why = time.time(), None, '', {}, None
+        start, first, said, times, why, thinking = time.time(), None, '', {}, None, False
         try:
             with urllib.request.urlopen(r, timeout=max(5, self.watch.end - time.time())) as f:
                 for line in f:
@@ -110,7 +125,10 @@ class Engine:
                         d = c.get('delta') or {}; thought, text = d.get('reasoning_content') or '', d.get('content') or ''
                         if first is None and (thought or text): first = time.time() - start
                         said += text; why = c.get('finish_reason') or why
-                        if self.show and not quiet: print(thought + text, end='', flush=True)
+                        if self.show and not quiet:
+                            if thinking and text: print('\n  -> ', end='')
+                            thinking = bool(thought) if thought or text else thinking
+                            print(thought + text, end='', flush=True)
         except urllib.error.HTTPError: raise
         except OSError: time.sleep(1); self.watch.check(); raise
         self.watch.check() # a stream that was cut short is no result
@@ -317,16 +335,22 @@ def run(a):
         for name, command in engines.items():
             print(f'\n== {name}', flush=True)
             try:
+                before = processor(); time.sleep(3); busy = in_use(before, processor())
+                if busy is not None:
+                    noter(rows, name, 'start')('processor in use before the start', '%', busy)
+                    if busy > 10: failed.append(f'{name}, processor busy before the start'); print('  OTHER PROGRAMS USE THE PROCESSOR: that can slow an engine down, so play this again when it is quiet', flush=True)
                 served = Served(name, fill(command, config), watch, a.show, f'{a.out}.{name}.log')
                 with served as e:
                     noter(rows, name, 'start')('ready after', 's', served.ready); e.chat([user('Say hello.')], 20, quiet=True)
                     for scene in a.names or SCENES:
-                        print(f' {scene}', flush=True); some = []
+                        print(f' {scene}', flush=True); some, before, began = [], processor(), time.time()
                         # A scene that broke off leaves no rows, since half of one would compare badly.
                         try: SCENES[scene](e, noter(some, name, scene), a.times); rows += some
                         except Stop: raise
                         except Exception as x: failed.append(f'{name}, {scene}'); print(f"  FAILED: {type(x).__name__}: {x} {x.read().decode(errors='replace')[:300] if isinstance(x, urllib.error.HTTPError) else ''}", flush=True)
-                        save(a.out, rows)
+                        share = in_use(before, processor())
+                        if share is not None: noter(rows, name, 'start')(f'processor in use during {scene}, all programs', '%', share)
+                        print(f"  {time.strftime('%H:%M:%S', time.localtime(began))} to {time.strftime('%H:%M:%S')}", flush=True); save(a.out, rows)
                         if served.run.poll() is not None: raise RuntimeError(f'{name} ended with {served.run.returncode}, see {served.log}')
                     if watch.peak:
                         noter(rows, name, 'start')('most of the card in use, other programs too', 'MiB', watch.peak)
@@ -372,7 +396,7 @@ def table(a):
             cells.append(f'{m:,.{d}f}' + (f' ({min(v):,.{d}f} to {max(v):,.{d}f})' if len(v) > 1 else '')); out.append([scene, what, unit, e, round(m, 4), round(min(v), 4), round(max(v), 4), len(v)])
         better = ''
         # The second engine to start finds the model file in memory already, so how long that took can't be compared.
-        if len(engines) == 2 and all(by.get(e) for e in engines) and what != 'ready after':
+        if len(engines) == 2 and all(by.get(e) for e in engines) and what != 'ready after' and unit != '%' and not what.startswith('tokens really read'):
             x, y = (by[e] for e in engines)
             if unit in ('right', 'yes'): p, q = sum(x) / len(x), sum(y) / len(y); better = 'same' if p == q else engines[p < q]
             else:
