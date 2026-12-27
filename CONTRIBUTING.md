@@ -15,6 +15,10 @@ There is no Mac build yet, and nobody has tried one. These are the steps, and [a
 
 blama is for CUDA and, later, Macs. AMD, Intel and older NVIDIA cards, and other model families, are what llama.cpp is for. The Vulkan engine stays in the program for now, but isn't supported, so please ask before you work on it.
 
+## Sponsor it
+
+No time to write code? [Sponsor blama on GitHub](https://github.com/sponsors/killerapp). We have no Mac, so the first thing it would pay for is one to build and test on, rented or bought. After that come cards that nobody has tried. A sponsorship is support, not an order: it doesn't buy a feature or a date.
+
 ## Try another card
 
 Ichor has only run on an RTX 4090. If you have an RTX 30, 40 or 50, or a workstation card of those generations, this checks every program on it and needs no model:
