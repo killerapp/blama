@@ -22,7 +22,7 @@ Tried on 27 December 2026 with build `4b2d9d1`, on four processor cores without 
 | Llama 3.2 1B, Q8_0 | Llama | Refused: `text splitter llama-bpe` |
 | Qwen3 0.6B, Q4_K_M | Qwen | Refused: `model family qwen3`. Qwen 4 is being built |
 | Gemma 3 270M, F16 | Gemma | Refused: `model family gemma3` |
-| Nemotron 3 Nano 4B | Nemotron | Not in blama yet. It is in [a change that isn't merged](https://github.com/killerapp/blama/pull/45), whose first test on the RTX 4090 is under way |
+| Nemotron 3 Nano 4B | Nemotron | Not in blama yet. [A change that isn't merged](https://github.com/killerapp/blama/pull/45) (build `9cd560f`) ran it with Ichor on the RTX 4090: ten short questions right, writing about 90 tokens a second against llama.cpp's 220 |
 
 Glimmer has no small model. Its 30B is the one measured below, on the card.
 

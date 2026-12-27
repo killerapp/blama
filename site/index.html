@@ -171,11 +171,11 @@ footer ul{padding-left:20px;margin:0}footer li{margin-bottom:10px;max-width:66ch
 
 <section id="models">
   <h2>Which models run?</h2>
-  <p>We tried one small model of each family on 27 December 2026, without a graphics card. Glimmer has no small one; its 30B is what Ichor is measured with.</p>
+  <p>We tried one small model of each family on 27 December 2026, without a graphics card, and Nemotron on an RTX 4090 too. Glimmer has no small one; its 30B is what Ichor is measured with.</p>
   <table class="cards">
     <tr><td>Muse Glimmer 1.5, 30B</td><td><b>Runs on Ichor</b>, on an RTX 4090. <a href="#speed">See the speeds.</a></td></tr>
     <tr><td>SmolLM2 135M (Llama-style)</td><td><b>Processor only</b>, about 38 tokens a second on four cores. Good for tests, not with Ichor.</td></tr>
-    <tr><td>Nemotron 3 Nano 4B</td><td><b>Not in blama yet.</b> <a href="https://github.com/killerapp/blama/pull/45">An unmerged change</a> adds it, and its first test on the card is under way.</td></tr>
+    <tr><td>Nemotron 3 Nano 4B</td><td><b>Not in blama yet.</b> <a href="https://github.com/killerapp/blama/pull/45">An unmerged change</a> adds it, and ran it on an RTX 4090: ten short questions right, but it writes about 90 tokens a second where llama.cpp writes 220.</td></tr>
     <tr><td>Llama 3.2 1B</td><td><b>Doesn’t run.</b></td></tr>
     <tr><td>Qwen3 0.6B</td><td><b>Doesn’t run.</b> Qwen 4 is being built.</td></tr>
     <tr><td>Gemma 3 270M</td><td><b>Doesn’t run.</b></td></tr>
