@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <title>blama, alpha</title>
-<meta name="claude:search" content="Website of blama, an alpha language-model engine written in the new programming language Blood. Shows how to swap it in for llama.cpp's server when running Muse Glimmer, what works, measured speeds, how to build it on Windows and Linux, and a disclaimer. Red and gold, with a drawing of a llama wired to a graphics card.">
-<meta name="description" content="A language-model engine written in Blood. Runs Muse Glimmer 1.5 on NVIDIA cards. Alpha software, without any warranty.">
+<meta name="claude:search" content="Website of blama, an alpha language-model engine written in the new programming language Blood. Built for Muse Glimmer 1.5 on NVIDIA cards. Shows why that model, how to swap it in for llama.cpp's server, what works, measured speeds, how to build it on Windows and Linux, and a disclaimer. Red and gold, with a drawing of a llama wired to a graphics card.">
+<meta name="description" content="An engine built for Muse Glimmer 1.5 on NVIDIA cards, which writes its CUDA assembly itself. Written in Blood. Alpha software, without any warranty.">
 <meta name="viewport" content="width=device-width">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Gabarito:wght@600;800&family=Instrument+Sans:wght@400;600&family=JetBrains+Mono:wght@400;700&display=swap">
 <style>
@@ -97,12 +97,12 @@ footer ul{padding-left:20px;margin:0}footer li{margin-bottom:10px;max-width:66ch
 <header>
   <nav aria-label="Main">
     <span class="name">blama <span class="alpha">Alpha</span></span>
-    <a href="#cards">Cards</a><a href="#swap">From llama.cpp</a><a href="#works">What works</a><a href="#speed">Speed</a><a href="#ichor">Ichor</a><a href="#start">Start</a><a href="#blood">Blood</a><a href="#disclaimer">Disclaimer</a>
+    <a href="#cards">Cards</a><a href="#glimmer">Why Glimmer</a><a href="#swap">From llama.cpp</a><a href="#works">What works</a><a href="#speed">Speed</a><a href="#ichor">Ichor</a><a href="#start">Start</a><a href="#blood">Blood</a><a href="#disclaimer">Disclaimer</a>
   </nav>
   <div class="hero">
     <div>
-      <h1>Swap llama-server for an engine written in Blood</h1>
-      <p>blama runs Muse Glimmer 1.5 on your own NVIDIA card: text, pictures, videos and tool calls, from the same files and over the same API as llama.cpp. It is written in Blood, a new programming language.</p>
+      <h1>Muse Glimmer, straight to your NVIDIA card</h1>
+      <p>blama is built for <a href="#glimmer">the leading local model</a> and for NVIDIA. Its engine, Ichor, writes the assembly for CUDA itself, with no CUDA C++ in between. On our RTX 4090 it read prompts <a href="#speed">1.5 to 1.9 times as fast</a> as llama.cpp, and it can take llama-server’s place. It is written in Blood, a new programming language.</p>
       <div class="row"><a class="go first" href="#start">Build it</a><a class="go" href="https://github.com/killerapp/blama">Source on GitHub</a></div>
       <small><b>Tested on an RTX 4090.</b> An RTX 3090, 3090 Ti or 5090 <a href="#cards">should work too</a>.<br><b>Windows and Linux.</b> Want it on a Mac? We’re <a href="https://github.com/killerapp/blama/blob/main/CONTRIBUTING.md#a-mac-version">taking pull requests</a>.</small>
     </div>
@@ -156,6 +156,17 @@ footer ul{padding-left:20px;margin:0}footer li{margin-bottom:10px;max-width:66ch
     <div><h3>Mac: build this with us</h3><p>Ichor is for CUDA. Macs need a sibling, an engine like Apple’s MLX written in Blood. Working on one? <a href="https://github.com/killerapp/blama/blob/main/CONTRIBUTING.md#a-mac-version">Please submit it.</a> We have no Mac to test on, so <a href="https://github.com/sponsors/killerapp">sponsors</a> help too.</p></div>
   </div>
   <p style="margin-top:24px">Have one of these cards? <code>blama --bench-cuda 0</code> checks every Ichor program on it, without a model. <a href="https://github.com/killerapp/blama/blob/main/CONTRIBUTING.md#try-another-card">Tell us what it says.</a></p>
+</section>
+
+<section id="glimmer" class="blush">
+  <h2>Why only Glimmer?</h2>
+  <p>Because an engine made for one model can fit it closely, and Glimmer 1.5 is the one to fit. In December 2026 it is the highest-scoring open model under 40 billion parameters on <a href="https://artificialanalysis.ai/articles/meta-muse-glimmer-1-5">Artificial Analysis’s Intelligence Index</a>, and it fits on one 24 GB card. That puts it on the <b>Pareto frontier</b> for local models: nothing its size beats it on intelligence and token use at once.</p>
+  <div class="sys">
+    <div><h3>General intelligence</h3><p><b>31 points</b> on the index. The next open model of its size, Qwen4 35B A3B, has 24.</p></div>
+    <div><h3>Agentic work</h3><p><b>34.8%</b> on Terminal-Bench 4.1, where an AI works in a terminal by itself. Qwen4 35B A3B gets 21.2%.</p></div>
+    <div><h3>Token efficiency</h3><p><b>74,500 tokens</b> written for each task of the index. The median of <a href="https://artificialanalysis.ai/models/muse-glimmer-1-5">comparable models</a> is 87,800.</p></div>
+  </div>
+  <p class="fine" style="margin-top:20px">Artificial Analysis tested the model at its highest thinking effort, not blama. “Pareto frontier” is our reading of their scores, not their wording. The same tests show a weak spot: it declined to answer 51% of the knowledge questions.</p>
 </section>
 
 <section id="swap">
