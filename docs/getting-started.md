@@ -1,0 +1,74 @@
+# Getting started
+
+> **Alpha software, without any warranty.** See the [disclaimer](../DISCLAIMER.md).
+
+## What you need
+
+- Windows 10 or 11, or Linux with glibc 2.27 or later, on an x86-64 processor (Intel Haswell, AMD Zen, or newer). Macs aren't supported; [pull requests are welcome](../CONTRIBUTING.md#a-mac-version).
+- [Blood](https://github.com/anomalyco/blood) 0.0.22, the version blama is built and tested with. Another one may not compile it.
+- For Muse Glimmer 1.5 with Ichor, blama's CUDA engine: an NVIDIA card of the RTX 30 series or newer and its driver. The CUDA toolkit isn't needed. The model has to fit on the card with room for the conversation. On the 24 GB of an RTX 4090, the whole card peaked at 18 to 20 GB.
+- For videos: ffmpeg 5.1 or newer.
+
+Blood's support for Windows is experimental. blama has been run on a real card only on Windows, with an RTX 4090. On Linux it builds and passes its tests, but nobody has tried Ichor on a real card there yet.
+
+## Build it on Linux
+
+You need Clang 16 or newer.
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+sh install.sh --version 0.0.22
+export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/killerapp/blama && cd blama
+blood pkg fetch
+blood build blama.main -o blama
+```
+
+## Build it on Windows
+
+Install LLVM and Visual Studio's C++ build tools first, as Blood's [Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md) says. Then, in a PowerShell where those tools are set up:
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.ps1 -OutFile install.ps1
+.\install.ps1 -Version 0.0.22
+$env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
+
+git clone https://github.com/killerapp/blama; cd blama
+blood pkg fetch
+blood build blama.main -o blama.exe
+```
+
+## Get a model
+
+blama reads GGUF files. The one it is made for is Meta's INT4 version of Muse Glimmer 1.5, `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, from [Meta's page on Hugging Face](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF). For pictures and videos, also get `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`.
+
+To try blama without a big card, a small Llama-style model such as SmolLM2 runs on the processor.
+
+## A first reply
+
+```sh
+./blama model.gguf -p "Why is the sky blue?" --cuda
+```
+
+On Windows it is `.\blama.exe`. Leave out `--cuda` to use the processor, or say `--gpu` for another card, through Vulkan. If CUDA can't be used, blama says why and tries Vulkan.
+
+The first start takes longer, because blama asks the card questions with known answers before it trusts it.
+
+## A server for your apps
+
+```sh
+./blama model.gguf --mmproj mmproj.gguf --cuda --ctx 32768 --serve 8000
+```
+
+Then give your app the address `http://127.0.0.1:8000/v1`. Any API key will do, since blama doesn't ask for one. [The API](api.md) has examples.
+
+## If something goes wrong
+
+| What you see | What it means |
+|---|---|
+| `no CUDA, so Vulkan: ...` | Ichor can't run here, and the reason follows. Often the driver is missing or too old |
+| `no graphics card found (see --gpus)` | Vulkan doesn't offer a real card. Leave out `--cuda` and `--gpu` to use the processor |
+| `can't run this model: model family ...` | blama only knows Muse Glimmer and Llama-style models |
+| `can't run this model: stretched context` | Llama 3.1 and later need this, and blama doesn't have it |
+| an empty reply that ends with `length` | Glimmer was still thinking. Allow more tokens, or ask with less `reasoning_effort` |
