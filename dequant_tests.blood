@@ -1,0 +1,33 @@
+namespace blama
+
+/// The same pseudo-random blocks as the program that asked llama.cpp for the right answers.
+@overflow(wrap)
+priv fn noise_blocks(t: u32, p: Coded, count: u64) -> Vec<u8> {
+    let state: u64 = t.to_u64()
+    let out: Vec<u8> = []
+    for _b in 0..count {
+        let from = out.len()
+        for _i in 0..p.size() {
+            state = state * 6364136223846793005 + 1442695040888963407
+            out.push((state >> 56).to_u8())
+        }
+        let at = from + (if p == .Q3K { 108u64 } else { 0u64 })
+        out[at + 1] = 0x30 | (out[at + 1] & 0x8f)
+    }
+    out
+}
+
+test "packed weights unpack to the numbers llama.cpp gets" {
+    // Sums over the first four blocks, plain and weighted by place, from ggml's own `to_float`.
+    let cases: Vec<(u32, f64, f64)> = [(11, 644.318115234375, 37439.213745117188), (18, 1154.7379760742188, 44990.877746582031),
+        (20, 314.714599609375, 11694.32958984375), (21, -513.3681640625, -94833.704345703125), (23, 51875.8271484375, 2160720.82421875)]
+    for (t, sum, mix) in cases {
+        let .Some(p) = Coded.from_ggml(t) else { continue }
+        let bytes = noise_blocks(t, p, 4)
+        let out: Vec<f32> = []
+        unpack_row(p, bytes.view_of(), 4 * p.span(), mut out)
+        let (a, b): (f64, f64) = (0.0, 0.0)
+        for i in 0..out.len() { a += out[i].to_f64(); b += out[i].to_f64() * (i % 97 + 1).to_f64() }
+        assert a == sum && b == mix
+    }
+}

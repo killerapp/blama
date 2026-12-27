@@ -10,7 +10,7 @@
 | The same with a LoRA on top, such as an uncensored one | Works with Ichor |
 | Muse Glimmer 1.5 from others, in Q4_K, Q5_K, Q6_K, Q8_0, BF16 or a mix | New in Ichor. Right answers on a simulated card only, never run on a real one |
 | Muse Glimmer 1.0 | Loads, tested far less |
-| Qwen 4 | Not yet. Its tokenizer, its chat format and a check of its split files are written and tested, but no command uses the last two and nothing computes the model |
+| Qwen 4 | Not yet. Its tokenizer, its chat format a check of its split files and the unpacking of its Q3_K and IQ weights on the processor are written and tested, but no command uses them and nothing computes the model |
 | Small Llama-style models, such as SmolLM2 | Work on the processor, not with Ichor. Good for tests; to use such models, take llama.cpp |
 | Everything else | Doesn't work: Llama 3.1 and later, mixture-of-experts models, and most families llama.cpp knows |
 

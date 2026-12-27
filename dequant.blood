@@ -1,0 +1,129 @@
+namespace blama
+
+// Unpacks the weight formats that only Qwen 4 files use here so far: Q3_K and four of llama.cpp's
+// IQ formats. They are kept apart from `Kind`, so no engine takes them for ones it can compute
+// with. Each follows its `dequantize_row_*` in llama.cpp's ggml-quants.c.
+
+/// A packed format, by ggml's number for it.
+@derive(Copy, Eq)
+pub enum Coded { Q3K, Iq3Xxs, Iq3S, Iq4Nl, Iq4Xs }
+
+pub fn Coded.from_ggml(t: u32) -> Option<Coded> {
+    match t { 11 => .Some(.Q3K), 18 => .Some(.Iq3Xxs), 20 => .Some(.Iq4Nl), 21 => .Some(.Iq3S), 23 => .Some(.Iq4Xs), _ => .None }
+}
+
+/// Weights per block.
+pub fn Coded.span(p: Coded) -> u64 { match p { .Iq4Nl => 32, .Q3K | .Iq3Xxs | .Iq3S | .Iq4Xs => 256 } }
+
+/// Bytes per block.
+pub fn Coded.size(p: Coded) -> u64 { match p { .Q3K | .Iq3S => 110, .Iq3Xxs => 98, .Iq4Nl => 18, .Iq4Xs => 136 } }
+
+priv fn coded_half(w: [u8], at: u64) -> f32 { std.f16.from_bits(w[at].to_u16() | (w[at + 1].to_u16() << 8)).to_f32() }
+
+priv fn q3k(w: [u8], mut out: [f32]) {
+    let d = coded_half(w, 108)
+    // Sixteen 6-bit scales: the low four bits in the first eight bytes, the high two in the last four.
+    let a0 = word(w, 96)
+    let a1 = word(w, 100)
+    let top = word(w, 104)
+    let aux: [u32; 4] = [
+        (a0 & 0x0f0f0f0f) | ((top & 0x03030303) << 4),
+        (a1 & 0x0f0f0f0f) | (((top >> 2) & 0x03030303) << 4),
+        ((a0 >> 4) & 0x0f0f0f0f) | (((top >> 4) & 0x03030303) << 4),
+        ((a1 >> 4) & 0x0f0f0f0f) | (((top >> 6) & 0x03030303) << 4),
+    ]
+    for g: u64 in 0..16 {
+        let scale = ((aux[g / 4] >> ((g % 4) * 8).to_u32()) & 255).to_i32()
+        let dl = d * (scale - 32).to_f32()
+        // Eight groups of 32 per 128 weights of low bits; the high bit of all 256 is in `hmask`.
+        let half = g / 8
+        let j = (g % 8) / 2
+        let side = g % 2
+        let bit = half * 4 + j
+        for l: u64 in 0..16 {
+            let at = side * 16 + l
+            let low = ((w[32 + half * 32 + at] >> (j * 2).to_u8()) & 3).to_i32()
+            let n = if (w[at] >> bit.to_u8()) & 1 != 0 { low } else { low - 4 }
+            out[half * 128 + j * 32 + side * 16 + l] = dl * n.to_f32()
+        }
+    }
+}
+
+/// Puts eight weights from two codebook words, with the signs `signs`, at `from`.
+priv fn coded_eight(mut out: [f32], from: u64, one: u32, two: u32, signs: u8, scale: f32) {
+    for j: u64 in 0..8 {
+        let grid = if j < 4 { one } else { two }
+        let v = ((grid >> ((j % 4) * 8).to_u32()) & 255).to_f32()
+        out[from + j] = if (signs >> j.to_u8()) & 1 != 0 { scale * v * -1.0 } else { scale * v }
+    }
+}
+
+priv fn iq3xxs(w: [u8], mut out: [f32]) {
+    let d = coded_half(w, 0)
+    for b: u64 in 0..8 {
+        let aux = word(w, 66 + 4 * b)
+        let db = d * (0.5 + (aux >> 28).to_f32()) * 0.5
+        for l: u64 in 0..4 {
+            let signs = IQ_SIGNS[((aux >> (7 * l).to_u32()) & 127).to_u64()]
+            let one = IQ3XXS_GRID[w[2 + 8 * b + 2 * l].to_u64()]
+            let two = IQ3XXS_GRID[w[3 + 8 * b + 2 * l].to_u64()]
+            coded_eight(mut out, 32 * b + 8 * l, one, two, signs, db)
+        }
+    }
+}
+
+priv fn iq3s(w: [u8], mut out: [f32]) {
+    let d = coded_half(w, 0)
+    for b: u64 in 0..8 {
+        let pair = w[106 + b / 2]
+        let db = d * (1 + 2 * (if b % 2 == 0 { pair & 15 } else { pair >> 4 }).to_i32()).to_f32()
+        // The ninth bit of each of the eight codebook places.
+        let high = w[66 + b].to_u64()
+        for l: u64 in 0..4 {
+            let one = w[2 + 8 * b + 2 * l].to_u64() + ((high >> (2 * l).to_u32()) & 1) * 256
+            let two = w[3 + 8 * b + 2 * l].to_u64() + ((high >> (2 * l + 1).to_u32()) & 1) * 256
+            coded_eight(mut out, 32 * b + 8 * l, IQ3S_GRID[one], IQ3S_GRID[two], w[74 + 4 * b + l], db)
+        }
+    }
+}
+
+priv fn iq4nl(w: [u8], mut out: [f32]) {
+    let d = coded_half(w, 0)
+    for j: u64 in 0..16 {
+        out[j] = d * IQ4_VALUES[(w[2 + j] & 15).to_u64()].to_f32()
+        out[j + 16] = d * IQ4_VALUES[(w[2 + j] >> 4).to_u64()].to_f32()
+    }
+}
+
+priv fn iq4xs(w: [u8], mut out: [f32]) {
+    let d = coded_half(w, 0)
+    let high = w[2].to_u32() | (w[3].to_u32() << 8)
+    for b: u64 in 0..8 {
+        let low = w[4 + b / 2]
+        let scale = (if b % 2 == 0 { low & 15 } else { low >> 4 }).to_i32() + (((high >> (2 * b).to_u32()) & 3).to_i32() << 4)
+        let dl = d * (scale - 32).to_f32()
+        for j: u64 in 0..16 {
+            let q = w[8 + 16 * b + j]
+            out[32 * b + j] = dl * IQ4_VALUES[(q & 15).to_u64()].to_f32()
+            out[32 * b + j + 16] = dl * IQ4_VALUES[(q >> 4).to_u64()].to_f32()
+        }
+    }
+}
+
+/// Appends the `cols` weights that `w` holds, `cols` being whole blocks.
+pub fn unpack_row(p: Coded, w: [u8], cols: u64, mut out: Vec<f32>) {
+    let from = out.len()
+    out.append_copy(Vec.filled(cols, 0.0))
+    let span = p.span()
+    for b in 0..cols / span {
+        let block = w[b * p.size()..(b + 1) * p.size()]
+        let to = out.items.slice_mut(from + b * span, from + (b + 1) * span)
+        match p {
+            .Q3K => q3k(block, mut to),
+            .Iq3Xxs => iq3xxs(block, mut to),
+            .Iq3S => iq3s(block, mut to),
+            .Iq4Nl => iq4nl(block, mut to),
+            .Iq4Xs => iq4xs(block, mut to),
+        }
+    }
+}
