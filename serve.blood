@@ -94,7 +94,7 @@ priv fn either<T: Copy>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .Some
 
 /// These settings for a server that was started with `usual`. `chance` is for those that ask for a different seed each time, as a server
 /// with `lucky` does by itself.
-priv fn Manner.taste(m: Manner, usual: Taste, lucky: bool, chance: u64) -> Taste fails { BadChat } {
+pub fn Manner.taste(m: Manner, usual: Taste, lucky: bool, chance: u64) -> Taste fails { BadChat } {
     let again = m.repeat_penalty ?? m.repetition_penalty ?? usual.again.to_f64()
     if again <= 0.0 { fail BadChat { why: "repeat_penalty must be above 0" } }
     // The card hands back the likeliest `TOPS` tokens, so that is the most to choose from. Unasked, it is as many as in llama-server.

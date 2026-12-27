@@ -13,9 +13,9 @@ START, MESSAGE, EOM, EOT = '<|start|>', '<|message|>', '<|eom|>', '<|eot|>'
 BYTES = {b: chr(b) for b in [*range(33, 127), *range(161, 173), *range(174, 256)]}
 for b in range(256): BYTES.setdefault(b, chr(256 + len([k for k, v in BYTES.items() if ord(v) >= 256])))
 
-def recite(path, reply, second={}):
+def recite(path, reply, second={}, **sampling):
     """Writes a model whose every token leads to the next one of `reply`. Where `second` has the
-    token's place, that token is its next best choice."""
+    token's place, that token is its next best choice. `sampling` is what the file says about choosing tokens."""
     special = [START, MESSAGE, EOM, EOT]
     names = [BYTES[b] for b in range(256)] + special
     kinds = [1] * 256 + [3] * 4
@@ -27,6 +27,7 @@ def recite(path, reply, second={}):
     w.add_layer_norm_rms_eps(1e-5); w.add_context_length(8192); w.add_rope_freq_base(10000.0); w.add_sliding_window(16)
     w.add_float32('muse-glimmer.logit_scale', 1.0); w.add_float32('muse-glimmer.final_logit_softcapping', 100.0)
     w.add_tokenizer_model('gpt2'); w.add_tokenizer_pre('gpt-4o'); w.add_token_list(names); w.add_token_types(kinds); w.add_token_merges(['a b'])
+    for name, n in sampling.items(): getattr(w, f'add_sampling_{name}')(n)
     w.add_chat_template('reasoning_effort_map')
     leads = np.zeros((V, W), np.float32)
     chain = [ord('t'), *range(first, V)] # the prompt ends in "assistant"
@@ -40,9 +41,10 @@ def recite(path, reply, second={}):
     w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
 
 class Server:
-    def __init__(self, blama, model, *options):
+    def __init__(self, blama, model, *options, cold=True):
+        """With `cold`, requests that set no temperature get the likeliest tokens."""
         with socket.socket() as s: s.bind(('127.0.0.1', 0)); self.port = s.getsockname()[1]
-        self.run = subprocess.Popen([blama, model, '--serve', str(self.port), *options], stderr=subprocess.DEVNULL)
+        self.run = subprocess.Popen([blama, model, '--serve', str(self.port), *(['--temp', '0'] if cold else []), *options], stderr=subprocess.DEVNULL)
         for _ in range(200):
             try: urllib.request.urlopen(f'http://127.0.0.1:{self.port}/health', timeout=5); return
             except OSError: time.sleep(0.05)
@@ -390,6 +392,18 @@ def settings(blama, model):
         assert [t['token'] for t in s.ask('/completion', {'prompt': 'At', 'n_probs': 1, 'stop': 'two', 'temperature': 0.5})['completion_probabilities']] == ['one', ' two']
         old = s.ask('/v1/completions', {'prompt': 'At', 'logprobs': 2})['choices'][0]['logprobs']
         assert old['tokens'] == ['one', ' two', ' three'] and old['token_logprobs'] == [t['logprob'] for t in whole] and list(old['top_logprobs'][1]) == [' two', ' deux'] and len(old['content']) == 3, old
+    # Where nobody says anything it is as in llama-server, but what the file says comes before that, then the command, then the request.
+    usual = lambda s: [json.loads(s.read('/props'))['default_generation_settings']['params'][k] for k in ('temperature', 'top_k', 'top_p', 'min_p', 'repeat_penalty', 'repeat_last_n')]
+    near = lambda a, b: all(abs(x - y) < 1e-6 for x, y in zip(a, b, strict=True))
+    with Server(blama, model, cold=False) as s:
+        assert near(usual(s), [0.8, 40, 0.95, 0.05, 1, 64]), usual(s)
+        made = [s.ask('/completion', {'prompt': 'At', **more})['generation_settings'] for more in ({}, {}, {'temperature': 0, 'seed': 5})]
+        assert near([made[0]['temperature'], made[2]['temperature']], [0.8, 0]) and made[0]['seed'] != made[1]['seed'] and made[2]['seed'] == 5, made
+    recite(model, ['one', ' two', EOT], temp=1.0, top_k=64, top_p=0.9, min_p=0.0, penalty_repeat=1.25, penalty_last_n=-1)
+    with Server(blama, model, cold=False) as s: assert near(usual(s), [1, 64, 0.9, 0, 1.25, -1]), usual(s)
+    with Server(blama, model, '--top-k', '9', '--seed', '3') as s:
+        assert near(usual(s), [0, 9, 0.9, 0, 1.25, -1]), usual(s)
+        assert s.ask('/completion', {'prompt': 'At'})['generation_settings']['seed'] == 3
     recite(model, [*message('self', 'Hm', first=True), EOM, *message('user', 'one', ' two'), EOT])
     with Server(blama, model, '--alias', 'glim,other', '--api-key', 'k1,k2', '--temp', '0.25', '--top-k', '7', '--min-p', '0.5', '--repeat-penalty', '1.5', '--repeat-last-n', '-1', '--presence-penalty', '0.5', '--frequency-penalty', '0.125', '--seed', '-1', '-n', '9',
                 '--chat-template-kwargs', '{"reasoning_effort": "high"}') as s:
@@ -417,7 +431,7 @@ def settings(blama, model):
         assert made[0]['n_predict'] == 9 and made[0]['temperature'] == 0.25 and made[0]['seed'] != made[1]['seed'], made
         laid = lambda **more: json.loads(knock('/apply-template', {'messages': ask['messages'], **more}, Authorization='Bearer k1')[1])['prompt']
         assert laid() == laid(reasoning_effort='high') != laid(chat_template_kwargs={'enable_thinking': False}) == laid(reasoning_effort='low')
-    print('calls: penalties, min_p, how likely tokens were, a key, a name, and what the server is started with')
+    print('calls: what is usual when nobody says, penalties, min_p, how likely tokens were, a key, a name, and what the server is started with')
 
 def prompts(s, template):
     import datetime, jinja2

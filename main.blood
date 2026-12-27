@@ -80,8 +80,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     let room = ROOM
     // Bytes of the computer's memory for conversations put away.
     let attic = ATTIC
-    let taste = Taste {}
-    let lucky = false
+    // How the command says to choose tokens. What it leaves out is settled once it is clear whether this is a server.
+    let how = Manner {}
     let name = ""
     let keys: Vec<str> = []
     // What a command for llama-server says: how many layers go on the card, which card that is, what was passed over, and a -t that may be about threads.
@@ -89,7 +89,6 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     let main_card: Option<u64> = .None
     let idle: Vec<str> = []
     let maybe = ""
-    let heated = false
     // Whether -m named the model, which llama-server needs no more than to start.
     let named = false
     let i: u64 = 0
@@ -133,18 +132,19 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         else if a == "-f" { prompt = std.sys.Fs.read_text(v)? }
         else if a == "-n" || a == "--predict" || a == "--n-predict" { if !v.starts_with("-") { limit = .Some(std.num.parse_u64(v)?) } else if v != "-1" { fail BadUse { why: "$a needs a number, or -1 for as many as usual" } } }
         else if a == "-t" { maybe = v }
-        else if a == "--temp" || a == "--temperature" { taste.heat = std.num.parse_f64(v)?.to_f32(); heated = true }
-        else if a == "--top-k" { taste.top_k = std.num.parse_u64(v)?; if taste.top_k == 0 { taste.top_k = TOPS } }
-        else if a == "--min-p" { taste.min_p = std.num.parse_f64(v)?.to_f32() }
+        else if a == "--temp" || a == "--temperature" { how.temperature = .Some(std.num.parse_f64(v)?) }
+        else if a == "--top-k" { how.top_k = .Some(std.num.parse_i64(v)?) }
+        else if a == "--min-p" { how.min_p = .Some(std.num.parse_f64(v)?) }
         else if a == "--repeat-penalty" {
-            taste.again = std.num.parse_f64(v)?.to_f32()
-            if taste.again <= 0.0 { fail BadUse { why: "$a must be above 0" } }
+            let again = std.num.parse_f64(v)?
+            how.repeat_penalty = .Some(again)
+            if again <= 0.0 { fail BadUse { why: "$a must be above 0" } }
         }
-        else if a == "--repeat-last-n" { taste.back = if v == "-1" { std.u64.MAX } else { std.num.parse_u64(v)? } }
-        else if a == "--presence-penalty" { taste.once = std.num.parse_f64(v)?.to_f32() }
-        else if a == "--frequency-penalty" { taste.each = std.num.parse_f64(v)?.to_f32() }
-        else if a == "--top-p" { taste.top_p = std.num.parse_f64(v)?.to_f32() }
-        else if a == "--seed" || a == "-s" { lucky = v == "-1" || v == "4294967295"; if !lucky { taste.seed = std.num.parse_u64(v)? } }
+        else if a == "--repeat-last-n" { how.repeat_last_n = .Some(std.num.parse_i64(v)?) }
+        else if a == "--presence-penalty" { how.presence_penalty = .Some(std.num.parse_f64(v)?) }
+        else if a == "--frequency-penalty" { how.frequency_penalty = .Some(std.num.parse_f64(v)?) }
+        else if a == "--top-p" { how.top_p = .Some(std.num.parse_f64(v)?) }
+        else if a == "--seed" || a == "-s" { how.seed = .Some(if v == "4294967295" { -1 } else { std.num.parse_i64(v)? }) }
         else if a == "-ngl" || a == "--n-gpu-layers" { layers = .Some(if v == "all" || v == "auto" || v == "-1" || v == "-2" { std.u64.MAX } else { std.num.parse_u64(v)? }) }
         else if a == "-mg" || a == "--main-gpu" { main_card = .Some(std.num.parse_u64(v)?) }
         else if a == "-dev" || a == "--device" { if v == "none" { layers = .Some(0) } else { idle.push(a) } }
@@ -238,7 +238,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     if named && port == 0 && prompt == "" && images.len() == 0 && judged.len() == 0 { port = 8080 }
     if maybe != "" {
         // blama had -t for the temperature first.
-        if port > 0 && !maybe.contains(".") { idle.push("-t $maybe (threads for a server; --temp is the temperature)") } else if !heated { taste.heat = std.num.parse_f64(maybe)?.to_f32() }
+        if port > 0 && !maybe.contains(".") { idle.push("-t $maybe (threads for a server; --temp is the temperature)") } else if how.temperature is .None { how.temperature = .Some(std.num.parse_f64(maybe)?) }
     }
     if port > 0 && idle.len() > 0 { std.sys.Stdio.eprintln("blama: these options change nothing here: ${with_commas(idle).replace(",", ", ")}") }
     // Such a command asks for a card without saying how. It may have been written on another computer, so having no card isn't an error.
@@ -264,6 +264,9 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     defer unmap(move map)
     let d = map.view_of()
     let m = Model.load(d)?
+    // A prompt in the command gets the likeliest words, always the same. A server does as llama-server.
+    let lucky = if how.seed is .Some(n) { n < 0 } else { port > 0 }
+    let taste = how.taste(if port > 0 { server_taste(d) } else { Taste {} }, lucky, random_step(std.sys.Clock.now()))?
     if asked_to && layers is .Some(n) && n < m.shape.layers { gpu_layers = .Some(n) }
     if lora != "" { m.adapt(std.sys.Fs.read(lora)?, lora_scale)? }
     if images.len() > 0 && sight == "" { fail BadUse { why: "--image and --video need --mmproj" } }
@@ -342,7 +345,6 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         if mem.cuda.len() > 0 { mem.cuda[0].attic = Attic.new(attic) }
         return .Some(Job { seat: Seat { model: move m, mem: move mem, places: [Place {}], most: at_once, room, effort, guess, guesses, eyes: move eyes, taste, lucky, limit: limit ?? LONGEST }, name: if name == "" { model_name(path) } else { name }, keys, path: move path, sight: move sight, port: port.to_u16() })
     }
-    if lucky { taste.seed = random_step(std.sys.Clock.now()) }
     let limit = limit ?? 200
     let scenes: Vec<Scene> = []
     let marks = ""
