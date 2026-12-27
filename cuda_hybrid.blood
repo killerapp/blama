@@ -289,20 +289,26 @@ priv fn CudaHybrid.pass(mut g: CudaHybrid, start: u64, n: u64) needs { Cudas } f
     let (x, a, big, o) = (at + p.x * 4, at + p.a * 4, at + p.big * 4, at + p.o * 4)
     for l in 0..g.rungs.len() {
         g.c.run(k.norm, [x, a, g.norms[l]], [], n, 1)?
+        g.c.mark("norms")?
         match g.rungs[l] {
             .Recurrent { read, out, taps, conv, conv_bias, step_bias, decay, through, norm, tail, state } => {
                 g.round_(a, s.width, s.width, n)?
                 g.times_(read, big, z.wide(), n)?
+                g.c.mark("Mamba weights in")?
                 let (channels, back) = (z.channels(), taps - 1)
                 let (line, smooth, gated) = (at + p.line * 4, at + p.smooth * 4, at + p.gated * 4)
                 g.c.carry(tail, 0, g.work, p.line * 4, back * channels * 4)?
                 g.c.run(k.pick, [big + z.inner * 4, line + back * channels * 4], [z.wide().to_u32()], parts_of(channels), n)?
                 g.c.run(k.conv, [line, conv, conv_bias, smooth], [], channels / even_threads(channels), n)?
                 g.c.carry(g.work, (p.line + n * channels) * 4, tail, 0, back * channels * 4)?
+                g.c.mark("convolution")?
                 g.c.run(k.scan, [smooth, big, step_bias, decay, through, state.at, gated], [n.to_u32()], z.inner, 1)?
+                g.c.mark("state scan")?
                 g.c.run(k.groups, [gated, norm], [], z.groups, n)?
+                g.c.mark("group norms")?
                 g.round_(gated, z.inner, z.inner, n)?
                 g.times_(out, o, s.width, n)?
+                g.c.mark("Mamba weights out")?
             },
             .Attend { q, k: keys_by, v, o: out, keys, values } => {
                 let (wide, kv) = (s.heads * s.head, s.kv_heads * s.head)
@@ -311,20 +317,25 @@ priv fn CudaHybrid.pass(mut g: CudaHybrid, start: u64, n: u64) needs { Cudas } f
                 g.times_(q, big, row, n)?
                 g.times_(keys_by, big + wide * 4, row, n)?
                 g.times_(v, big + (wide + kv) * 4, row, n)?
+                g.c.mark("attention weights")?
                 let off = start * kv * 2
                 g.c.run(k.keys, [big + wide * 4, big, big, big + (wide + kv) * 4, keys.at + off, values.at + off], [row.to_u32()], s.kv_heads, n)?
                 // The answers follow the queries, keys and values of the whole batch.
                 let mixed = big + n * row * 4
                 g.c.look(g.lookers[0], big, big, mixed, keys, values, at + p.look * 4, g.look_room, start, 0, n, .None, row, wide)?
+                g.c.mark("attention")?
                 g.round_(mixed, wide, wide, n)?
                 g.times_(out, o, s.width, n)?
+                g.c.mark("attention weights")?
             },
             .Feed { up, down } => {
                 g.round_(a, s.width, s.width, n)?
                 g.times_(up, big, up.rows, n)?
+                g.c.mark("feed-forward up")?
                 for (rows, kernel) in g.squares { if rows == up.rows { g.c.run(kernel, [big], [], parts_of(rows), n)? } }
                 g.round_(big, up.rows, up.rows, n)?
                 g.times_(down, o, s.width, n)?
+                g.c.mark("feed-forward down")?
             },
         }
         g.c.run(k.add, [x, o], [], parts_of(s.width), n)?
@@ -352,6 +363,7 @@ priv fn CudaHybrid.score(mut g: CudaHybrid, from: u64, count: u64, mut out: Vec<
         g.c.run(k.norm, [at + (p.x + (from + done) * s.width) * 4, a, g.out_norm], [], many, 1)?
         g.round_(a, s.width, s.width, many)?
         g.times_(g.out, at + p.scores * 4, s.words, many)?
+        g.c.mark("scores")?
         out.append_copy(g.c.read_f32(g.work, p.scores * 4, many * s.words)?)
         done += many
     }

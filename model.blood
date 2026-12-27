@@ -630,6 +630,7 @@ pub fn random_step(seed: u64) -> u64 {
 pub fn Memory.watch(mut mem: Memory) needs { Native, CudaCall } fails { GpuFailure } {
     if mem.gpu.len() > 0 { mem.gpu[0].watch()? }
     if mem.cuda.len() > 0 { mem.cuda[0].c.time_steps()? }
+    if mem.mamba.len() > 0 { mem.mamba[0].c.time_steps()? }
     if mem.looker.len() > 0 { mem.looker[0].watch()? }
 }
 /// The same as `spent`, for looking at pictures.
@@ -643,5 +644,6 @@ pub fn Memory.spent(mut mem: Memory) -> Vec<(str, u64)> needs { Native, CudaCall
     if mem.gpu.len() > 0 { return mem.gpu[0].spent() }
     let spent: Vec<(str, u64)> = []
     if mem.cuda.len() > 0 { mem.cuda[0].c.add_up()?; std.mem.swap(mut spent, mut mem.cuda[0].c.spent) }
+    if mem.mamba.len() > 0 { mem.mamba[0].c.add_up()?; std.mem.swap(mut spent, mut mem.mamba[0].c.spent) }
     spent
 }
