@@ -35,7 +35,7 @@ def run(extra):
             try: urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=5); break
             except OSError: time.sleep(0.25)
         a = [ask('Summarize this in one sentence.\n\n' + text('README.md', 36000))]
-        b = [ask('What does this code do? One sentence.\n\n' + text('serve.blood', 20000))]
+        b = [ask('What does this code do? One sentence.\n\n' + text('src/server/serve.blood', 20000))]
         title = [ask('Write a title of three words for a chat about cooking rice.')]
         for name, turns, more in [
             ('A, new', a, None), ('B, new', b, None), ('a title', title, None), ('back to A', a, 'And in five words?'), ('back to B', b, 'And in five words?'),

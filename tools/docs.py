@@ -34,9 +34,9 @@ def anchors(text):
 def main():
     bad = []
     pages = ['README.md', 'DISCLAIMER.md', 'CONTRIBUTING.md', *sorted('docs/' + n for n in os.listdir(os.path.join(ROOT, 'docs')) if n.endswith('.md')), 'site/index.html']
-    known = set(re.findall(r'a == "(--?[a-z-]+)"', read('main.blood')))
+    known = set(re.findall(r'a == "(--?[a-z-]+)"', read('src/main.blood')))
     # Those it only passes over.
-    known |= {o for names in re.findall(r'IDLE\w*: str = "([^"]+)"', read('stand_in.blood')) for o in names.split()}
+    known |= {o for names in re.findall(r'IDLE\w*: str = "([^"]+)"', read('src/server/stand_in.blood')) for o in names.split()}
     if len(known) < 40: bad.append('main.blood no longer lists its options the way this looks for them')
     for name in pages:
         text = read(name)
@@ -59,7 +59,7 @@ def main():
             if not command or re.match(r'\s*(blood|cd|git|python|gh|curl)\b', line): continue
             for option in re.findall(r'(?<!\S)(--?[a-z][a-z-]*)', command[1]):
                 if option not in known: bad.append(f'{name}: blama has no option {option}: {line.strip()}')
-    routes = {(m.upper(), r) for m, r in re.findall(r'b\.add(?:_stream)?\(\.(\w+), "([^"]+)"', read('serve.blood'))}
+    routes = {(m.upper(), r) for m, r in re.findall(r'b\.add(?:_stream)?\(\.(\w+), "([^"]+)"', read('src/server/serve.blood'))}
     listed = {(m, r) for m, r in re.findall(r'^\| (GET|POST) \| `([^`]+)` \|', read('docs/api.md'), re.M)}
     if not routes: bad.append('serve.blood no longer lists its routes the way this looks for them')
     bad += [f'docs/api.md: {m} {r} is missing' for m, r in sorted(routes - listed)] + [f'docs/api.md: {m} {r} is not in the program' for m, r in sorted(listed - routes)]
