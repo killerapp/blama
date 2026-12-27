@@ -403,4 +403,11 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `serve.blood`, `main.blood`: the server with OpenAI's chat, and the command line
 - `api.blood`: the other ways to ask it, such as Anthropic's messages and plain completions, and the pages about its state
 
+## License
+
+blama is under the MIT License, in `LICENSE`, with these exceptions:
+
+- `cuda_read.blood` and `cuda_few.blood` follow ninfer's `fq4_gemm.cu`, rewritten as PTX and changed. What comes from ninfer stays under the Apache License 2.0, in `LICENSE-ninfer`. Both files say so at the top, and that notice has to stay there.
+- The skill in `.claude/skills/blood-anything` has a license of its own next to it.
+
 llama.cpp is MIT licensed. The number formats and Glimmer's structure were worked out from its source.
