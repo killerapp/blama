@@ -167,7 +167,7 @@ footer ul{padding-left:20px;margin:0}footer li{margin-bottom:10px;max-width:66ch
 
 <section id="speed">
   <h2>It read prompts 1.5 to 1.9 times as fast as llama.cpp</h2>
-  <p>Ichor is blama’s own engine for NVIDIA cards, named after the blood of the Greek gods. It needs the graphics driver and no CUDA toolkit. Tokens a second:</p>
+  <p>Ichor is blama’s own engine for NVIDIA cards, named after the blood of the Greek gods. It writes its programs as PTX, NVIDIA’s portable assembly, and the graphics driver turns that into machine code, so no CUDA toolkit is needed. The layout of its main multiplication step follows <a href="https://github.com/JGamboa/ninfer-4090-windows">ninfer</a> (Apache License 2.0). Tokens a second:</p>
   <div class="two bars" id="bars"></div>
   <p class="fine">One RTX 4090, Glimmer 1.5 in 4 bits with its drafter, one run each in one session on 25 December 2026. blama d34d20c, llama.cpp b13678 with CUDA. Other builds and settings may do better, and nobody else has repeated this.</p>
 </section>

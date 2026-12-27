@@ -40,6 +40,8 @@ All of these were seen on an RTX 4090 with Muse Glimmer 1.5 on 25 or 26 December
 
 ## Speed
 
+Ichor writes its programs as PTX, NVIDIA's portable assembly, which the graphics driver turns into machine code. The layout of its main multiplication step follows [ninfer](https://github.com/JGamboa/ninfer-4090-windows) (Apache License 2.0, in [LICENSE-ninfer](../LICENSE-ninfer)).
+
 Tokens a second on one RTX 4090 with Glimmer 1.5 and its drafter, one run each in one session on 25 December 2026. blama was build `d34d20c` with `--cuda`, llama.cpp was build b13678 with CUDA and the same drafter.
 
 | Prompt | Reading, blama | Reading, llama.cpp | Writing, blama | Writing, llama.cpp |
