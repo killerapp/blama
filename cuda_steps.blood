@@ -50,7 +50,13 @@ pub fn Ptx.squares(mut k: Ptx, sum: Val, v: [Val; 4]) { for x in v { k.op("fma.r
 
 /// norm.comp: scales each vector to unit root-mean-square and then by fixed numbers. x is the vector. Takes the vectors,
 /// where they go (which may be the same place) and the fixed numbers. Vectors lie side by side.
-pub fn norm_program(width: u64, eps: f32) -> Program {
+pub fn norm_program(width: u64, eps: f32) -> Program { norm_of(width, eps, false) }
+
+/// `norm_program` that first adds what a layer made to the vectors, in place: one step where there were two, which counts
+/// when a single token is read. Takes the vectors, where the normed ones go, the weights and what was made.
+pub fn add_norm_program(width: u64, eps: f32) -> Program { norm_of(width, eps, true) }
+
+priv fn norm_of(width: u64, eps: f32, adds: bool) -> Program {
     assert width % 4 == 0
     let threads = even_threads(width / 4)
     let k = Ptx.new()
@@ -62,6 +68,15 @@ pub fn norm_program(width: u64, eps: f32) -> Program {
     let sum = k.reals("mov.f32", [.Float(0.0)])
     let all: Vec<[Val; 4]> = []
     for i in 0..width / 4 / threads { all.push(k.load4(from, (i * threads * 16).to_i64())) }
+    if adds {
+        let made = k.reach(k.address(3), at, 4)
+        for i in 0..all.len() {
+            let off = (i * threads * 16).to_i64()
+            let w = k.load4(made, off)
+            for e in 0..4 { all[i][e] = k.reals("add.rn.f32", [all[i][e], w[e]]) }
+            k.store4(from, off, all[i])
+        }
+    }
     for v in all { k.squares(sum, v) }
     let scale = k.unit(k.total(sum, me, stage, threads, 0), width, eps)
     let to = k.reach(dst, at, 4)
@@ -72,7 +87,7 @@ pub fn norm_program(width: u64, eps: f32) -> Program {
         for e in 0..4 { w[e] = k.reals("mul.rn.f32", [k.reals("mul.rn.f32", [all[i][e], scale]), w[e]]) }
         k.store4(to, off, w)
     }
-    k.done("norms", threads, 32, 3, 0)
+    k.done("norms", threads, 32, if adds { 4 } else { 3 }, 0)
 }
 
 /// Turns rows of a Q4_K matrix, as they are in a model file, into vectors of unit root-mean-square: what Glimmer begins with for

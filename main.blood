@@ -282,7 +282,10 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         if gpu && !cuda { fail BadUse { why: "a hybrid Nemotron has no Vulkan steps: use --cuda, or neither" } }
         if cuda {
             let started = std.sys.Clock.now()
-            hybrids.push(open_hybrid(m, d, card ?? main_card ?? 0, room)?)
+            // For trying group sizes of the reading step on a card: "WIDE,TALL".
+            let shape = std.sys.Env.var("BLAMA_HYBRID_SHAPE") ?? ""
+            let most: (u64, u64) = if shape == "64,32" { (64, 32) } else if shape == "64,16" { (64, 16) } else if shape == "32,32" { (32, 32) } else if shape == "32,16" { (32, 16) } else { (32, 64) }
+            hybrids.push(open_hybrid(m, d, card ?? main_card ?? 0, room, most)?)
             std.sys.Stdio.eprintln("blama: Ichor, through CUDA on ${hybrids[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s")
             gpu = false
             cuda = false
@@ -479,10 +482,11 @@ priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: B
     move g
 }
 /// Puts a hybrid Nemotron on the card. There is nothing to fall back on.
-priv fn open_hybrid(m: Model, d: [u8], nth: u64, room: u64) -> CudaHybrid needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
+priv fn open_hybrid(m: Model, d: [u8], nth: u64, room: u64, most: (u64, u64)) -> CudaHybrid needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
     let c = Cuda.open(nth)?
     if c.kind < 80 { c.close()?; fail GpuFailure { what: "it takes an RTX 30 or newer" } }
     let g = CudaHybrid.open(move c, m, d, room)?
+    g.most = most
     // A driver may take a program and still run it wrong.
     let why = try { g.prove(m, d)?; "" } catch { GpuFailure { what } => what }
     if why != "" { g.close()?; fail GpuFailure { what: why } }
