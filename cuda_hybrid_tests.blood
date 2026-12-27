@@ -70,17 +70,26 @@ test "rows cross to the card with nothing lost" {
     for kind in [Kind.Q5_0, .Q8_0] {
         let t = made(mut d, kind, 288, 3, mut seed)
         let got = card_rows(d.view_of(), t, 1, 3)
-        // Two blocks of 256 columns, each with 8 scales of 2 bytes and then 8 times 32 numbers.
-        assert got.len() == 2 * 2 * 272
+        // Two blocks of 256 columns, each with 8 scales of 2 bytes and then 8 parts of 32 numbers.
+        let long: u64 = if kind == .Q8_0 { 272 } else { 176 }
+        assert got.len() == 2 * 2 * long
         for r in 1..3u64 {
             let want: Vec<f32> = []
             read_row(d.view_of(), t, r, mut want)
             for i in 0..288u64 {
-                let group = (r - 1) * 544 + i / 256 * 272
-                let part = i % 256 / 32
+                let group = (r - 1) * 2 * long + i / 256 * long
+                let (part, n) = (i % 256 / 32, i % 32)
                 let scale = std.f16.from_bits(got[group + part * 2].to_u16() | got[group + part * 2 + 1].to_u16() << 8).to_f32()
-                let b = got[group + 16 + part * 32 + i % 32].to_i32()
-                assert (if b > 127 { b - 256 } else { b }).to_f32() * scale == want[i]
+                let value = if kind == .Q8_0 {
+                    let b = got[group + 16 + part * 32 + n].to_i32()
+                    if b > 127 { b - 256 } else { b }
+                } else {
+                    let two = got[group + 48 + part * 16 + n % 16]
+                    let four = if n < 16 { two & 15 } else { two >> 4 }
+                    let five = got[group + 16 + part % 2 * 16 + part / 2 * 4 + n / 8] >> (n % 8).to_u8() & 1
+                    four.to_i32() + five.to_i32() * 16 - 16
+                }
+                assert value.to_f32() * scale == want[i]
             }
         }
     }
@@ -94,8 +103,8 @@ test "a hybrid Nemotron on the paper NVIDIA card gives the processor's scores" {
         let f = Follower.new()?
         let kept = m.hybrid[0].fresh()
         let start: u64 = 0
-        // A prompt, then single tokens and a few at once: the state has to carry on.
-        for (n, all) in [(5u64, true), (1, false), (1, false), (20, true)] {
+        // A prompt, then a single token and a few, which go by the other weight step: the state has to carry on.
+        for (n, all) in [(5u64, true), (1, false), (6, true)] {
             let seed: u64 = start + 41
             let x = mixed_up(mut seed, n * s.width, 0.05)
             let _ = g.read(x.view_of(), start, n, all)?
@@ -133,9 +142,12 @@ test "the hybrid programs' texts" {
             conv_program(z.channels(), 4), scan_program(z), group_norm_program(z, 1e-5), heads_program(heading), heads_program(Heading { keep: true, ..heading }),
             look_program(looks), look_program(Looks { asks: 16, near: false, ..looks }), gather_program(looks, 1), gather_program(looks, 8),
         ]
-        for kind in [Kind.Q4_K, .Q8_0, .F16] { for tall: u64 in [16u64, 32, 64] { for wide: u64 in [16u64, 32] {
+        for kind in [Kind.Q4_K, .Q5_0, .Q8_0, .F16] { for tall: u64 in [16u64, 32, 64] { for wide: u64 in [16u64, 32] {
             all.push(half_program(Halving { kind, cols: 3328, tall, wide }))
         } } }
+        for kind in [Kind.Q4_K, .Q5_0, .Q8_0, .F16] { for used: u64 in [3136u64, 7680] {
+            all.push(row_program(Rowing { kind, cols: (used + 255) / 256 * 256, used }))
+        } }
         for i in 0..all.len() { std.sys.write_text("$to/hybrid-$i.ptx", all[i].text)? }
     }
 }

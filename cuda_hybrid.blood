@@ -4,20 +4,22 @@ namespace blama
 // one conversation and keeps its Mamba states and keys and values on the card. Nothing can be turned back: a Mamba state
 // has forgotten what came before, so a step back means reading again from the start.
 //
-// The weights are multiplied by Ichor's 16-bit step (`half_program`). NVIDIA's own file has Q5_0 where rows of 3,136
-// don't fill the blocks of Q4_K, and Q8_0 for the scores. Q5_0's numbers fit in a byte, so they cross to the card as Q8_0
-// with nothing lost, and Q4_K stays as it is.
+// The weights are multiplied by Ichor's 16-bit step (`half_program`), or for a few vectors, as in writing, by
+// `row_program`. NVIDIA's own file has Q5_0 where rows of 3,136 don't fill the blocks of Q4_K, and Q8_0 for the scores.
+// They and Q4_K stay as small as they are in the file.
 
 /// The most tokens that one batch reads.
 pub const HYBRID_BATCH: u64 = 512
 /// The most tokens whose scores are made at once.
 priv const HYBRID_SCORED: u64 = 32
+/// Up to this many vectors, `row_program` multiplies them: each reads the weights anew, but every row at once.
+priv const HYBRID_FEW: u64 = 4
 /// Rows of a matrix that cross to the card at a time.
 priv const HYBRID_ROWS: u64 = 4096
 
 /// A matrix on the card, in a format that `half_program` takes, with its rows filled up to whole blocks of 256 columns.
 @derive(Copy)
-priv struct HybridSheet { kind: Kind, at: u64, rows: u64, wide: u64 }
+priv struct HybridSheet { kind: Kind, at: u64, rows: u64, wide: u64, used: u64 }
 
 /// What a layer is, and where its weights and what it remembers are on the card.
 @derive(Copy)
@@ -41,7 +43,7 @@ pub struct CudaHybrid {
     shape: Shape, sizes: Sizes
     rungs: Vec<Rung>, norms: Vec<u64>, out_norm: u64, out: HybridSheet
     desk: HybridDesk, work: Span_, look_room: u64
-    small: HybridSmall, squares: Vec<(u64, Kernel)>, weighs: Vec<(Halving, Kernel)>
+    small: HybridSmall, squares: Vec<(u64, Kernel)>, weighs: Vec<(Halving, Kernel)>, few: Vec<(Rowing, Kernel)>
     lookers: Vec<Lookers>
     /// How many tokens it has read, and how many it has room for.
     pub len: u64, pub room: u64
@@ -52,7 +54,7 @@ priv fn filled(cols: u64) -> u64 { (cols + 255) / 256 * 256 }
 /// The format a matrix has on the card.
 priv fn card_kind(t: Tensor) -> Kind {
     if t.cols % 256 == 0 && (t.kind == .Q4_K || t.kind == .BF16 || t.kind == .F16) { return t.kind }
-    if t.cols % 32 == 0 && (t.kind == .Q8_0 || t.kind == .Q5_0) { return .Q8_0 }
+    if t.cols % 32 == 0 && (t.kind == .Q8_0 || t.kind == .Q5_0) { return t.kind }
     .F16
 }
 priv fn card_row(t: Tensor) -> u64 { filled(t.cols) / 256 * half_block(card_kind(t)) }
@@ -60,7 +62,7 @@ priv fn card_row(t: Tensor) -> u64 { filled(t.cols) / 256 * half_block(card_kind
 /// Rows `from` to `end` of `t` as `half_program` takes them.
 pub fn card_rows(d: [u8], t: Tensor, from: u64, end: u64) -> Vec<u8> {
     let kind = card_kind(t)
-    if kind == t.kind && kind != .Q8_0 { return std.slice.to_vec(d[t.at + from * t.stride()..t.at + end * t.stride()]) }
+    if kind == t.kind && kind != .Q8_0 && kind != .Q5_0 { return std.slice.to_vec(d[t.at + from * t.stride()..t.at + end * t.stride()]) }
     let long = card_row(t)
     let out: Vec<u8> = Vec.filled((end - from) * long, 0)
     let row: Vec<f32> = []
@@ -73,14 +75,19 @@ pub fn card_rows(d: [u8], t: Tensor, from: u64, end: u64) -> Vec<u8> {
                 let (group, part) = (start + b / 8 * 272, b % 8)
                 out[group + part * 2] = d[at]
                 out[group + part * 2 + 1] = d[at + 1]
-                let to = group + 16 + part * 32
-                for i: u64 in 0..32 {
-                    if t.kind == .Q8_0 { out[to + i] = d[at + 2 + i]; continue }
-                    // Q5_0: four bits of each number, and apart from them its fifth.
-                    let two = d[at + 6 + i % 16]
-                    let n = (if i < 16 { two & 15 } else { two >> 4 }).to_i32() + ((d[at + 2 + i / 8].to_u32() >> (i % 8).to_u32()) & 1).to_i32() * 16 - 16
-                    out[to + i] = (if n < 0 { n + 256 } else { n }).to_u8()
-                }
+                for i: u64 in 0..32 { out[group + 16 + part * 32 + i] = d[at + 2 + i] }
+            }
+        } else if kind == .Q5_0 {
+            // Eight scales, then the fifth bits of the parts with even numbers and of those with odd ones, and then the
+            // other four bits.
+            for b in 0..t.cols / 32 {
+                let at = t.at + r * t.stride() + b * t.kind.size()
+                let (group, part) = (start + b / 8 * 176, b % 8)
+                out[group + part * 2] = d[at]
+                out[group + part * 2 + 1] = d[at + 1]
+                let five = group + 16 + part % 2 * 16 + part / 2 * 4
+                for i: u64 in 0..4 { out[five + i] = d[at + 2 + i] }
+                for i: u64 in 0..16 { out[group + 48 + part * 16 + i] = d[at + 6 + i] }
             }
         } else {
             row.clear()
@@ -104,7 +111,7 @@ priv fn Cuda.sheet(mut c: Cuda, d: [u8], t: Tensor) -> HybridSheet needs { Cudas
         c.write(span, from * long, card_rows(d, t, from, end).view_of())?
         from = end
     }
-    HybridSheet { kind: card_kind(t), at: span.at, rows: t.rows, wide: filled(t.cols) }
+    HybridSheet { kind: card_kind(t), at: span.at, rows: t.rows, wide: filled(t.cols), used: t.cols }
 }
 
 /// Fixed numbers, one list after the other, each at a multiple of 16 bytes.
@@ -209,6 +216,7 @@ priv fn Cuda.settle_hybrid(mut c: Cuda, m: Model, d: [u8], room: u64) -> CudaHyb
     }
     let squares: Vec<(u64, Kernel)> = []
     let weighs: Vec<(Halving, Kernel)> = []
+    let few: Vec<(Rowing, Kernel)> = []
     let sheets: Vec<HybridSheet> = [out]
     for r in rungs {
         match r {
@@ -222,6 +230,12 @@ priv fn Cuda.settle_hybrid(mut c: Cuda, m: Model, d: [u8], room: u64) -> CudaHyb
             },
         }
     }
+    for t in sheets {
+        let shape = Rowing { kind: t.kind, cols: t.wide, used: t.used }
+        let known = false
+        for (have, _) in few { if have == shape { known = true } }
+        if !known { few.push((shape, c.load(row_program(shape))?)) }
+    }
     for t in sheets { for wide: u64 in [16u64, 32] {
         let shape = Halving { kind: t.kind, cols: t.wide, tall: tall_of(t.rows), wide }
         let known = false
@@ -230,7 +244,7 @@ priv fn Cuda.settle_hybrid(mut c: Cuda, m: Model, d: [u8], room: u64) -> CudaHyb
     } }
     let lookers: Vec<Lookers> = [c.lookers(Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: false, asks: 0, branching: false })?]
     CudaHybrid {
-        c: Cuda.on_paper(), shape: s, sizes: z, rungs, norms, out_norm, out, desk, work, look_room, small, squares, weighs, lookers,
+        c: Cuda.on_paper(), shape: s, sizes: z, rungs, norms, out_norm, out, desk, work, look_room, small, squares, weighs, few, lookers,
         len: 0, room,
     }
 }
@@ -245,6 +259,13 @@ priv fn CudaHybrid.round_(mut g: CudaHybrid, from: u64, cols: u64, stride: u64, 
 }
 /// Multiplies what `round_` left by `t`. Results are `stride` floats apart from `to` on.
 priv fn CudaHybrid.times_(mut g: CudaHybrid, t: HybridSheet, to: u64, stride: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+    if n <= HYBRID_FEW {
+        for (have, kernel) in g.few {
+            if have != (Rowing { kind: t.kind, cols: t.wide, used: t.used }) { continue }
+            g.c.run(kernel, [t.at, g.work.at + g.desk.packed * 4, to], [stride.to_u32()], t.rows, n)?
+            return
+        }
+    }
     let shape = Halving { kind: t.kind, cols: t.wide, tall: tall_of(t.rows), wide: if n > 16 { 32 } else { 16 } }
     for (have, kernel) in g.weighs {
         if have != shape { continue }

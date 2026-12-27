@@ -46,7 +46,7 @@ What has been checked, all without a graphics card:
 
 On an RTX 4090 (2026-12-27, NVIDIA's Q4_K_M file) its answers were right on the same ten short questions as llama.cpp's. In tokens a second, blama beside llama.cpp: reading 786 tokens about 5,550 and 6,870, reading 3,834 tokens about 6,000 and 13,200, writing about 90 and 220. blama used about 4.4 GB of card memory at `--ctx 8192`, llama.cpp 3.1 GB. It has not been tuned for speed.
 
-NVIDIA's file has Q5_0 and Q8_0 weights beside Q4_K; they cross to the card as they are or as Q8_0 with nothing lost, except Q6_K, which becomes 16 bits. Ichor checks its answers against the processor at every start and stops if they differ.
+NVIDIA's file has Q5_0 and Q8_0 weights beside Q4_K; they cross to the card as small as they are, except Q6_K, which becomes 16 bits. The speeds above are from before writing got its own weight step, which has not been timed. Ichor checks its answers against the processor at every start and stops if they differ.
 
 Not there yet: tools, guessing, several conversations at once, and going back in a conversation without reading it again (a Mamba state can't be turned back). Nemotron Nano 9B v2 has the same layers but is untried.
 
