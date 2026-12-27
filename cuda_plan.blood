@@ -40,7 +40,7 @@ priv fn launch_of(w: Weigh, rows: u64, count: u64) -> Launch {
 
 /// What to start, one after the other, to multiply `rows` rows, at least 16, by `count` vectors, on a card with so many `cores`
 /// whose groups can share `shared` bytes. The shapes and where they change are those ninfer's authors timed on an
-/// RTX 4090 (docs/maintainer/muse-int4-linear.md there); with blama's programs nothing is timed yet.
+/// RTX 4090 (docs/maintainer/muse-int4-linear.md there). `--bench-cuda` times blama's programs in these shapes.
 pub fn weigh_plan(rows: u64, count: u64, cores: u64, shared: u64, rounds: Bytes8) -> Vec<Launch> {
     assert rows >= 16 && count > 0
     if count < 200 || rows < 64 {

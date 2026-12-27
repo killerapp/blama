@@ -1,0 +1,19 @@
+{
+  "model": "/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "eyes": "/models/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+  "drafter": "/models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "blama": "./blama",
+  "llama": "llama-server",
+  "llama_swap": null,
+  "free_mib": 20500,
+  "engines": {
+    "blama": ["{blama}", "{model}", "--serve", "{port}", "--cuda", "--drafter", "{drafter}", "--mmproj", "{eyes}", "--ctx", "16384", "--at-once", "4"],
+    "llama.cpp": ["{llama}", "-m", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--jinja", "-ngl", "999", "--fit", "off", "-fa", "on",
+                  "--model-draft", "{drafter}", "--spec-type", "draft-dflash", "--spec-draft-n-max", "15", "-ngld", "999", "--mmproj", "{eyes}",
+                  "-c", "16384", "-ub", "1024", "-np", "4", "--kv-unified", "--image-max-tokens", "1024"]
+  },
+  "families": {
+    "blama": ["{blama}", "{model}", "--serve", "{port}"],
+    "llama.cpp": ["{llama}", "-m", "{model}", "--host", "127.0.0.1", "--port", "{port}", "-c", "2048", "--fit", "off", "-ngl", "0", "--device", "none"]
+  }
+}
