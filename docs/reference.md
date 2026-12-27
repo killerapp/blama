@@ -70,7 +70,7 @@ How much rounding moves was measured with Glimmer 1.0's picture file, whose pict
 
 Empty areas move most. Their patches are all alike, so small differences probably decide which of them become the few heavy ones that such models make.
 
-Measured once on an RTX 4090 with Meta's INT4 Glimmer, from asking about a new picture to the first token, in seconds. llama.cpp ran as `llama-server -ngl 99 -c 16384 -np 1 --jinja`, without a drafter, and with `--no-mmproj-offload` for the last column. That log doesn't name its build; the other comparisons of that day used b13678:
+An old measurement, from before Ichor looked at pictures: blama used the Vulkan engine here. [Newer figures](status.md#where-blama-isnt-ahead) show the two about level. Measured once on an RTX 4090 with Meta's INT4 Glimmer, from asking about a new picture to the first token, in seconds. llama.cpp ran as `llama-server -ngl 99 -c 16384 -np 1 --jinja`, without a drafter, and with `--no-mmproj-offload` for the last column. That log doesn't name its build; the other comparisons of that day used b13678:
 
 | Picture | blama, on the card | llama.cpp, on the card | llama.cpp, picture part on the processor |
 |---|---|---|---|

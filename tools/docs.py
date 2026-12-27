@@ -63,6 +63,9 @@ def main():
     listed = {(m, r) for m, r in re.findall(r'^\| (GET|POST) \| `([^`]+)` \|', read('docs/api.md'), re.M)}
     if not routes: bad.append('serve.blood no longer lists its routes the way this looks for them')
     bad += [f'docs/api.md: {m} {r} is missing' for m, r in sorted(routes - listed)] + [f'docs/api.md: {m} {r} is not in the program' for m, r in sorted(listed - routes)]
+    built = re.search(r'^\s*version: "([^"]+)"', read('package.blood'), re.M)[1]
+    said = re.search(r'VERSION: str = "([^"]+)"', read('src/main.blood'))[1]
+    if said != built: bad.append(f'src/main.blood says version {said}, package.blood {built}')
     # The speeds on the website are those of the documentation.
     pairs = lambda pattern, text: [(name.lower(), int(a.replace(',', '')), int(b.replace(',', ''))) for name, a, b in re.findall(pattern, text, re.M)]
     table = pairs(r'^\| ([^|]+) \| ([\d,]+) \| ([\d,]+) \|$', read('docs/status.md'))
