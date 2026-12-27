@@ -275,6 +275,9 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     let seen = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(if sight == "" { path } else { sight }))?
     defer unmap(move seen)
     let eyes: Option<Eyes> = if sight == "" { .None } else { .Some(Eyes.load(seen.view_of(), m, most_seen, std.sys.temp_dir(), exact)?) }
+    // The hybrid Nemotron's Mamba layers have their CUDA programs (cuda_mamba.blood), but nothing starts them yet.
+    if gpu && m.shape.family == .Nemotron { fail BadUse { why: "a hybrid Nemotron runs only on the processor so far: leave out --gpu and --cuda" } }
+    if m.shape.family == .Nemotron && drafter != "" { fail BadUse { why: "--drafter goes with Glimmer only" } }
     let gpus: Vec<Gpu> = []
     let cudas: Vec<CudaModel> = []
     if cuda {

@@ -42,11 +42,11 @@ pub fn Ptx.total(mut k: Ptx, x: Val, me: Val, stage: Val, threads: u64, off: i64
 }
 
 /// 1 / the root-mean-square of `width` numbers whose squares add up to `sum`.
-priv fn Ptx.unit(mut k: Ptx, sum: Val, width: u64, eps: f32) -> Val {
+pub fn Ptx.unit(mut k: Ptx, sum: Val, width: u64, eps: f32) -> Val {
     let mean = k.reals("div.rn.f32", [sum, .Float(width.to_f32())])
     k.reals("div.rn.f32", [.Float(1.0), k.reals("sqrt.rn.f32", [k.reals("add.rn.f32", [mean, .Float(eps)])])])
 }
-priv fn Ptx.squares(mut k: Ptx, sum: Val, v: [Val; 4]) { for x in v { k.op("fma.rn.f32", sum, [x, x, sum]) } }
+pub fn Ptx.squares(mut k: Ptx, sum: Val, v: [Val; 4]) { for x in v { k.op("fma.rn.f32", sum, [x, x, sum]) } }
 
 /// norm.comp: scales each vector to unit root-mean-square and then by fixed numbers. x is the vector. Takes the vectors,
 /// where they go (which may be the same place) and the fixed numbers. Vectors lie side by side.
