@@ -27,7 +27,7 @@ Measured on 27 December 2026 on one RTX 4090: blama `72bc69a` with Ichor against
 
 A first go that morning ran while a narration was being recorded on the same computer, so it was repeated with nothing else going on. The processor was 4 to 7% in use before each start. The repeat is what counts here. Most rows moved by less than 5% and some got faster, for both engines. `sides.py` now notes the processor's load before each engine starts and during each scene, and says so if it was busy.
 
-**One thing is open.** llama.cpp used 9 to 16 processor cores while it read prompts. With blama reading, all programs together used about 2. All of llama.cpp's layers were asked onto the card and its files are in the card's memory, but its log doesn't say whether every step ran there. If some didn't, a better setup could make it faster.
+llama.cpp's log, from one more start with `-lv 4`, says that all 53 layers of the model and all 6 of the drafter were on the card, as were the memory of the conversation, in 16 bits, and the picture part, with flash attention on. Only 721 MiB of the model stayed with the processor, which is the size of its table of tokens. llama.cpp still used 8 to 16 processor cores while it read prompts. The log doesn't say what for. Threads that wait for the card would look like that, but nobody has checked.
 
 The rows of `people` ask different things: one person asks for code, the second for a story, which is slower for both engines. So compare the engines within a row, not one row with the next. By the speeds in `writing`, blama would have needed about 1.8 times as long to answer the four one after the other, and llama.cpp 1.9 times. So llama.cpp gains a little more from sharing, from a lower start.
 
