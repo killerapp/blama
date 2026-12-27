@@ -1,6 +1,15 @@
 # blama
 
-A small language-model engine written in [Blood](https://github.com/anomalyco/blood). It reads the same GGUF files as llama.cpp and runs them on the CPU, on a graphics card through Vulkan, or on both.
+> [!WARNING]
+> **Alpha software. No warranty, and not for production.** blama is new, and so is the language it is written in, which calls itself early pre-alpha. Anything may break or change. Read the [disclaimer](DISCLAIMER.md) before you use it.
+
+A small language-model engine written in [Blood](https://github.com/anomalyco/blood), a new programming language for people and coding agents. It reads the same GGUF files as llama.cpp and runs them on NVIDIA cards with Ichor, its own CUDA engine, on other cards through Vulkan, or on the CPU.
+
+It is made for Muse Glimmer 1.5 on an RTX 4090, with pictures, videos, tool calls and saved chats. It runs on **Windows and Linux**. For a Mac version, [pull requests are welcome](CONTRIBUTING.md#a-mac-version).
+
+**Documentation:** [Getting started](docs/getting-started.md) · [Coming from llama.cpp](docs/from-llama-cpp.md) · [What works](docs/status.md) · [The API](docs/api.md) · [Blood for agents](docs/blood.md) · [Testing](docs/testing.md) · [Contributing](CONTRIBUTING.md)
+
+For the models it supports, blama can take llama-server's place: same GGUF files, same API, and the common options have llama-server's names too. See [Coming from llama.cpp](docs/from-llama-cpp.md).
 
 It is a new, much smaller program that follows llama.cpp's file format, tokenizer rules and arithmetic. It is not a full port.
 
@@ -344,6 +353,8 @@ Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` se
 ```sh
 blood test --timeout 150
 ```
+
+`python tools/works.py ./blama` checks the finished program without a card or a real model and says what works, and `python tools/docs.py` compares the documentation with the program. [Testing](docs/testing.md) is the short version of this section.
 
 `dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying. `gpu_tests.blood` does the same on the first card Vulkan offers, and passes without checking anything when there is none.
 
