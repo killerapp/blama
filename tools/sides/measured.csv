@@ -1,0 +1,26 @@
+scene,what,unit,better_is,blama,llama_cpp,winner,blama_build,llama_cpp_build,date,same_session,note
+reading,Reading a prompt of 790 tokens,tokens/s,higher,5437,2848,blama,d34d20c,b13678,2026-12-25,yes,one run each; llama.cpp kept its memory of the conversation in 8 bits
+reading,"Reading a prompt of 3,959 tokens",tokens/s,higher,5592,3456,blama,d34d20c,b13678,2026-12-25,yes,as above
+reading,"Reading a prompt of 11,694 tokens",tokens/s,higher,5250,3516,blama,d34d20c,b13678,2026-12-25,yes,as above
+writing,Writing after 790 tokens,tokens/s,higher,309,268,blama,d34d20c,b13678,2026-12-25,yes,one run each; the replies are worded differently and that changes how easy they are to guess
+writing,"Writing after 3,959 tokens",tokens/s,higher,130,113,blama,d34d20c,b13678,2026-12-25,yes,as above
+writing,"Writing after 11,694 tokens",tokens/s,higher,262,249,blama,d34d20c,b13678,2026-12-25,yes,as above
+json,Writing JSON that has to fit a schema,tokens/s,higher,237,166,blama,da65935,b13678,2026-12-26,yes,six short replies each; without the one long story in that test
+json,Writing the same JSON without a schema,tokens/s,higher,235,184,blama,da65935,b13678,2026-12-26,yes,as above
+memory,Most memory in use on the whole card at 16K,MiB,lower,18187,18796,blama,db8b121 and d34d20c,b13678,2026-12-25,yes,with the drafter; about 1.9 GB of it other programs; the higher of blama's two builds
+pictures,"First token, shapes, up to 1,024 tokens",s,lower,2.03,0.88,llama.cpp,98be45b,b13678 probably,2026-12-25,yes,blama's first picture since its start; pictures went through Vulkan then; Ichor looks faster but has not been put next to llama.cpp; llama.cpp ran without its drafter
+pictures,"First token, chart, up to 1,024 tokens",s,lower,0.98,0.65,llama.cpp,98be45b,b13678 probably,2026-12-25,yes,through Vulkan as above
+pictures,"First token, stock list, up to 1,024 tokens",s,lower,0.98,0.67,llama.cpp,98be45b,b13678 probably,2026-12-25,yes,through Vulkan as above
+pictures,"First token, stock list, up to 4,096 tokens",s,lower,3.40,3.67,blama,98be45b,b13678 probably,2026-12-25,yes,through Vulkan as above
+print,"First token, new page of small print",s,lower,1.13,1.34,blama,da65935,b13678,2026-12-26 and 2026-12-25,no,the evening before for llama.cpp
+print,"First token, another question about that page",s,lower,0.08,1.10,blama,da65935,b13678,2026-12-26 and 2026-12-25,no,"middle of 0.07 to 0.09 and of 1.07 to 1.13; b13678 looked at the page again each time, newer builds may keep it"
+print,Right answers about small print,of 12,higher,12,12,same,da65935,b13678,2026-12-26 and 2026-12-25,no,so this page is too easy to tell them apart
+video,"First token, video of 20 s",s,lower,6.68,8.08,not clear,8eb5161,b13678,2026-12-26 and 2026-12-25,no,different days and perhaps different clips; llama.cpp's card was nearly full (22 GB)
+back,"First token, back in an earlier chat of about 9,500 tokens",s,lower,0.05,,not compared,6d0c288,,2026-12-25,no,1.74 when blama has to read it again; llama.cpp has a cache for this too and was not timed
+newchat,"First token, second chat with the same instructions of 9,600 tokens",s,lower,0.75,,not compared,902a8b5,,2026-12-26,no,2.49 without blama's kept copy; llama.cpp was not timed
+people,"One person, all tokens",tokens/s,higher,141,,not compared,4959c02,,2026-12-25,no,llama.cpp was not timed with several people
+people,"Two people at once, all tokens",tokens/s,higher,234,,not compared,4959c02,,2026-12-25,no,a later build (6d0c288) had 151 for one and 254 for two
+people,"Three people at once, all tokens",tokens/s,higher,232,,not compared,4959c02,,2026-12-25,no,no gain over two
+people,"Four people at once, all tokens",tokens/s,higher,212,,not compared,4959c02,,2026-12-25,no,less than two; the fourth waited for memory
+quality,Same first choice of a word as without rounding to 8 bits,%,higher,98.4,,not compared,d34d20c,,2026-12-25,no,"8,192 tokens; surprise +0.0010 give or take 0.0008; llama.cpp rounds too, with finer steps"
+quality,How far 8-bit pictures are from 16-bit ones,%,lower,43,,not compared,57cef98,,2026-12-25,no,only with --gpu --image-exact 0; 19 with --image-exact 10; pictures are in 16 bits unless asked for and always with --cuda

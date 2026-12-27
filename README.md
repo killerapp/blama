@@ -95,7 +95,7 @@ Chat requests may hold videos as `{"type": "video_url", "video_url": {"url": "da
 
 What the model gets is what llama.cpp and Meta's own processor give it: two frames for every second, 600 at most and then further apart, in pairs with the time written before each. A pair takes up to 256 tokens with Glimmer 1.5, so a minute of widescreen video takes about 15,000, and `--ctx 32768` holds about two minutes. `--image-max-tokens` doesn't change that. If a file doesn't say how many frames it has, as most MKV and WebM files don't, blama counts them; llama.cpp picks slightly different frames then.
 
-On a card, pairs are looked at together: eight at a time with the usual 1,024 tokens for a picture, and about 18 with `--image-max-tokens 4096`. The weights then cross to the card once for all of them. With `--video` and `--profile`, blama says how long unpacking and each step of looking took. A video that comes back in the next request isn't unpacked or looked at again, while what blama saw of it is among the 512 MB it keeps, about 20,000 tokens. The server answers nothing else while ffmpeg works, which took 2.4 seconds for a minute of 1080p on four processor cores. How fast a graphics card looks at videos hasn't been measured yet.
+On a card, pairs are looked at together: eight at a time with the usual 1,024 tokens for a picture, and about 18 with `--image-max-tokens 4096`. The weights then cross to the card once for all of them. With `--video` and `--profile`, blama says how long unpacking and each step of looking took. A video that comes back in the next request isn't unpacked or looked at again, while what blama saw of it is among the 512 MB it keeps, about 20,000 tokens. The server answers nothing else while ffmpeg works, which took 2.4 seconds for a minute of 1080p on four processor cores. On an RTX 4090, Ichor looked at a 20-second video in 5.3 seconds and Vulkan in 6.7.
 
 Audio isn't possible: Glimmer has no part that hears, and Meta's page for it says so. Requests with `input_audio` are refused.
 
@@ -108,22 +108,21 @@ Audio isn't possible: Glimmer has no part that hears, and Meta's page for it say
 ./blama model.gguf -p "Hello" --cuda        # with Ichor, on NVIDIA cards
 ```
 
-`--cuda` turns on Ichor, blama's own CUDA engine, written in Blood and named after the blood of the Greek gods. It is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan. Pictures and videos go through Ichor too (`cuda_gaze.blood`), from their pixels to what Glimmer reads: in 16 bits, but for the pixels, which get 32. That takes about 690 MB next to the model with `--image-max-tokens 4096` and about 440 with the usual 1,024, by calculation. The start checks these steps like the others, and tries the picture file's own weights next to plain sums. Where that fails, or a picture file has another shape, blama says so and Vulkan looks at pictures on the same card, or the processor where Vulkan can't either, which is slow. `--image-exact` changes nothing with `--cuda`. Measured on an RTX 4090 on 26 December 2026 with Glimmer 1.5 and `--image-max-tokens 4096`, next to Vulkan looking on the same card: 5.3 seconds instead of 6.7 for a 20-second video, 1.3 instead of 1.8 for a picture of 4,015 tokens, and 0.5 instead of 0.7 for one of 1,600. The card's memory reached 19,534 MiB at most, other programs included. What the model gets differs from Vulkan mostly in a few heavy tokens, which small differences in rounding move around. For one page of small print it was held against the processor with nothing rounded: Ichor was 6.5% off and Vulkan 16.3%, and both under 1% without the 20 tokens that differed most.
+`--cuda` turns on Ichor, blama's own CUDA engine, written in Blood and named after the blood of the Greek gods. There is no CUDA C++ in it. While blama starts, Blood code writes the card's programs instruction by instruction in PTX, NVIDIA's assembly language (`ptx.blood`), and the graphics driver turns them into machine code. So the width of the model's matrices is written into the programs as plain numbers, and waits, copies and registers are placed by hand. [`tools/sides/ICHOR.md`](tools/sides/ICHOR.md) shows one step on its way from Blood to the card, and lists what makes it fast and whose ideas those are. It is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and uses Vulkan. Pictures and videos go through Ichor too (`cuda_gaze.blood`), from their pixels to what Glimmer reads: in 16 bits, but for the pixels, which get 32. That takes about 690 MB next to the model with `--image-max-tokens 4096` and about 440 with the usual 1,024, by calculation. The start checks these steps like the others, and tries the picture file's own weights next to plain sums. Where that fails, or a picture file has another shape, blama says so and Vulkan looks at pictures on the same card, or the processor where Vulkan can't either, which is slow. `--image-exact` changes nothing with `--cuda`. Measured on an RTX 4090 on 26 December 2026 with Glimmer 1.5 and `--image-max-tokens 4096`, next to Vulkan looking on the same card: 5.3 seconds instead of 6.7 for a 20-second video, 1.3 instead of 1.8 for a picture of 4,015 tokens, and 0.5 instead of 0.7 for one of 1,600. The card's memory reached 19,534 MiB at most, other programs included. What the model gets differs from Vulkan mostly in a few heavy tokens, which small differences in rounding move around. For one page of small print it was held against the processor with nothing rounded: Ichor was 6.5% off and Vulkan 16.3%, and both under 1% without the 20 tokens that differed most.
 
-It has been timed once on an RTX 4090, on 25 December 2026, with Glimmer 1.5 and its drafter. Tokens a second, one run each, or the range of three starts where there are two numbers:
+Timed on an RTX 4090 on 25 December 2026, with Glimmer 1.5 and its drafter. Tokens a second, one run each. The columns for Ichor and llama.cpp are from one session, with blama `d34d20c` and llama.cpp b13678 (CUDA, the same drafter, keys and values in `q8_0`). Those for Vulkan are from earlier that day, with two numbers where three starts differed:
 
-| prompt | reading, `--cuda` | reading, `--gpu` | writing, `--cuda` | writing, `--gpu` |
-|---|---|---|---|---|
-| 195 tokens, code | 622 | 2,740* | 177 | 172* |
-| 790 tokens | 4,474 | 3,689 | 293 | 268 |
-| 3,959 tokens | 5,070 | 3,782 | 143 | 139 |
-| 11,694 tokens | 4,869 | 3,553 to 3,572* | 226 | 217 to 241* |
+| prompt | reading, `--cuda` | reading, llama.cpp | reading, `--gpu` | writing, `--cuda` | writing, llama.cpp | writing, `--gpu` |
+|---|---|---|---|---|---|---|
+| 790 tokens | 5,437 | 2,848 | 3,689 | 309 | 268 | 268 |
+| 3,959 tokens | 5,592 | 3,456 | 3,782 | 130 | 113 | 139 |
+| 11,694 tokens | 5,250 | 3,516 | 3,553 to 3,572 | 262 | 249 | 217 to 241 |
 
-\* from an earlier build on the same day. Without the drafter, `--cuda` read these at 3,451, 4,741, 5,455 and 5,227 tokens a second. The card's memory peaked at 18.4 GB with the drafter, against 19.0 with `--gpu`, about 1.8 of it other programs.
+Replies are worded differently, and some words are easier to guess, so writing speeds are partly chance. The card's memory peaked at 18.2 GB with `--cuda` and 18.8 with llama.cpp, about 1.9 of it other programs. A later build (`6d0c288`) read the same prompts at 5,507, 5,753 and 5,450. `tools/sides` compares the two engines in more ways, good and bad.
 
-Newer than those numbers, and not timed yet: rounding, voting for the columns to keep apart and the feed-forward gate are one step for up to 64 tokens instead of three, tokens go to the card as rows of the file (4 bits a number) and are unpacked there, and prompts are read 1,024 tokens at a time.
+Three things made Ichor faster than its first version, which read at 4,474, 5,070 and 4,869. Rounding, voting for the columns to keep apart and the feed-forward gate are one step for up to 64 tokens instead of three. Tokens go to the card as rows of the file (4 bits a number) and are unpacked there. And prompts are read 1,024 tokens at a time instead of 512, where the card has room, because that leaves fewer of an RTX 4090's cores without work.
 
-The 622 was the first prompt ever read that way, and nearly every step in it was slow, not just one. Why isn't known. That build began with only the first layer's weights tried, so blama now also reads a batch of made-up tokens before the first prompt, as it does with `--gpu`. Whether that cures it hasn't been measured. It also reads prompts 1,024 tokens at a time since then instead of 512, where the card has room, because that leaves fewer of an RTX 4090's cores without work. That hasn't been timed either.
+That first version read its very first prompt, of 195 tokens, at only 622 a second. blama now reads a batch of made-up tokens before the first prompt, as it does with `--gpu`, and read that prompt at 3,255 and 3,508 after two starts.
 
 `--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory; see "Long conversations" below.
 
@@ -370,6 +369,8 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 
 `tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming, JSON schemas, refusals, and the other ways to ask, such as Anthropic's messages. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
 
+`tools/sides/sides.py` puts blama and llama.cpp through the same scenes, such as reading, pictures and several people at once, and makes a table of where each is better. [Its plan](tools/sides/PLAN.md) says what each scene shows.
+
 ## Files
 
 - `quant.blood`: number formats and matrix multiplication
@@ -384,7 +385,7 @@ Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26
 - `draft.blood`: Glimmer's drafter, on the GPU
 - `judge.blood`: comparing 8-bit readings of a text with 16-bit ones
 - `layout.blood`: the variants of the matrix steps for one vector and for a few
-- `ptx.blood`, `cuda.blood`: the base of Ichor, the CUDA engine: writing programs for NVIDIA cards, and calling CUDA's driver (only used with `--cuda`)
+- `ptx.blood`, `cuda.blood`: the base of Ichor, the CUDA engine: writing programs for NVIDIA cards in PTX, and calling CUDA's driver (only used with `--cuda`)
 - `cuda_model.blood`, `cuda_pass.blood`: a Glimmer's weights and working numbers on such a card, and a whole pass through it
 - `cuda_read.blood`, `cuda_few.blood`, `cuda_round.blood`, `cuda_plan.blood`, `cuda_weigh.blood`: multiplying by its weights there, for many tokens and for a few, rounding vectors to 8 bits for that, and choosing between them. The first two follow ninfer's `fq4_gemm.cu` ([JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows), Apache License 2.0, in `LICENSE-ninfer`), rewritten as PTX and changed
 - `cuda_look.blood`, `cuda_steps.blood`, `cuda_past.blood`, `cuda_bend.blood`: attention there, the small steps between, what is remembered, and LoRAs
