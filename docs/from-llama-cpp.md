@@ -2,7 +2,7 @@
 
 > **Alpha software, without any warranty.** llama.cpp is mature and runs far more models on far more computers. Keep it installed. See the [disclaimer](../DISCLAIMER.md).
 
-If you run Muse Glimmer with llama-server, blama can take its place. It reads the same GGUF files, picture file, drafter and LoRA, and answers the same API. For [any other model](status.md#models), stay with llama.cpp.
+If you run Muse Glimmer with llama-server, blama can take its place. It reads the same GGUF files, picture file, drafter and LoRA, and answers the same API. For [any other model](status.md#models), and for cards [without Ichor](status.md#cards), stay with llama.cpp. The Vulkan engine named below isn't supported.
 
 ## The same command
 
@@ -20,7 +20,7 @@ Your apps keep their address and don't notice. When it starts, blama names the o
 | llama-server | blama |
 |---|---|
 | `-m`, `--mmproj`, `--lora`, `--lora-scaled`, `--image-max-tokens`, `--cache-ram`, `--port` | the same. Without a port or a prompt, `-m` starts a server at 8080 |
-| `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`, `--frequency-penalty`, `-n` | the same: what counts where a request says nothing |
+| `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`, `--frequency-penalty`, `-n` | the same: what counts where a request says nothing. Without them it is what the model's file says (`general.sampling.temp` and so on), and then llama-server's defaults, such as a temperature of 0.8 and another seed each time |
 | `--alias`, `--api-key`, `--api-key-file`, `--reasoning-effort` | the same |
 | `-ngl 99`, `-ngl all`, `-ngl auto` | the card does everything: with Ichor where it can, else through Vulkan. Without a card, the processor does, and blama says so. `--cuda` and `--gpu` choose for yourself, and `--gpu-layers N` always means Vulkan |
 | `-ngl 20`, fewer than the model has | that many layers go on the card, through Vulkan. `-ngl 0` is the processor |
@@ -41,7 +41,6 @@ This was tried once on an RTX 4090, on 27 December 2026. blama got a command tha
 
 Chats, OpenAI's Responses, plain completions, Anthropic's messages, tokenizing, `/health`, `/props`, `/slots` and `/metrics` have the shapes of llama-server's. So do `min_p`, the penalties and `logprobs`. [The API](api.md) lists every route. These differ:
 
-- A request without a `temperature` gets the likeliest words, as with 0. llama-server's default is 0.8. `--temp 0.8 --seed -1` gives you that.
 - `top_k` stops at 64, also for 0, and the penalties look at the 64 likeliest tokens.
 - `dry`, `xtc`, `typical_p`, `mirostat`, `logit_bias` and other ways to choose tokens are ignored.
 - Embeddings, reranking, filling in code (`/infill`), the web page and loading other models are missing.

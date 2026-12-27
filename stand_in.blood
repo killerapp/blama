@@ -33,3 +33,21 @@ pub fn key_of(req: http.Request) -> str {
     let said = req.header("Authorization") ?? ""
     if said.starts_with("Bearer ") { said[7..said.len()].clone() } else { req.header("X-Api-Key") ?? "" }
 }
+
+/// How llama-server chooses tokens where neither the command nor the request says: warm, unless the model's file `d` has settings of its own.
+pub fn server_taste(d: [u8]) -> Taste {
+    let t = Taste { heat: 0.8 }
+    if sampling_in(d, "temp") is .Some(n) { t.heat = n.to_f32() }
+    if sampling_in(d, "top_p") is .Some(n) { t.top_p = n.to_f32() }
+    if sampling_in(d, "min_p") is .Some(n) { t.min_p = n.to_f32() }
+    if sampling_in(d, "top_k") is .Some(n) { t.top_k = if n <= 0.0 { TOPS } else { n.to_u64() } }
+    if sampling_in(d, "penalty_repeat") is .Some(n) && n > 0.0 { t.again = n.to_f32() }
+    if sampling_in(d, "penalty_last_n") is .Some(n) { t.back = if n < 0.0 { std.u64.MAX } else { n.to_u64() } }
+    t
+}
+priv fn sampling_in(d: [u8], name: str) -> Option<f64> {
+    let key = "general.sampling.$name"
+    if gguf.get_f32(d, key) is .Some(n) { return .Some(n.to_f64()) }
+    if gguf.get_i32(d, key) is .Some(n) { return .Some(n.to_f64()) }
+    .None
+}
