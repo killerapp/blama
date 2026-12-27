@@ -5,8 +5,8 @@
 ## What you need
 
 - Windows 10 or 11, or Linux with glibc 2.27 or later, on an x86-64 processor (Intel Haswell, AMD Zen, or newer). Macs aren't supported; [pull requests are welcome](../CONTRIBUTING.md#a-mac-version).
-- [Blood](https://github.com/anomalyco/blood) 0.0.22, the version blama is built and tested with. Another one may not compile it.
-- For Muse Glimmer 1.5 with Ichor, blama's CUDA engine: an NVIDIA card of the RTX 30 series or newer and its driver. The CUDA toolkit isn't needed. The model has to fit on the card with room for the conversation. On the 24 GB of an RTX 4090, the whole card peaked at 18 to 20 GB.
+- [Blood](https://github.com/anomalyco/blood) 0.0.25, the version blama is built and tested with. Another one may not compile it.
+- For Muse Glimmer 1.5 with Ichor, blama's CUDA engine: an NVIDIA card of the RTX 30 series or newer and its driver. The CUDA toolkit isn't needed. The model has to fit on the card with room for the conversation. On the 24 GB of an RTX 4090, the whole card peaked at 18 to 20 GB. [Which cards should work](status.md#cards) has a list.
 - For videos: ffmpeg 5.1 or newer.
 
 Blood's support for Windows is experimental. blama has been run on a real card only on Windows, with an RTX 4090. On Linux it builds and passes its tests, but nobody has tried Ichor on a real card there yet.
@@ -16,8 +16,8 @@ Blood's support for Windows is experimental. blama has been run on a real card o
 You need Clang 16 or newer.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
-sh install.sh --version 0.0.22
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh
+sh install.sh --version 0.0.25
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/killerapp/blama && cd blama
@@ -30,8 +30,8 @@ blood build blama.main -o blama
 Install LLVM and Visual Studio's C++ build tools first, as Blood's [Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md) says. Then, in a PowerShell where those tools are set up:
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.ps1 -OutFile install.ps1
-.\install.ps1 -Version 0.0.22
+Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1 -OutFile install.ps1
+.\install.ps1 -Version 0.0.25
 $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
 
 git clone https://github.com/killerapp/blama; cd blama
@@ -51,7 +51,7 @@ To try blama without a big card, a small Llama-style model such as SmolLM2 runs 
 ./blama model.gguf -p "Why is the sky blue?" --cuda
 ```
 
-On Windows it is `.\blama.exe`. Leave out `--cuda` to use the processor, or say `--gpu` for another card, through Vulkan. If CUDA can't be used, blama says why and tries Vulkan.
+On Windows it is `.\blama.exe`. Leave out `--cuda` to use the processor, which is slow. If CUDA can't be used, blama says why and tries its older Vulkan engine, which isn't supported. For cards that Ichor can't use, take llama.cpp.
 
 The first start takes longer, because blama asks the card questions with known answers before it trusts it.
 

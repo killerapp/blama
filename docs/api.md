@@ -72,7 +72,7 @@ print(reply.output_text)
 
 ## How it chooses words
 
-`temperature`, `top_k`, `top_p`, `min_p`, `seed` and the penalties work as in llama.cpp, in every kind of request. Without them, blama takes the likeliest token each time, so the same request mostly gets the same reply. What Meta recommends for Glimmer 1.5 is `"temperature": 1.0, "top_p": 0.95, "top_k": 64`. To make that the default for every app, start the server with `--temp 1 --top-k 64`.
+`temperature`, `top_k`, `top_p`, `min_p`, `seed` and the penalties work as in llama.cpp, in every kind of request. What a request leaves out is as the server was started, then as the model's file says, then as in llama-server: a temperature of 0.8 and another seed each time, so the same request gets different replies. With `"temperature": 0` it takes the likeliest token each time, and mostly answers the same. What Meta recommends for Glimmer 1.5 is `"temperature": 1.0, "top_p": 0.95, "top_k": 64`. To make that the default for every app, start the server with `--temp 1 --top-k 64`. `/props` shows what counts.
 
 With `"logprobs": true, "top_logprobs": 3`, a chat also says how likely each token was, and which three were the likeliest.
 
