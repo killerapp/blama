@@ -2,7 +2,7 @@
 
 usage: python back.py OUT.txt MINUTES BLAMA.exe MODEL.gguf [blama options, such as --cuda --drafter FILE --ctx 16384]
 
-Two long chats, about blama's README and a source file, take turns through the server, with a short question between, as an app
+Two long chats, about blama's reference and a source file, take turns through the server, with a short question between, as an app
 that asks for a title does. Everything goes to OUT.txt. A file called stop next to this one ends it.
 """
 import json, os, socket, subprocess, sys, time, urllib.request
@@ -34,7 +34,7 @@ def run(extra):
             if p.poll() is not None: raise SystemExit(f'blama ended with {p.returncode}, see {out}.err')
             try: urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=5); break
             except OSError: time.sleep(0.25)
-        a = [ask('Summarize this in one sentence.\n\n' + text('README.md', 36000))]
+        a = [ask('Summarize this in one sentence.\n\n' + text('docs/reference.md', 36000))]
         b = [ask('What does this code do? One sentence.\n\n' + text('src/server/serve.blood', 20000))]
         title = [ask('Write a title of three words for a chat about cooking rice.')]
         for name, turns, more in [

@@ -14,7 +14,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 
 
 def asks():
-    guide = (HERE.parent / 'README.md').read_text(encoding='utf-8')
+    guide = (HERE.parent / 'docs' / 'reference.md').read_text(encoding='utf-8')
     tool = (HERE / 'ptx.py').read_text(encoding='utf-8')
     return {
         'new code': 'Write a Python module with a class for an LRU cache with expiry times, and unit tests for it.',

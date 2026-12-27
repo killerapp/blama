@@ -68,6 +68,8 @@ def main():
     table = pairs(r'^\| ([^|]+) \| ([\d,]+) \| ([\d,]+) \|$', read('docs/status.md'))
     shown = pairs(r"\['([^']+)', (\d+), (\d+)\]", read('site/index.html'))
     if not table or shown != table: bad.append(f'site/index.html: the speeds are {shown}, but docs/status.md has {table}')
+    drawn = pairs(r'^data-speed="([^"]+?),(\d+),(\d+)"', read('docs/images/speed.svg').replace('<g ', '\n'))
+    if drawn != table: bad.append(f'docs/images/speed.svg: the speeds are {drawn}, but docs/status.md has {table}')
     print('\n'.join(bad) if bad else f'{len(pages)} pages match the program: {len(known)} options, {len(routes)} routes')
     return bool(bad)
 
