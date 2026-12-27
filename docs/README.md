@@ -10,6 +10,7 @@
 | [The API](api.md) | every route, with requests to copy |
 | [Blood for agents](blood.md) | the language, and what a coding agent should know before it changes this code |
 | [Testing](testing.md) | which checks there are and what each one shows |
+| [Plan for Macs](mac-plan.md) | how an engine for Apple silicon could be built, and what is known so far |
 | [Checked](checked.md) | the last results of the checks that need no graphics card |
 
 The [README](../README.md) explains every option and how it was measured. The website is one file, `site/index.html`. Open it in a browser.
