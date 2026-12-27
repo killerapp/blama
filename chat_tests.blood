@@ -9,6 +9,8 @@ test "words split the way each tokenizer expects" {
     assert show == "camel|Case| HTTPServer| |123|45| | x"
     assert fn_pieces(.Smol, "it's 42") == "it|'s| |4|2"
     assert fn_pieces(.Gpt2, "it's 42") == "it|'s| 42"
+    // Qwen 3.5 and 4: digits alone, any case of 'RE, marks stay with their letters, line ends stay with signs.
+    assert fn_pieces(.Qwen35, "IT'RE 42 e\u{301}t!\n\n  x") == "IT|'RE| |4|2| e\u{301}t|!\n\n| | x"
 }
 
 priv fn fn_pieces(cut: Cut, s: str) -> str {

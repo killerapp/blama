@@ -204,3 +204,32 @@ test "the parts of a file are named after the first" {
     assert names.len() == 3 && names[2] == "models/Qwen4-Q4_K-00003-of-00003.gguf"
     assert part_names("model.gguf").len() == 1 && part_names("m-00002-of-00003.gguf").len() == 1
 }
+
+/// A vocabulary of "a", "b" and "ab" with no merge of the first two, split the way `pre` says.
+priv fn little_vocab(pre: str) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for c in std.bytes.of_str("GGUF").view_of() { w.push_u8(c) }
+    w.push_u32_le(3)
+    w.push_u64_le(0)
+    w.push_u64_le(4)
+    for (key, value) in [("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", pre.clone())] {
+        put_text(mut w, key)
+        w.push_u32_le(8)
+        put_text(mut w, value)
+    }
+    for (key, list) in [("tokenizer.ggml.tokens", ["a", "b", "ab"]), ("tokenizer.ggml.merges", ["x y", "y x", "x x"])] {
+        put_text(mut w, key)
+        w.push_u32_le(9)
+        w.push_u32_le(8)
+        w.push_u64_le(3)
+        for s in list { put_text(mut w, s) }
+    }
+    w.into_vec()
+}
+
+test "Qwen 4 takes a whole piece that is in the vocabulary, without merging its way there" {
+    let four = little_vocab("qwen4")
+    let older = little_vocab("qwen35")
+    assert Vocab.load(four.view_of())?.encode("ab", false) == [2]
+    assert Vocab.load(older.view_of())?.encode("ab", false) == [0, 1]
+}

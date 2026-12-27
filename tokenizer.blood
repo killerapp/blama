@@ -2,7 +2,7 @@ namespace blama
 
 /// How a model cuts text before looking up tokens.
 @derive(Copy, Eq)
-pub enum Cut { Spm, Smol, Gpt2, O200k }
+pub enum Cut { Spm, Smol, Gpt2, O200k, Qwen35 }
 
 pub struct Vocab {
     pub cut: Cut
@@ -131,6 +131,35 @@ priv fn o200k_piece(g: Vec<Glyph>, i: u64, end: u64) -> u64 {
     if r == end || r - i == 1 { r } else { r - 1 }
 }
 
+/// Where the piece starting at `i` ends, as Qwen 3.5 and Qwen 4 cut: letters take their marks
+/// along, every digit stands alone, and line ends stay with the sign or spaces before them.
+priv fn qwen_piece(g: Vec<Glyph>, i: u64, end: u64) -> u64 {
+    let n = contraction(g, i, end, true)
+    if n > 0 { return i + n }
+    let k = g[i].class
+    let joins = letterlike(k) || (i + 1 < end && letterlike(g[i + 1].class))
+    if k != 5 && !newline(g[i].c) && joins {
+        let j = i + 1
+        while j < end && letterlike(g[j].class) { j += 1 }
+        return j
+    }
+    if k == 5 { return i + 1 }
+    // One space may lead a run of signs.
+    let j = if g[i].c == 32 && i + 1 < end { i + 1 } else { i }
+    if g[j].class == 0 {
+        while j < end && g[j].class == 0 { j += 1 }
+        while j < end && newline(g[j].c) { j += 1 }
+        return j
+    }
+    let r = run_of(g, i, end, 6)
+    let last = r
+    while last > i { if newline(g[last - 1].c) { return last }; last -= 1 }
+    if r - i > 1 && r < end { r - 1 } else if r > i { r } else { i + 1 }
+}
+
+/// A letter or a mark.
+priv fn letterlike(k: u8) -> bool { k >= 1 && k <= 4 }
+
 /// Byte ranges to tokenize on their own.
 pub fn pieces(cut: Cut, b: [u8]) -> Vec<(u64, u64)> {
     let g = glyphs(b)
@@ -141,6 +170,7 @@ pub fn pieces(cut: Cut, b: [u8]) -> Vec<(u64, u64)> {
         match cut {
             .O200k => e = o200k_piece(g, i, g.len()),
             .Gpt2 => e = gpt2_piece(g, i, g.len()),
+            .Qwen35 => e = qwen_piece(g, i, g.len()),
             .Smol => if g[i].class != 5 {
                 // Every digit stands alone, and the text between digits is cut by itself.
                 let stop = i
@@ -294,14 +324,15 @@ pub fn Vocab.load(d: [u8]) -> Vocab fails { Unsupported } {
     let model = gguf.get_str(d, "tokenizer.ggml.model") ?? ""
     let pre = gguf.get_str(d, "tokenizer.ggml.pre") ?? "default"
     let cut: Cut = if model == "llama" { .Spm } else if model != "gpt2" { fail Unsupported { what: "tokenizer $model" } }
-        else if pre == "smollm" { .Smol } else if pre == "gpt-2" { .Gpt2 } else if pre == "inkling2" || pre == "llama4" || pre == "gpt-4o" { .O200k }
+        else if pre == "qwen35" || pre == "qwen4" { .Qwen35 } else if pre == "smollm" { .Smol } else if pre == "gpt-2" { .Gpt2 } else if pre == "inkling2" || pre == "llama4" || pre == "gpt-4o" { .O200k }
         else { fail Unsupported { what: "text splitter $pre" } }
     let .Some(entry) = gguf.find_kv(d, "tokenizer.ggml.tokens") else { fail Unsupported { what: "file without a vocabulary" } }
     let .Some(list) = entry.as_array_info(d) else { fail Unsupported { what: "vocabulary layout" } }
     let v = Vocab {
         cut, text: Vec.with_capacity(list.count), score: [], kind: [], ids: Map.with_capacity(list.count), merges: Map.new(),
         special: [], stops: Set.new(), bos: .None, space_first: cut == .Spm && (gguf.get_bool(d, "tokenizer.ggml.add_space_prefix") ?? true),
-        whole_words: pre == "inkling2",
+        // These look the whole piece up before joining bytes, as tiktoken's do.
+        whole_words: pre == "inkling2" || pre == "qwen4",
     }
     let kinds = array_at(d, "tokenizer.ggml.token_type")
     let scores = array_at(d, "tokenizer.ggml.scores")
