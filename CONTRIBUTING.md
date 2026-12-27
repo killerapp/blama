@@ -6,9 +6,9 @@ blama is alpha software without any warranty ([disclaimer](DISCLAIMER.md)), and 
 
 **Wanted: Ichor's sibling for Macs.** Ichor is for CUDA, and Macs don't have that. They need an engine of their own, written in Blood, that does for Apple silicon what [MLX](https://github.com/ml-explore/mlx) does, and that plugs into blama next to Ichor. If you are working on one, or on a part of it, please submit it, also half done. If nobody is, it is what we plan to build next.
 
-There is no Mac build yet, and nobody has tried one. These are the steps:
+There is no Mac build yet, and nobody has tried one. These are the steps, and [a longer plan](https://github.com/killerapp/blama/pull/40) is under review:
 
-1. **Get it to build and pass on the processor.** Blood runs on macOS 15 and later on Apple silicon. blama's fast kernels are for x86-64 processors, so `quant.blood` needs ones for Arm. `dot_tests.blood` compares each kernel with plain arithmetic.
+1. **Get it to build and pass on the processor.** Blood runs on macOS 15 and later on Apple silicon. blama's plain arithmetic already gives the right results on Arm: built for Linux on Arm and run under qemu, 16 small models gave the same scores as on x86-64. Its fast kernels are for x86-64 only, so ones for Arm in `quant.blood` would add speed. `dot_tests.blood` compares each kernel with plain arithmetic.
 2. **Then the graphics chip.** `cuda_pass.blood` shows what an engine has to offer the rest of blama. Ichor writes its programs as text in PTX (`ptx.blood`); on a Mac that would be Metal's own language, which the system compiles when a program starts. Open an issue first, so that two people don't build the same.
 
 ## What we don't take on
