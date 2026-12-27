@@ -1,6 +1,6 @@
 """Puts blama and llama.cpp through the same scenes, one after the other, and says where each is better. Standard library only.
 
-usage: python tools/sides/sides.py run CONFIG.json OUT.json [SCENE ...] [--engine NAME] [--times 3] [--minutes 14] [--show] [--no-card]
+usage: python tools/sides/sides.py run CONFIG.json OUT.json [SCENE ...] [--engine NAME] [--times 3] [--minutes 14] [--show] [--no-card] [--temperature 0] [--effort low]
        python tools/sides/sides.py families CONFIG.json OUT.json MODEL.gguf ...
        python tools/sides/sides.py table OUT.json ... [--csv FILE]
 
@@ -99,6 +99,10 @@ class Watch:
 
 # ---- talking to an engine
 
+# What every request says, the same for all engines, so that none falls back on its own defaults.
+ASKED = {'temperature': 0, 'effort': 'low'}
+def choosing(): return {'temperature': ASKED['temperature']} | ({'top_k': 40, 'top_p': 0.95, 'min_p': 0.05} if ASKED['temperature'] else {})
+
 class Engine:
     def __init__(self, name, url, watch, show): self.name, self.url, self.watch, self.show = name, url, watch, show
     def post(self, path, body):
@@ -108,12 +112,12 @@ class Engine:
             with urllib.request.urlopen(r, timeout=max(5, self.watch.end - time.time())) as f: return json.load(f)
         except (OSError, ValueError):
             time.sleep(1); self.watch.check(); raise
-    def chat(self, turns, room=1500, quiet=False, **more):
+    def chat(self, turns, room=1500, quiet=False, effort=None, **more):
         """Streams a reply. Gives its text, the seconds to the first token (thoughts count) and to the end, and the engine's own timings."""
         self.watch.check()
-        body = {'model': self.name, 'messages': turns, 'max_tokens': room, 'temperature': 0, 'stream': True, 'reasoning_effort': 'low', 'chat_template_kwargs': {'reasoning_effort': 'low'}, **more}
+        body = {'model': self.name, 'messages': turns, 'max_tokens': room, **choosing(), 'stream': True, 'reasoning_effort': effort or ASKED['effort'], 'chat_template_kwargs': {'reasoning_effort': effort or ASKED['effort']}, **more}
         r = urllib.request.Request(self.url + '/v1/chat/completions', json.dumps(body).encode(), {'Content-Type': 'application/json'})
-        start, first, said, times, why, thinking = time.time(), None, '', {}, None, False
+        start, first, spoke, said, times, why, thinking = time.time(), None, None, '', {}, None, False
         try:
             with urllib.request.urlopen(r, timeout=max(5, self.watch.end - time.time())) as f:
                 for line in f:
@@ -124,6 +128,7 @@ class Engine:
                     for c in e.get('choices') or []:
                         d = c.get('delta') or {}; thought, text = d.get('reasoning_content') or '', d.get('content') or ''
                         if first is None and (thought or text): first = time.time() - start
+                        if spoke is None and text: spoke = time.time() - start
                         said += text; why = c.get('finish_reason') or why
                         if self.show and not quiet:
                             if thinking and text: print('\n  -> ', end='')
@@ -134,7 +139,7 @@ class Engine:
         self.watch.check() # a stream that was cut short is no result
         if why is None: raise RuntimeError('the reply broke off')
         if self.show and not quiet: print()
-        return {'text': said.strip(), 'first': first if first is not None else time.time() - start, 'all': time.time() - start, 'why': why, **{k: times.get(k, 0) for k in ('cache_n', 'prompt_n', 'prompt_ms', 'prompt_per_second', 'predicted_n', 'predicted_ms', 'predicted_per_second')}}
+        return {'text': said.strip(), 'first': first if first is not None else time.time() - start, 'spoke': spoke, 'all': time.time() - start, 'why': why, **{k: times.get(k, 0) for k in ('cache_n', 'prompt_n', 'prompt_ms', 'prompt_per_second', 'predicted_n', 'predicted_ms', 'predicted_per_second')}}
 
 def user(text, *parts): return {'role': 'user', 'content': [*parts, {'type': 'text', 'text': text}] if parts else text}
 def bot(text): return {'role': 'assistant', 'content': text or 'Yes.'}
@@ -278,7 +283,19 @@ def gaps(e, note, times):
         except urllib.error.HTTPError as x: taken = False; print(f'    {what}: {x.code} {x.read().decode(errors="replace")[:160]}')
         note(f'takes: {what}', 'yes', taken)
 
-SCENES = {'reading': reading, 'writing': writing, 'back': back, 'newchat': newchat, 'people': people, 'pictures': pictures, 'print': small_print, 'video': videos, 'json': forms, 'long': long, 'gaps': gaps}
+PUZZLES = [('What is 17 times 23, minus 48? Answer with the number only.', '343'), ('A train leaves at 9:40 and arrives at 13:05. How many minutes does it take? Answer with the number only.', '205'),
+           ('Anna is twice as old as Ben. In 6 years they will be 48 together. How old is Anna now? Answer with the number only.', '24'), ('How many whole numbers from 1 to 100 can be divided by 3 or by 5? Answer with the number only.', '47')]
+def thinking(e, note, times):
+    """How long an answer takes at the least and the most effort, thoughts included."""
+    for effort in ('low', 'xhigh'):
+        for i in range(times):
+            for k, (ask, right) in enumerate(PUZZLES):
+                r = e.chat([user(f'{ask} (Request {i + 1})')], 6000, effort=effort); done = r['why'] == 'stop' and r['spoke'] is not None
+                note(f'answered within 6,000 tokens, effort {effort}', 'yes', done); note(f'right, effort {effort}', 'right', right in numbers(r['text']))
+                if done: note(f'question {k + 1}, seconds until the answer begins, effort {effort}', 's', r['spoke'])
+                note(f'question {k + 1}, tokens written, effort {effort}', 'tokens', r['predicted_n']); note(f'writing with thoughts, effort {effort}', 'tokens/s', r['predicted_per_second'])
+
+SCENES = {'reading': reading, 'writing': writing, 'back': back, 'newchat': newchat, 'people': people, 'pictures': pictures, 'print': small_print, 'video': videos, 'json': forms, 'long': long, 'gaps': gaps, 'thinking': thinking}
 
 # ---- running them
 
@@ -319,12 +336,14 @@ def save(path, rows):
     os.replace(path + '.new', path)
 
 def noter(rows, engine, scene):
+    how = '' if ASKED == {'temperature': 0, 'effort': 'low'} or scene in ('start', 'gaps', 'families') else f", temperature {ASKED['temperature']:g}" + ('' if scene == 'thinking' else f", effort {ASKED['effort']}")
     def note(what, unit, value):
-        rows.append({'engine': engine, 'scene': scene, 'what': what, 'unit': unit, 'value': value, 'at': time.strftime('%Y-%m-%d %H:%M')})
+        rows.append({'engine': engine, 'scene': scene, 'what': what + how, 'unit': unit, 'value': value, 'at': time.strftime('%Y-%m-%d %H:%M')})
         print(f"  {engine}, {what}: {('yes' if value else 'NO') if isinstance(value, bool) else f'{value:,.2f} {unit}'}", flush=True)
     return note
 
 def run(a):
+    ASKED.update(temperature=a.temperature or 0, effort=a.effort)
     with open(a.config, encoding='utf-8') as f: config = json.load(f)
     unknown = [s for s in a.names if s not in SCENES]
     if unknown: raise SystemExit(f"no such scene: {', '.join(unknown)}. There are {', '.join(SCENES)}")
@@ -342,7 +361,7 @@ def run(a):
                 served = Served(name, fill(command, config), watch, a.show, f'{a.out}.{name}.log')
                 with served as e:
                     noter(rows, name, 'start')('ready after', 's', served.ready); e.chat([user('Say hello.')], 20, quiet=True)
-                    for scene in a.names or SCENES:
+                    for scene in a.names or [s for s in SCENES if s != 'thinking']:
                         print(f' {scene}', flush=True); some, before, began = [], processor(), time.time()
                         # A scene that broke off leaves no rows, since half of one would compare badly.
                         try: SCENES[scene](e, noter(some, name, scene), a.times); rows += some
@@ -396,7 +415,7 @@ def table(a):
             cells.append(f'{m:,.{d}f}' + (f' ({min(v):,.{d}f} to {max(v):,.{d}f})' if len(v) > 1 else '')); out.append([scene, what, unit, e, round(m, 4), round(min(v), 4), round(max(v), 4), len(v)])
         better = ''
         # The second engine to start finds the model file in memory already, so how long that took can't be compared.
-        if len(engines) == 2 and all(by.get(e) for e in engines) and what != 'ready after' and unit != '%' and not what.startswith('tokens really read'):
+        if len(engines) == 2 and all(by.get(e) for e in engines) and what != 'ready after' and unit != '%' and not what.startswith('tokens really read') and 'tokens written' not in what:
             x, y = (by[e] for e in engines)
             if unit in ('right', 'yes'): p, q = sum(x) / len(x), sum(y) / len(y); better = 'same' if p == q else engines[p < q]
             else:
@@ -418,7 +437,7 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); sub = p.add_subparsers(dest='do', required=True)
     for name in ('run', 'families'):
         s = sub.add_parser(name); s.add_argument('config'); s.add_argument('out'); s.add_argument('names', nargs='*' if name == 'run' else '+'); s.add_argument('--minutes', type=float, default=14)
-        if name == 'run': s.add_argument('--engine'); s.add_argument('--times', type=int, default=3); s.add_argument('--show', action='store_true'); s.add_argument('--no-card', action='store_true')
+        if name == 'run': s.add_argument('--engine'); s.add_argument('--times', type=int, default=3); s.add_argument('--show', action='store_true'); s.add_argument('--no-card', action='store_true'); s.add_argument('--temperature', type=float, default=0); s.add_argument('--effort', default='low')
     s = sub.add_parser('table'); s.add_argument('files', nargs='+'); s.add_argument('--csv')
     def ended(*_): raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, ended) # so that the server and the turn for the card are given up then too
