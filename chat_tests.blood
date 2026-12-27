@@ -21,6 +21,14 @@ test "Nemotron's text splitter" {
     assert fn_pieces(.Tekken, "don'T...stop 3.14") == "don|'T|...|stop| |3|.|1|4"
 }
 
+/// With thinking off the prompt ends `<think></think>`, and the reply is the answer.
+test "Nemotron's reply starts in thought only if the prompt leaves it open" {
+    let thinking: Vec<u32> = [5, 1, 9]
+    let answering: Vec<u32> = [5, 1, 2]
+    assert left_open(thinking.view_of(), 1, 2)
+    assert !left_open(answering.view_of(), 1, 2)
+}
+
 priv fn fn_pieces(cut: Cut, s: str) -> str {
     let out: Vec<str> = []
     for r in pieces(cut, s) { out.push(s[r.0..r.1].clone()) }
