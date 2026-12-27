@@ -6,37 +6,46 @@ If you run Muse Glimmer with llama-server, blama can take its place. It reads th
 
 ## The same command
 
+Change the first word and keep the rest:
+
 ```sh
-llama-server -m glimmer.gguf --mmproj mmproj.gguf -c 32768 --port 8000 -ngl 99 --jinja
-blama        -m glimmer.gguf --mmproj mmproj.gguf -c 32768 --port 8000 --cuda  --jinja
+llama-server -m glimmer.gguf --mmproj mmproj.gguf -c 32768 --port 8000 -ngl 99 -fa on -b 2048 -t 8 --jinja
+blama        -m glimmer.gguf --mmproj mmproj.gguf -c 32768 --port 8000 -ngl 99 -fa on -b 2048 -t 8 --jinja
 ```
 
-Your apps keep their address and don't notice.
+Your apps keep their address and don't notice. When it starts, blama names the options that change nothing for it. It stops at an option that would change the replies, or who gets them, and that it can't do.
 
 ## Options
 
-| llama-server | blama | |
-|---|---|---|
-| `-m`, `--mmproj`, `--lora`, `--image-max-tokens`, `--top-k`, `--top-p`, `--seed`, `--cache-ram` | the same | |
-| `-c`, `--ctx-size` | the same, or `--ctx` | room for each conversation, which grows when it has to. llama-server may share it out among slots |
-| `--port` | the same, or `--serve` | there is no usual port: without one, blama doesn't start a server |
-| `--host` | only `127.0.0.1` | blama never answers other computers |
-| `-ngl 99` | `--cuda`, or `--gpu` for Vulkan | `--cuda` puts the whole model on the card |
-| `-np`, `--parallel` | the same, or `--at-once` | with `--cuda`, 1 unless you say otherwise |
-| `-md`, `--spec-draft-model` | the same, or `--drafter` | Glimmer's DFlash 2 drafter, without `--spec-type` |
-| `--spec-draft-n-max` | the same, or `--guesses` | |
-| `--temp` | the same, or `-t` | |
-| `-t`, `--threads` | none | **in blama, `-t` is the temperature.** Take it out of your command |
-| `--jinja` | accepted, changes nothing | Glimmer's chat format and tool calls are built in |
-| `-fa`, `-ctk`, `-ctv`, `-b`, `-ub`, `-a`, `--api-key`, `-hf` | none | blama stops and names the option it doesn't know |
+| llama-server | blama |
+|---|---|
+| `-m`, `--mmproj`, `--lora`, `--lora-scaled`, `--image-max-tokens`, `--cache-ram`, `--port` | the same. Without a port or a prompt, `-m` starts a server at 8080 |
+| `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`, `--frequency-penalty`, `-n` | the same: what counts where a request says nothing |
+| `--alias`, `--api-key`, `--api-key-file`, `--reasoning-effort` | the same |
+| `-ngl 99`, `-ngl all`, `-ngl auto` | the card does everything: with Ichor where it can, else through Vulkan. Without a card, the processor does, and blama says so. `--cuda` and `--gpu` choose for yourself, and `--gpu-layers N` always means Vulkan |
+| `-ngl 20`, fewer than the model has | that many layers go on the card, through Vulkan. `-ngl 0` is the processor |
+| `-c`, `--ctx-size` | room for each conversation, which grows when it has to. llama-server may share it out among slots |
+| `--host` | only `127.0.0.1`. blama never answers other computers |
+| `-np`, `--parallel` | the same with `--cuda`, 1 unless you say otherwise |
+| `-md`, `--spec-draft-n-max` | the same, for Glimmer's DFlash 2 drafter. `--spec-type` changes nothing |
+| `-t 8`, `--threads` | changes nothing for a server: blama picks its threads itself. **With `-p`, or with a decimal point, `-t` is the temperature** |
+| `--jinja`, `--chat-template-kwargs` | Glimmer's chat format and tool calls are built in. Of the second, `reasoning_effort` and `enable_thinking` count |
+| `-fa`, `-ctk`, `-ctv`, `-b`, `-ub`, `--no-mmap`, `--mlock`, `--cache-reuse`, `--metrics`, `--slots`, `--no-webui`, the ones about logs and threads | accepted, and change nothing |
+| `-hf`, `--chat-template`, `--samplers`, `--reasoning-budget`, `--ssl-key-file`, `--embeddings` and whatever else isn't here | blama stops and names it |
+
+Without `-ngl`, `--gpu` or `--cuda`, blama uses the processor, where llama-server uses a card if there is one.
+
+`-ngl` was tried without a card so far. On an RTX 4090, all runs used `--cuda` or `--gpu`, which `-ngl` turns on.
 
 ## The API
 
-Chats, plain completions, Anthropic's messages, tokenizing, `/health`, `/props`, `/slots` and `/metrics` have the shapes of llama-server's. [The API](api.md) lists every route. These differ:
+Chats, OpenAI's Responses, plain completions, Anthropic's messages, tokenizing, `/health`, `/props`, `/slots` and `/metrics` have the shapes of llama-server's. So do `min_p`, the penalties and `logprobs`. [The API](api.md) lists every route. These differ:
 
-- `min_p` and the penalties are ignored, and `top_k` stops at 64.
-- Embeddings, reranking and the Responses API are missing.
-- Thinking starts at the effort `low`, where Glimmer's own template starts at `xhigh`. Set `reasoning_effort` in a request or `--effort` at the start.
+- A request without a `temperature` gets the likeliest words, as with 0. llama-server's default is 0.8. `--temp 0.8 --seed -1` gives you that.
+- `top_k` stops at 64, also for 0, and the penalties look at the 64 likeliest tokens.
+- `dry`, `xtc`, `typical_p`, `mirostat`, `logit_bias` and other ways to choose tokens are ignored.
+- Embeddings, reranking, filling in code (`/infill`), the web page and loading other models are missing.
+- Thinking starts at the effort `low`, where Glimmer's own template starts at `xhigh`. Set `reasoning_effort` in a request or `--reasoning-effort` at the start.
 - Replies are worded differently, as between any two engines that round differently.
 
 ## Behind llama-swap
@@ -46,7 +55,7 @@ Change the `cmd` and keep the rest:
 ```yaml
 models:
   glimmer:
-    cmd: /path/to/blama -m /path/to/glimmer.gguf --port ${PORT} --cuda -c 32768
+    cmd: /path/to/blama -m /path/to/glimmer.gguf --port ${PORT} -ngl 99 -c 32768
 ```
 
 ## What you gain, and what you give up

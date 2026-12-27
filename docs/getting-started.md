@@ -61,7 +61,7 @@ The first start takes longer, because blama asks the card questions with known a
 ./blama model.gguf --mmproj mmproj.gguf --cuda --ctx 32768 --serve 8000
 ```
 
-Then give your app the address `http://127.0.0.1:8000/v1`. Any API key will do, since blama doesn't ask for one. [The API](api.md) has examples.
+Then give your app the address `http://127.0.0.1:8000/v1`. Any API key will do, unless you start blama with `--api-key`. [The API](api.md) has examples.
 
 ## If something goes wrong
 

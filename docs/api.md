@@ -2,7 +2,7 @@
 
 > **Alpha software, without any warranty.** Routes and answers may change. See the [disclaimer](../DISCLAIMER.md).
 
-Start a server with `--serve PORT`. It listens on `127.0.0.1` only and asks for no key, so [keep it to yourself](../DISCLAIMER.md).
+Start a server with `--serve PORT`. It listens on `127.0.0.1` only, so [keep it to yourself](../DISCLAIMER.md). It asks for no key unless you start it with `--api-key KEY`.
 
 ```sh
 ./blama model.gguf --mmproj mmproj.gguf --cuda --serve 8000
@@ -14,6 +14,8 @@ Start a server with `--serve PORT`. It listens on `127.0.0.1` only and asks for 
 |---|---|---|
 | POST | `/v1/chat/completions` | OpenAI's chat |
 | POST | `/chat/completions` | the same |
+| POST | `/v1/responses` | OpenAI's Responses |
+| POST | `/responses` | the same |
 | POST | `/v1/messages` | Anthropic's messages |
 | POST | `/v1/completions` | goes on from a prompt, as OpenAI has it |
 | POST | `/completion` | goes on from a prompt, as llama-server has it |
@@ -21,6 +23,8 @@ Start a server with `--serve PORT`. It listens on `127.0.0.1` only and asks for 
 | POST | `/v1/messages/count_tokens` | counts the tokens of an Anthropic request |
 | POST | `/v1/chat/completions/input_tokens` | counts the tokens of an OpenAI chat |
 | POST | `/chat/completions/input_tokens` | the same |
+| POST | `/v1/responses/input_tokens` | counts the tokens of a request to Responses |
+| POST | `/responses/input_tokens` | the same |
 | POST | `/apply-template` | shows the prompt a chat becomes |
 | POST | `/tokenize` | text to tokens |
 | POST | `/detokenize` | tokens to text |
@@ -58,6 +62,19 @@ reply = client.chat.completions.create(
 )
 print(reply.choices[0].message.content)
 ```
+
+The same through OpenAI's Responses, which newer agents use. blama keeps no replies, so send the whole conversation each time, not `previous_response_id`:
+
+```python
+reply = client.responses.create(model="blama", input="Name three rivers.", reasoning={"effort": "low"})
+print(reply.output_text)
+```
+
+## How it chooses words
+
+`temperature`, `top_k`, `top_p`, `min_p`, `seed` and the penalties work as in llama.cpp, in every kind of request. Without them, blama takes the likeliest token each time, so the same request mostly gets the same reply. What Meta recommends for Glimmer 1.5 is `"temperature": 1.0, "top_p": 0.95, "top_k": 64`. To make that the default for every app, start the server with `--temp 1 --top-k 64`.
+
+With `"logprobs": true, "top_logprobs": 3`, a chat also says how likely each token was, and which three were the likeliest.
 
 ## A picture
 

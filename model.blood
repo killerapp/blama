@@ -479,20 +479,56 @@ pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32
     scores
 }
 
-/// How to choose the next token. A `heat` of 0 always takes the likeliest.
-pub struct Taste { pub heat: f32 = 0.0, pub top_k: u64 = 40, pub top_p: f32 = 0.95, pub seed: u64 = 1 }
+/// How to choose the next token, with llama.cpp's settings. A `heat` of 0 always takes the likeliest.
+@derive(Copy)
+pub struct Taste {
+    pub heat: f32 = 0.0, pub top_k: u64 = 40, pub top_p: f32 = 0.95, pub seed: u64 = 1
+    /// Tokens less than this many times as likely as the likeliest are left out.
+    pub min_p: f32 = 0.05
+    /// What a token that came up already loses. `again` divides its score or, below 0, multiplies it. `once` is taken from it, and `each`
+    /// for every time it came up. Only the last `back` tokens count.
+    pub again: f32 = 1.0, pub once: f32 = 0.0, pub each: f32 = 0.0, pub back: u64 = 64
+}
+
+/// Whether tokens lose something for having come up already.
+pub fn Taste.minds(t: Taste) -> bool { t.back > 0 && (t.again != 1.0 || t.once != 0.0 || t.each != 0.0) }
 
 /// The likeliest tokens and their scores, highest first and the earlier of equals.
 pub struct Tops { pub ids: Vec<u32>, pub scores: Vec<f32> }
 
-/// How many of the likeliest tokens a choice is made from.
-pub fn Taste.needs_top(t: Taste) -> u64 { if t.heat <= 0.0 { 1 } else { t.top_k } }
+/// How many of the likeliest tokens a choice is made from. One that came up already may fall behind others, so then it takes more.
+pub fn Taste.needs_top(t: Taste) -> u64 { if t.minds() { std.num.max(t.top_k, TOPS) } else if t.heat <= 0.0 { 1 } else { t.top_k } }
 
-pub fn Taste.pick(mut t: Taste, scores: [f32]) -> u32 {
-    if t.heat > 0.0 { return t.choose(tops_of(scores, t.top_k)) }
+/// Chooses with the score of every token. `said` are the tokens so far.
+pub fn Taste.pick(mut t: Taste, scores: [f32], said: [u32]) -> u32 {
+    if t.heat > 0.0 || t.minds() { return t.choose(tops_of(scores, t.needs_top()), said) }
     let best: u64 = 0
     for i in 0..scores.len() { if scores[i] > scores[best] { best = i } }
     best.to_u32()
+}
+
+/// `from` once every token has lost what it does for being among the last ones of `said`.
+pub fn Taste.weigh(t: Taste, from: Tops, said: [u32]) -> Tops {
+    let out = Tops { ids: [], scores: [] }
+    let late = said[said.len() - std.num.min(t.back, said.len())..said.len()]
+    for i in 0..from.ids.len() {
+        let (id, score) = (from.ids[i], from.scores[i])
+        let times: f32 = 0.0
+        for s in late { if s == id { times += 1.0 } }
+        if times > 0.0 { score = (if score <= 0.0 { score * t.again } else { score / t.again }) - times * t.each - t.once }
+        // Most stay where they are.
+        let at = out.ids.len()
+        out.ids.push(id)
+        out.scores.push(score)
+        while at > 0 && out.scores[at - 1] < score {
+            out.ids[at] = out.ids[at - 1]
+            out.scores[at] = out.scores[at - 1]
+            at -= 1
+        }
+        out.ids[at] = id
+        out.scores[at] = score
+    }
+    out
 }
 
 /// The `n` best, kept sorted by insertion.
@@ -515,19 +551,39 @@ pub fn tops_of(scores: [f32], n: u64) -> Tops {
     out
 }
 
-/// Chooses among the likeliest tokens, at least `needs_top` of them if there are that many.
-pub fn Taste.choose(mut t: Taste, from: Tops) -> u32 {
+/// Chooses among the likeliest tokens, at least `needs_top` of them if there are that many. What is left out is decided in llama.cpp's
+/// order: what came up already loses first, then `top_k`, `top_p` and `min_p` leave tokens out, and `heat` comes last.
+pub fn Taste.choose(mut t: Taste, from: Tops, said: [u32]) -> u32 {
+    if t.minds() { let plain = t; plain.back = 0; let next = plain.choose(t.weigh(from, said), []); t.seed = plain.seed; return next }
     if t.heat <= 0.0 { return from.ids[0] }
     let p: Vec<f32> = []
-    for i in 0..std.num.min(t.top_k, from.ids.len()) { p.push(from.scores[i] / t.heat) }
+    // What a form rules out has no chance at all.
+    for i in 0..std.num.min(t.top_k, from.ids.len()) { if from.scores[i] > std.f32.NEG_INFINITY { p.push(from.scores[i]) } }
+    if p.len() == 0 { return from.ids[0] }
     softmax(mut p)
     let kept: u64 = 0
     let sum: f32 = 0.0
-    while kept < p.len() && sum < t.top_p { sum += p[kept]; kept += 1 }
+    while kept < p.len() && (kept == 0 || (sum < t.top_p && p[kept] >= t.min_p * p[0])) { sum += p[kept]; kept += 1 }
+    p = [s / t.heat for s in from.scores[0..kept]]
+    softmax(mut p)
     t.seed = random_step(t.seed)
-    let aim = (t.seed >> 11).to_f64().to_f32() / 9007199254740992.0 * sum
+    let aim = (t.seed >> 11).to_f64().to_f32() / 9007199254740992.0
     for i in 0..kept { aim -= p[i]; if aim <= 0.0 { return from.ids[i] } }
     from.ids[kept - 1]
+}
+
+/// How likely a token was before anything was ruled out, as a natural logarithm, and the likeliest ones in its place.
+pub struct Odds { pub id: u32, pub chance: f32, pub others: Tops }
+/// What the model thought of token `id`, and of the `n` likeliest, from the scores of all.
+pub fn odds_of(scores: [f32], id: u32, n: u64) -> Odds {
+    let high = std.f32.NEG_INFINITY
+    for s in scores { high = std.num.max(high, s) }
+    let all: f64 = 0.0
+    for s in scores { all += std.f32.exp(s - high).to_f64() }
+    let less = high + std.f64.ln(all).to_f32()
+    let others = tops_of(scores, n)
+    for i in 0..others.scores.len() { others.scores[i] -= less }
+    Odds { id, chance: scores[id.to_u64()] - less, others }
 }
 
 @overflow(wrap)

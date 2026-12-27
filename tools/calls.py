@@ -40,9 +40,9 @@ def recite(path, reply, second={}):
     w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
 
 class Server:
-    def __init__(self, blama, model):
+    def __init__(self, blama, model, *options):
         with socket.socket() as s: s.bind(('127.0.0.1', 0)); self.port = s.getsockname()[1]
-        self.run = subprocess.Popen([blama, model, '--serve', str(self.port)], stderr=subprocess.DEVNULL)
+        self.run = subprocess.Popen([blama, model, '--serve', str(self.port), *options], stderr=subprocess.DEVNULL)
         for _ in range(200):
             try: urllib.request.urlopen(f'http://127.0.0.1:{self.port}/health', timeout=5); return
             except OSError: time.sleep(0.05)
@@ -94,6 +94,34 @@ class Server:
         assert bare(blocks) == bare(whole['content']) and (end['delta']['stop_reason'], end['delta']['stop_sequence']) == (whole['stop_reason'], whole['stop_sequence']), (text, whole)
         assert end['usage']['output_tokens'] == whole['usage']['output_tokens']
         return blocks, (whole['stop_reason'], whole['stop_sequence'])
+    def response(self, **body):
+        """The items of an answer to OpenAI's Responses, without their ids, and the whole answer, after checking that streaming gives the same."""
+        body = {'input': 'hi', **body}
+        whole = self.ask('/v1/responses', body)
+        code, text = self.post('/responses', {**body, 'stream': True})
+        assert code == 200, text
+        items, parts, events = [], {}, []
+        for n, part in enumerate(text.split('\n\n')[:-1]):
+            name, data = part.split('\n')
+            e = json.loads(data.removeprefix('data: '))
+            kind = e['type'].removeprefix('response.')
+            assert name == f'event: {e["type"]}' and e['sequence_number'] == n, part
+            events.append(kind)
+            if kind == 'output_item.added': assert e['output_index'] == len(items) and e['item']['status'] == 'in_progress'; now, said = e['item'], ''
+            elif kind.endswith('.delta'): assert e['item_id'] == now['id'] and e['output_index'] == len(items); said += e['delta']
+            elif kind in ('output_text.done', 'reasoning_text.done'): assert e['text'] == said
+            elif kind == 'function_call_arguments.done': assert e['arguments'] == said
+            elif kind == 'output_item.done':
+                i = e['item']
+                assert i['id'] == now['id'] and i['type'] == now['type'] and said == (i['arguments'] if i['type'] == 'function_call' else i['content'][0]['text'])
+                items.append(i)
+        last = e['response']
+        assert events[:2] == ['created', 'in_progress'] and events[-1] == last['status'] == whole['status'] and last['output'] == items, (events, last)
+        bare = lambda items: [{k: v for k, v in i.items() if k not in ('id', 'call_id')} for i in items]
+        assert bare(items) == bare(whole['output']) and last['usage']['output_tokens'] == whole['usage']['output_tokens'], (items, whole)
+        ids = [i[k] for i in items + whole['output'] for k in ('id', 'call_id') if k in i]
+        assert len(set(ids)) == len(ids)
+        return bare(items), whole
     def chat(self, **body):
         """The reply, after checking that streaming gives the same one."""
         body = {'messages': [{'role': 'user', 'content': 'hi'}], **body}
@@ -177,6 +205,8 @@ def main(blama, template):
         print('calls: replies keep to a JSON schema or a grammar')
 
         others(blama, model)
+        responses(blama, model)
+        settings(blama, model)
 
         # A streamed reply that waits behind another one with a long prompt.
         with Server(blama, model) as s:
@@ -255,7 +285,7 @@ def others(blama, model):
         assert text() == ('one two\nthree', 'stop') and text(stop='\nth') == ('one two', 'stop') and text(max_tokens=2) == ('one two', 'length')
         assert s.text('/v1/completions', prompt=['At']) == s.text('/v1/completions', prompt=[ord('A'), ord('t')]) == s.text('/v1/completions', prompt=[ord('A'), 't']) == ('one two\nthree', 'stop')
         assert text(grammar='root ::= "yes"', max_tokens=9)[0] == 'yes'
-        for bad, why in (({'prompt': None}, 'prompt'), ({'prompt': ['a', 'b']}, 'one prompt'), ({'prompt': [999999]}, '999999'), ({'echo': True}, 'echo'), ({'n': 2}, 'n and best_of'), ({'logprobs': 1}, 'logprobs'), ({'prompt': ''}, 'empty')):
+        for bad, why in (({'prompt': None}, 'prompt'), ({'prompt': ['a', 'b']}, 'one prompt'), ({'prompt': [999999]}, '999999'), ({'echo': True}, 'echo'), ({'n': 2}, 'n and best_of'), ({'logprobs': 'many'}, 'logprobs'), ({'post_sampling_probs': True}, 'post_sampling_probs'), ({'repeat_penalty': 0}, 'repeat_penalty'), ({'prompt': ''}, 'empty')):
             code, answer = s.post('/v1/completions', {'prompt': 'At', **bad})
             assert code == 400 and why in json.loads(answer)['error']['message'], (bad, code, answer)
         whole = s.ask('/completion', {'prompt': 'At', 'return_tokens': True})
@@ -290,6 +320,104 @@ def others(blama, model):
         waiting.join()
         assert busy['is_processing'] and 0 < busy['n_prompt_tokens_processed'] < busy['n_prompt_tokens'] == 40000 and now['requests_processing'] == 1 and now['prompt_tokens_total'] > after['prompt_tokens_total'], (busy, now)
     print('calls: plain completions, tokens, and the pages about the server')
+
+def responses(blama, model):
+    """OpenAI's Responses."""
+    recite(model, [*message('self', 'I need', ' both.', first=True), EOM, *message('commentary', 'Let me', ' look.'), EOM,
+                   *message('get_weather', *call('get_weather', ('city', '12'), ('days', '3'))), EOM, *message('get_time', *call('get_time')), EOT])
+    offered = [{'type': 'function', **t['function'], 'strict': False} for t in (WEATHER, TIME)]
+    words = lambda t, status='completed': {'type': 'message', 'role': 'assistant', 'status': status, 'content': [{'type': 'output_text', 'annotations': [], 'logprobs': [], 'text': t}]}
+    with Server(blama, model) as s:
+        # A tool that OpenAI runs is left out.
+        items, whole = s.response(tools=[*offered, {'type': 'web_search'}])
+        assert [i.pop('arguments') and i['name'] if i['type'] == 'function_call' else i for i in items] == [
+            {'type': 'reasoning', 'summary': [], 'content': [{'type': 'reasoning_text', 'text': 'I need both.'}], 'encrypted_content': '', 'status': 'completed'}, words('Let me look.'), 'get_weather', 'get_time'], items
+        assert json.loads(whole['output'][2]['arguments']) == {'city': '12', 'days': 3} and whole['usage']['output_tokens_details']['reasoning_tokens'] == 2, whole
+        items, whole = s.response(tools=offered, max_output_tokens=whole['usage']['output_tokens'] - 1)
+        assert whole['incomplete_details'] == {'reason': 'max_output_tokens'}, whole
+        items, whole = s.response(max_output_tokens=9)
+        assert items[-1]['status'] == whole['status'] == 'incomplete', items
+
+        # The same conversation as in a chat is laid out the same.
+        called = [('a1', 'get_weather', '{"city":"X"}'), ('a2', 'get_time', '{}')]
+        asked = {'instructions': 'Be brief.', 'tools': offered, 'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'Now?'}]}, {'type': 'reasoning', 'summary': [], 'content': [{'type': 'reasoning_text', 'text': 'Hm'}]},
+            {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Looking.'}]}, *({'type': 'function_call', 'call_id': i, 'name': n, 'arguments': a} for i, n, a in called),
+            {'type': 'function_call_output', 'call_id': 'a1', 'output': 'rain'}, {'type': 'function_call_output', 'call_id': 'a2', 'output': [{'type': 'input_text', 'text': 'noon'}]}, {'type': 'message', 'role': 'user', 'content': 'Go on.'}]}
+        chat = {'tools': [WEATHER, TIME], 'messages': [{'role': 'system', 'content': 'Be brief.'}, {'role': 'user', 'content': 'Now?'},
+            {'role': 'assistant', 'content': 'Looking.', 'reasoning_content': 'Hm', 'tool_calls': [{'id': i, 'type': 'function', 'function': {'name': n, 'arguments': a}} for i, n, a in called]},
+            {'role': 'tool', 'tool_call_id': 'a1', 'content': 'rain'}, {'role': 'tool', 'tool_call_id': 'a2', 'content': 'noon'}, {'role': 'user', 'content': 'Go on.'}]}
+        n = s.ask('/v1/chat/completions/input_tokens', chat)
+        assert s.ask('/v1/responses/input_tokens', asked) == n
+        s.ask('/v1/chat/completions', {**chat, 'max_tokens': 1})
+        used = s.ask('/v1/responses', {**asked, 'max_output_tokens': 1})['usage']
+        assert used['input_tokens'] == n['input_tokens'] and used['input_tokens_details']['cached_tokens'] == n['input_tokens'] - 1, used
+        for bad, why in (({'input': []}, 'input'), ({'previous_response_id': 'resp_1'}, 'previous_response_id'), ({'input': [{'type': 'item_reference', 'id': 'x'}]}, 'item_reference'), ({'input': [{'type': 'function_call', 'name': 'f', 'call_id': 'a', 'arguments': '{'}]}, 'JSON'),
+                         ({'tool_choice': {'type': 'function', 'name': 'x'}, 'tools': offered}, 'tool_choice'), ({'extra_params': {'seed': 'x'}}, 'seed'), ({'reasoning': {'effort': 'huge'}}, 'huge')):
+            code, text = s.post('/v1/responses', {'input': 'hi', **bad})
+            assert code == 400 and why in json.loads(text)['error']['message'], (bad, code, text)
+        items, _ = s.response(tools=offered, tool_choice={'type': 'function', 'name': 'get_time'}, max_output_tokens=60)
+        assert {i.get('name') for i in items} <= {None, 'get_time'}, items
+    recite(model, [*message('user', 'x', first=True), EOT])
+    with Server(blama, model) as s:
+        form = {'format': {'type': 'json_schema', 'name': 'x', 'schema': {'enum': ['yes']}}}
+        assert s.response(text=form)[0] == [words('"yes"')]
+    print("calls: OpenAI's Responses, whole and streamed, with thinking, tools and a form")
+
+def settings(blama, model):
+    """How tokens are chosen, how likely they were, and what the server is started with."""
+    first = 260
+    recite(model, ['one', ' two', ' three', EOT, ' deux'], {1: 4})
+    likely, other = 'one two three', 'one deux'
+    with Server(blama, model) as s:
+        write = lambda **more: s.ask('/completion', {'prompt': [first + 1, *b'At'], 'n_predict': 9, **more})['content']
+        assert write() == likely
+        for lost in ({'presence_penalty': 99}, {'frequency_penalty': 99}, {'repeat_penalty': 99}, {'repetition_penalty': 99}, {'presence_penalty': 99, 'repeat_last_n': -1}, {'presence_penalty': 99, 'temperature': 0.01}):
+            assert write(**lost).startswith(other), (lost, write(**lost))
+        # The token that loses is the fourth from the end by then.
+        assert write(presence_penalty=99, repeat_last_n=3) == write(presence_penalty=99, repeat_last_n=0) == likely
+        wild = {'temperature': 20, 'top_p': 1, 'top_k': 0}
+        assert len({write(**wild, min_p=0, seed=n) for n in range(6)}) > 1 and {write(**wild, min_p=0.9, seed=n) for n in range(6)} == {likely}
+        # Heat comes last, so it doesn't bring back what the others have left out.
+        assert {write(temperature=20, top_p=0.5, min_p=0, seed=n) for n in range(6)} == {likely}
+
+        e = lambda x: 2.718281828 ** x
+        whole = s.ask('/completion', {'prompt': 'At', 'n_probs': 3})['completion_probabilities']
+        assert [t['token'] for t in whole] == ['one', ' two', ' three'] and all(t['bytes'] == list(t['token'].encode()) and len(t['top_logprobs']) == 3 and t['top_logprobs'][0] == {k: v for k, v in t.items() if k != 'top_logprobs'} for t in whole), whole
+        assert whole[1]['top_logprobs'][1]['token'] == ' deux' and all(0 < sum(e(o['logprob']) for o in t['top_logprobs']) <= 1.0001 for t in whole), whole
+        parts = [json.loads(l.removeprefix('data: ')) for l in s.post('/completion', {'prompt': 'At', 'n_probs': 3, 'stream': True})[1].split('\n\n')[:-1]]
+        assert [t for p in parts for t in p.get('completion_probabilities', [])] == whole, parts
+        # A stop text cuts through the second token, and nobody hears of the third.
+        assert [t['token'] for t in s.ask('/completion', {'prompt': 'At', 'n_probs': 1, 'stop': 'two', 'temperature': 0.5})['completion_probabilities']] == ['one', ' two']
+        old = s.ask('/v1/completions', {'prompt': 'At', 'logprobs': 2})['choices'][0]['logprobs']
+        assert old['tokens'] == ['one', ' two', ' three'] and old['token_logprobs'] == [t['logprob'] for t in whole] and list(old['top_logprobs'][1]) == [' two', ' deux'] and len(old['content']) == 3, old
+    recite(model, [*message('self', 'Hm', first=True), EOM, *message('user', 'one', ' two'), EOT])
+    with Server(blama, model, '--alias', 'glim,other', '--api-key', 'k1,k2', '--temp', '0.25', '--top-k', '7', '--min-p', '0.5', '--repeat-penalty', '1.5', '--repeat-last-n', '-1', '--presence-penalty', '0.5', '--frequency-penalty', '0.125', '--seed', '-1', '-n', '9',
+                '--chat-template-kwargs', '{"reasoning_effort": "high"}') as s:
+        def knock(path, body=None, **headers):
+            r = urllib.request.Request(f'http://127.0.0.1:{s.port}{path}', None if body is None else json.dumps(body).encode(), headers)
+            try: return 200, urllib.request.urlopen(r, timeout=60).read().decode()
+            except urllib.error.HTTPError as e: return e.code, e.read().decode()
+        assert knock('/health')[0] == 200 and json.loads(knock('/v1/models')[1])['data'][0]['id'] == 'glim'
+        ask = {'messages': [{'role': 'user', 'content': 'hi'}], 'logprobs': True, 'top_logprobs': 2, 'max_tokens': 99, 'temperature': 0, 'repeat_penalty': 1, 'presence_penalty': 0, 'frequency_penalty': 0}
+        for path, body in (('/props', None), ('/slots', None), ('/metrics', None), ('/nowhere', None), ('/tokenize', {}), ('/v1/chat/completions', ask), ('/v1/messages', ask), ('/v1/responses', {'input': 'x'})):
+            for headers in ({}, {'Authorization': 'Bearer k'}, {'Authorization': 'k1'}, {'X-Api-Key': 'k1,k2'}, {'Authorization': 'Bearer '}):
+                code, text = knock(path, body, **headers)
+                assert code == 401 and json.loads(text)['error']['type'] == 'authentication_error', (path, headers, code, text)
+        got = json.loads(knock('/v1/chat/completions', ask, Authorization='Bearer k2')[1])
+        assert got['model'] == 'glim' and got['choices'][0]['message']['content'] == 'one two', got
+        whole = got['choices'][0]['logprobs']['content']
+        assert [t['token'] for t in whole] == ['one', ' two'] and len(whole[0]['top_logprobs']) == 2, whole
+        parts = [json.loads(l.removeprefix('data: '))['choices'][0] for l in knock('/v1/chat/completions', {**ask, 'stream': True}, **{'X-Api-Key': 'k1'})[1].split('\n\n')[:-2]]
+        assert [t for p in parts for t in p.get('logprobs', {'content': []})['content']] == whole, parts
+        assert knock('/v1/chat/completions', {**ask, 'logprobs': False}, Authorization='Bearer k1')[0] == 400
+        usual = json.loads(knock('/props', Authorization='Bearer k1')[1])
+        p = usual['default_generation_settings']['params']
+        assert usual['model_alias'] == 'glim' and [p[k] for k in ('temperature', 'top_k', 'min_p', 'repeat_penalty', 'repeat_last_n', 'presence_penalty', 'frequency_penalty', 'n_predict')] == [0.25, 7, 0.5, 1.5, -1, 0.5, 0.125, 9], p
+        made = [json.loads(knock('/completion', {'prompt': 'At'}, Authorization='Bearer k1')[1])['generation_settings'] for _ in range(2)]
+        assert made[0]['n_predict'] == 9 and made[0]['temperature'] == 0.25 and made[0]['seed'] != made[1]['seed'], made
+        laid = lambda **more: json.loads(knock('/apply-template', {'messages': ask['messages'], **more}, Authorization='Bearer k1')[1])['prompt']
+        assert laid() == laid(reasoning_effort='high') != laid(chat_template_kwargs={'enable_thinking': False}) == laid(reasoning_effort='low')
+    print('calls: penalties, min_p, how likely tokens were, a key, a name, and what the server is started with')
 
 def prompts(s, template):
     import datetime, jinja2

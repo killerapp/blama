@@ -35,6 +35,8 @@ def main():
     bad = []
     pages = ['README.md', 'DISCLAIMER.md', 'CONTRIBUTING.md', *sorted('docs/' + n for n in os.listdir(os.path.join(ROOT, 'docs')) if n.endswith('.md')), 'site/index.html']
     known = set(re.findall(r'a == "(--?[a-z-]+)"', read('main.blood')))
+    # Those it only passes over.
+    known |= {o for names in re.findall(r'IDLE\w*: str = "([^"]+)"', read('stand_in.blood')) for o in names.split()}
     if len(known) < 40: bad.append('main.blood no longer lists its options the way this looks for them')
     for name in pages:
         text = read(name)

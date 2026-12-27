@@ -38,6 +38,8 @@ All of these were seen on an RTX 4090 with Muse Glimmer 1.5 on 25 or 26 December
 | Guessing ahead with Glimmer's drafter | yes |
 | Requests as OpenAI and as Anthropic have them | yes |
 
+These are newer. They are checked without a card, and nobody has tried them on one yet: OpenAI's Responses, `min_p` and the penalties, `logprobs`, `--api-key`, `--alias`, and starting blama with a whole llama-server command.
+
 ## Speed
 
 Ichor writes its programs as PTX, NVIDIA's portable assembly, which the graphics driver turns into machine code. The layout of its main multiplication step follows [ninfer](https://github.com/JGamboa/ninfer-4090-windows) (Apache License 2.0, in [LICENSE-ninfer](../LICENSE-ninfer)).
@@ -56,6 +58,6 @@ Read these with care. llama.cpp kept its conversation memory in 8 bits, and newe
 
 - Sound. Glimmer has no part that hears.
 - Pictures and videos that a request only links to. Send them inside the request.
-- `min_p` and the penalties are ignored. Embeddings, reranking and the Responses API are missing.
+- Embeddings and reranking are missing, and so are llama.cpp's rarer ways to choose tokens, such as `dry` and `xtc`.
 - Conversations past about 64,000 tokens haven't been tried on a card.
 - The model's own chat template isn't run. The one for Glimmer is built in.

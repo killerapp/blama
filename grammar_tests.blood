@@ -150,7 +150,7 @@ test "an answer keeps to its form, and thoughts before it are free" {
             scores[words - 2] += 1e6
             assert ear.guide(m, mut scores.items.slice_mut(0, words))
             let taste = Taste {}
-            let next = taste.pick(scores)
+            let next = taste.pick(scores, [])
             assert !m.vocab.stops.contains(next) || ear.part != .Answer
             if m.vocab.stops.contains(next) { continue }
             out.clear()

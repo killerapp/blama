@@ -1,0 +1,35 @@
+namespace blama
+
+/// llama-server's options that change nothing about a reply here: they are about its speed, its memory, its log, or pages and
+/// routes that this server has anyway or doesn't have. blama takes them, so that a command made for llama-server starts it too, and says so.
+/// Those that would change replies, or who gets them, aren't here, so blama stops at them.
+priv const IDLE: str = "--no-jinja --no-warmup --warmup --perf --no-perf --show-timings --no-show-timings --swa-full -kvu --kv-unified -no-kvu --no-kv-unified --cache-idle-slots --no-cache-idle-slots -cb --cont-batching -nocb --no-cont-batching --context-shift --no-context-shift -kvo --kv-offload -nkvo --no-kv-offload --repack -nr --no-repack --no-host --mmproj-offload --no-mmproj-offload --mmproj-auto --no-mmproj-auto --mmap --no-mmap --mlock --direct-io --no-direct-io -dio -ndio --check-tensors --op-offload --no-op-offload --cache-prompt --no-cache-prompt --metrics --props --slots --no-slots --ui --no-ui --webui --no-webui --reuse-port --offline -bs --backend-sampling -v --verbose --log-verbose --log-disable --log-prefix --no-log-prefix --log-timestamps --no-log-timestamps --log-jsonl --no-log-jsonl --spec-draft-backend-sampling --no-spec-draft-backend-sampling"
+/// The same for those with a value.
+priv const IDLE_WITH: str = "--threads -tb --threads-batch --threads-http -td --threads-draft --spec-draft-threads -tbd --threads-batch-draft --spec-draft-threads-batch -C --cpu-mask -Cr --cpu-range --cpu-strict -Cb --cpu-mask-batch -Crb --cpu-range-batch --cpu-strict-batch --prio --prio-batch --poll --poll-batch --numa -b --batch-size -ub --ubatch-size --mtmd-batch-max-tokens --keep -fa --flash-attn -ctk --cache-type-k -ctv --cache-type-v -ctkd --cache-type-k-draft --spec-draft-type-k -ctvd --cache-type-v-draft --spec-draft-type-v -ctxcp --ctx-checkpoints --swa-checkpoints -cms --checkpoint-min-step --cache-reuse -sps --slot-prompt-similarity -lm --load-mode -lzm --lazy-mode -sm --split-mode -ts --tensor-split -fit --fit -fitt --fit-target -fitc --fit-ctx -ngld --gpu-layers-draft --n-gpu-layers-draft --spec-draft-ngl -devd --device-draft --spec-draft-device --spec-type --spec-draft-n-min --draft-min --draft-n-min --spec-draft-p-min --draft-p-min --spec-draft-p-split --draft-p-split --spec-draft-n-ubatch -to --timeout --sse-ping-interval --sleep-idle-seconds --tags --log-file --log-colors --log-prompts-dir -lv --verbosity --log-verbosity"
+
+/// Whether `a` is one of those, and then whether a value follows it.
+pub fn idle_option(a: str) -> Option<bool> {
+    if IDLE.split(" ").contains(a) { .Some(false) } else if IDLE_WITH.split(" ").contains(a) { .Some(true) } else { .None }
+}
+
+/// How much to think, from llama-server's `--chat-template-kwargs`, if that says so. Anything else in it has no meaning for Glimmer's
+/// built-in format, and `left` gets its name.
+pub fn effort_in(text: str, mut left: Vec<str>) -> Option<str> fails { std.json.Bad } {
+    let v = std.json.decode<std.json.Value>(text)?
+    let out: Option<str> = .None
+    for (name, what) in members(v) {
+        if name == "reasoning_effort" && what is .Str { value } { out = .Some(value.clone()) }
+        else if name == "enable_thinking" { if what == (std.json.Value.Bool { value: false }) && out is .None { out = .Some("none") } }
+        else { left.push(name.clone()) }
+    }
+    out
+}
+
+/// The keys in the file or list that llama-server's options name.
+pub fn keys_in(text: str, between: str) -> Vec<str> { [std.text.trim(k) for k in text.split(between)].filter { k => k != "" } }
+
+/// The key that comes with a request: a bearer's, or the one in Anthropic's header.
+pub fn key_of(req: http.Request) -> str {
+    let said = req.header("Authorization") ?? ""
+    if said.starts_with("Bearer ") { said[7..said.len()].clone() } else { req.header("X-Api-Key") ?? "" }
+}
