@@ -12,14 +12,27 @@
 | Small Llama-style models, such as SmolLM2 | Work on the processor and through Vulkan, not with Ichor |
 | Everything else | Doesn't work: Llama 3.1 and later, mixture-of-experts models, and most families llama.cpp knows |
 
+## Cards
+
+Only the first row was tried. The others are what the code and NVIDIA's documents let us expect.
+
+| Card | With Glimmer 1.5 |
+|---|---|
+| RTX 4090 (24 GB) | **Tested.** With the drafter and pictures, the whole card peaked at 18 to 20 GB |
+| RTX 3090 and 3090 Ti (24 GB), RTX 5090 (32 GB) | Should work with Ichor. Speeds will differ |
+| RTX A5000 and A6000, RTX 4500, 5000 and 6000 Ada, RTX PRO 4000 Blackwell and up (24 GB or more) | Should work with Ichor |
+| RTX 30, 40 and 50 with 16 GB or less | Too small for Ichor, which needs the whole model on the card, and its file alone has 15.7 GB. Through Vulkan, layers that don't fit stay on the processor, which is much slower |
+| RTX 20 | No Ichor, which needs a compute capability of 8.0. Vulkan should work, with the same limit on memory |
+| AMD and Intel | Through Vulkan 1.1 with 16-bit storage, without their matrix hardware |
+
+On 27 December 2026, `ptxas` 13.5, NVIDIA's assembler, took all 150 programs that the tests write down, for RTX 30, 40 and 50 (`sm_86`, `sm_89` and `sm_120`). For the first two, 7 of them need a little more than the 255 registers a thread can have, on the tested RTX 4090 too. This doesn't show that the answers are right on those cards, or how fast they come. Every start of blama asks the card questions with known answers, and it uses Vulkan if one is wrong. [Trying another card](../CONTRIBUTING.md#try-another-card) takes one command.
+
 ## Systems
 
 | System | Status |
 |---|---|
-| Windows with an RTX 4090 | Where all measurements on a card were made |
+| Windows | Where all measurements on a card were made |
 | Linux | Builds and passes its tests. Ichor hasn't been tried on a real card there |
-| Other NVIDIA cards, RTX 30 and newer | Should work, not tried |
-| AMD and Intel cards | Through Vulkan only, not tried |
 | Mac | Not supported. [Pull requests are welcome](../CONTRIBUTING.md#a-mac-version) |
 
 ## Abilities
@@ -44,7 +57,7 @@ These are newer. They are checked without a card, and were tried once on an RTX 
 
 Ichor writes its programs as PTX, NVIDIA's portable assembly, which the graphics driver turns into machine code. The layout of its main multiplication step follows [ninfer](https://github.com/JGamboa/ninfer-4090-windows) (Apache License 2.0, in [LICENSE-ninfer](../LICENSE-ninfer)).
 
-Tokens a second on one RTX 4090 with Glimmer 1.5 and its drafter, from six runs on 27 December 2026 with nothing else at work: three with each engine going first, and the middle of the two medians. blama was build `72bc69a` with `--cuda`, llama.cpp was build b13729 with CUDA and the same drafter. llama.cpp kept its conversation memory in 16 bits.
+Tokens a second on one RTX 4090 with Glimmer 1.5 and its drafter, at temperature 0, from six runs on 27 December 2026 with nothing else at work: three with each engine going first, and the middle of the two medians. blama was build `72bc69a` with `--cuda`, llama.cpp was build b13729 with CUDA and the same drafter. llama.cpp kept its conversation memory in 16 bits.
 
 | Reading a prompt | blama | llama.cpp |
 |---|---|---|

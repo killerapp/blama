@@ -39,6 +39,20 @@ All of Ichor is about 5,900 lines of Blood, without its tests.
 - **The waits are placed by hand.** See the next list.
 - **It can be checked without a card.** `ptx_run_tests.blood` is an NVIDIA card made of Blood code: it runs the PTX and stops at what a real card would let pass in silence, such as memory that nobody wrote, or two threads in the same place without a wait. And every start asks the real card questions with known answers. If one is wrong, blama uses Vulkan instead.
 
+## Do other projects do this?
+
+Yes, in other ways, so don't call it a first:
+
+| Project | How its programs for NVIDIA cards are made |
+|---|---|
+| [tinygrad](https://github.com/tinygrad/tinygrad/blob/master/tinygrad/renderer/ptx.py) | The closest. Its compiler can write PTX as text itself, for any model, from a general plan |
+| [Triton](https://pytorch.org/blog/triton-kernel-compilation-stages/), used by PyTorch | From Python code through the LLVM compiler, which writes the PTX, while running |
+| [CUTLASS](https://developer.nvidia.com/blog/advanced-nvidia-cuda-kernel-optimization-techniques-handwritten-ptx), by NVIDIA | C++ templates with PTX written by hand inside. NVIDIA advises most developers against writing it themselves |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md#cuda) | CUDA C++, built with the CUDA toolkit |
+| [TAIC](https://arxiv.org/abs/2609.36800), research | A language model rewrites Triton programs as PTX ahead of time: 0.83 to 3.34 times as fast as tuned Triton, depending on the program |
+
+Ichor differs from tinygrad in that people and agents laid out each program for these matrices, and from the others in that no compiler stands between its code and the PTX.
+
 ## The tricks
 
 | Trick | In plain words | Where | What it brought on an RTX 4090 |
