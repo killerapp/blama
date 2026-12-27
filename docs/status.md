@@ -44,24 +44,24 @@ These are newer. They are checked without a card, and nobody has tried them on o
 
 Ichor writes its programs as PTX, NVIDIA's portable assembly, which the graphics driver turns into machine code. The layout of its main multiplication step follows [ninfer](https://github.com/JGamboa/ninfer-4090-windows) (Apache License 2.0, in [LICENSE-ninfer](../LICENSE-ninfer)).
 
-Tokens a second on one RTX 4090 with Glimmer 1.5 and its drafter, the median of three runs in one session on 27 December 2026. blama was build `72bc69a` with `--cuda`, llama.cpp was build b13729 with CUDA and the same drafter. llama.cpp kept its conversation memory in 16 bits.
+Tokens a second on one RTX 4090 with Glimmer 1.5 and its drafter, from six runs on 27 December 2026 with nothing else at work: three with each engine going first, and the middle of the two medians. blama was build `72bc69a` with `--cuda`, llama.cpp was build b13729 with CUDA and the same drafter. llama.cpp kept its conversation memory in 16 bits.
 
 | Reading a prompt | blama | llama.cpp |
 |---|---|---|
-| about 800 tokens | 5,215 | 2,682 |
-| about 4,000 tokens | 5,369 | 3,382 |
-| about 12,000 tokens | 5,288 | 3,476 |
+| about 800 tokens | 5,202 | 2,759 |
+| about 4,000 tokens | 5,375 | 3,382 |
+| about 12,000 tokens | 5,280 | 3,498 |
 
 | Writing | blama | llama.cpp |
 |---|---|---|
-| code | 176 | 131 |
-| a story | 97 | 64 |
-| an explanation | 126 | 90 |
-| a table | 301 | 229 |
+| code | 180 | 133 |
+| a story | 99 | 66 |
+| an explanation | 129 | 91 |
+| a table | 306 | 247 |
 
-Two people asking at once got 165 tokens a second together (llama.cpp 114), and four got 254 (llama.cpp 202). They asked different things, so these say nothing about how much a third and fourth person add.
+One person got 162 tokens a second here (llama.cpp 124), two asking at once got 173 together (llama.cpp 121), and four got 263 (llama.cpp 204). They asked different things, so these say nothing about how much a third and fourth person add.
 
-Read these with care. Other builds or settings may be faster. The two word their replies differently, and some words are easier to guess, so writing speed is partly luck. Nobody else has repeated this. [`tools/sides/measured.csv`](../tools/sides/measured.csv) has every result with its range, also those where blama isn't ahead.
+Read these with care. llama.cpp kept 9 to 16 processor cores busy while reading, and its log doesn't say whether all of its work ran on the card, so it might be faster set up differently. Other builds or settings may be faster. The two word their replies differently, and some words are easier to guess, so writing speed is partly luck. Nobody else has repeated this. [`tools/sides/measured.csv`](../tools/sides/measured.csv) has every result with its range, also those where blama isn't ahead.
 
 ## What doesn't work
 

@@ -155,7 +155,7 @@ footer ul{padding-left:20px;margin:0}footer li{margin-bottom:10px;max-width:66ch
     <div><h3>Tool calls</h3><p>Several at once, streamed or whole. The model can only address the tools you offer.</p></div>
     <div><h3>Fixed shapes</h3><p>Replies that keep to a JSON schema or a grammar, with thinking left free.</p></div>
     <div><h3>Saved chats</h3><p>Going back to a chat of 9,500 tokens took about 0.05 seconds instead of 1.7.</p></div>
-    <div><h3>Several people at once</h3><p>Four people got 254 tokens a second together, where llama.cpp gave them 202.</p></div>
+    <div><h3>Several people at once</h3><p>Four people got 263 tokens a second together, where llama.cpp gave them 204.</p></div>
     <div><h3>LoRAs</h3><p>A GGUF LoRA is added while running, so the model file stays as it is.</p></div>
   </div>
   <div class="sys">
@@ -169,7 +169,7 @@ footer ul{padding-left:20px;margin:0}footer li{margin-bottom:10px;max-width:66ch
   <h2>It read prompts 1.5 to 1.9 times as fast as llama.cpp</h2>
   <p>Ichor is blama’s own engine for NVIDIA cards, named after the blood of the Greek gods. It writes its programs as PTX, NVIDIA’s portable assembly, and the graphics driver turns that into machine code, so no CUDA toolkit is needed. The layout of its main multiplication step follows <a href="https://github.com/JGamboa/ninfer-4090-windows">ninfer</a> (Apache License 2.0). Tokens a second:</p>
   <div class="two bars" id="bars"></div>
-  <p class="fine">One RTX 4090, Glimmer 1.5 in 4 bits with its drafter, the median of three runs in one session on 27 December 2026. blama 72bc69a, llama.cpp b13729 with CUDA. Other builds and settings may do better, and nobody else has repeated this.</p>
+  <p class="fine">One RTX 4090, Glimmer 1.5 in 4 bits with its drafter, from six runs on 27 December 2026. blama 72bc69a, llama.cpp b13729 with CUDA. llama.cpp also kept 9 to 16 processor cores busy while reading, so it might be faster set up differently. Other builds and settings may do better, and nobody else has repeated this.</p>
 </section>
 
 <section class="deep" id="guesses">
@@ -255,8 +255,8 @@ test "read the page size from a file" {
   const $ = id => document.getElementById(id)
   // The same numbers as in docs/status.md, which tools/docs.py compares.
   const speed = [
-    ['Reading a prompt', [['About 800 tokens', 5215, 2682], ['About 4,000 tokens', 5369, 3382], ['About 12,000 tokens', 5288, 3476]]],
-    ['Writing', [['Code', 176, 131], ['A story', 97, 64], ['An explanation', 126, 90], ['A table', 301, 229]]],
+    ['Reading a prompt', [['About 800 tokens', 5202, 2759], ['About 4,000 tokens', 5375, 3382], ['About 12,000 tokens', 5280, 3498]]],
+    ['Writing', [['Code', 180, 133], ['A story', 99, 66], ['An explanation', 129, 91], ['A table', 306, 247]]],
   ]
   const bar = (who, n, most) => `<div class="bar ${who === 'blama' ? 'us' : ''}">${who}<i style="width:${n / most * 100}%">${n.toLocaleString('en-US')}</i></div>`
   $('bars').innerHTML = speed.map(([what, sets]) => {
