@@ -296,7 +296,7 @@ pub fn Vocab.load(d: [u8]) -> Vocab fails { Unsupported } {
     let model = gguf.get_str(d, "tokenizer.ggml.model") ?? ""
     let pre = gguf.get_str(d, "tokenizer.ggml.pre") ?? "default"
     let cut: Cut = if model == "llama" { .Spm } else if model != "gpt2" { fail Unsupported { what: "tokenizer $model" } }
-        else if pre == "smollm" { .Smol } else if pre == "gpt-2" { .Gpt2 } else if pre == "inkling2" || pre == "llama4" || pre == "gpt-4o" { .O200k } else if pre == "tekken" { .Tekken }
+        else if pre == "smollm" { .Smol } else if pre == "gpt-2" { .Gpt2 } else if pre == "inkling2" || pre == "llama4" || pre == "gpt-4o" { .O200k } else if pre == "tekken" || pre == "pixtral" { .Tekken }
         else { fail Unsupported { what: "text splitter $pre" } }
     let .Some(entry) = gguf.find_kv(d, "tokenizer.ggml.tokens") else { fail Unsupported { what: "file without a vocabulary" } }
     let .Some(list) = entry.as_array_info(d) else { fail Unsupported { what: "vocabulary layout" } }
