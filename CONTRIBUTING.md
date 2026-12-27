@@ -4,10 +4,30 @@ blama is alpha software without any warranty ([disclaimer](DISCLAIMER.md)), and 
 
 ## A Mac version
 
-blama supports Windows and Linux. Its fastest engine, Ichor, writes programs for NVIDIA cards, and Macs don't have those. There is no Mac build, and nobody has tried one. If you want to make it, please do:
+**Wanted: Ichor's sibling for Macs.** Ichor is for CUDA, and Macs don't have that. They need an engine of their own, written in Blood, that does for Apple silicon what [MLX](https://github.com/ml-explore/mlx) does, and that plugs into blama next to Ichor. If you are working on one, or on a part of it, please submit it, also half done. If nobody is, it is what we plan to build next.
 
-1. **Get it to build and pass on the processor.** Blood runs on macOS 15 and later on Apple silicon. blama's fast kernels are for x86-64 processors, so `quant.blood` needs ones for Arm. `dot_tests.blood` compares each kernel with plain arithmetic.
-2. **Then the graphics chip.** The Vulkan engine might work through MoltenVK, which nobody has tried. A Metal engine of its own would be a bigger project. Open an issue before you start on that.
+There is no Mac build yet, and nobody has tried one. These are the steps, and [a longer plan](https://github.com/killerapp/blama/pull/40) is under review:
+
+1. **Get it to build and pass on the processor.** Blood runs on macOS 15 and later on Apple silicon. blama's plain arithmetic already gives the right results on Arm: built for Linux on Arm and run under qemu, 16 small models gave the same scores as on x86-64. Its fast kernels are for x86-64 only, so ones for Arm in `quant.blood` would add speed. `dot_tests.blood` compares each kernel with plain arithmetic.
+2. **Then the graphics chip.** `cuda_pass.blood` shows what an engine has to offer the rest of blama. Ichor writes its programs as text in PTX (`ptx.blood`); on a Mac that would be Metal's own language, which the system compiles when a program starts. Open an issue first, so that two people don't build the same.
+
+## What we don't take on
+
+blama is for CUDA and, later, Macs. AMD, Intel and older NVIDIA cards, and other model families, are what llama.cpp is for. The Vulkan engine stays in the program for now, but isn't supported, so please ask before you work on it.
+
+## Sponsor it
+
+No time to write code? [Sponsor blama on GitHub](https://github.com/sponsors/killerapp). We have no Mac, so the first thing it would pay for is one to build and test on, rented or bought. After that come cards that nobody has tried. A sponsorship is support, not an order: it doesn't buy a feature or a date.
+
+## Try another card
+
+Ichor has only run on an RTX 4090. If you have an RTX 30, 40 or 50, or a workstation card of those generations, this checks every program on it and needs no model:
+
+```sh
+./blama --bench-cuda 0
+```
+
+It uses the card for a few minutes, so save your work and stop other programs that need it. Open an issue with what it prints, the name of the card, its driver's version and your system. With 24 GB or more, tell us how Glimmer does too. [Which cards should work](docs/status.md#cards) says what we expect.
 
 ## Before you open a pull request
 
