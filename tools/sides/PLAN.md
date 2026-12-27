@@ -42,7 +42,8 @@ Every scene asks for something with a known answer where it can, so speed bought
 
 ## Fair play
 
-- llama.cpp was its newest CUDA build of that day, b13729. It got batches of 1,024 like blama, its memory in 16 bits, its picture part on the card, and its drafter. Older comparisons gave it 8-bit memory and the build b13678.
+- llama.cpp was its newest CUDA build of that day, b13729. It got batches of 1,024 like blama, its memory in 16 bits (its default, no option was given), its picture part on the card, and its drafter. It was started without `--swa-full`, and its log says that prompts aren't shared between its four places without that. Older comparisons gave it 8-bit memory and the build b13678.
+- The reading prompts really had 819 to 834, 3,979 to 4,054 and 11,877 to 12,067 tokens, without the chat template.
 - Prompts are new each time, so no cache helps, except in the scenes about caches. The one thing kept is the chat template's opening, about 150 tokens. blama kept it at all three sizes and llama.cpp only at 800, which is worth about 0.04 seconds of the wait. The script stops a reading scene if more was kept.
 - Writing was 5 to 15% faster in the comparison of 25 December and 31 to 52% in this one. The prompts, the builds and llama.cpp's settings all differ between the two, so nobody knows which of these made the difference.
 - Three times each, with the median and the range. If the ranges overlap, the table says "not clear".
