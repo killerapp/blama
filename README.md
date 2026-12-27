@@ -17,7 +17,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 
 | | |
 |---|---|
-| Model families | `llama` (Llama-style models such as SmolLM2), `muse-glimmer` (Muse Glimmer 1.0 and 1.5), and on the processor only, `nemotron_h` (NVIDIA's hybrid Mamba-2 Nemotron; see below) |
+| Model families | `llama` (Llama-style models such as SmolLM2), `muse-glimmer` (Muse Glimmer 1.0 and 1.5), `nemotron_h` (NVIDIA's hybrid Mamba-2 Nemotron, not yet run on a card; see below) |
 | Pictures | with Muse Glimmer and its picture file (`--mmproj`), over the API and with `--image`: PNG, JPEG, GIF, WebP and BMP |
 | Videos | with the same picture file, over the API and with `--video`: what ffmpeg reads, without the sound |
 | Number formats | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q4_K, Q5_K, Q6_K |
@@ -33,11 +33,20 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 
 Sound (Glimmer can't hear), pictures and videos that a request only links to, mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
 
-## Hybrid Nemotron (being built)
+## Hybrid Nemotron (not yet run on a card)
 
-Nemotron 3 Nano 4B and Nemotron Nano 9B v2 are mostly Mamba-2 layers, with a few that attend. blama runs their maths on the processor (`nemotron.blood`), which `tools/nemotron.py` compares with llama.cpp on small random models: with unpacked weights the scores agree to under 0.001 of their spread. It has not been run on NVIDIA's own files, and blama doesn't have their tokenizer or chat format checked yet.
+Nemotron 3 Nano 4B is mostly Mamba-2 layers, with 4 that attend. blama runs it on an NVIDIA card with `--cuda` (Ichor, `cuda_hybrid.blood`) or on the processor. There is no Vulkan path.
 
-For CUDA, the Mamba-2 programs are written (`cuda_mamba.blood`) and right on the pretend card. Nothing starts them yet: the engine around them (weights, order of steps, attention, feed-forward, memory) is still Glimmer's alone, so `--cuda` and `--gpu` are refused for these models.
+What has been checked, all without a graphics card:
+
+- The processor's maths against llama.cpp on small random models (`tools/nemotron.py`).
+- Ichor's whole pass against the processor on the pretend card: 0.14% apart with unrounded weights, 1.5% with packed ones, where the processor rounds vectors to 8 bits and the card to 16.
+- NVIDIA's assembler takes every program.
+- The text splitter and chat format follow the model's own `tokenizer.json` and template.
+
+It has not loaded NVIDIA's own file, has not run on a real card and has not been timed. NVIDIA's file has Q5_0 and Q8_0 weights beside Q4_K; they cross to the card as they are or as Q8_0 with nothing lost, except Q6_K, which becomes 16 bits. Ichor checks its answers against the processor at every start and stops if they differ.
+
+Not there yet: tools, guessing, several conversations at once, and going back in a conversation without reading it again (a Mamba state can't be turned back). Nemotron Nano 9B v2 has the same layers but is untried.
 
 ## Use
 

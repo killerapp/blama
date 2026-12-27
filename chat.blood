@@ -60,12 +60,33 @@ pub fn chat_prompt(m: Model, turns: Vec<Turn>, tools: Vec<Tool>, effort: Effort,
         out.push("<|start|>assistant")
         return out
     }
+    if m.shape.family == .Nemotron { return nemotron_prompt(turns, effort != .Low) }
     if m.vocab.find("<|im_start|>") is .Some(_) {
         for t in turns { out.push("<|im_start|>${plain(t.role)}\n${plain(t.content)}<|im_end|>\n") }
         out.push("<|im_start|>assistant\n")
         return out
     }
     for t in turns { out.push(t.content) }
+    out
+}
+
+/// Follows Nemotron 3 Nano's chat template, without its tools. With `thinks`, the model thinks before it answers.
+pub fn nemotron_prompt(turns: Vec<Turn>, thinks: bool) -> str {
+    let from: u64 = if turns.len() > 0 && (turns[0].role == "system" || turns[0].role == "developer") { 1 } else { 0 }
+    let out = "<|im_start|>system\n${if from == 1 { plain(turns[0].content) } else { "" }}<|im_end|>\n"
+    let last: u64 = 0
+    for i in from..turns.len() { if turns[i].role == "user" { last = i } }
+    for i in from..turns.len() {
+        if turns[i].role != "assistant" {
+            out.push("<|im_start|>${plain(turns[i].role)}\n${plain(turns[i].content)}<|im_end|>\n")
+            continue
+        }
+        // What was thought before the last question is left out.
+        let text = plain(turns[i].content)
+        let said = if i < last { "<think></think>${text.trim()}" } else if turns[i].thought.trim() != "" { "<think>\n${plain(turns[i].thought)}\n</think>\n$text" } else { "<think></think>$text" }
+        out.push("<|im_start|>assistant\n${said.trim()}<|im_end|>\n")
+    }
+    out.push(if thinks { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think></think>" })
     out
 }
 
@@ -241,7 +262,7 @@ pub enum Part { Nothing, Thought, Answer, Call }
 /// Follows a reply as it is written. Glimmer labels each message with who it is for: itself, the
 /// user, or a tool.
 pub struct Listener {
-    priv labelled: bool, priv in_label: bool, priv label: std.bytes.Bytes, priv part: Part
+    priv labelled: bool, priv musing: bool = false, priv in_label: bool, priv label: std.bytes.Bytes, priv part: Part
     /// Names of the tools it may call, and whether it has to.
     priv tools: Vec<str>, priv must: bool
     /// What the label begins with. The prompt already holds this for the first message.
@@ -258,9 +279,28 @@ pub fn Listener.new(m: Model, chat: bool, tools: Vec<str>, must: bool, move form
     Listener { labelled, in_label: labelled, label: std.bytes.Bytes.new(), part: if labelled { .Nothing } else { .Answer }, tools: tools.clone(), must, lead: "", thought: false, tool: "", form: move form }
 }
 
+/// A Nemotron whose prompt `ids` ends by opening its thoughts begins the reply inside them.
+pub fn Listener.muse_after(mut s: Listener, m: Model, ids: [u32]) {
+    if m.shape.family != .Nemotron || ids.len() < 2 { return }
+    if m.vocab.find("<think>") is .Some(open) && ids[ids.len() - 2] == open {
+        s.musing = true
+        s.part = .Thought
+        s.thought = true
+    }
+}
+
 /// Appends what `id` prints to `out`, and says which part of the reply it belongs to.
 pub fn Listener.hear(mut s: Listener, m: Model, id: u32, mut out: std.bytes.Bytes) -> Part {
     if s.shapes() { s.follow(m, id) }
+    if s.musing {
+        if m.vocab.text[id.to_u64()].view_of() == std.bytes.of_str("</think>").view_of() {
+            s.musing = false
+            s.part = .Answer
+            return .Nothing
+        }
+        m.vocab.decode(id, mut out)
+        return .Thought
+    }
     if !s.labelled { m.vocab.decode(id, mut out); return .Answer }
     let name = m.vocab.text[id.to_u64()].view_of()
     if name == std.bytes.of_str("<|start|>").view_of() { s.in_label = true; s.lead = "assistant"; s.label.clear(); s.part = .Nothing; return .Nothing }

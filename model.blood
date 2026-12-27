@@ -173,7 +173,7 @@ pub fn Model.load(d: [u8]) -> Model fails { Unsupported } {
 
 /// How many tokens to read at once. A processor gains nothing from more, and answers sooner to a
 /// client that hangs up.
-pub fn Memory.stride(mem: Memory) -> u64 { if mem.cuda.len() > 0 { mem.cuda[0].batch } else if mem.on_card() { BATCH } else { 32 } }
+pub fn Memory.stride(mem: Memory) -> u64 { if mem.cuda.len() > 0 { mem.cuda[0].batch } else if mem.mamba.len() > 0 { HYBRID_BATCH } else if mem.on_card() { BATCH } else { 32 } }
 
 priv const PARTS: [(str, Spot); 8] = [
     ("attn_q", .Q), ("attn_k", .K), ("attn_v", .V), ("attn_output", .O),
@@ -253,14 +253,17 @@ priv fn Model.times(m: Model, d: [u8], y: Layer, part: Spot, t: Tensor, x: [f32]
 /// `Memory` that has a GPU is rewound and used again, not replaced. `gpu` holds one GPU or none, and so does `cuda`, which has all
 /// layers on an NVIDIA card. Only one of them is ever there. Next to `cuda` there may be `looker`, a GPU that only looks
 /// at pictures.
-pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>>, pub gpu: Vec<Gpu>, pub cuda: Vec<CudaModel>, pub looker: Vec<Gpu>, pub recurrent: Vec<Trace> }
+pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>>, pub gpu: Vec<Gpu>, pub cuda: Vec<CudaModel>, pub looker: Vec<Gpu>, pub recurrent: Vec<Trace>,
+    /// A hybrid Nemotron on an NVIDIA card, or none. It has its states and keys there.
+    pub mamba: Vec<CudaHybrid>,
+}
 
 pub fn Memory.new(m: Model, move gpu: Vec<Gpu>) -> Memory {
     let keys: Vec<Vec<f32>> = []
     let values: Vec<Vec<f32>> = []
     for _i in 0..m.shape.layers { keys.push([]); values.push([]) }
     let recurrent = if m.hybrid.len() > 0 { m.hybrid[0].fresh() } else { [] }
-    Memory { len: 0, keys, values, gpu: move gpu, cuda: [], looker: [], recurrent }
+    Memory { len: 0, keys, values, gpu: move gpu, cuda: [], looker: [], recurrent, mamba: [] }
 }
 
 /// Whether a card does the last layers, and so answers with the likeliest tokens.
@@ -405,7 +408,7 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, 
     let there = mem.cuda.len() > 0 && mem.cuda[0].knows(m, tokens)
     if x.len() == 0 && !there { m.embed_all(d, tokens, mut x) }
     let here: u64 = if mem.gpu.len() > 0 { mem.gpu[0].first } else if mem.cuda.len() > 0 { 0 } else { s.layers }
-    if m.hybrid.len() > 0 { m.hybrid[0].pass(d, s, mut x, n, start, mut mem.recurrent) }
+    if m.hybrid.len() > 0 && mem.mamba.len() == 0 { m.hybrid[0].pass(d, s, mut x, n, start, mut mem.recurrent) }
     for l in 0..here {
         let y = m.layers.get_view(l)
         let .Some(y) = y else { break }
@@ -456,7 +459,9 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, 
         axpy(mut x.items.slice_mut(0, n * s.width), 1.0, down)
     }
     mem.len = start + n
-    let scores: Vec<f32> = if mem.gpu.len() > 0 {
+    let scores: Vec<f32> = if mem.mamba.len() > 0 {
+        mem.mamba[0].read(x.view_of(), start, n, all)?
+    } else if mem.gpu.len() > 0 {
         mem.gpu[0].read(m, x, start, n, all, d)?
     } else if mem.cuda.len() > 0 {
         if there { mem.cuda[0].read_tokens(m, d, tokens, start, all, coming.len() > 0)? } else { mem.cuda[0].read(m, x, start, n, all, coming.len() > 0)? }

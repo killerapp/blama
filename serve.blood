@@ -440,8 +440,10 @@ priv fn Reply.new(mut s: Seat, ask: Ask, how: Manner, odds: Option<u64>, move q:
     for t in q.tools { names.push(t.name.clone()) }
     let limit = if either(either(ask.max_completion_tokens, ask.max_tokens), ask.n_predict) is .Some(n) { room(n) } else { s.limit }
     let plain = Reply.plain(s.model, ids, limit, now)
+    let ear = Listener.new(s.model, q.chat, names, q.must, move q.form)
+    if q.chat { ear.muse_after(s.model, ids.view_of()) }
     Reply {
-        odds, scenes, looks, taste, ear: Listener.new(s.model, q.chat, names, q.must, move q.form), stops: stops_of(ask.stop)?, stamp, usage, tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true,
+        odds, scenes, looks, taste, ear: move ear, stops: stops_of(ask.stop)?, stamp, usage, tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true,
         ..move plain
     }
 }

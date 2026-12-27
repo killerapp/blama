@@ -2,7 +2,7 @@ namespace blama
 
 // Mamba-2 on NVIDIA cards, for the hybrid Nemotrons: the convolution, the state that takes one token after the other,
 // and the norm of each group. They do what `convolve`, `Sizes.scan` and the norm in nemotron.blood do on the processor.
-// The matrices around them are multiplied elsewhere. Nothing in the engine starts these yet.
+// The matrices around them are multiplied elsewhere. cuda_hybrid.blood starts them.
 
 /// The convolution and its SiLU. x is a part of the channels, y the token. Takes the rows (the `taps - 1` earlier ones
 /// first), the taps of every channel, the biases and where the results go, then the channels.

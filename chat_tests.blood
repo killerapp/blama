@@ -11,6 +11,16 @@ test "words split the way each tokenizer expects" {
     assert fn_pieces(.Gpt2, "it's 42") == "it|'s| 42"
 }
 
+/// What Python's regex module makes of the same strings with the pattern in Nemotron 3 Nano's tokenizer.json.
+test "Nemotron's text splitter" {
+    assert fn_pieces(.Tekken, "camelCase HTTPServer 12345  x") == "camel|Case| HTTPServer| |1|2|3|4|5| | x"
+    assert fn_pieces(.Tekken, "it's 42, isn't IT?") == "it|'s| |4|2|,| isn|'t| IT|?"
+    assert fn_pieces(.Tekken, "Hello,   world!\n\n  def f(x):\n\treturn x**2 // ok") == "Hello|,|  | world|!\n\n| | def| f|(x|):\n|\treturn| x|**|2| //| ok"
+    assert fn_pieces(.Tekken, "  a  \n  b \r\n") == " | a|  \n| | b| \r\n"
+    assert fn_pieces(.Tekken, "naïve café ΑΒΓαβγ 中文abc -- ...\n/") == "naïve| café| ΑΒΓαβγ| 中文abc| --| ...\n/"
+    assert fn_pieces(.Tekken, "don'T...stop 3.14") == "don|'T|...|stop| |3|.|1|4"
+}
+
 priv fn fn_pieces(cut: Cut, s: str) -> str {
     let out: Vec<str> = []
     for r in pieces(cut, s) { out.push(s[r.0..r.1].clone()) }

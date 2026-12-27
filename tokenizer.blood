@@ -2,7 +2,7 @@ namespace blama
 
 /// How a model cuts text before looking up tokens.
 @derive(Copy, Eq)
-pub enum Cut { Spm, Smol, Gpt2, O200k }
+pub enum Cut { Spm, Smol, Gpt2, O200k, Tekken }
 
 pub struct Vocab {
     pub cut: Cut
@@ -105,19 +105,19 @@ priv fn cased_word(g: Vec<Glyph>, j: u64, end: u64, need_lower: bool) -> Option<
     .None
 }
 
-priv fn o200k_piece(g: Vec<Glyph>, i: u64, end: u64) -> u64 {
+priv fn o200k_piece(g: Vec<Glyph>, i: u64, end: u64, short: bool, digits: u64) -> u64 {
     let k = g[i].class
     let lead = !(letter(k) || k == 5 || newline(g[i].c))
     for need_lower in [true, false] {
         for skip in [true, false] {
             if skip && !lead { continue }
             let from = if skip { i + 1 } else { i }
-            if cased_word(g, from, end, need_lower) is .Some(e) { return e + contraction(g, e, end, true) }
+            if cased_word(g, from, end, need_lower) is .Some(e) { return e + if short { contraction(g, e, end, true) } else { 0 } }
         }
     }
     if k == 5 {
         let r = run_of(g, i, end, 5)
-        return if r > i + 3 { i + 3 } else { r }
+        return if r > i + digits { i + digits } else { r }
     }
     let j = if g[i].c == 32 { i + 1 } else { i }
     let p = run_punct(g, j, end)
@@ -139,7 +139,9 @@ pub fn pieces(cut: Cut, b: [u8]) -> Vec<(u64, u64)> {
     while i < g.len() {
         let e: u64 = i + 1
         match cut {
-            .O200k => e = o200k_piece(g, i, g.len()),
+            .O200k => e = o200k_piece(g, i, g.len(), true, 3),
+            // As O200k, but no endings such as 's, and digits one by one.
+            .Tekken => e = o200k_piece(g, i, g.len(), false, 1),
             .Gpt2 => e = gpt2_piece(g, i, g.len()),
             .Smol => if g[i].class != 5 {
                 // Every digit stands alone, and the text between digits is cut by itself.
@@ -294,7 +296,7 @@ pub fn Vocab.load(d: [u8]) -> Vocab fails { Unsupported } {
     let model = gguf.get_str(d, "tokenizer.ggml.model") ?? ""
     let pre = gguf.get_str(d, "tokenizer.ggml.pre") ?? "default"
     let cut: Cut = if model == "llama" { .Spm } else if model != "gpt2" { fail Unsupported { what: "tokenizer $model" } }
-        else if pre == "smollm" { .Smol } else if pre == "gpt-2" { .Gpt2 } else if pre == "inkling2" || pre == "llama4" || pre == "gpt-4o" { .O200k }
+        else if pre == "smollm" { .Smol } else if pre == "gpt-2" { .Gpt2 } else if pre == "inkling2" || pre == "llama4" || pre == "gpt-4o" { .O200k } else if pre == "tekken" { .Tekken }
         else { fail Unsupported { what: "text splitter $pre" } }
     let .Some(entry) = gguf.find_kv(d, "tokenizer.ggml.tokens") else { fail Unsupported { what: "file without a vocabulary" } }
     let .Some(list) = entry.as_array_info(d) else { fail Unsupported { what: "vocabulary layout" } }

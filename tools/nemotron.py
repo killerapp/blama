@@ -13,10 +13,10 @@ from compare import PROMPT, tensor
 
 WORDS = 300
 
-def write(path, kind, width=288, hidden=512, inner=384, heads=6, groups=2, state=32, taps=4, pattern='MM-*M-*-', seed=1):
+def write(path, kind, width=288, hidden=512, inner=384, heads=8, groups=2, state=32, taps=4, pattern='MM-*M-*-', seed=1, head=64, pre='gpt-2'):
     rng = np.random.default_rng(seed)
     w = GGUFWriter(path, 'nemotron_h')
-    attn, kv, head = 4, 2, 64
+    attn, kv = 4, 2
     w.add_block_count(len(pattern)); w.add_context_length(8192); w.add_embedding_length(width)
     w.add_head_count(attn); w.add_head_count_kv([kv if c == '*' else 0 for c in pattern])
     w.add_feed_forward_length([hidden if c == '-' else 0 for c in pattern])
@@ -27,7 +27,7 @@ def write(path, kind, width=288, hidden=512, inner=384, heads=6, groups=2, state
     names, n = {b: chr(b) for b in letters}, 0
     for b in range(256):
         if b not in names: names[b] = chr(256 + n); n += 1
-    w.add_tokenizer_model('gpt2'); w.add_tokenizer_pre('gpt-2')
+    w.add_tokenizer_model('gpt2'); w.add_tokenizer_pre(pre)
     w.add_token_list([names[b] for b in range(256)] + [f'<x{i}>' for i in range(WORDS - 256)])
     w.add_token_types([1] * WORDS); w.add_token_merges(['a b'])
     def mat(name, rows, cols):
