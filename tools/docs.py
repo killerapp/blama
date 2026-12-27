@@ -64,9 +64,10 @@ def main():
     if not routes: bad.append('serve.blood no longer lists its routes the way this looks for them')
     bad += [f'docs/api.md: {m} {r} is missing' for m, r in sorted(routes - listed)] + [f'docs/api.md: {m} {r} is not in the program' for m, r in sorted(listed - routes)]
     # The speeds on the website are those of the documentation.
-    table = [[int(n.replace(',', '')) for n in row] for row in re.findall(r'^\| [\d,]+ tokens \| ([\d,]+) \| ([\d,]+) \| ([\d,]+) \| ([\d,]+) \|', read('docs/status.md'), re.M)]
-    shown = [[int(a), int(b)] for a, b in re.findall(r"\['[\d,]+ tokens', (\d+), (\d+)\]", read('site/index.html'))]
-    if not table or shown != [r[:2] for r in table] + [r[2:] for r in table]: bad.append(f'site/index.html: the speeds are {shown}, but docs/status.md has {table}')
+    pairs = lambda pattern, text: [(name.lower(), int(a.replace(',', '')), int(b.replace(',', ''))) for name, a, b in re.findall(pattern, text, re.M)]
+    table = pairs(r'^\| ([^|]+) \| ([\d,]+) \| ([\d,]+) \|$', read('docs/status.md'))
+    shown = pairs(r"\['([^']+)', (\d+), (\d+)\]", read('site/index.html'))
+    if not table or shown != table: bad.append(f'site/index.html: the speeds are {shown}, but docs/status.md has {table}')
     print('\n'.join(bad) if bad else f'{len(pages)} pages match the program: {len(known)} options, {len(routes)} routes')
     return bool(bad)
 

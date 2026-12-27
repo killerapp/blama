@@ -24,7 +24,7 @@
 
 ## Abilities
 
-All of these were seen on an RTX 4090 with Muse Glimmer 1.5 on 25 or 26 December 2026. "Checked without a card" means that tests on tiny random models cover it too, and anyone can [run those](testing.md).
+All of these were seen on an RTX 4090 with Muse Glimmer 1.5 between 25 and 27 December 2026. "Checked without a card" means that tests on tiny random models cover it too, and anyone can [run those](testing.md).
 
 | Ability | Checked without a card |
 |---|---|
@@ -34,7 +34,7 @@ All of these were seen on an RTX 4090 with Muse Glimmer 1.5 on 25 or 26 December
 | Tool calls, several at once | yes |
 | Replies in a JSON schema or a grammar | yes |
 | Going back to an earlier chat without reading it again | yes |
-| Several people at once: two gain speed, more don't yet | yes |
+| Several people at once, up to four tried | yes |
 | Guessing ahead with Glimmer's drafter | yes |
 | Requests as OpenAI and as Anthropic have them | yes |
 
@@ -44,15 +44,24 @@ These are newer. They are checked without a card, and nobody has tried them on o
 
 Ichor writes its programs as PTX, NVIDIA's portable assembly, which the graphics driver turns into machine code. The layout of its main multiplication step follows [ninfer](https://github.com/JGamboa/ninfer-4090-windows) (Apache License 2.0, in [LICENSE-ninfer](../LICENSE-ninfer)).
 
-Tokens a second on one RTX 4090 with Glimmer 1.5 and its drafter, one run each in one session on 25 December 2026. blama was build `d34d20c` with `--cuda`, llama.cpp was build b13678 with CUDA and the same drafter.
+Tokens a second on one RTX 4090 with Glimmer 1.5 and its drafter, the median of three runs in one session on 27 December 2026. blama was build `72bc69a` with `--cuda`, llama.cpp was build b13729 with CUDA and the same drafter. llama.cpp kept its conversation memory in 16 bits.
 
-| Prompt | Reading, blama | Reading, llama.cpp | Writing, blama | Writing, llama.cpp |
-|---|---|---|---|---|
-| 790 tokens | 5,437 | 2,848 | 309 | 268 |
-| 3,959 tokens | 5,592 | 3,456 | 130 | 113 |
-| 11,694 tokens | 5,250 | 3,516 | 262 | 249 |
+| Reading a prompt | blama | llama.cpp |
+|---|---|---|
+| about 800 tokens | 5,215 | 2,682 |
+| about 4,000 tokens | 5,369 | 3,382 |
+| about 12,000 tokens | 5,288 | 3,476 |
 
-Read these with care. llama.cpp kept its conversation memory in 8 bits, and newer builds or other settings may be faster. The two word their replies differently, and some words are easier to guess, so writing speed is partly luck. Nobody else has repeated this.
+| Writing | blama | llama.cpp |
+|---|---|---|
+| code | 176 | 131 |
+| a story | 97 | 64 |
+| an explanation | 126 | 90 |
+| a table | 301 | 229 |
+
+Two people asking at once got 165 tokens a second together (llama.cpp 114), and four got 254 (llama.cpp 202). They asked different things, so these say nothing about how much a third and fourth person add.
+
+Read these with care. Other builds or settings may be faster. The two word their replies differently, and some words are easier to guess, so writing speed is partly luck. Nobody else has repeated this. [`tools/sides/measured.csv`](../tools/sides/measured.csv) has every result with its range, also those where blama isn't ahead.
 
 ## What doesn't work
 
