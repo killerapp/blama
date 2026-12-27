@@ -11,22 +11,22 @@ Written 27 December 2026. The goal is an engine for Apple silicon, written in Bl
 Not chosen:
 
 - **Calling MLX through [mlx-c](https://github.com/ml-explore/mlx-c).** It would be quicker to start. But users would need a C++ library, it isn't written in Blood, and MLX has its own way of packing weights, so GGUF files would have to be converted.
-- **The Vulkan engine on [MoltenVK](https://github.com/KhronosGroup/MoltenVK).** Nobody has tried it, and the Vulkan engine is being set aside (PR 39), so this would lean on code that is not kept up.
+- **The Vulkan engine on [MoltenVK](https://github.com/KhronosGroup/MoltenVK).** Nobody has tried it, and the Vulkan engine [isn't supported](../CONTRIBUTING.md#what-we-dont-take-on), so this would lean on code that is not kept up.
 
 ## What is known
 
-Checked on Linux, with Blood 0.0.22 and `main` at `5732121`:
+Checked on Linux, first with Blood 0.0.22 and `main` at `5732121`, then again with Blood 0.0.25, which blama now uses, and `main` at `8b8ff98`. All but `tools/works.py` were repeated, with the same results:
 
 | Check | Result |
 |---|---|
-| `blood build blama.main --target macos-arm64 --emit ir`, no source changes | Succeeds. All 164 pieces then compile to Arm object files with clang 18. Nothing was linked, which needs Apple's SDK |
+| `blood build blama.main --target macos-arm64 --emit ir`, no source changes | Succeeds. All its pieces (161 with 0.0.25) then compile to Arm object files with clang 18. Nothing was linked, which needs Apple's SDK |
 | A small program that makes Metal calls from Blood (`@objc`, a three-number size passed by value), same target | Blood emits the calls. Not linked or run |
 | blama built for Linux on Arm, run with qemu: the logits of 16 small random models (both families, F32, F16, Q8_0, Q4_0, Q5_0, Q4_K, Q5_K, Q6_K), one short prompt each | Bit for bit the same as on x86-64 |
-| `tools/works.py` with the same Arm build | The first six checks passed. The long conversation check stopped because an answer took over 60 seconds under emulation, so it and the later ones were not checked |
+| `tools/works.py` with an Arm build, 0.0.22 only | The first six checks passed. The long conversation check stopped because an answer took over 60 seconds under emulation, so it and the later ones were not checked |
 
-So the processor path probably needs little or no work to be correct on a Mac. Its speed there is another matter. `quant.blood` uses Blood's portable vector types, but on Arm the 8-bit dot product becomes several ordinary instructions, since Blood 0.0.22 has a special one only for x86-64. With the model on the graphics chip that should matter little.
+So the processor path probably needs little or no work to be correct on a Mac. Its speed there is another matter. `quant.blood` uses Blood's portable vector types, but on Arm the 8-bit dot product becomes several ordinary instructions, since Blood 0.0.25 has a special one only for x86-64. With the model on the graphics chip that should matter little.
 
-Blood already has what an engine needs to call: [Objective-C calls](https://github.com/anomalyco/blood/blob/v0.0.22/docs/guide/ffi.md) and linking to Apple's frameworks. Its `pkg/shader` writes Metal programs, but only for drawing pictures. Its `pkg/gpu` has no Metal driver. We found no compute engine for Metal in Blood to start from.
+Blood already has what an engine needs to call: [Objective-C calls](https://github.com/anomalyco/blood/blob/v0.0.25/docs/guide/ffi.md) and linking to Apple's frameworks. Its `pkg/shader` writes Metal programs, but only for drawing pictures. Its `pkg/gpu` has no Metal driver. We found no compute engine for Metal in Blood to start from.
 
 ## The model
 
@@ -92,4 +92,4 @@ Nobody working on this has a Mac, so one has to be rented. Prices as comparison 
 | M4 Pro, 48 GB, [on AWS](https://go.runs-on.com/instances/ec2/mac-m4pro) | $1.97 an hour, at least 24 hours ($47) | Short visits: steps 2 to 5 |
 | M5 Pro, 48 GB, [by the month](https://fidenubi.com/blog/rent-mac-mini-m4-pro-m5-pro-cloud/) | about $320 a month | All steps, including M5's matrix units |
 
-On 27 December 2026 Vaskin decided that this costs too much, so no Mac is rented. The steps that need one wait for somebody who has a Mac.
+For now this is too expensive, so no Mac is rented. The steps that need one wait for somebody who has a Mac, or for [sponsors](https://github.com/sponsors/killerapp) to pay for one.
