@@ -1,0 +1,304 @@
+namespace blama
+
+// The weight step for NVIDIA cards for the packed formats that Qwen 4 files have their experts in: Q3_K, IQ3_XXS, IQ3_S
+// and IQ4_XS. A matrix stays packed on the card and is unpacked as it is multiplied, since at 8 bits a weight Qwen 4
+// would not fit. It does the sums the processor does (dequant.blood), with vectors rounded as for cuda_usual.blood.
+//
+// It works as `usual_program` does: a group of 8 warps brings one block of 256 columns of 16 rows into shared memory,
+// and each warp unpacks 32 columns at a time into signed bytes and multiplies them by 8 vectors on the tensor cores.
+// IQ3 weights are looked up four at a time, by their place in the codebook and their signs, in a table that lies on the
+// card. IQ3_XXS blocks are rewritten as IQ3_S blocks with another codebook, so one program reads both.
+
+/// The formats this step reads.
+pub fn packed_format(c: Coded) -> bool { c != .Iq4Nl }
+
+/// Bytes of the card for 256 columns of a row. All but IQ3_XXS, 98 bytes in the file, take what they take there.
+pub fn packed_block(c: Coded) -> u64 { match c { .Iq3Xxs | .Iq3S | .Q3K => 112, .Iq4Xs => 136, .Iq4Nl => 0 } }
+
+/// Appends the blocks in `d`, as the file has them, to `out` as the card keeps them.
+pub fn pack_coded(c: Coded, d: [u8], mut out: Vec<u8>) {
+    let size = c.size()
+    for b in 0..d.len() / size {
+        let w = d[b * size..(b + 1) * size]
+        match c {
+            // Scale as a float, a nibble a part, the ninth bits, the signs, the codebook places.
+            .Iq3S => {
+                put_bits(mut out, coded_half(w, 0).to_bits())
+                out.append_copy(std.slice.to_vec(w[106..110]))
+                out.append_copy(std.slice.to_vec(w[66..74]))
+                out.append_copy(std.slice.to_vec(w[74..106]))
+                out.append_copy(std.slice.to_vec(w[2..66]))
+            }
+            // The same, with the signs written out.
+            .Iq3Xxs => {
+                // IQ3_XXS scales a part by d * (0.5 + n) * 0.5, which is d / 4 * (1 + 2 * n).
+                put_bits(mut out, (coded_half(w, 0) * 0.25).to_bits())
+                let scales: u32 = 0
+                for s: u64 in 0..8 { scales |= (word(w, 66 + 4 * s) >> 28) << (4 * s).to_u32() }
+                put_bits(mut out, scales)
+                for _i in 0..8 { out.push(0) }
+                for s: u64 in 0..8 {
+                    let aux = word(w, 66 + 4 * s)
+                    for l: u64 in 0..4 { out.push(IQ_SIGNS[((aux >> (7 * l).to_u32()) & 127).to_u64()]) }
+                }
+                out.append_copy(std.slice.to_vec(w[2..66]))
+            }
+            // Scale as a float, the 6-bit scales, the high bits, the low bits.
+            .Q3K => {
+                put_bits(mut out, coded_half(w, 108).to_bits())
+                out.append_copy(std.slice.to_vec(w[96..108]))
+                out.append_copy(std.slice.to_vec(w[0..96]))
+            }
+            .Iq4Xs => out.append_copy(std.slice.to_vec(w)),
+            .Iq4Nl => {}
+        }
+    }
+}
+
+priv fn put_bits(mut out: Vec<u8>, w: u32) { for i: u32 in 0..4 { out.push((w >> (i * 8)).to_u8()) } }
+
+/// The table a program looks weights up in. Q3_K needs none, and gets one word that it never reads.
+pub fn packed_table(c: Coded) -> Vec<u32> {
+    let out: Vec<u32> = []
+    match c {
+        // Four bytes for a codebook place and four signs: place + 512 * signs.
+        .Iq3S | .Iq3Xxs => for signs: u32 in 0..16 {
+            for place: u64 in 0..512 {
+                let grid: u32 = if c == .Iq3S { IQ3S_GRID[place] } else if place < 256 { IQ3XXS_GRID[place] } else { 0 }
+                let w: u32 = 0
+                for j: u32 in 0..4 {
+                    let v = (grid >> (j * 8)) & 255
+                    let v = if (signs >> j) & 1 != 0 { (256 - v) & 255 } else { v }
+                    w |= v << (j * 8)
+                }
+                out.push(w)
+            }
+        }
+        // Two signed bytes for two nibbles.
+        .Iq4Xs => for two: u64 in 0..256 {
+            let a = (IQ4_VALUES[two & 15].to_i32() & 255).to_u32()
+            let b = (IQ4_VALUES[two >> 4].to_i32() & 255).to_u32()
+            out.push(a | (b << 8))
+        }
+        .Q3K | .Iq4Nl => out.push(0),
+    }
+    out
+}
+
+/// Warps of a group, and vectors of each.
+priv const PACKED_WARPS: u64 = 8
+priv const PACKED_EACH: u64 = 8
+priv const PACKED_VECTORS: u64 = PACKED_WARPS * PACKED_EACH
+
+/// How many groups to start across and down for `rows` rows by `count` vectors.
+pub fn packed_grid(rows: u64, count: u64) -> (u64, u64) { ((count + PACKED_VECTORS - 1) / PACKED_VECTORS, (rows + 15) / 16) }
+
+/// What a warp's thread knows while it multiplies.
+priv struct Unpacking {
+    k: Ptx, format: Coded, table: Val
+    /// The thread's place among the 4 that share a row of the tensor cores, and 4 times that.
+    q: Val, q4: Val
+    /// Its two rows' blocks in shared memory.
+    rows: [Val; 2]
+}
+
+/// Eight weights of row `h` as the tensor cores take them: the 4 from column `s * 32 + p * 16 + q * 4` on, a signed byte each.
+priv fn Unpacking.weights(mut u: Unpacking, h: u64, s: u64, p: u64) -> Val {
+    let row = u.rows[h]
+    let ones: Val = .Num(0x01010101)
+    match u.format {
+        .Iq3S | .Iq3Xxs => {
+            // Which of the part's 8 groups of 4 this is.
+            let c = u.k.add(u.q, .Num((p * 4).to_i64()))
+            let places = u.k.word()
+            u.k.load("ld.shared.b32", places, row, (48 + 8 * s + 4 * p).to_i64())
+            let place = u.k.words("and.b32", [u.k.words("shr.u32", [places, u.k.words("shl.b32", [u.q4, .Num(1)])]), .Num(255)])
+            let ninth = u.k.word()
+            u.k.load("ld.shared.b32", ninth, row, (8 + s / 4 * 4).to_i64())
+            let high = u.k.words("and.b32", [u.k.words("shr.u32", [ninth, u.k.add(c, .Num((s % 4 * 8).to_i64()))]), .Num(1)])
+            let signs = u.k.word()
+            u.k.load("ld.shared.b32", signs, row, (16 + 4 * s).to_i64())
+            let four = u.k.words("and.b32", [u.k.words("shr.u32", [signs, u.k.words("shl.b32", [c, .Num(2)])]), .Num(15)])
+            let at = u.k.words("or.b32", [place, u.k.words("shl.b32", [high, .Num(8)])])
+            let at = u.k.words("or.b32", [at, u.k.words("shl.b32", [four, .Num(9)])])
+            let got = u.k.word()
+            u.k.load("ld.global.nc.b32", got, u.k.reach(u.table, at, 4), 0)
+            got
+        }
+        .Q3K => {
+            let low = u.k.word()
+            u.k.load("ld.shared.b32", low, u.k.add(row, u.q4), (48 + s / 4 * 32 + p * 16).to_i64())
+            let low = u.k.words("and.b32", [u.k.words("shr.u32", [low, .Num((s % 4 * 2).to_i64())]), .Num(0x03030303)])
+            let top = u.k.word()
+            u.k.load("ld.shared.b32", top, u.k.add(row, u.q4), (16 + p * 16).to_i64())
+            let top = u.k.words("and.b32", [u.k.words("shr.u32", [top, .Num(s.to_i64())]), ones])
+            // Without its high bit a weight is 4 less: fill in the bits above its low two.
+            let below = u.k.words("xor.b32", [top, ones])
+            u.k.words("or.b32", [low, u.k.words("mul.lo.s32", [below, .Num(252)])])
+        }
+        .Iq4Xs => {
+            let four = u.k.word()
+            u.k.load("ld.shared.b32", four, u.k.add(row, u.q4), (8 + 16 * s).to_i64())
+            let n = u.k.words("and.b32", [u.k.words("shr.u32", [four, .Num((p * 4).to_i64())]), .Num(0x0f0f0f0f)])
+            // Two nibbles at a time are one place in the table.
+            let n = u.k.words("or.b32", [n, u.k.words("shr.u32", [n, .Num(4)])])
+            let first = u.k.words("and.b32", [n, .Num(255)])
+            let second = u.k.words("and.b32", [u.k.words("shr.u32", [n, .Num(16)]), .Num(255)])
+            let (a, b) = (u.k.word(), u.k.word())
+            u.k.load("ld.global.nc.b32", a, u.k.reach(u.table, first, 4), 0)
+            u.k.load("ld.global.nc.b32", b, u.k.reach(u.table, second, 4), 0)
+            u.k.words("bfi.b32", [b, a, .Num(16), .Num(16)])
+        }
+        .Iq4Nl => .Num(0),
+    }
+}
+
+/// The step for `cols` columns of `format`. It takes the addresses of the weights as `pack_coded` leaves them, of the
+/// bytes and scales that `usual_round_program` made of the vectors, of the format's `packed_table`, and of the results,
+/// and three counts: the rows, how many floats from one vector's results to the next, and the vectors. Row r of vector v
+/// goes to float v * that + r. It is started as `packed_grid` says.
+pub fn packed_program(cols: u64, format: Coded) -> Program {
+    assert cols % 256 == 0 && cols > 0 && packed_format(format)
+    let k = Ptx.new()
+    let blocks = (cols / 256).to_i64()
+    let block = packed_block(format).to_i64()
+    let (weights, vectors, scales, table, out) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
+    let (rows, total, count) = (k.count(5), k.count(6), k.count(7))
+    let (me, gx, gy, stage) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"), k.stage())
+    let (warp, lane) = (k.words("shr.u32", [me, .Num(5)]), k.words("and.b32", [me, .Num(31)]))
+    let (g, q) = (k.words("shr.u32", [lane, .Num(2)]), k.words("and.b32", [lane, .Num(3)]))
+    let q4 = k.words("shl.b32", [q, .Num(2)])
+    // The last 16 rows are moved back until they are full, and what was there already isn't stored again.
+    let row_want = k.times(gy, 16, .Num(0))
+    let first = k.words("min.u32", [row_want, k.add(rows, .Num(-16))])
+    let tile = k.add(k.times(gx, PACKED_VECTORS.to_i64(), .Num(0)), k.times(warp, PACKED_EACH.to_i64(), .Num(0)))
+    let idle = k.asks("setp.ge.u32", [tile, count])
+    let last = k.add(count, .Num(-1))
+    let brings = k.words("min.u32", [k.add(tile, g), last])
+    let keeps = [k.add(tile, k.times(q, 2, .Num(0))), k.add(tile, k.times(q, 2, .Num(1)))]
+    let read = [k.words("min.u32", [keeps[0], last]), k.words("min.u32", [keeps[1], last])]
+    let column = k.add(k.times(brings, cols.to_i64(), .Num(0)), q4)
+    let rows_at = [k.times(g, block, stage), k.times(k.add(g, .Num(8)), block, stage)]
+    let u = Unpacking { k, format, table, q, q4, rows: rows_at }
+    let f: [Val; 4] = [u.k.reals("mov.f32", [.Float(0.0)]), u.k.reals("mov.f32", [.Float(0.0)]), u.k.reals("mov.f32", [.Float(0.0)]), u.k.reals("mov.f32", [.Float(0.0)])]
+    let b = u.k.words("mov.b32", [.Num(0)])
+    let zero = u.k.words("mov.b32", [.Num(0)])
+    let turn = u.k.label()
+    // Everyone brings some words of the 16 rows' blocks.
+    u.k.meet()
+    let words = block * 4
+    let each = block / 4
+    let i = u.k.words("mov.b32", [me])
+    let copy = u.k.label()
+    let past = u.k.asks("setp.ge.u32", [i, .Num(words)])
+    u.k.only(past, "bra copied")
+    let row = u.k.words("div.u32", [i, .Num(each)])
+    let part = u.k.words("rem.u32", [i, .Num(each)])
+    let nth = u.k.words("mad.lo.s32", [u.k.add(first, row), .Num(blocks), b])
+    let from = u.k.reach(u.k.reach(weights, nth, block), part, 4)
+    let got = u.k.word()
+    u.k.load("ld.global.nc.b32", got, from, 0)
+    u.k.store("st.shared.b32", u.k.times(i, 4, stage), 0, got)
+    u.k.op("add.s32", i, [i, .Num((PACKED_WARPS * 32).to_i64())])
+    u.k.line("bra again$copy")
+    u.k.mark("copied")
+    u.k.meet()
+    u.k.only(idle, "bra multiplied")
+    // Each row's sum for each vector over the block, in whole numbers.
+    let n: [Val; 4] = [u.k.words("mov.b32", [.Num(0)]), u.k.words("mov.b32", [.Num(0)]), u.k.words("mov.b32", [.Num(0)]), u.k.words("mov.b32", [.Num(0)])]
+    let vector_scale: [Val; 2] = [.Num(0), .Num(0)]
+    for v: u64 in 0..2 {
+        let nth = u.k.words("mad.lo.s32", [read[v], .Num(blocks), b])
+        vector_scale[v] = u.k.real()
+        u.k.load("ld.global.nc.f32", vector_scale[v], u.k.reach(scales, nth, 4), 0)
+    }
+    // The words each row's scales are in: Q3_K has 16 six-bit ones in three words, the others one for each part of 32.
+    let kept: [[Val; 4]; 2] = [[.Num(0), .Num(0), .Num(0), .Num(0)], [.Num(0), .Num(0), .Num(0), .Num(0)]]
+    for h: u64 in 0..2 {
+        let at: Vec<i64> = match format { .Q3K => [4i64, 8, 12], .Iq4Xs => [0i64, 4], _ => [4i64] }
+        let own: [Val; 3] = [.Num(0), .Num(0), .Num(0)]
+        for j in 0..at.len() {
+            own[j] = u.k.word()
+            u.k.load("ld.shared.b32", own[j], u.rows[h], at[j])
+        }
+        if format == .Q3K {
+            let low: Val = .Num(0x0f0f0f0f)
+            let two: Val = .Num(0x03030303)
+            for half: u64 in 0..2 {
+                for j: u64 in 0..2 {
+                    let four = u.k.words("and.b32", [u.k.words("shr.u32", [own[j], .Num((half * 4).to_i64())]), low])
+                    let high = u.k.words("and.b32", [u.k.words("shr.u32", [own[2], .Num((half * 4 + j * 2).to_i64())]), two])
+                    kept[h][half * 2 + j] = u.k.words("or.b32", [four, u.k.words("shl.b32", [high, .Num(4)])])
+                }
+            }
+        } else {
+            for j in 0..at.len() { kept[h][j] = own[j] }
+        }
+    }
+    let at_b = u.k.reach(u.k.reach(vectors, column, 1), b, 256)
+    for s: u64 in 0..8 {
+        // Rows g and g + 8, and of each the 32 columns in two halves.
+        let a: [Val; 4] = [u.weights(0, s, 0), u.weights(1, s, 0), u.weights(0, s, 1), u.weights(1, s, 1)]
+        let x = [u.k.word(), u.k.word()]
+        for p: u64 in 0..2 { u.k.load("ld.global.nc.b32", x[p], at_b, (s * 32 + p * 16).to_i64()) }
+        let got = four(mut u.k)
+        if format == .Q3K {
+            // A scale for each half, so the other half of the vectors is nothing.
+            for half: u64 in 0..2 {
+                u.k.tensor(got, a, if half == 0 { [x[0], zero] } else { [zero, x[1]] }, [zero, zero, zero, zero])
+                let group = s * 2 + half
+                for h: u64 in 0..2 {
+                    let six = u.k.words("and.b32", [u.k.words("shr.u32", [kept[h][group / 4], .Num((group % 4 * 8).to_i64())]), .Num(63)])
+                    let by = u.k.words("add.s32", [six, .Num(-32)])
+                    for v: u64 in 0..2 { u.k.op("mad.lo.s32", n[h * 2 + v], [got[h * 2 + v], by, n[h * 2 + v]]) }
+                }
+            }
+            continue
+        }
+        u.k.tensor(got, a, x, [zero, zero, zero, zero])
+        for h: u64 in 0..2 {
+            let by = if format == .Iq4Xs {
+                let low = u.k.words("and.b32", [u.k.words("shr.u32", [kept[h][1], .Num((s * 4).to_i64())]), .Num(15)])
+                let high = u.k.words("and.b32", [u.k.words("shr.u32", [kept[h][0], .Num((16 + s * 2).to_i64())]), .Num(3)])
+                u.k.words("add.s32", [u.k.words("or.b32", [low, u.k.words("shl.b32", [high, .Num(4)])]), .Num(-32)])
+            } else {
+                let nibble = u.k.words("and.b32", [u.k.words("shr.u32", [kept[h][0], .Num((s * 4).to_i64())]), .Num(15)])
+                u.k.words("add.s32", [u.k.words("shl.b32", [nibble, .Num(1)]), .Num(1)])
+            }
+            for v: u64 in 0..2 { u.k.op("mad.lo.s32", n[h * 2 + v], [got[h * 2 + v], by, n[h * 2 + v]]) }
+        }
+    }
+    // The block's own scale.
+    for h: u64 in 0..2 {
+        let d = u.k.real()
+        if format == .Iq4Xs {
+            let half = u.k.half()
+            u.k.load("ld.shared.u16", half, u.rows[h], 0)
+            u.k.op("cvt.f32.f16", d, [half])
+        } else {
+            u.k.load("ld.shared.f32", d, u.rows[h], 0)
+        }
+        for v: u64 in 0..2 {
+            let e = h * 2 + v
+            u.k.op("fma.rn.f32", f[e], [u.k.reals("cvt.rn.f32.s32", [n[e]]), u.k.reals("mul.rn.f32", [d, vector_scale[v]]), f[e]])
+        }
+    }
+    u.k.mark("multiplied")
+    u.k.op("add.s32", b, [b, .Num(1)])
+    let more = u.k.asks("setp.lt.u32", [b, .Num(blocks)])
+    u.k.again(turn, more)
+    u.k.only(idle, "bra done")
+    for h: u64 in 0..2 {
+        let row = u.k.add(u.k.add(first, g), .Num((h * 8).to_i64()))
+        let fresh = u.k.asks("setp.ge.u32", [row, row_want])
+        for v: u64 in 0..2 {
+            let on = u.k.asks("and.pred", [fresh, u.k.asks("setp.lt.u32", [keeps[v], count])])
+            let at = u.k.reach(u.k.reach(out, u.k.words("mul.lo.s32", [keeps[v], total]), 4), row, 4)
+            u.k.only(on, "st.global.f32 ${spot_text(at, 0)}, ${f[h * 2 + v].text()}")
+        }
+    }
+    u.k.mark("done")
+    move u.k.done("$cols columns of ${packed_name(format)}", PACKED_WARPS * 32, 16 * packed_block(format), 5, 3)
+}
+
+pub fn packed_name(c: Coded) -> str { match c { .Q3K => "Q3_K", .Iq3Xxs => "IQ3_XXS", .Iq3S => "IQ3_S", .Iq4Xs => "IQ4_XS", .Iq4Nl => "IQ4_NL" } }

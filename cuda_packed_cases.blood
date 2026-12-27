@@ -1,0 +1,108 @@
+namespace blama
+
+// The step of cuda_packed.blood with numbers to work on and the answers that the processor gives, for `cuda_cases`.
+
+pub const PACKED: [Coded; 4] = [.Q3K, .Iq3Xxs, .Iq3S, .Iq4Xs]
+
+/// Random blocks of `count` rows of `cols` columns, as a file would have them, with small finite scales.
+pub fn packed_sample(format: Coded, cols: u64, rows: u64, mut seed: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    let size = format.size()
+    for _i in 0..cols / format.span() * size * rows { seed = random_step(seed); d.push((seed >> 33).to_u8()) }
+    let at: u64 = if format == .Q3K { 108 } else { 0 }
+    for b in 0..d.len() / size {
+        seed = random_step(seed)
+        let w = (0.001 + ((seed >> 40) % 1000).to_f32() / 100000.0).to_f16().to_bits()
+        d[b * size + at] = (w & 255).to_u8()
+        d[b * size + at + 1] = (w >> 8).to_u8()
+    }
+    d
+}
+
+/// What the card should answer: each row unpacked as the processor does it, times each vector rounded as the processor
+/// rounds it for Q8_K. All rows of the first vector, then of the next.
+pub fn packed_right(format: Coded, d: [u8], cols: u64, rows: u64, x: [f32], count: u64) -> Vec<f64> {
+    let s = Steps.new()
+    s.push(x, 256)
+    let (all, row): (Vec<f64>, Vec<f32>) = (Vec.filled(rows * count, 0.0), [])
+    let stride = cols / format.span() * format.size()
+    for r in 0..rows {
+        row.clear()
+        unpack_row(format, d[r * stride..(r + 1) * stride], cols, mut row)
+        for v in 0..count {
+            let sum: f64 = 0.0
+            for c in 0..cols { sum += row[c].to_f64() * (s.q[v * cols + c].to_i64().to_f64() * s.scale[v * (cols / 256) + c / 256].to_f64()) }
+            all[v * rows + r] = sum
+        }
+    }
+    all
+}
+
+priv fn packed_words(bytes: [u8]) -> Vec<u32> {
+    let all: Vec<u32> = Vec.with_capacity<u32>(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { all.push(word(bytes, i * 4)) }
+    all
+}
+
+/// `one` over and over, `len` words in all.
+priv fn round_and_round(one: [u32], len: u64) -> Vec<u32> {
+    let all: Vec<u32> = Vec.with_capacity<u32>(len)
+    while all.len() < len { all.push(one[all.len() % one.len()]) }
+    all
+}
+
+/// The step for `rows` by `cols` weights and `count` vectors. A few rows and vectors are repeated as often as it takes.
+pub fn packed_case(format: Coded, rows: u64, cols: u64, count: u64) -> CudaCase {
+    let (few_rows, few): (u64, u64) = (std.num.min(rows, 32), std.num.min(count, 8))
+    let seed: u64 = rows + cols + count
+    let d = packed_sample(format, cols, few_rows, mut seed)
+    let x = mixed_up(mut seed, cols * few, 2.0)
+    let s = Steps.new()
+    s.push(x, 256)
+    let card: Vec<u8> = []
+    pack_coded(format, d.view_of(), mut card)
+    let bytes: Vec<u8> = [(v.to_i32() & 255).to_u8() for v in s.q]
+    let right = packed_right(format, d.view_of(), cols, few_rows, x.view_of(), few)
+    let want: Vec<(u64, f32)> = []
+    let all = rows * count <= 4000
+    let v: u64 = 0
+    while v < count {
+        let r: u64 = 0
+        while r < rows {
+            want.push((v * rows + r, right[v % few * few_rows + r % few_rows].to_f32()))
+            r += if all || r + 1 == rows { 1 } else { std.num.min(1021, rows - 1 - r) }
+        }
+        v += if all || v + 1 == count { 1 } else { std.num.min(37, count - 1 - v) }
+    }
+    let program = packed_program(cols, format)
+    program.name = "$rows by $cols weights of ${packed_name(format)}, $count tokens"
+    let (gx, gy) = packed_grid(rows, count)
+    let given: Vec<Given> = [
+        .Words(round_and_round(packed_words(card).view_of(), rows * (cols / 256) * packed_block(format) / 4)),
+        .Words(round_and_round(packed_words(bytes).view_of(), count * cols / 4)),
+        .Words(round_and_round(bits_of(std.slice.to_vec(s.scale[0..s.scale.len()])).view_of(), count * (cols / 256))),
+        .Words(packed_table(format)), .Room(rows * count),
+    ]
+    CudaCase { program, given, counts: [rows.to_u32(), rows.to_u32(), count.to_u32()], x: gx, y: gy, out: 4, want, slack: 0.0001, weights: (rows * cols * count).to_f64() / 1000000000.0 }
+}
+
+/// Small ones, for the pretend card and to begin with on a real one.
+pub fn packed_cases() -> Vec<CudaCase> {
+    let all: Vec<CudaCase> = []
+    for format in PACKED { all.push(packed_case(format, 40, 768, 3)) }
+    all
+}
+
+/// Qwen 4's sizes. An expert's two inner matrices are 512 by 2048 and its outer one 2048 by 512. The last is as much as
+/// a third of what one token reads of the experts in all 40 layers, more than the card's cache holds.
+pub fn long_packed_cases() -> Vec<CudaCase> {
+    let all: Vec<CudaCase> = []
+    for format in PACKED {
+        for count: u64 in [1u64, 128] {
+            all.push(packed_case(format, 512, 2048, count))
+            all.push(packed_case(format, 2048, 512, count))
+        }
+        all.push(packed_case(format, 163840, 2048, 1))
+    }
+    all
+}
