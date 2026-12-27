@@ -37,7 +37,7 @@ These use the whole card. Stop other programs that need it first.
 | `python tools/crowd.py PORT` | times several people at once, on a server started with `--at-once 4` |
 | `./blama model.gguf --cuda --judge FILE` | says how much rounding to 8 bits changes what the model expects |
 
-The [README](../README.md#tests) describes the others in `tools/`.
+The [reference](reference.md#tests) describes the others in `tools/`.
 
 ## What isn't tested
 

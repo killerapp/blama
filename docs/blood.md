@@ -24,7 +24,7 @@ Paste this:
 
 ```text
 Install Blood 0.0.25 from https://github.com/anomalyco/blood and read skills/blood/SKILL.md at the tag v0.0.25.
-Then read README.md, docs/testing.md and the files of blama you are going to change.
+Then read README.md, docs/reference.md, docs/testing.md and the files of blama you are going to change.
 Run `blood pkg fetch` once, and `blood test` after each change.
 Don't run anything on a graphics card without asking me.
 ```

@@ -9,7 +9,7 @@ import json, os, socket, subprocess, sys, time, urllib.request
 
 here = os.path.dirname(os.path.abspath(__file__))
 blama, model, options = sys.argv[1], sys.argv[2], sys.argv[3:]
-rules = open(os.path.join(here, '..', 'README.md'), encoding='utf-8').read()[:36000]
+rules = open(os.path.join(here, '..', 'docs', 'reference.md'), encoding='utf-8').read()[:36000]
 
 def chat(port, system, question):
     body = json.dumps({'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': question}], 'max_tokens': 40, 'temperature': 0, 'reasoning_effort': 'low'}).encode()
