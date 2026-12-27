@@ -165,11 +165,12 @@ def video(data): return {'type': 'input_video', 'input_video': {'data': base64.b
 def numbers(text): return text.replace(',', '').replace('.', ' ').replace('*', ' ').split()
 
 def reading(e, note, times):
+    # The chat template's own opening, about 150 tokens for Glimmer, is the same each time and both engines keep it. More than that is a cache at work.
     for size in (800, 4000, 12000):
         for i in range(times):
             facts, text = ledger(e, size, 1000 * i + size // 100); f = facts[len(facts) // 2]
             r = e.chat([user(f'{text}\n\nHow many things are in crate {f[0]}? Answer with the number only.')])
-            if r['cache_n'] > 100: raise RuntimeError(f"{r['cache_n']} tokens came from a cache, so this times nothing")
+            if r['cache_n'] > 256: raise RuntimeError(f"{r['cache_n']} tokens came from a cache, so this times nothing")
             note(f'reading {size:,} new tokens', 'tokens/s', r['prompt_per_second']); note(f'first token after {size:,} new tokens', 's', r['first'])
             note('right about a list just read', 'right', str(f[1]) in numbers(r['text']))
 
@@ -263,11 +264,19 @@ SCENES = {'reading': reading, 'writing': writing, 'back': back, 'newchat': newch
 
 def fill(words, config): return [w.format(**{k: v for k, v in config.items() if isinstance(v, str)}, port='{port}') for w in words]
 
+def free_port():
+    # Not one the system would pick: asking such a port whether the engine is up can connect the question to itself, which takes the port from the engine.
+    for port in random.sample(range(20000, 30000), 50):
+        with socket.socket() as s:
+            try: s.bind(('127.0.0.1', port)); return port
+            except OSError: pass
+    raise RuntimeError('No free port between 20000 and 30000')
+
 class Served:
     """An engine that was started here, or that runs already where its entry has a url."""
     def __init__(self, name, command, watch, show, log): self.name, self.command, self.watch, self.show, self.log = name, command, watch, show, log
     def __enter__(self):
-        with socket.socket() as s: s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
+        port = free_port()
         self.watch.check(); self.watch.peak = 0; start = time.time()
         self.errors = open(self.log, 'ab')
         self.watch.server = self.run = subprocess.Popen([w.replace('{port}', str(port)) for w in self.command], stdout=self.errors, stderr=self.errors, stdin=subprocess.DEVNULL, **QUIET)
