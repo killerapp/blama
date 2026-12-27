@@ -101,7 +101,8 @@ class Watch:
 
 # What every request says, the same for all engines, so that none falls back on its own defaults.
 ASKED = {'temperature': 0, 'effort': 'low'}
-def choosing(): return {'temperature': ASKED['temperature']} | ({'top_k': 40, 'top_p': 0.95, 'min_p': 0.05} if ASKED['temperature'] else {})
+# Above 0, the rest is what Glimmer's file asks for.
+def choosing(): return {'temperature': ASKED['temperature']} | ({'top_k': 64, 'top_p': 0.95, 'min_p': 0.05} if ASKED['temperature'] else {})
 
 class Engine:
     def __init__(self, name, url, watch, show): self.name, self.url, self.watch, self.show = name, url, watch, show
