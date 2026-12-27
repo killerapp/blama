@@ -82,3 +82,14 @@ Each step is done when its logits agree with the processor's on small models, an
 - Whether the whole model and drafter fit.
 
 A stand-in driver written in Blood could follow the order of the engine's work, as tests do for Ichor, but can't run Metal programs. GitHub's Mac machines have a virtual graphics chip with limits. It isn't known whether it can run these programs, and it would add to the GitHub Actions bill.
+
+## Renting a Mac
+
+Nobody working on this has a Mac, so one has to be rented. Prices as comparison pages listed them on 27 December 2026, not checked with the providers, and without tax:
+
+| Mac | Price | Good for |
+|---|---|---|
+| M4 Pro, 48 GB, [on AWS](https://go.runs-on.com/instances/ec2/mac-m4pro) | $1.97 an hour, at least 24 hours ($47) | Short visits: steps 2 to 5 |
+| M5 Pro, 48 GB, [by the month](https://fidenubi.com/blog/rent-mac-mini-m4-pro-m5-pro-cloud/) | about $320 a month | All steps, including M5's matrix units |
+
+Rent it when there is something to run on it, which is step 2 at the earliest.
