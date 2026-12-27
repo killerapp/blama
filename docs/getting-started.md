@@ -51,7 +51,7 @@ To try blama without a big card, a small Llama-style model such as SmolLM2 runs 
 ./blama model.gguf -p "Why is the sky blue?" --cuda
 ```
 
-On Windows it is `.\blama.exe`. Leave out `--cuda` to use the processor, or say `--gpu` for another card, through Vulkan. If CUDA can't be used, blama says why and tries Vulkan.
+On Windows it is `.\blama.exe`. Leave out `--cuda` to use the processor, which is slow. If CUDA can't be used, blama says why and tries its older Vulkan engine, which isn't supported. For cards that Ichor can't use, take llama.cpp.
 
 The first start takes longer, because blama asks the card questions with known answers before it trusts it.
 

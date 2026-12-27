@@ -2,7 +2,7 @@
 
 > **Alpha software, without any warranty.** llama.cpp is mature and runs far more models on far more computers. Keep it installed. See the [disclaimer](../DISCLAIMER.md).
 
-If you run Muse Glimmer with llama-server, blama can take its place. It reads the same GGUF files, picture file, drafter and LoRA, and answers the same API. For [any other model](status.md#models), stay with llama.cpp.
+If you run Muse Glimmer with llama-server, blama can take its place. It reads the same GGUF files, picture file, drafter and LoRA, and answers the same API. For [any other model](status.md#models), and for cards [without Ichor](status.md#cards), stay with llama.cpp. The Vulkan engine named below isn't supported.
 
 ## The same command
 

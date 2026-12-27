@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Alpha software. No warranty, and not for production.** blama is new, and so is the language it is written in, which calls itself early pre-alpha. Anything may break or change. Read the [disclaimer](DISCLAIMER.md) before you use it.
 
-A small language-model engine written in [Blood](https://github.com/anomalyco/blood), a new programming language for people and coding agents. It reads the same GGUF files as llama.cpp and runs them on NVIDIA cards with Ichor, its own CUDA engine, on other cards through Vulkan, or on the CPU.
+A small language-model engine written in [Blood](https://github.com/anomalyco/blood), a new programming language for people and coding agents. It reads the same GGUF files as llama.cpp and runs them on NVIDIA cards with Ichor, its own CUDA engine, or on the CPU. An engine for Macs [is wanted](CONTRIBUTING.md#a-mac-version). For other cards and other models, use llama.cpp.
 
 It is made for Muse Glimmer 1.5, with pictures, videos, tool calls and saved chats. It was tested on an RTX 4090. An RTX 3090, a 5090 and workstation cards of those generations with 24 GB or more [should work too](docs/status.md#cards). It runs on **Windows and Linux**. For a Mac version, [pull requests are welcome](CONTRIBUTING.md#a-mac-version).
 
@@ -22,7 +22,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 | Videos | with the same picture file, over the API and with `--video`: what ffmpeg reads, without the sound |
 | Number formats | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q4_K, Q5_K, Q6_K |
 | Tokenizers | SentencePiece, GPT-2, SmolLM, and the o200k-style splitter Glimmer uses |
-| Graphics cards | any with Vulkan 1.1 and 16-bit storage, for every number format above. Layers that don't fit stay on the CPU |
+| Graphics cards | NVIDIA cards of the RTX 30 series or newer, with 24 GB or more for Glimmer ([list](docs/status.md#cards)). The older Vulkan engine (`--gpu`), for cards with Vulkan 1.1 and 16-bit storage, is still here but not supported |
 | LoRA | one GGUF LoRA on top of the model, on the CPU or a card |
 | Running | several threads, conversation memory, temperature / top-k / top-p / min-p, penalties for repeating |
 | Serving | chats as OpenAI and as Anthropic have them, plain completions, all with or without streaming, counting tokens, and llama-server's pages about its state, on this machine only (see "The API") |

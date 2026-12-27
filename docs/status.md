@@ -9,10 +9,12 @@
 | Muse Glimmer 1.5, Meta's INT4 file | Works with Ichor. This is what blama is made for |
 | The same with a LoRA on top, such as an uncensored one | Works with Ichor |
 | Muse Glimmer 1.0 | Loads, tested far less |
-| Small Llama-style models, such as SmolLM2 | Work on the processor and through Vulkan, not with Ichor |
+| Small Llama-style models, such as SmolLM2 | Work on the processor, not with Ichor. Good for tests; to use such models, take llama.cpp |
 | Everything else | Doesn't work: Llama 3.1 and later, mixture-of-experts models, and most families llama.cpp knows |
 
 ## Cards
+
+blama supports NVIDIA cards through CUDA, and is to support Macs through [an engine like MLX](../CONTRIBUTING.md#a-mac-version). For other cards and other models, use [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 Only the first row was tried. The others are what the code and NVIDIA's documents let us expect.
 
@@ -21,9 +23,11 @@ Only the first row was tried. The others are what the code and NVIDIA's document
 | RTX 4090 (24 GB) | **Tested.** With the drafter and pictures, the whole card peaked at 18 to 20 GB |
 | RTX 3090 and 3090 Ti (24 GB), RTX 5090 (32 GB) | Should work with Ichor. Speeds will differ |
 | RTX A5000 and A6000, RTX 4500, 5000 and 6000 Ada, RTX PRO 4000 Blackwell and up (24 GB or more) | Should work with Ichor |
-| RTX 30, 40 and 50 with 16 GB or less | Too small for Ichor, which needs the whole model on the card, and its file alone has 15.7 GB. Through Vulkan, layers that don't fit stay on the processor, which is much slower |
-| RTX 20 | No Ichor, which needs a compute capability of 8.0. Vulkan should work, with the same limit on memory |
-| AMD and Intel | Through Vulkan 1.1 with 16-bit storage, without their matrix hardware |
+| RTX 30, 40 and 50 with 16 GB or less | Too small. Ichor needs the whole model on the card, and its file alone has 15.7 GB |
+| RTX 20 and older | Not supported. Ichor needs a compute capability of 8.0 |
+| AMD and Intel | Not supported |
+
+blama's older Vulkan engine is still in the program, and steps in where Ichor can't run. It isn't supported: nobody promises that it works on your card, or that it stays.
 
 On 27 December 2026, `ptxas` 13.5, NVIDIA's assembler, took all 150 programs that the tests write down, for RTX 30, 40 and 50 (`sm_86`, `sm_89` and `sm_120`). For the first two, 7 of them need a little more than the 255 registers a thread can have, on the tested RTX 4090 too. This doesn't show that the answers are right on those cards, or how fast they come. Every start of blama asks the card questions with known answers, and it uses Vulkan if one is wrong. [Trying another card](../CONTRIBUTING.md#try-another-card) takes one command.
 

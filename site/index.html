@@ -142,13 +142,13 @@ footer ul{padding-left:20px;margin:0}footer li{margin-bottom:10px;max-width:66ch
 
 <section id="cards">
   <h2>Will it run on your card?</h2>
-  <p>Glimmer 1.5 needs about 24 GB on the card with its drafter, its picture file and room for a chat. blama has only ever run on one card, an RTX 4090, so the rest is what we expect.</p>
+  <p>Glimmer 1.5 needs about 24 GB on the card with its drafter, its picture file and room for a chat. blama has only ever run on one card, an RTX 4090, so the rest is what we expect. We build for CUDA now and want an engine for Macs next. For everything else, llama.cpp is the better choice.</p>
   <table class="cards">
     <tr><td>RTX 4090</td><td><b>Tested.</b> The whole card peaked at 18 to 20 GB.</td></tr>
     <tr><td>RTX 3090, 3090 Ti and 5090</td><td><b>Should work.</b> NVIDIA’s assembler accepts Ichor’s programs for all three generations. Speeds will differ.</td></tr>
     <tr><td>Workstation cards with 24 GB or more: RTX A5000 and A6000, RTX 4500, 5000 and 6000 Ada, RTX PRO 4000 Blackwell and up</td><td><b>Should work</b>, since they are of the same generations.</td></tr>
-    <tr><td>RTX 30, 40 and 50 with 16 GB or less</td><td><b>Too small for Ichor</b>, which needs the whole model on the card. Through Vulkan, layers that don’t fit stay on the processor, which is much slower.</td></tr>
-    <tr><td>RTX 20, AMD and Intel</td><td><b>Maybe</b>, through Vulkan and without Ichor. Nobody has tried.</td></tr>
+    <tr><td>RTX 30, 40 and 50 with 16 GB or less</td><td><b>Too small</b>, since Ichor needs the whole model on the card. Use <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a>.</td></tr>
+    <tr><td>RTX 20, AMD and Intel</td><td><b>Not supported.</b> llama.cpp runs on these, and runs other models too.</td></tr>
   </table>
   <div class="sys">
     <div><h3>Windows</h3><p>Where the RTX 4090 was tested.</p></div>
@@ -207,7 +207,7 @@ footer ul{padding-left:20px;margin:0}footer li{margin-bottom:10px;max-width:66ch
     <div><p>3. What an RTX 4090 runs: 4,096 multiplications in one instruction</p><pre><b>IMMA</b>.16832.S8.S8 R20, R24.ROW, R88.COL, R20 ;</pre></div>
   </div>
   <div class="two">
-    <div><h3>Why bother</h3><p>The model is known by then, so its sizes go into the programs as plain numbers, and registers, copies and waits are placed by hand. You need no CUDA toolkit, only the driver. And blama can check itself: every start asks the card questions with known answers, and uses Vulkan if one is wrong.</p><p>Nobody has measured how much of the speed comes from this. Waiting less often and rounding more coarsely probably matter more.</p></div>
+    <div><h3>Why bother</h3><p>The model is known by then, so its sizes go into the programs as plain numbers, and registers, copies and waits are placed by hand. You need no CUDA toolkit, only the driver. And blama can check itself: every start asks the card questions with known answers, and doesn’t use Ichor if one is wrong.</p><p>Nobody has measured how much of the speed comes from this. Waiting less often and rounding more coarsely probably matter more.</p></div>
     <div><h3>Do other projects do this?</h3><p>Yes, in other ways. <a href="https://github.com/tinygrad/tinygrad/blob/master/tinygrad/renderer/ptx.py">tinygrad</a> is the closest: its compiler can write PTX itself. <a href="https://pytorch.org/blog/triton-kernel-compilation-stages/">Triton</a>, which PyTorch uses, gets there through the LLVM compiler while running. NVIDIA’s CUTLASS has <a href="https://developer.nvidia.com/blog/advanced-nvidia-cuda-kernel-optimization-techniques-handwritten-ptx">PTX written by hand</a> inside its C++. <a href="https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md#cuda">llama.cpp</a> is built with the CUDA toolkit.</p><p>What we haven’t seen elsewhere is a whole language-model engine whose programs are laid out by hand this way. The layout of the main multiplication follows <a href="https://github.com/JGamboa/ninfer-4090-windows">ninfer</a> (Apache License 2.0).</p></div>
   </div>
 </section>

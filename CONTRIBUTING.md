@@ -10,7 +10,10 @@ There is no Mac build yet, and nobody has tried one. These are the steps:
 
 1. **Get it to build and pass on the processor.** Blood runs on macOS 15 and later on Apple silicon. blama's fast kernels are for x86-64 processors, so `quant.blood` needs ones for Arm. `dot_tests.blood` compares each kernel with plain arithmetic.
 2. **Then the graphics chip.** `cuda_pass.blood` shows what an engine has to offer the rest of blama. Ichor writes its programs as text in PTX (`ptx.blood`); on a Mac that would be Metal's own language, which the system compiles when a program starts. Open an issue first, so that two people don't build the same.
-3. **Until then,** the Vulkan engine might work through MoltenVK, which nobody has tried.
+
+## What we don't take on
+
+blama is for CUDA and, later, Macs. AMD, Intel and older NVIDIA cards, and other model families, are what llama.cpp is for. The Vulkan engine stays in the program for now, but isn't supported, so please ask before you work on it.
 
 ## Try another card
 
