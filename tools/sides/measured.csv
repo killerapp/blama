@@ -36,9 +36,9 @@ json,writing JSON with a schema,tokens/s,higher,222,153,not clear,148 to 366,112
 json,JSON fits its schema,right,higher,12 of 12,12 of 12,same,,,12,72bc69a,b13729,2026-12-27,yes,
 long,"right about a list of 14,000 tokens",right,higher,16 of 16,16 of 16,same,,,16,72bc69a,b13729,2026-12-27,yes,
 gaps,takes: embeddings,yes,higher,no,no,same,,,2,72bc69a,b13729,2026-12-27,yes,llama.cpp can with a flag of its own; it was started without
-gaps,takes: OpenAI's Responses API,yes,higher,no,yes,llama.cpp,,,2,72bc69a,b13729,2026-12-27,yes,in blama's main branch since later that day; not tried on a card
+gaps,takes: OpenAI's Responses API,yes,higher,no,yes,llama.cpp,,,2,72bc69a,b13729,2026-12-27,yes,in blama's main branch since later that day; seen working on the card
 gaps,takes: two answers to one question (n),yes,higher,no,yes,llama.cpp,,,2,72bc69a,b13729,2026-12-27,yes,
-gaps,takes: chances of tokens (logprobs),yes,higher,no,yes,llama.cpp,,,2,72bc69a,b13729,2026-12-27,yes,in blama's main branch since later that day; not tried on a card
+gaps,takes: chances of tokens (logprobs),yes,higher,no,yes,llama.cpp,,,2,72bc69a,b13729,2026-12-27,yes,in blama's main branch since later that day; seen working on the card
 gaps,takes: sound,yes,higher,no,no,same,,,2,72bc69a,b13729,2026-12-27,yes,Glimmer has no part that hears
 gaps,takes: Anthropic's messages,yes,higher,yes,yes,same,,,2,72bc69a,b13729,2026-12-27,yes,
 start,"ready after, run A",s,lower,10.0,7.50,not compared,9.47 to 10.6,7.16 to 7.85,2,72bc69a,b13729,2026-12-27,yes,the second engine finds the file in memory

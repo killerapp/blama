@@ -27,7 +27,7 @@ Measured on 27 December 2026 on one RTX 4090: blama `72bc69a` with Ichor against
 
 A first go that morning ran while a narration was being recorded on the same computer, so it was repeated with nothing else going on. The processor was 4 to 7% in use before each start. The repeat is what counts here. Most rows moved by less than 5% and some got faster, for both engines. `sides.py` now notes the processor's load before each engine starts and during each scene, and says so if it was busy.
 
-**One thing is open.** llama.cpp used 9 to 16 processor cores while it read prompts. With blama reading, all programs together used about 2. All of llama.cpp's layers were asked onto the card and its files are in the card's memory, but its log doesn't say whether every step ran there. If some didn't, a better setup could make it faster.
+llama.cpp's log, from one more start with `-lv 4`, says that all 53 layers of the model and all 6 of the drafter were on the card, as were the memory of the conversation, in 16 bits, and the picture part, with flash attention on. Only 721 MiB of the model stayed with the processor, which is the size of its table of tokens. llama.cpp still used 8 to 16 processor cores while it read prompts. The log doesn't say what for. Threads that wait for the card would look like that, but nobody has checked.
 
 The rows of `people` ask different things: one person asks for code, the second for a story, which is slower for both engines. So compare the engines within a row, not one row with the next. By the speeds in `writing`, blama would have needed about 1.8 times as long to answer the four one after the other, and llama.cpp 1.9 times. So llama.cpp gains a little more from sharing, from a lower start.
 
@@ -37,7 +37,7 @@ Every scene asks for something with a known answer where it can, so speed bought
 
 - **Models.** blama runs Muse Glimmer 1.0 and 1.5 and plain Llama models, and only Glimmer in Q4_K gets the fast engine. Qwen, Inkling and NVIDIA's small models (Nemotron, Minitron) don't run. llama.cpp runs a great many.
 - **Pictures** are hardly faster than with llama.cpp.
-- **Missing answers.** The build that was measured refuses OpenAI's Responses API, several answers to one question and `logprobs`. The main branch has Responses and `logprobs` since the same day, but nobody has tried them on a card.
+- **Missing answers.** The build that was measured refuses OpenAI's Responses API, several answers to one question and `logprobs`. The main branch has Responses and `logprobs` since the same day, and both worked on the card in `tools/dropin.py`.
 - **Long chats.** On the same card, llama.cpp is set up for 196,608 tokens, with its memory in 8 bits. blama's chat model is set up for 32,768, and its memory takes more room for each token. Past 65,536 it is untested on the card.
 - **Pictures in 8 bits** are faster but move what the model sees by up to 43%. That is off unless asked for, and only exists in the Vulkan engine. So it isn't something people run into, and there is no scene for it.
 - **Several people.** Four can write at once, but the longest wait for a first token was no shorter than with llama.cpp.

@@ -35,7 +35,7 @@ Your apps keep their address and don't notice. When it starts, blama names the o
 
 Without `-ngl`, `--gpu` or `--cuda`, blama uses the processor, where llama-server uses a card if there is one.
 
-`-ngl` was tried without a card so far. On an RTX 4090, all runs used `--cuda` or `--gpu`, which `-ngl` turns on.
+This was tried once on an RTX 4090, on 27 December 2026. blama got a command that had been running Muse Glimmer 1.5 with llama-server behind llama-swap, with a drafter, pictures and `-c 196608`. Only the program was changed, and a name, a key, `--metrics` and `--slots` were added. It started with Ichor and passed the same 18 checks as llama-server b13729: chats, streaming, tools, a JSON schema, Responses, Anthropic's messages, a picture, `logprobs` and more. blama used about 1 GB more of the card, 21.2 GB with other programs. That command kept llama-server's picture part off the card, and blama puts its own there. No long conversation was tried, so it isn't known whether one that fills such a context fits. [`tools/dropin.py`](../tools/dropin.py) repeats this with your own command.
 
 ## The API
 
@@ -46,6 +46,9 @@ Chats, OpenAI's Responses, plain completions, Anthropic's messages, tokenizing, 
 - `dry`, `xtc`, `typical_p`, `mirostat`, `logit_bias` and other ways to choose tokens are ignored.
 - Embeddings, reranking, filling in code (`/infill`), the web page and loading other models are missing.
 - Thinking starts at the effort `low`, where Glimmer's own template starts at `xhigh`. Set `reasoning_effort` in a request or `--reasoning-effort` at the start.
+- Some fields are missing: the second list, `models`, in `/v1/models`, which apps made for Ollama read, and sizes in the first; `chat_template_caps` and many settings in `/props`; some counters in `/metrics`; and `system_fingerprint` in replies.
+- `--no-mmproj-offload` changes nothing: with Ichor, the card looks at pictures.
+- A broken request is refused with 400 too, but the reason is less exact.
 - Replies are worded differently, as between any two engines that round differently.
 
 ## Behind llama-swap
