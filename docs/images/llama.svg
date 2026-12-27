@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600" width="600" height="600" role="img" aria-label="A llama whose golden veins run into a graphics card">
+  <style>.flow{stroke-dasharray:5 26;animation:flow 1.5s linear infinite}@keyframes flow{to{stroke-dashoffset:-31}}@media(prefers-reduced-motion:reduce){.flow{animation:none}}</style>
+  <rect width="600" height="600" rx="24" fill="#b5121f"/>
+  <clipPath id="frame"><rect width="600" height="600" rx="24"/></clipPath>
+  <g clip-path="url(#frame)">
+  <defs>
+    <linearGradient id="wool" x1="0" x2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#ffdcd4"/></linearGradient>
+    <linearGradient id="metal" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#561420"/><stop offset="1" stop-color="#2a040b"/></linearGradient>
+    <clipPath id="neck"><path id="n" d="M250 600C262 470 262 380 268 300C250 262 246 214 262 176C276 138 318 122 356 130C392 137 412 160 432 184L506 206C532 214 540 240 530 262C520 286 494 290 466 288L408 288C396 296 392 310 394 330C400 420 432 500 446 600Z"/></clipPath>
+  </defs>
+  <circle cx="330" cy="280" r="268" fill="#cf2230"/>
+  <path d="M296 150C276 110 274 56 296 22C318 48 334 96 330 142Z" fill="#ffd2c8"/>
+  <path d="M352 140C346 98 358 46 388 18C402 54 398 106 384 150Z" fill="#fff"/>
+  <path d="M363 134C361 100 370 66 384 44C390 74 386 108 377 138Z" fill="#f08c86"/>
+  <use href="#n" fill="url(#wool)"/>
+  <path clip-path="url(#neck)" d="M250 600C262 470 262 380 268 300C250 262 246 214 262 176L286 170C276 214 284 262 306 300C306 400 312 500 318 600Z" fill="#f6b9ae"/>
+  <path d="M262 184C248 150 268 118 298 126C306 98 348 96 358 122C386 116 404 142 390 164C372 184 344 176 332 168C312 190 280 196 262 184Z" fill="#fff"/>
+  <path d="M262 184C256 170 256 154 262 142C274 168 304 172 332 168C312 190 280 196 262 184Z" fill="#f6b9ae"/>
+  <path d="M392 200C404 188 424 190 432 204C424 216 402 216 392 200Z" fill="#3b0710"/><circle cx="416" cy="200" r="3.5" fill="#fff"/>
+  <path d="M386 192C400 178 426 180 438 198" fill="none" stroke="#3b0710" stroke-width="5" stroke-linecap="round"/>
+  <path d="M512 222C518 220 524 224 525 231" fill="none" stroke="#3b0710" stroke-width="6" stroke-linecap="round"/>
+  <path d="M526 254C508 262 484 260 466 250" fill="none" stroke="#3b0710" stroke-width="5" stroke-linecap="round"/>
+  <g fill="none" stroke-linecap="round" clip-path="url(#neck)">
+    <path id="v" d="M352 610C352 500 326 420 336 330C342 280 372 262 420 246M340 470C366 430 374 380 366 330M336 540C310 500 300 450 304 400M336 330C326 290 316 262 322 226"/>
+    <use href="#v" stroke="#e39a00" stroke-width="13"/><use href="#v" stroke="#ffc53d" stroke-width="8"/>
+    <use href="#v" class="flow" stroke="#fff6d6" stroke-width="4"/>
+  </g>
+  <path d="M96 486H566L584 504V600H96Z" fill="url(#metal)"/><path d="M96 486H566L584 504H96Z" fill="#7a2030"/>
+  <path d="M78 474H96V600H78Z" fill="#e8d3cf"/>
+  <g fill="#1b0207"><circle cx="196" cy="562" r="46"/><circle cx="474" cy="562" r="46"/></g>
+  <g fill="none" stroke="#7a2030" stroke-width="7" stroke-linecap="round"><path id="f" d="M196 562q-8-22 6-36M196 562q18-14 36-2M196 562q18 12 14 32M196 562q-6 22-26 26M196 562q-22 2-32-16"/><use href="#f" x="278"/></g>
+  <rect x="282" y="524" width="112" height="60" rx="6" fill="#ffc53d"/><text x="338" y="562" text-anchor="middle" font-family="Gabarito,system-ui,sans-serif" font-weight="800" font-size="27" fill="#3b0710">Ichor</text>
+  </g>
+</svg>

@@ -1,5 +1,7 @@
 # blama
 
+<p align="center"><img src="docs/images/llama.svg" width="420" alt="A llama whose golden veins run into a graphics card marked Ichor"></p>
+
 **Muse Glimmer on your NVIDIA card.** blama is a small language-model engine written in [Blood](https://github.com/anomalyco/blood). It reads the same GGUF files as llama.cpp, serves the same kind of API, and runs the model with **Ichor**, its own CUDA engine.
 
 > [!WARNING]
@@ -13,6 +15,8 @@
 - **No CUDA C++.** Ichor writes the card's programs in PTX, NVIDIA's assembly language, from Blood code while it starts. You need the graphics driver, not the CUDA toolkit.
 - **Fast on the card it was tested on.** On one RTX 4090 it read prompts 1.5 to 1.9 times as fast as llama.cpp build b13729, and wrote 1.2 to 1.5 times as fast at temperature 0 (1.2 to 1.3 times at Glimmer's own 1.0). These are a few runs on one computer: see [how they were measured](docs/status.md#speed).
 - **Takes llama-server's place** for the models it supports, with the common options under the same names. [What carries over and what differs](docs/from-llama-cpp.md).
+
+![Tokens a second on one RTX 4090, blama next to llama.cpp: blama is higher in every row shown. The numbers are in docs/status.md](docs/images/speed.svg)
 
 ## Quick start
 
