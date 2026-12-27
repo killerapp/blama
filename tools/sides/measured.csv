@@ -1,48 +1,50 @@
 scene,what,unit,better_is,blama,llama_cpp,winner,blama_range,llama_cpp_range,times,blama_build,llama_cpp_build,date,same_session,note
-reading,reading 800 new tokens,tokens/s,higher,5215,2682,blama,5075 to 5459,2676 to 2717,3,72bc69a,b13729,2026-12-27,yes,
-reading,first token after 800 new tokens,s,lower,0.20,0.37,blama,0.19 to 0.20,0.37 to 0.40,3,72bc69a,b13729,2026-12-27,yes,
-reading,right about a list just read,right,higher,9 of 9,9 of 9,same,,,9,72bc69a,b13729,2026-12-27,yes,
-reading,"reading 4,000 new tokens",tokens/s,higher,5369,3382,blama,5205 to 5565,3320 to 3400,3,72bc69a,b13729,2026-12-27,yes,
-reading,"first token after 4,000 new tokens",s,lower,0.80,1.31,blama,0.78 to 0.83,1.30 to 1.34,3,72bc69a,b13729,2026-12-27,yes,"blama kept about 150 tokens of the template's opening, llama.cpp none; that is worth about 0.04 s"
-reading,"reading 12,000 new tokens",tokens/s,higher,5288,3476,blama,5285 to 5327,3472 to 3486,3,72bc69a,b13729,2026-12-27,yes,
-reading,"first token after 12,000 new tokens",s,lower,2.36,3.61,blama,2.32 to 2.40,3.55 to 3.64,3,72bc69a,b13729,2026-12-27,yes,"blama kept about 150 tokens of the template's opening, llama.cpp none; that is worth about 0.04 s"
-writing,writing: code,tokens/s,higher,176,131,blama,162 to 182,129 to 145,3,72bc69a,b13729,2026-12-27,yes,
-writing,writing: story,tokens/s,higher,96.9,63.9,blama,95.1 to 99.7,63.9 to 67.9,3,72bc69a,b13729,2026-12-27,yes,
-writing,writing: explaining,tokens/s,higher,126,89.8,blama,125 to 128,89.6 to 98.6,3,72bc69a,b13729,2026-12-27,yes,
-writing,writing: table,tokens/s,higher,301,229,blama,298 to 301,229 to 237,3,72bc69a,b13729,2026-12-27,yes,
-back,"first token, back in a chat of 9,000 tokens",s,lower,0.15,0.34,blama,0.14 to 0.16,0.30 to 0.35,3,72bc69a,b13729,2026-12-27,yes,
-back,tokens read again there,tokens,lower,23,29,blama,22 to 23,28 to 29,3,72bc69a,b13729,2026-12-27,yes,
-back,right after coming back,right,higher,3 of 3,3 of 3,same,,,3,72bc69a,b13729,2026-12-27,yes,
-newchat,"first token, first chat with the same instructions of 9,000 tokens",s,lower,1.81,2.79,blama,1.78 to 1.85,2.71 to 2.80,3,72bc69a,b13729,2026-12-27,yes,
-newchat,"first token, second chat with the same instructions of 9,000 tokens",s,lower,0.12,0.17,blama,0.10 to 0.12,0.15 to 0.22,3,72bc69a,b13729,2026-12-27,yes,
-people,"1 at once, all together",tokens/s,higher,156,119,blama,156 to 157,117 to 126,3,72bc69a,b13729,2026-12-27,yes,
-people,"1 at once, longest wait for a first token",s,lower,0.08,0.21,blama,0.06 to 0.10,0.18 to 0.25,3,72bc69a,b13729,2026-12-27,yes,
-people,"2 at once, all together",tokens/s,higher,165,114,blama,163 to 182,108 to 123,3,72bc69a,b13729,2026-12-27,yes,the rows for 1, 2 and 4 people ask different things, so compare the engines within a row and not the rows
-people,"2 at once, longest wait for a first token",s,lower,0.15,0.23,blama,0.13 to 0.15,0.21 to 0.28,3,72bc69a,b13729,2026-12-27,yes,
-people,"4 at once, all together",tokens/s,higher,254,202,blama,251 to 259,187 to 204,3,72bc69a,b13729,2026-12-27,yes,
-people,"4 at once, longest wait for a first token",s,lower,0.32,0.29,not clear,0.29 to 0.35,0.28 to 0.36,3,72bc69a,b13729,2026-12-27,yes,
-pictures,"first token, new picture of 224 by 224",s,lower,0.23,0.22,not clear,0.21 to 0.24,0.21 to 0.22,3,72bc69a,b13729,2026-12-27,yes,
-pictures,right about how many squares,right,higher,9 of 9,9 of 9,same,,,9,72bc69a,b13729,2026-12-27,yes,
-pictures,"first token, new picture of 448 by 448",s,lower,0.28,0.31,blama,0.27 to 0.28,0.29 to 0.31,3,72bc69a,b13729,2026-12-27,yes,
-pictures,"first token, new picture of 896 by 896",s,lower,0.64,0.69,blama,0.64 to 0.64,0.69 to 0.69,3,72bc69a,b13729,2026-12-27,yes,
-print,"first token, page of small print, new",s,lower,0.65,0.72,blama,0.65 to 0.65,0.72 to 0.72,1,72bc69a,b13729,2026-12-27,yes,played once
-print,right about small print,right,higher,12 of 12,11 of 12,not clear,,,12,72bc69a,b13729,2026-12-27,yes,11 of 12 for llama.cpp; one miss is too few to rank them
-print,"first token, page of small print, another question",s,lower,0.07,0.69,blama,0.07 to 0.09,0.68 to 0.73,11,72bc69a,b13729,2026-12-27,yes,
-video,"first token, video of 20 s, new",s,lower,6.90,8.09,blama,6.83 to 7.11,8.09 to 8.09,3,72bc69a,b13729,2026-12-27,yes,
-video,right about a video,right,higher,6 of 6,6 of 6,same,,,6,72bc69a,b13729,2026-12-27,yes,
-video,"first token, video of 20 s, another question",s,lower,0.06,1.24,blama,0.06 to 0.08,1.24 to 1.25,3,72bc69a,b13729,2026-12-27,yes,
-json,writing JSON without a schema,tokens/s,higher,219,168,not clear,173 to 382,127 to 295,7,72bc69a,b13729,2026-12-27,yes,"seven different requests, so the ranges are wide and overlap"
-json,writing JSON with a schema,tokens/s,higher,219,154,not clear,147 to 361,113 to 283,7,72bc69a,b13729,2026-12-27,yes,"seven different requests, so the ranges are wide and overlap"
-json,JSON fits its schema,right,higher,6 of 6,6 of 6,same,,,6,72bc69a,b13729,2026-12-27,yes,
-long,"right about a list of 14,000 tokens",right,higher,8 of 8,8 of 8,same,,,8,72bc69a,b13729,2026-12-27,yes,
-gaps,takes: embeddings,yes,higher,no,no,same,,,1,72bc69a,b13729,2026-12-27,yes,llama.cpp can with a flag of its own; it was started without
-gaps,takes: OpenAI's Responses API,yes,higher,no,yes,llama.cpp,,,1,72bc69a,b13729,2026-12-27,yes,"in blama's main branch since later that day, not tried on a card"
-gaps,takes: two answers to one question (n),yes,higher,no,yes,llama.cpp,,,1,72bc69a,b13729,2026-12-27,yes,
-gaps,takes: chances of tokens (logprobs),yes,higher,no,yes,llama.cpp,,,1,72bc69a,b13729,2026-12-27,yes,"in blama's main branch since later that day, not tried on a card"
-gaps,takes: sound,yes,higher,no,no,same,,,1,72bc69a,b13729,2026-12-27,yes,Glimmer has no part that hears
-gaps,takes: Anthropic's messages,yes,higher,yes,yes,same,,,1,72bc69a,b13729,2026-12-27,yes,
-start,ready after,s,lower,12.4,8.12,not compared,9.45 to 15.3,6.99 to 14.6,2 and 3,72bc69a,b13729,2026-12-27,yes,not comparable: the second engine finds the file in memory
-start,"most of the card in use, other programs too",MiB,lower,19731,21801,blama,18758 to 20704,21741 to 21837,2 and 3,72bc69a,b13729,2026-12-27,yes,"blama's higher run was 20,704, llama.cpp's 21,837"
+reading,reading 800 new tokens,tokens/s,higher,5202,2759,blama,5052 to 5608,2708 to 2824,6,72bc69a,b13729,2026-12-27,yes,
+reading,first token after 800 new tokens,s,lower,0.20,0.36,blama,0.19 to 0.21,0.35 to 0.37,6,72bc69a,b13729,2026-12-27,yes,
+reading,right about a list just read,right,higher,18 of 18,18 of 18,same,,,18,72bc69a,b13729,2026-12-27,yes,
+reading,"reading 4,000 new tokens",tokens/s,higher,5375,3382,blama,5345 to 5564,3361 to 3421,6,72bc69a,b13729,2026-12-27,yes,
+reading,"first token after 4,000 new tokens",s,lower,0.79,1.31,blama,0.78 to 0.80,1.29 to 1.32,6,72bc69a,b13729,2026-12-27,yes,blama kept about 150 tokens of the template's opening and llama.cpp none; worth about 0.04 s
+reading,"reading 12,000 new tokens",tokens/s,higher,5280,3498,blama,5252 to 5326,3492 to 3516,6,72bc69a,b13729,2026-12-27,yes,
+reading,"first token after 12,000 new tokens",s,lower,2.34,3.57,blama,2.30 to 2.37,3.51 to 3.60,6,72bc69a,b13729,2026-12-27,yes,blama kept about 150 tokens of the template's opening and llama.cpp none; worth about 0.04 s
+writing,writing: code,tokens/s,higher,180,133,blama,165 to 185,129 to 146,6,72bc69a,b13729,2026-12-27,yes,
+writing,writing: story,tokens/s,higher,98.6,66.2,blama,96.5 to 101,66.0 to 70.0,6,72bc69a,b13729,2026-12-27,yes,
+writing,writing: explaining,tokens/s,higher,129,90.8,blama,127 to 130,90.7 to 99.2,6,72bc69a,b13729,2026-12-27,yes,
+writing,writing: table,tokens/s,higher,306,247,blama,300 to 307,242 to 252,6,72bc69a,b13729,2026-12-27,yes,
+back,"first token, back in a chat of 9,000 tokens",s,lower,0.13,0.28,blama,0.13 to 0.15,0.28 to 0.31,6,72bc69a,b13729,2026-12-27,yes,
+back,tokens read again there,tokens,lower,23,29,blama,22 to 23,28 to 29,6,72bc69a,b13729,2026-12-27,yes,
+back,right after coming back,right,higher,6 of 6,6 of 6,same,,,6,72bc69a,b13729,2026-12-27,yes,
+newchat,"first token, first chat with the same instructions of 9,000 tokens",s,lower,1.83,2.77,blama,1.77 to 1.84,2.71 to 2.82,6,72bc69a,b13729,2026-12-27,yes,
+newchat,"first token, second chat with the same instructions of 9,000 tokens",s,lower,0.09,0.16,blama,0.08 to 0.10,0.15 to 0.20,6,72bc69a,b13729,2026-12-27,yes,
+people,"1 at once, all together",tokens/s,higher,162,124,blama,159 to 166,123 to 126,6,72bc69a,b13729,2026-12-27,yes,
+people,"1 at once, longest wait for a first token",s,lower,0.06,0.19,blama,0.06 to 0.11,0.17 to 0.21,6,72bc69a,b13729,2026-12-27,yes,
+people,"2 at once, all together",tokens/s,higher,173,121,blama,163 to 177,114 to 134,6,72bc69a,b13729,2026-12-27,yes,"the rows for 1, 2 and 4 people ask different things, so compare the engines within a row and not the rows"
+people,"2 at once, longest wait for a first token",s,lower,0.13,0.19,blama,0.13 to 0.15,0.18 to 0.23,6,72bc69a,b13729,2026-12-27,yes,
+people,"4 at once, all together",tokens/s,higher,263,204,blama,253 to 277,189 to 211,6,72bc69a,b13729,2026-12-27,yes,
+people,"4 at once, longest wait for a first token",s,lower,0.29,0.28,not clear,0.29 to 0.33,0.27 to 0.30,6,72bc69a,b13729,2026-12-27,yes,
+pictures,"first token, new picture of 224 by 224",s,lower,0.18,0.22,blama,0.18 to 0.19,0.21 to 0.23,6,72bc69a,b13729,2026-12-27,yes,
+pictures,right about how many squares,right,higher,18 of 18,18 of 18,same,,,18,72bc69a,b13729,2026-12-27,yes,
+pictures,"first token, new picture of 448 by 448",s,lower,0.26,0.28,not clear,0.26 to 0.29,0.28 to 0.31,6,72bc69a,b13729,2026-12-27,yes,
+pictures,"first token, new picture of 896 by 896",s,lower,0.64,0.69,blama,0.62 to 0.66,0.68 to 0.70,6,72bc69a,b13729,2026-12-27,yes,
+print,"first token, page of small print, new",s,lower,0.64,0.70,blama,0.64 to 0.65,0.70 to 0.70,2,72bc69a,b13729,2026-12-27,yes,played once in each order
+print,right about small print,right,higher,24 of 24,22 of 24,not clear,,,24,72bc69a,b13729,2026-12-27,yes,"llama.cpp missed the same one of the 12 questions each time, so this is one miss and too few to rank them"
+print,"first token, page of small print, another question",s,lower,0.07,0.70,blama,0.07 to 0.09,0.68 to 0.72,22,72bc69a,b13729,2026-12-27,yes,
+video,"first token, video of 20 s, new",s,lower,6.67,7.98,blama,6.66 to 6.85,7.96 to 8.01,6,72bc69a,b13729,2026-12-27,yes,
+video,right about a video,right,higher,12 of 12,12 of 12,same,,,12,72bc69a,b13729,2026-12-27,yes,
+video,"first token, video of 20 s, another question",s,lower,0.06,1.25,blama,0.06 to 0.06,1.24 to 1.27,6,72bc69a,b13729,2026-12-27,yes,
+json,writing JSON without a schema,tokens/s,higher,222,168,not clear,174 to 386,126 to 295,14,72bc69a,b13729,2026-12-27,yes,"seven different requests, so the ranges are wide and overlap"
+json,writing JSON with a schema,tokens/s,higher,222,153,not clear,148 to 366,112 to 283,14,72bc69a,b13729,2026-12-27,yes,"seven different requests, so the ranges are wide and overlap"
+json,JSON fits its schema,right,higher,12 of 12,12 of 12,same,,,12,72bc69a,b13729,2026-12-27,yes,
+long,"right about a list of 14,000 tokens",right,higher,16 of 16,16 of 16,same,,,16,72bc69a,b13729,2026-12-27,yes,
+gaps,takes: embeddings,yes,higher,no,no,same,,,2,72bc69a,b13729,2026-12-27,yes,llama.cpp can with a flag of its own; it was started without
+gaps,takes: OpenAI's Responses API,yes,higher,no,yes,llama.cpp,,,2,72bc69a,b13729,2026-12-27,yes,in blama's main branch since later that day; not tried on a card
+gaps,takes: two answers to one question (n),yes,higher,no,yes,llama.cpp,,,2,72bc69a,b13729,2026-12-27,yes,
+gaps,takes: chances of tokens (logprobs),yes,higher,no,yes,llama.cpp,,,2,72bc69a,b13729,2026-12-27,yes,in blama's main branch since later that day; not tried on a card
+gaps,takes: sound,yes,higher,no,no,same,,,2,72bc69a,b13729,2026-12-27,yes,Glimmer has no part that hears
+gaps,takes: Anthropic's messages,yes,higher,yes,yes,same,,,2,72bc69a,b13729,2026-12-27,yes,
+start,"ready after, run A",s,lower,10.0,7.50,not compared,9.47 to 10.6,7.16 to 7.85,2,72bc69a,b13729,2026-12-27,yes,the second engine finds the file in memory
+start,"most of the card in use, other programs too, run A",MiB,lower,20679,21700,same,20668 to 20690,21699 to 21702,2,72bc69a,b13729,2026-12-27,yes,
+start,"ready after, run B",s,lower,9.48,7.13,not compared,9.47 to 9.49,7.11 to 7.15,2,72bc69a,b13729,2026-12-27,yes,the second engine finds the file in memory
+start,"most of the card in use, other programs too, run B",MiB,lower,18728,21846,blama,18688 to 18767,21846 to 21847,2,72bc69a,b13729,2026-12-27,yes,
 pictures,"First token, stock list, up to 4,096 tokens",s,lower,3.40,3.67,blama,,,1,98be45b,b13678 probably,2026-12-25,yes,"pictures went through Vulkan then, not Ichor"
 quality,Same first choice of a word as without rounding to 8 bits,%,higher,98.4,,not compared,,,,d34d20c,,2026-12-25,no,"8,192 tokens; surprise +0.0010 give or take 0.0008; llama.cpp rounds too, with finer steps"
 quality,How far 8-bit pictures are from 16-bit ones,%,lower,43,,not compared,,,,57cef98,,2026-12-25,no,only with --gpu --image-exact 0; 19 with --image-exact 10; pictures are in 16 bits unless asked for and always with --cuda

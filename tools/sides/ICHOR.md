@@ -68,5 +68,5 @@ blama's own part is doing this in Blood, and the rounding with a number kept apa
 - **"It bypasses CUDA" or "it writes machine code".** It writes PTX, and calls CUDA's driver library. The driver makes the machine code.
 - **"Assembly is why it is faster than llama.cpp."** Nobody has measured that. llama.cpp's CUDA code uses the same tensor cores. blama waits less often and uses coarser scales, which probably explains the lead in reading.
 - **"The fastest engine."** ninfer's authors report 7,729 tokens a second for a prompt of 3,500 tokens on an RTX 4090. blama's best at 3,959 is about 5,750. The two were never timed side by side.
-- **"Twice as fast."** Reading was 1.5 to 1.9 times as fast and writing 1.3 to 1.5 times, on one RTX 4090, against the llama.cpp build of that day.
+- **"Twice as fast."** Reading was 1.5 to 1.9 times as fast and writing 1.2 to 1.5 times, on one RTX 4090, against the llama.cpp build of that day.
 - **"For any model."** Ichor runs Glimmer in Q4_K, on RTX 30 cards or newer. It has only ever run on one RTX 4090.

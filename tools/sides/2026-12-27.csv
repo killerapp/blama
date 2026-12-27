@@ -1,89 +1,99 @@
-scene,what,unit,engine,median,lowest,highest,times
-start,ready after,s,llama.cpp,8.1152,6.9932,14.6424,3
-start,ready after,s,blama,12.3564,9.4478,15.2649,2
-writing,writing: code,tokens/s,llama.cpp,130.588,128.5049,145.1278,3
-writing,writing: code,tokens/s,blama,176.2717,162.3222,181.6384,3
-writing,writing: story,tokens/s,llama.cpp,63.928,63.9123,67.8668,3
-writing,writing: story,tokens/s,blama,96.8769,95.1486,99.702,3
-writing,writing: explaining,tokens/s,llama.cpp,89.8486,89.6196,98.6332,3
-writing,writing: explaining,tokens/s,blama,126.3332,125.3576,127.8982,3
-writing,writing: table,tokens/s,llama.cpp,228.925,228.7093,236.5489,3
-writing,writing: table,tokens/s,blama,300.6119,297.7949,300.7836,3
-back,"first token, back in a chat of 9,000 tokens",s,llama.cpp,0.3447,0.2984,0.3523,3
-back,"first token, back in a chat of 9,000 tokens",s,blama,0.1539,0.1353,0.1629,3
-back,tokens read again there,tokens,llama.cpp,29,28,29,3
-back,tokens read again there,tokens,blama,23,22,23,3
-back,right after coming back,right,llama.cpp,1.0,1,1,3
-back,right after coming back,right,blama,1.0,1,1,3
-newchat,"first token, first chat with the same instructions of 9,000 tokens",s,llama.cpp,2.7935,2.7077,2.8027,3
-newchat,"first token, first chat with the same instructions of 9,000 tokens",s,blama,1.8114,1.7754,1.8456,3
-newchat,"first token, second chat with the same instructions of 9,000 tokens",s,llama.cpp,0.17,0.154,0.2153,3
-newchat,"first token, second chat with the same instructions of 9,000 tokens",s,blama,0.1159,0.1035,0.1186,3
-people,"1 at once, all together",tokens/s,llama.cpp,118.8671,116.6679,125.5202,3
-people,"1 at once, all together",tokens/s,blama,156.4584,155.7572,156.7522,3
-people,"1 at once, longest wait for a first token",s,llama.cpp,0.2053,0.1762,0.2534,3
-people,"1 at once, longest wait for a first token",s,blama,0.0775,0.0647,0.0955,3
-people,"2 at once, all together",tokens/s,llama.cpp,114.3266,108.0871,123.465,3
-people,"2 at once, all together",tokens/s,blama,164.627,163.4788,181.7495,3
-people,"2 at once, longest wait for a first token",s,llama.cpp,0.2298,0.2068,0.2814,3
-people,"2 at once, longest wait for a first token",s,blama,0.1453,0.1318,0.1509,3
-people,"4 at once, all together",tokens/s,llama.cpp,201.5486,187.36,204.2242,3
-people,"4 at once, all together",tokens/s,blama,254.1824,251.3725,259.2795,3
-people,"4 at once, longest wait for a first token",s,llama.cpp,0.291,0.2837,0.3583,3
-people,"4 at once, longest wait for a first token",s,blama,0.3164,0.2889,0.3535,3
-long,"right about a list of 14,000 tokens",right,llama.cpp,1.0,1,1,8
-long,"right about a list of 14,000 tokens",right,blama,1.0,1,1,8
-start,"most of the card in use, other programs too",MiB,llama.cpp,21801,21741,21837,3
-start,"most of the card in use, other programs too",MiB,blama,19731.0,18758,20704,2
-reading,reading 800 new tokens,tokens/s,llama.cpp,2681.853,2676.2888,2716.5399,3
-reading,reading 800 new tokens,tokens/s,blama,5214.8714,5074.7819,5459.3843,3
-reading,first token after 800 new tokens,s,llama.cpp,0.374,0.3652,0.396,3
-reading,first token after 800 new tokens,s,blama,0.203,0.1932,0.2041,3
-reading,right about a list just read,right,llama.cpp,1.0,1,1,9
-reading,right about a list just read,right,blama,1.0,1,1,9
-reading,"reading 4,000 new tokens",tokens/s,llama.cpp,3382.2018,3320.2404,3399.5983,3
-reading,"reading 4,000 new tokens",tokens/s,blama,5368.8936,5204.5486,5564.6691,3
-reading,"first token after 4,000 new tokens",s,llama.cpp,1.3108,1.2961,1.3413,3
-reading,"first token after 4,000 new tokens",s,blama,0.8016,0.7809,0.8318,3
-reading,"reading 12,000 new tokens",tokens/s,llama.cpp,3476.4558,3471.5849,3486.4888,3
-reading,"reading 12,000 new tokens",tokens/s,blama,5287.7016,5284.5612,5327.3865,3
-reading,"first token after 12,000 new tokens",s,llama.cpp,3.6085,3.5496,3.6442,3
-reading,"first token after 12,000 new tokens",s,blama,2.3588,2.3182,2.4029,3
-pictures,"first token, new picture of 224 by 224",s,llama.cpp,0.2168,0.2145,0.2176,3
-pictures,"first token, new picture of 224 by 224",s,blama,0.2293,0.2078,0.2375,3
-pictures,right about how many squares,right,llama.cpp,1.0,1,1,9
-pictures,right about how many squares,right,blama,1.0,1,1,9
-pictures,"first token, new picture of 448 by 448",s,llama.cpp,0.3092,0.2871,0.3094,3
-pictures,"first token, new picture of 448 by 448",s,blama,0.2814,0.2725,0.2824,3
-pictures,"first token, new picture of 896 by 896",s,llama.cpp,0.6889,0.6876,0.6902,3
-pictures,"first token, new picture of 896 by 896",s,blama,0.6396,0.6393,0.64,3
-print,"first token, page of small print, new",s,llama.cpp,0.72,0.72,0.72,1
-print,"first token, page of small print, new",s,blama,0.6461,0.6461,0.6461,1
-print,right about small print,right,llama.cpp,0.9166666666666666,0,1,12
-print,right about small print,right,blama,1.0,1,1,12
-print,"first token, page of small print, another question",s,llama.cpp,0.6853,0.681,0.7263,11
-print,"first token, page of small print, another question",s,blama,0.0709,0.0695,0.0855,11
-video,"first token, video of 20 s, new",s,llama.cpp,8.0859,8.0852,8.0872,3
-video,"first token, video of 20 s, new",s,blama,6.9022,6.8282,7.1055,3
-video,right about a video,right,llama.cpp,1.0,1,1,6
-video,right about a video,right,blama,1.0,1,1,6
-video,"first token, video of 20 s, another question",s,llama.cpp,1.2408,1.2374,1.2504,3
-video,"first token, video of 20 s, another question",s,blama,0.0636,0.0627,0.0772,3
-json,writing JSON without a schema,tokens/s,llama.cpp,168.3004,126.7146,295.2856,7
-json,writing JSON without a schema,tokens/s,blama,219.1872,173.0169,381.5884,7
-json,writing JSON with a schema,tokens/s,llama.cpp,153.7214,112.5389,283.4645,7
-json,writing JSON with a schema,tokens/s,blama,218.6246,147.0268,361.0392,7
-json,JSON fits its schema,right,llama.cpp,1.0,1,1,6
-json,JSON fits its schema,right,blama,1.0,1,1,6
-gaps,takes: embeddings,yes,llama.cpp,0.0,0,0,1
-gaps,takes: embeddings,yes,blama,0.0,0,0,1
-gaps,takes: OpenAI's Responses API,yes,llama.cpp,1.0,1,1,1
-gaps,takes: OpenAI's Responses API,yes,blama,0.0,0,0,1
-gaps,takes: two answers to one question (n),yes,llama.cpp,1.0,1,1,1
-gaps,takes: two answers to one question (n),yes,blama,0.0,0,0,1
-gaps,takes: chances of tokens (logprobs),yes,llama.cpp,1.0,1,1,1
-gaps,takes: chances of tokens (logprobs),yes,blama,0.0,0,0,1
-gaps,takes: sound,yes,llama.cpp,0.0,0,0,1
-gaps,takes: sound,yes,blama,0.0,0,0,1
-gaps,takes: Anthropic's messages,yes,llama.cpp,1.0,1,1,1
-gaps,takes: Anthropic's messages,yes,blama,1.0,1,1,1
+run,scene,what,unit,engine,median1,low1,high1,median2,low2,high2,times
+A,start,ready after,s,blama,10.59,10.59,10.59,9.471,9.471,9.471,1
+A,start,ready after,s,llama.cpp,7.854,7.854,7.854,7.156,7.156,7.156,1
+A,reading,reading 800 new tokens,tokens/s,blama,5219,5092,5608,5186,5052,5539,3
+A,reading,reading 800 new tokens,tokens/s,llama.cpp,2758,2708,2801,2760,2716,2824,3
+A,reading,first token after 800 new tokens,s,blama,0.1992,0.1851,0.2116,0.2008,0.1992,0.2011,3
+A,reading,first token after 800 new tokens,s,llama.cpp,0.3569,0.3484,0.371,0.3537,0.3461,0.3552,3
+A,reading,tokens really read of 800,tokens,blama,823,820,835,823,820,835,3
+A,reading,tokens really read of 800,tokens,llama.cpp,827,826,841,827,826,841,3
+A,reading,right about a list just read,right,blama,1,1,1,1,1,1,9
+A,reading,right about a list just read,right,llama.cpp,1,1,1,1,1,1,9
+A,reading,"reading 4,000 new tokens",tokens/s,blama,5403,5358,5564,5347,5345,5501,3
+A,reading,"reading 4,000 new tokens",tokens/s,llama.cpp,3387,3361,3421,3377,3366,3413,3
+A,reading,"first token after 4,000 new tokens",s,blama,0.7892,0.7886,0.7943,0.7912,0.7846,0.7999,3
+A,reading,"first token after 4,000 new tokens",s,llama.cpp,1.31,1.288,1.325,1.306,1.291,1.312,3
+A,reading,"tokens really read of 4,000",tokens,blama,4018,3980,4055,4018,3980,4055,3
+A,reading,"tokens really read of 4,000",tokens,llama.cpp,4169,4131,4206,4169,4131,4206,3
+A,reading,"reading 12,000 new tokens",tokens/s,blama,5299,5298,5326,5261,5252,5298,3
+A,reading,"reading 12,000 new tokens",tokens/s,llama.cpp,3505,3502,3516,3492,3492,3501,3
+A,reading,"first token after 12,000 new tokens",s,blama,2.323,2.299,2.359,2.356,2.343,2.374,3
+A,reading,"first token after 12,000 new tokens",s,llama.cpp,3.558,3.506,3.594,3.573,3.558,3.605,3
+A,reading,"tokens really read of 12,000",tokens,blama,11944,11878,12068,11944,11878,12068,3
+A,reading,"tokens really read of 12,000",tokens,llama.cpp,12095,12029,12219,12095,12029,12219,3
+A,writing,writing: code,tokens/s,blama,180.5,165.1,185,180.2,164.9,184.7,3
+A,writing,writing: code,tokens/s,llama.cpp,133,129.4,146.2,132.5,129,145.9,3
+A,writing,writing: story,tokens/s,blama,98.69,96.57,101.4,98.53,96.49,101.3,3
+A,writing,writing: story,tokens/s,llama.cpp,66.26,66.14,69.95,66.07,65.97,69.8,3
+A,writing,writing: explaining,tokens/s,blama,128.8,127.5,129.8,128.7,127.3,129.7,3
+A,writing,writing: explaining,tokens/s,llama.cpp,90.88,90.66,99.02,90.77,90.73,99.24,3
+A,writing,writing: table,tokens/s,blama,306.6,301.3,307.3,305.9,300,306.9,3
+A,writing,writing: table,tokens/s,llama.cpp,247.3,242,251.5,247.1,242.3,251.9,3
+A,back,"first token, back in a chat of 9,000 tokens",s,blama,0.1346,0.1318,0.1519,0.1346,0.1335,0.1384,3
+A,back,"first token, back in a chat of 9,000 tokens",s,llama.cpp,0.2874,0.2818,0.3104,0.2804,0.2795,0.2824,3
+A,back,tokens read again there,tokens,blama,23,22,23,23,22,23,3
+A,back,tokens read again there,tokens,llama.cpp,29,28,29,29,28,29,3
+A,back,right after coming back,right,blama,1,1,1,1,1,1,3
+A,back,right after coming back,right,llama.cpp,1,1,1,1,1,1,3
+A,newchat,"first token, first chat with the same instructions of 9,000 tokens",s,blama,1.818,1.774,1.823,1.833,1.781,1.839,3
+A,newchat,"first token, first chat with the same instructions of 9,000 tokens",s,llama.cpp,2.762,2.711,2.824,2.782,2.724,2.81,3
+A,newchat,"first token, second chat with the same instructions of 9,000 tokens",s,blama,0.0862,0.0844,0.1017,0.0858,0.0849,0.0863,3
+A,newchat,"first token, second chat with the same instructions of 9,000 tokens",s,llama.cpp,0.1691,0.1535,0.1974,0.1522,0.1518,0.1593,3
+A,people,"1 at once, all together",tokens/s,blama,160.3,159.6,160.8,163,159.2,166.2,3
+A,people,"1 at once, all together",tokens/s,llama.cpp,123.9,123.1,125.5,124.2,123.4,125.3,3
+A,people,"1 at once, longest wait for a first token",s,blama,0.0599,0.0599,0.0925,0.0594,0.059,0.1061,3
+A,people,"1 at once, longest wait for a first token",s,llama.cpp,0.2008,0.1853,0.2089,0.1876,0.1746,0.2111,3
+A,people,"2 at once, all together",tokens/s,blama,175.6,163,177.3,170.8,166.6,170.8,3
+A,people,"2 at once, all together",tokens/s,llama.cpp,117.8,114.3,134.1,123.4,114.1,123.7,3
+A,people,"2 at once, longest wait for a first token",s,blama,0.127,0.1253,0.1484,0.1269,0.1262,0.1436,3
+A,people,"2 at once, longest wait for a first token",s,llama.cpp,0.1864,0.183,0.2322,0.1899,0.1862,0.2318,3
+A,people,"4 at once, all together",tokens/s,blama,262.5,252.7,277.4,262.9,260.8,268.8,3
+A,people,"4 at once, all together",tokens/s,llama.cpp,204.5,188.9,204.9,204.3,193.9,211.2,3
+A,people,"4 at once, longest wait for a first token",s,blama,0.2946,0.2861,0.3263,0.2905,0.2874,0.3285,3
+A,people,"4 at once, longest wait for a first token",s,llama.cpp,0.2801,0.2664,0.2982,0.2732,0.2726,0.291,3
+A,long,"right about a list of 14,000 tokens",right,blama,1,1,1,1,1,1,8
+A,long,"right about a list of 14,000 tokens",right,llama.cpp,1,1,1,1,1,1,8
+A,start,"most of the card in use, other programs too",MiB,blama,20690,20690,20690,20668,20668,20668,1
+A,start,"most of the card in use, other programs too",MiB,llama.cpp,21699,21699,21699,21702,21702,21702,1
+B,start,ready after,s,blama,9.488,9.488,9.488,9.466,9.466,9.466,1
+B,start,ready after,s,llama.cpp,7.113,7.113,7.113,7.148,7.148,7.148,1
+B,pictures,"first token, new picture of 224 by 224",s,blama,0.1906,0.1821,0.1928,0.1781,0.1779,0.1811,3
+B,pictures,"first token, new picture of 224 by 224",s,llama.cpp,0.2176,0.2171,0.2348,0.2149,0.2147,0.2313,3
+B,pictures,right about how many squares,right,blama,1,1,1,1,1,1,9
+B,pictures,right about how many squares,right,llama.cpp,1,1,1,1,1,1,9
+B,pictures,"first token, new picture of 448 by 448",s,blama,0.2577,0.257,0.2937,0.2575,0.2564,0.2592,3
+B,pictures,"first token, new picture of 448 by 448",s,llama.cpp,0.2816,0.2791,0.3072,0.2808,0.2788,0.2822,3
+B,pictures,"first token, new picture of 896 by 896",s,blama,0.6426,0.6323,0.6559,0.6338,0.6178,0.6357,3
+B,pictures,"first token, new picture of 896 by 896",s,llama.cpp,0.6825,0.6823,0.6862,0.6991,0.6838,0.6998,3
+B,print,"first token, page of small print, new",s,blama,0.6387,0.6387,0.6387,0.649,0.649,0.649,1
+B,print,"first token, page of small print, new",s,llama.cpp,0.6978,0.6978,0.6978,0.7018,0.7018,0.7018,1
+B,print,right about small print,right,blama,1,1,1,1,1,1,12
+B,print,right about small print,right,llama.cpp,0.9167,0,1,0.9167,0,1,12
+B,print,"first token, page of small print, another question",s,blama,0.0701,0.0686,0.0853,0.0697,0.0688,0.0855,11
+B,print,"first token, page of small print, another question",s,llama.cpp,0.6963,0.6813,0.714,0.7043,0.6803,0.7227,11
+B,video,"first token, video of 20 s, new",s,blama,6.671,6.665,6.848,6.673,6.661,6.681,3
+B,video,"first token, video of 20 s, new",s,llama.cpp,7.976,7.956,7.982,7.989,7.964,8.01,3
+B,video,right about a video,right,blama,1,1,1,1,1,1,6
+B,video,right about a video,right,llama.cpp,1,1,1,1,1,1,6
+B,video,"first token, video of 20 s, another question",s,blama,0.0621,0.062,0.0623,0.0626,0.0624,0.0628,3
+B,video,"first token, video of 20 s, another question",s,llama.cpp,1.262,1.248,1.27,1.248,1.241,1.272,3
+B,json,writing JSON without a schema,tokens/s,blama,221.4,173.9,386,223.4,173.6,357.6,7
+B,json,writing JSON without a schema,tokens/s,llama.cpp,167.5,126.7,294.9,167.7,126.4,295.1,7
+B,json,writing JSON with a schema,tokens/s,blama,221.3,148.7,363.5,223,148.3,365.7,7
+B,json,writing JSON with a schema,tokens/s,llama.cpp,152.8,112.2,283,153.1,112.2,282.4,7
+B,json,JSON fits its schema,right,blama,1,1,1,1,1,1,6
+B,json,JSON fits its schema,right,llama.cpp,1,1,1,1,1,1,6
+B,gaps,takes: embeddings,yes,blama,0,0,0,0,0,0,1
+B,gaps,takes: embeddings,yes,llama.cpp,0,0,0,0,0,0,1
+B,gaps,takes: OpenAI's Responses API,yes,blama,0,0,0,0,0,0,1
+B,gaps,takes: OpenAI's Responses API,yes,llama.cpp,1,1,1,1,1,1,1
+B,gaps,takes: two answers to one question (n),yes,blama,0,0,0,0,0,0,1
+B,gaps,takes: two answers to one question (n),yes,llama.cpp,1,1,1,1,1,1,1
+B,gaps,takes: chances of tokens (logprobs),yes,blama,0,0,0,0,0,0,1
+B,gaps,takes: chances of tokens (logprobs),yes,llama.cpp,1,1,1,1,1,1,1
+B,gaps,takes: sound,yes,blama,0,0,0,0,0,0,1
+B,gaps,takes: sound,yes,llama.cpp,0,0,0,0,0,0,1
+B,gaps,takes: Anthropic's messages,yes,blama,1,1,1,1,1,1,1
+B,gaps,takes: Anthropic's messages,yes,llama.cpp,1,1,1,1,1,1,1
+B,start,"most of the card in use, other programs too",MiB,blama,18767,18767,18767,18688,18688,18688,1
+B,start,"most of the card in use, other programs too",MiB,llama.cpp,21847,21847,21847,21846,21846,21846,1
