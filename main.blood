@@ -468,7 +468,7 @@ priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: 
     if c.kind < 80 { c.close()?; fail GpuFailure { what: "it takes an RTX 30 or newer" } }
     let sizes: [u64; 2] = [0, 0]
     for i in 0..sizes.len() {
-        sizes[i] = cuda_size(m, CUDA_BATCHES[i], room, if whole { std.u64.MAX } else { 2 * m.shape.window + 2 * CUDA_BATCHES[i] }) + beside[i]
+        sizes[i] = cuda_size(m, d, CUDA_BATCHES[i], room, if whole { std.u64.MAX } else { 2 * m.shape.window + 2 * CUDA_BATCHES[i] }) + beside[i]
     }
     // Pictures win over larger batches, but not over CUDA.
     sizes[0] += sight

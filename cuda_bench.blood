@@ -75,7 +75,7 @@ pub fn sum_cases() -> Vec<CudaCase> { [sum_case(128, 5), sum_case(4096, 200)] }
 /// All of what `bench_cuda` runs. Those of `long_look_cases` are too long for the paper card.
 priv fn cuda_cases() -> Vec<CudaCase> {
     let all: Vec<CudaCase> = []
-    for list in [sum_cases(), step_cases(), round_cases(), weigh_cases(), look_cases(), long_look_cases(), long_step_cases(), long_round_cases(), draft_cases(), long_half_cases(), gaze_cases(), long_gaze_cases()] { for t in list { all.push(t.clone()) } }
+    for list in [sum_cases(), step_cases(), round_cases(), weigh_cases(), usual_cases(), long_usual_cases(), look_cases(), long_look_cases(), long_step_cases(), long_round_cases(), draft_cases(), long_half_cases(), gaze_cases(), long_gaze_cases()] { for t in list { all.push(t.clone()) } }
     all
 }
 
