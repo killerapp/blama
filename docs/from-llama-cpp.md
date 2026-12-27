@@ -21,7 +21,7 @@ Your apps keep their address and don't notice. When it starts, blama names the o
 |---|---|
 | `-m`, `--mmproj`, `--lora`, `--lora-scaled`, `--image-max-tokens`, `--cache-ram`, `--port` | the same. Without a port or a prompt, `-m` starts a server at 8080 |
 | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`, `--frequency-penalty`, `-n` | the same: what counts where a request says nothing. Without them it is what the model's file says (`general.sampling.temp` and so on), and then llama-server's defaults, such as a temperature of 0.8 and another seed each time |
-| `--alias`, `--api-key`, `--api-key-file`, `--reasoning-effort` | the same |
+| `--alias`, `--api-key`, `--api-key-file`, `--reasoning-effort` | the same. Without the last, Glimmer thinks at `xhigh`, as in its own template |
 | `-ngl 99`, `-ngl all`, `-ngl auto` | the card does everything: with Ichor where it can, else through Vulkan. Without a card, the processor does, and blama says so. `--cuda` and `--gpu` choose for yourself, and `--gpu-layers N` always means Vulkan |
 | `-ngl 20`, fewer than the model has | that many layers go on the card, through Vulkan. `-ngl 0` is the processor |
 | `-c`, `--ctx-size` | room for each conversation, which grows when it has to. llama-server may share it out among slots |
@@ -37,6 +37,24 @@ Without `-ngl`, `--gpu` or `--cuda`, blama uses the processor, where llama-serve
 
 This was tried once on an RTX 4090, on 27 December 2026. blama got a command that had been running Muse Glimmer 1.5 with llama-server behind llama-swap, with a drafter, pictures and `-c 196608`. Only the program was changed, and a name, a key, `--metrics` and `--slots` were added. It started with Ichor and passed the same 18 checks as llama-server b13729: chats, streaming, tools, a JSON schema, Responses, Anthropic's messages, a picture, `logprobs` and more. blama used about 1 GB more of the card, 21.2 GB with other programs. That command kept llama-server's picture part off the card, and blama puts its own there. No long conversation was tried, so it isn't known whether one that fills such a context fits. [`tools/dropin.py`](../tools/dropin.py) repeats this with your own command.
 
+### When nobody names a temperature or an effort
+
+Both programs then do the same. Later on 27 December, build `a947221` and llama-server b13729 ran next to each other on that RTX 4090 with Glimmer 1.5, started with the same command:
+
+- Both took a temperature of 1.0, `top_k` 64, `top_p` 0.95 and `min_p` 0.05, and laid out the prompt alike, with the thinking effort `xhigh`.
+- Asked 400 times for the next word, they drew different ones as often as chance alone would have it: 6.7% apart, where two runs of one program would typically be 7.0% apart. At a temperature of 0.8 and of 1.5 it was the same.
+- The same seed gave the same reply every time, and no seed gave another one each time.
+
+Thinking longer costs time. These are the tokens and seconds of whole replies at temperature 0, one try each. All of the answers were right, at `low` too:
+
+| Question | blama, `low` | blama, `xhigh` | llama-server, `low` | llama-server, `xhigh` |
+|---|---|---|---|---|
+| The capital of France | 20, 0.2 s | 324, 1.8 s | 20, 0.3 s | 388, 2.9 s |
+| How long a train ride takes | 172, 0.7 s | 506, 2.4 s | 172, 0.9 s | 505, 3.3 s |
+| Counting multiples of 3 or 5 | 420, 1.6 s | 923, 3.7 s | 401, 1.8 s | 988, 5.7 s |
+
+For short, quick answers, start blama with `--reasoning-effort low`. [`tools/usual.py`](../tools/usual.py) repeats all of this.
+
 ## The API
 
 Chats, OpenAI's Responses, plain completions, Anthropic's messages, tokenizing, `/health`, `/props`, `/slots` and `/metrics` have the shapes of llama-server's. So do `min_p`, the penalties and `logprobs`. [The API](api.md) lists every route. These differ:
@@ -44,7 +62,6 @@ Chats, OpenAI's Responses, plain completions, Anthropic's messages, tokenizing, 
 - `top_k` stops at 64, also for 0, and the penalties look at the 64 likeliest tokens.
 - `dry`, `xtc`, `typical_p`, `mirostat`, `logit_bias` and other ways to choose tokens are ignored.
 - Embeddings, reranking, filling in code (`/infill`), the web page and loading other models are missing.
-- Thinking starts at the effort `low`, where Glimmer's own template starts at `xhigh`. Set `reasoning_effort` in a request or `--reasoning-effort` at the start.
 - Some fields are missing: the second list, `models`, in `/v1/models`, which apps made for Ollama read, and sizes in the first; `chat_template_caps` and many settings in `/props`; some counters in `/metrics`; and `system_fingerprint` in replies.
 - `--no-mmproj-offload` changes nothing: with Ichor, the card looks at pictures.
 - A broken request is refused with 400 too, but the reason is less exact.

@@ -44,7 +44,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     let images: Vec<(str, bool)> = []
     let most_seen = SEEN
     let exact = std.u64.MAX
-    let effort: Effort = .Low
+    let effort: Option<Effort> = .None
     let lora_scale: f32 = 1.0
     // How many tokens to write. A server has its own idea of what is usual.
     let limit: Option<u64> = .None
@@ -160,12 +160,12 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
             let word = effort_in(v, mut left) catch { std.json.Bad { .. } => fail BadUse { why: "$a needs a JSON object" } }
             if word is .Some(w) {
                 let .Some(e) = Effort.named(w) else { fail BadUse { why: "$a: reasoning_effort can be low, medium, high or xhigh" } }
-                effort = e
+                effort = .Some(e)
             }
             for l in left { idle.push("$l in $a") }
         }
         else if a == "--reasoning-format" { if v != "auto" && v != "deepseek" { fail BadUse { why: "$a $v: thoughts always come as reasoning_content here, as with auto or deepseek" } } }
-        else if a == "--reasoning" || a == "-rea" { if v == "off" { effort = .Low; idle.push("$a off (Glimmer always thinks a little)") } }
+        else if a == "--reasoning" || a == "-rea" { if v == "off" { effort = .Some(.Low); idle.push("$a off (Glimmer always thinks a little)") } }
         else if a == "--reasoning-budget" { if v != "-1" { fail BadUse { why: "$a $v: blama can't count thoughts, but --effort low, medium, high or xhigh says how much to think" } } }
         else if a == "--gpu-layers" && (v == "all" || v == "auto") { layers = .Some(std.u64.MAX) }
         else if a == "--gpu-layers" { gpu = true; gpu_layers = .Some(std.num.parse_u64(v)?) }
@@ -182,7 +182,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         }
         else if a == "--effort" || a == "--reasoning-effort" {
             let .Some(e) = Effort.named(v) else { fail BadUse { why: "$a takes low, medium, high or xhigh" } }
-            effort = e
+            effort = .Some(e)
         }
         else if a == "--drafter" || a == "--spec-draft-model" || a == "--model-draft" || a == "-md" { drafter = v }
         else if a == "--round" {
@@ -240,6 +240,8 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
         // blama had -t for the temperature first.
         if port > 0 && !maybe.contains(".") { idle.push("-t $maybe (threads for a server; --temp is the temperature)") } else if how.temperature is .None { how.temperature = .Some(std.num.parse_f64(maybe)?) }
     }
+    // A server thinks as long as llama-server lets Glimmer, by its own template. A prompt in the command has only 200 tokens unless it asks for more.
+    let effort: Effort = effort ?? (if port > 0 { .Xhigh } else { .Low })
     if port > 0 && idle.len() > 0 { std.sys.Stdio.eprintln("blama: these options change nothing here: ${with_commas(idle).replace(",", ", ")}") }
     // Such a command asks for a card without saying how. It may have been written on another computer, so having no card isn't an error.
     let asked_to = false

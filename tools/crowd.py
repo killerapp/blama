@@ -24,7 +24,7 @@ def prompt(i, words):
     return '\n'.join([*lines, ASKS[i % len(ASKS)]])
 
 def ask(a, i, out):
-    body = {'model': a.model, 'messages': [{'role': 'user', 'content': prompt(i, a.words)}], 'max_tokens': a.tokens, 'temperature': 0, 'stream': True}
+    body = {'model': a.model, 'messages': [{'role': 'user', 'content': prompt(i, a.words)}], 'max_tokens': a.tokens, 'temperature': 0, 'reasoning_effort': 'low', 'stream': True}
     r = urllib.request.Request(f'http://127.0.0.1:{a.port}/v1/chat/completions', json.dumps(body).encode(), {'Content-Type': 'application/json'})
     start, first, text, timings = time.time(), None, '', {}
     for line in urllib.request.urlopen(r, timeout=600):
