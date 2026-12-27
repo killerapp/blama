@@ -15,14 +15,14 @@ namespace blama
 // their own. Q6_K has scales for every 16 columns, so it multiplies twice, each time with half of the vectors' numbers
 // taken out.
 
-/// The formats that this step reads.
-pub fn usual_kind(k: Kind) -> bool { k == .Q4_K || k == .Q5_K || k == .Q6_K || k == .Q8_0 }
+/// The formats that are read here: by `usual_program`, but BF16 by `bfloat_program`.
+pub fn usual_kind(k: Kind) -> bool { k == .Q4_K || k == .Q5_K || k == .Q6_K || k == .Q8_0 || k == .BF16 }
 
 /// Whether this step can multiply by `t`.
 pub fn usual(t: Tensor) -> bool { usual_kind(t.kind) && t.cols % 256 == 0 && t.cols > 0 && t.rows >= 16 }
 
 /// Bytes of the card for 256 columns of a row.
-pub fn usual_block(k: Kind) -> u64 { match k { .Q4_K => 144, .Q5_K => 176, .Q6_K => 224, .Q8_0 => 288, .F32 | .F16 | .BF16 | .Q4_0 | .Q4_1 | .Q5_0 => 0 } }
+pub fn usual_block(k: Kind) -> u64 { match k { .Q4_K => 144, .Q5_K => 176, .Q6_K => 224, .Q8_0 => 288, .BF16 => 512, .F32 | .F16 | .Q4_0 | .Q4_1 | .Q5_0 => 0 } }
 
 /// Where a block's weights begin, after its scales.
 priv fn head_of(k: Kind) -> u64 { match k { .Q4_K => 16, .Q5_K => 48, .Q6_K => 32, .Q8_0 => 32, .F32 | .F16 | .BF16 | .Q4_0 | .Q4_1 | .Q5_0 => 0 } }
@@ -47,6 +47,7 @@ pub fn pack_blocks(d: [u8], t: Tensor, from: u64, n: u64, mut out: Vec<u8>) {
             for s: u64 in 0..8 { put_float(mut out, half_at(d, at + s * 34)) }
             for s: u64 in 0..8 { out.append_copy(std.slice.to_vec(d[at + s * 34 + 2..at + (s + 1) * 34])) }
         } else {
+            // Q4_K, Q5_K and BF16 stay as they are.
             out.append_copy(std.slice.to_vec(d[at..at + size]))
         }
     }
@@ -216,7 +217,7 @@ priv fn Usual.six(mut u: Usual, words: [Val; 3], s: u64, min: bool) -> Val {
 /// rows, how many floats from one vector's results to the next, and the vectors. Row r of vector v goes to float
 /// v * that + r. It is started as `usual_grid` says.
 pub fn usual_program(cols: u64, kind: Kind) -> Program {
-    assert cols % 256 == 0 && cols > 0 && usual_kind(kind)
+    assert cols % 256 == 0 && cols > 0 && usual_kind(kind) && kind != .BF16
     let k = Ptx.new()
     let blocks = (cols / 256).to_i64()
     let block = usual_block(kind).to_i64()
@@ -375,5 +376,79 @@ pub fn usual_program(cols: u64, kind: Kind) -> Program {
 }
 
 pub fn usual_name(k: Kind) -> str {
-    match k { .Q4_K => "Q4_K", .Q5_K => "Q5_K", .Q6_K => "Q6_K", .Q8_0 => "Q8_0", .F32 | .F16 | .BF16 | .Q4_0 | .Q4_1 | .Q5_0 => "other weights" }
+    match k { .Q4_K => "Q4_K", .Q5_K => "Q5_K", .Q6_K => "Q6_K", .Q8_0 => "Q8_0", .BF16 => "BF16", .F32 | .F16 | .Q4_0 | .Q4_1 | .Q5_0 => "other weights" }
+}
+
+/// `x` as a bfloat16 in the upper half of a word, rounded to the nearest, of two equally near the even one.
+priv fn Ptx.to_bfloat_up(mut k: Ptx, x: Val) -> Val {
+    let bits = k.words("mov.b32", [x])
+    let odd = k.words("and.b32", [k.words("shr.u32", [bits, .Num(16)]), .Num(1)])
+    k.words("add.u32", [k.words("add.u32", [bits, .Num(0x7fff)]), odd])
+}
+
+/// The weight step for `cols` columns of BF16 weights. The vectors are taken as they are, floats that lie `stride`
+/// apart, and rounded to BF16 on the way, as llama.cpp does. It takes the addresses of the weights, the vectors and the
+/// results, and four counts: the rows, how many floats from one vector's results to the next, the vectors and the
+/// stride. With `gated`, every vector has its feed-forward gates right after it. It is started as `usual_grid` says.
+pub fn bfloat_program(cols: u64, gated: bool) -> Program {
+    assert cols % 256 == 0 && cols > 0
+    let k = Ptx.new()
+    let (weights, vectors, out) = (k.address(0), k.address(1), k.address(2))
+    let (rows, total, count, stride) = (k.count(3), k.count(4), k.count(5), k.count(6))
+    let gate = if gated { cols.to_i64() * 4 } else { 0 }
+    let (me, gx, gy) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let (warp, lane) = (k.words("shr.u32", [me, .Num(5)]), k.words("and.b32", [me, .Num(31)]))
+    let (g, q) = (k.words("shr.u32", [lane, .Num(2)]), k.words("and.b32", [lane, .Num(3)]))
+    let row_want = k.times(gy, 16, .Num(0))
+    let first = k.words("min.u32", [row_want, k.add(rows, .Num(-16))])
+    let tile = k.add(k.times(gx, GROUP_VECTORS.to_i64(), .Num(0)), k.times(warp, EACH.to_i64(), .Num(0)))
+    let idle = k.asks("setp.ge.u32", [tile, count])
+    let last = k.add(count, .Num(-1))
+    let brings = k.words("min.u32", [k.add(tile, g), last])
+    let keeps = [k.add(tile, k.times(q, 2, .Num(0))), k.add(tile, k.times(q, 2, .Num(1)))]
+    k.only(idle, "bra done")
+    let f: [Val; 4] = [k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)])]
+    // Its two rows' weights and its vector, from column q * 2 on.
+    let q2 = k.words("shl.b32", [q, .Num(1)])
+    let ahead: [Val; 2] = [.Num(0), .Num(0)]
+    let at_rows: [Val; 2] = [.Num(0), .Num(0)]
+    for h: u64 in 0..2 {
+        let row = k.add(k.add(first, g), .Num((h * 8).to_i64()))
+        ahead[h] = row
+        at_rows[h] = k.reach(k.reach(weights, row, cols.to_i64() * 2), q2, 2)
+    }
+    let at_x = k.reach(k.longs("add.s64", [vectors, k.longs("shl.b64", [k.longs("mul.wide.u32", [brings, stride]), .Num(2)])]), q2, 4)
+    let i = k.words("mov.b32", [.Num(0)])
+    let turn = k.label()
+    let a: [Val; 4] = [k.word(), k.word(), k.word(), k.word()]
+    let x: [Val; 2] = [.Num(0), .Num(0)]
+    for p: u64 in 0..2 {
+        for h: u64 in 0..2 { k.load("ld.global.nc.b32", a[p * 2 + h], at_rows[h], (p * 16).to_i64()) }
+        let two = [k.real(), k.real()]
+        k.line("ld.global.nc.v2.f32 ${braced(two)}, ${spot_text(at_x, (p * 32).to_i64())}")
+        if gated {
+            let z = [k.real(), k.real()]
+            k.line("ld.global.nc.v2.f32 ${braced(z)}, ${spot_text(at_x, gate + (p * 32).to_i64())}")
+            for e in 0..2 { two[e] = k.reals("mul.rn.f32", [two[e], k.reals("mul.rn.f32", [z[e], k.sigmoid(z[e])])]) }
+        }
+        let low = k.to_bfloat_up(two[0])
+        let high = k.to_bfloat_up(two[1])
+        x[p] = k.words("bfi.b32", [k.words("shr.u32", [high, .Num(16)]), k.words("shr.u32", [low, .Num(16)]), .Num(16), .Num(16)])
+    }
+    k.tensor_bf16(f, a, x, f)
+    for h: u64 in 0..2 { k.op("add.s64", at_rows[h], [at_rows[h], .Num(32)]) }
+    k.op("add.s64", at_x, [at_x, .Num(64)])
+    k.op("add.s32", i, [i, .Num(16)])
+    let more = k.asks("setp.lt.u32", [i, .Num(cols.to_i64())])
+    k.again(turn, more)
+    for h: u64 in 0..2 {
+        let fresh = k.asks("setp.ge.u32", [ahead[h], row_want])
+        for v: u64 in 0..2 {
+            let on = k.asks("and.pred", [fresh, k.asks("setp.lt.u32", [keeps[v], count])])
+            let at = k.reach(k.reach(out, k.words("mul.lo.s32", [keeps[v], total]), 4), ahead[h], 4)
+            k.only(on, "st.global.f32 ${spot_text(at, 0)}, ${f[h * 2 + v].text()}")
+        }
+    }
+    k.mark("done")
+    move k.done("$cols ${if gated { "gated " } else { "" }}columns of BF16", WARPS * 32, 0, 3, 4)
 }

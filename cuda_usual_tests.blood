@@ -68,9 +68,9 @@ fn usual_glimmer() -> (Model, Vec<u8>) {
     for l in 0..m.layers.len() {
         m.layers[l].q = remade(mut d, mut seed, m.layers[l].q, .Q4_K, 0.1)
         m.layers[l].k = remade(mut d, mut seed, m.layers[l].k, .Q4_K, 0.1)
-        m.layers[l].v = remade(mut d, mut seed, m.layers[l].v, .Q5_K, 0.05)
+        m.layers[l].v = remade(mut d, mut seed, m.layers[l].v, if l == 1 { .BF16 } else { .Q5_K }, if l == 1 { 1.0 } else { 0.05 })
         m.layers[l].o = remade(mut d, mut seed, m.layers[l].o, .Q6_K, 0.02)
-        m.layers[l].down = remade(mut d, mut seed, m.layers[l].down, .Q8_0, 0.1)
+        m.layers[l].down = remade(mut d, mut seed, m.layers[l].down, if l == 1 { .BF16 } else { .Q8_0 }, if l == 1 { 1.0 } else { 0.1 })
         if m.layers[l].attn_gate is .Some(gate) { m.layers[l].attn_gate = .Some(remade(mut d, mut seed, gate, .Q8_0, 0.1)) }
         // The last layer keeps its feed-forward step in two planes.
         if l < 2 {
@@ -111,7 +111,15 @@ test "the texts of the steps for usual weights" {
             std.sys.write_text("$to/usual-${usual_name(kind)}.ptx", usual_program(6656, kind).text)?
         }
         std.sys.write_text("$to/usual-wide-Q4_K.ptx", usual_program(39936, .Q4_K).text)?
+        std.sys.write_text("$to/bfloat.ptx", bfloat_program(8192, false).text)?
+        std.sys.write_text("$to/bfloat-gated.ptx", bfloat_program(19968, true).text)?
         std.sys.write_text("$to/usual-round.ptx", usual_round_program(6656, false).text)?
         std.sys.write_text("$to/usual-round-gated.ptx", usual_round_program(19968, true).text)?
     }
 }
+
+test "BF16 weights are multiplied right, for one vector and more than a group takes" {
+    for (rows, cols, count) in [(16u64, 256u64, 1u64), (48, 512, 9), (33, 256, 71)] { bfloat_case(rows, cols, count, false).on_paper()? }
+}
+
+test "BF16 weights are multiplied right through the gate" { bfloat_case(20, 512, 5, true).on_paper()? }

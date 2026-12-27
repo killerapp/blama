@@ -8,12 +8,23 @@ pub struct Weighers {
     priv rounds: Bytes8, priv weigh: Vec<(u64, Weigh, Kernel)>, priv round: Vec<(Rounding, Kernel)>
     /// The programs of cuda_usual.blood: rounding by columns and whether gated, and weighing by columns and format.
     priv usual_round: Vec<(u64, bool, Kernel)>, priv usual: Vec<(u64, Kind, Kernel)>
+    /// Its program for BF16 weights, by columns and whether gated.
+    priv bfloat: Vec<(u64, bool, Kernel)>
 }
 
 /// Has the programs compiled that `j` takes, if it isn't in two planes. Vectors of `gated` numbers can go through the
 /// feed-forward gate on the way.
 pub fn Cuda.learn(mut c: Cuda, mut w: Weighers, j: Joined, gated: u64) needs { Cudas } fails { GpuFailure } {
     for run in j.runs {
+        if run.kind == .BF16 {
+            for gate in [false, true] {
+                if gate && j.cols != gated { continue }
+                let had = false
+                for (cols, g, _) in w.bfloat { if cols == j.cols && g == gate { had = true } }
+                if !had { w.bfloat.push((j.cols, gate, c.load(bfloat_program(j.cols, gate))?)) }
+            }
+            continue
+        }
         let known = false
         for (cols, kind, _) in w.usual { if cols == j.cols && kind == run.kind { known = true } }
         if !known { w.usual.push((j.cols, run.kind, c.load(usual_program(j.cols, run.kind))?)) }
@@ -27,7 +38,7 @@ pub fn Cuda.learn(mut c: Cuda, mut w: Weighers, j: Joined, gated: u64) needs { C
 }
 
 /// Takes the programs of cuda_usual.blood over from `old`, which don't depend on how `w` rounds.
-pub fn Weighers.keep_usual(mut w: Weighers, old: Weighers) { w.usual = old.usual.clone(); w.usual_round = old.usual_round.clone() }
+pub fn Weighers.keep_usual(mut w: Weighers, old: Weighers) { w.usual = old.usual.clone(); w.usual_round = old.usual_round.clone(); w.bfloat = old.bfloat.clone() }
 
 /// A program that gets vectors of `cols` numbers ready, and whether they go through the feed-forward gate on the way.
 @derive(Copy, Eq)
@@ -56,7 +67,7 @@ pub fn weighs_for(all: [(u64, u64)], cores: u64, shared: u64, rounds: Bytes8) ->
 /// Has the programs compiled for matrices of these columns and rows, with vectors rounded by `rounds`. Vectors of `gated`
 /// numbers can go through the feed-forward gate on the way.
 pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64)>, gated: u64, rounds: Bytes8) -> Weighers needs { Cudas } fails { GpuFailure } {
-    let w = Weighers { rounds, weigh: [], round: [], usual_round: [], usual: [] }
+    let w = Weighers { rounds, weigh: [], round: [], usual_round: [], usual: [], bfloat: [] }
     for (cols, weigh) in weighs_for(all, c.cores, c.shared, w.rounds) { w.weigh.push((cols, weigh, c.load(weigh.program(cols, w.rounds))?)) }
     let seen: Vec<(u64, bool)> = []
     for (cols, _) in all { for gate in [false, true] {
@@ -114,19 +125,31 @@ pub fn Cuda.weigh(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, y: u
 }
 
 /// `Cuda.weigh` for matrices that aren't in two planes. At `packed` go the rounded vectors' bytes, then a scale for
-/// every 256 numbers of each, then the sum of every 32.
+/// every 256 numbers of each, then the sum of every 32. BF16 matrices take the vectors as they are.
 priv fn Cuda.weigh_usual(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, y: u64, n: u64, packed: u64, gated: bool) needs { Cudas } fails { GpuFailure } {
     let scales = packed + n * j.cols
     let sums = scales + n * (j.cols / 256) * 4
-    let round: Option<Kernel> = .None
-    for (cols, gate, kernel) in w.usual_round { if cols == j.cols && gate == gated { round = .Some(kernel) } }
-    let .Some(round) = round else { fail GpuFailure { what: "no program to round ${j.cols} columns" } }
-    c.run(round, [x, packed, scales, sums], [stride.to_u32()], n, j.cols / 256)?
+    let rounded = false
     for run in j.runs {
+        let (gx, gy) = usual_grid(run.rows, n)
+        let (from, to) = (j.span.at + run.at, y + run.first * 4)
+        if run.kind == .BF16 {
+            let k: Option<Kernel> = .None
+            for (cols, gate, kernel) in w.bfloat { if cols == j.cols && gate == gated { k = .Some(kernel) } }
+            let .Some(k) = k else { fail GpuFailure { what: "no program for ${j.cols} columns of BF16" } }
+            c.run(k, [from, x, to], [run.rows.to_u32(), j.rows.to_u32(), n.to_u32(), stride.to_u32()], gx, gy)?
+            continue
+        }
+        if !rounded {
+            let round: Option<Kernel> = .None
+            for (cols, gate, kernel) in w.usual_round { if cols == j.cols && gate == gated { round = .Some(kernel) } }
+            let .Some(round) = round else { fail GpuFailure { what: "no program to round ${j.cols} columns" } }
+            c.run(round, [x, packed, scales, sums], [stride.to_u32()], n, j.cols / 256)?
+            rounded = true
+        }
         let weigh: Option<Kernel> = .None
         for (cols, kind, kernel) in w.usual { if cols == j.cols && kind == run.kind { weigh = .Some(kernel) } }
         let .Some(weigh) = weigh else { fail GpuFailure { what: "no program for ${j.cols} columns of ${usual_name(run.kind)}" } }
-        let (gx, gy) = usual_grid(run.rows, n)
-        c.run(weigh, [j.span.at + run.at, packed, scales, sums, y + run.first * 4], [run.rows.to_u32(), j.rows.to_u32(), n.to_u32()], gx, gy)?
+        c.run(weigh, [from, packed, scales, sums, to], [run.rows.to_u32(), j.rows.to_u32(), n.to_u32()], gx, gy)?
     }
 }

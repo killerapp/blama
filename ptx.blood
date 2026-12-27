@@ -110,6 +110,10 @@ pub fn Ptx.tensor(mut k: Ptx, to: [Val; 4], a: [Val; 4], b: [Val; 2], c: [Val; 4
 pub fn Ptx.tensor_half(mut k: Ptx, to: [Val; 4], a: [Val; 4], b: [Val; 2], c: [Val; 4]) {
     k.line("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 ${braced(to)}, ${braced(a)}, ${braced(b)}, ${braced(c)}")
 }
+/// The same for bfloat16, added up in 32-bit floats.
+pub fn Ptx.tensor_bf16(mut k: Ptx, to: [Val; 4], a: [Val; 4], b: [Val; 2], c: [Val; 4]) {
+    k.line("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 ${braced(to)}, ${braced(a)}, ${braced(b)}, ${braced(c)}")
+}
 /// Loads four 8 by 8 tiles of 16-bit numbers from shared memory for a whole warp, each thread having the start of one
 /// of their rows in `base`. `turned` swaps rows and columns.
 pub fn Ptx.tiles(mut k: Ptx, to: [Val; 4], base: Val, off: i64, turned: bool) {
