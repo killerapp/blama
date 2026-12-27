@@ -12,6 +12,20 @@
 | Small Llama-style models, such as SmolLM2 | Work on the processor, not with Ichor. Good for tests; to use such models, take llama.cpp |
 | Everything else | Doesn't work: Llama 3.1 and later, mixture-of-experts models, and most families llama.cpp knows |
 
+## One small model of each family
+
+Tried on 27 December 2026 with build `4b2d9d1`, on four processor cores without a graphics card, each file in the form Docker publishes it (`ai/…` on Docker Hub).
+
+| Model | Family | What happened |
+|---|---|---|
+| SmolLM2 135M, Q4_K_M | Llama | Runs on the processor, about 38 tokens a second. It got the capital of France right and a sum wrong. Not with Ichor |
+| Llama 3.2 1B, Q8_0 | Llama | Refused: `text splitter llama-bpe` |
+| Qwen3 0.6B, Q4_K_M | Qwen | Refused: `model family qwen3`. Qwen 4 is being built |
+| Gemma 3 270M, F16 | Gemma | Refused: `model family gemma3` |
+| Nemotron 3 Nano 4B | Nemotron | Not in blama yet. It is in [a change that isn't merged](https://github.com/killerapp/blama/pull/45), whose first test on the RTX 4090 is under way |
+
+Glimmer has no small model. Its 30B is the one measured below, on the card.
+
 ## Cards
 
 blama supports NVIDIA cards through CUDA, and is to support Macs through [an engine like MLX](../CONTRIBUTING.md#a-mac-version). For other cards and other models, use [llama.cpp](https://github.com/ggml-org/llama.cpp).
