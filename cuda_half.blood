@@ -327,10 +327,12 @@ priv fn Ptx.unpack(mut k: Ptx, kind: Kind, held: [Val], quarter: Val) -> Vec<Val
 
 /// What `row_program` is made for: the format, the columns that a row is stored with, and how many of them are used.
 @derive(Copy, Eq)
-pub struct Rowing { pub kind: Kind, pub cols: u64, pub used: u64 }
+pub struct Rowing { pub kind: Kind, pub cols: u64, pub used: u64, pub most: u64 = ROW_WARPS }
+/// The most warps that do one row.
+pub const ROW_WARPS: u64 = 8
 
 /// A matrix times a few vectors, for writing: a group does one row of one vector, with a warp for every 32 quarters of it
-/// up to 8, and no weights wait in shared memory, so that as many lanes as there are quarters ask for them at once. x is the row, y the vector. Takes the weights as `half_program`
+/// up to `most`, and no weights wait in shared memory, so that as many lanes as there are quarters ask for them at once. x is the row, y the vector. Takes the weights as `half_program`
 /// does, the vectors in 16 bits, `cols` numbers apart, where the results go, and floats from one result to the next vector's.
 pub fn row_program(s: Rowing) -> Program {
     assert s.cols % 256 == 0 && s.used <= s.cols && s.used > 0
@@ -338,7 +340,7 @@ pub fn row_program(s: Rowing) -> Program {
     assert each > 0
     let lined = s.kind == .Q8_0 || s.kind == .Q4_1 || s.kind == .Q5_0 || s.kind == .Q6_K
     let quarters = ((s.used + 63) / 64).to_i64()
-    let warps = std.num.min((quarters + 31) / 32, 8)
+    let warps = std.num.min((quarters + 31) / 32, s.most.to_i64())
     let threads = warps * 32
     let k = Ptx.new()
     let (d, x, y, stride) = (k.address(0), k.address(1), k.address(2), k.count(3))

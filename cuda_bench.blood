@@ -160,4 +160,5 @@ pub fn bench_cuda(card: u64) needs { std.sys.Host, Cudas } fails { GpuFailure } 
     }
     if bad > 0 { fail GpuFailure { what: "$bad of $all programs are wrong" } }
     std.sys.Stdio.eprintln("all $all programs are right")
+    c.time_hybrid()?
 }

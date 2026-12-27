@@ -236,3 +236,11 @@ test "the reading step with 64 vectors to a group" {
         assert off_on_average(got, want) < 0.01
     } }
 }
+
+test "the hybrid steps' timing runs through on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let c = Cuda.on_paper()
+        c.time_hybrid()?
+        c.close()?
+    } }
+}

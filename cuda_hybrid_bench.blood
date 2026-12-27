@@ -1,0 +1,65 @@
+namespace blama
+
+// What `--bench-cuda` times of the hybrid Nemotrons' steps, on matrices of Nemotron 3 Nano 4B's sizes filled with one
+// made-up byte pattern: several ways to do each, so that one run on a card picks between them. Answers aren't checked
+// here; tests do that on the paper card.
+
+/// Each step is started this often between two looks at the card's clock.
+priv const TIMED: u64 = 20
+
+/// Times what `TIMED` starts of `k` take, and says how long one was, and how fast `bytes` of weights went by.
+priv fn Cuda.time_starts(mut c: Cuda, what: str, k: Kernel, at: [u64], counts: [u32], x: u64, y: u64, bytes: u64) needs { std.sys.Stdio, Cudas } fails { GpuFailure } {
+    // Once before the clock: a card that did nothing before is slow at first.
+    for _i in 0..TIMED { c.run(k, at, counts, x, y)? }
+    c.spent.clear()
+    c.time_steps()?
+    for _i in 0..TIMED { c.run(k, at, counts, x, y)? }
+    c.mark("case")?
+    c.add_up()?
+    // The paper card has no clock.
+    if c.spent.len() == 0 { return }
+    let each = std.num.max(c.spent[0].1 / TIMED, 1)
+    std.sys.Stdio.eprintln("$what: ${each / 1000} us${if bytes > 0 { ", ${bytes / each} GB/s of weights" } else { "" }}")
+}
+
+/// A matrix's weights on the card: `rows` rows of `cols` in `kind`.
+priv fn Cuda.made_up(mut c: Cuda, kind: Kind, cols: u64, rows: u64) -> (Span_, u64) needs { Cudas } fails { GpuFailure } {
+    let size = rows * (cols / 256) * half_block(kind)
+    let span = c.span(size)?
+    c.fill(span, 0, 0x21212121, size / 4)?
+    (span, size)
+}
+
+/// Times the weight steps for writing and for reading, a norm, and starts of a step that has next to nothing to do.
+pub fn Cuda.time_hybrid(mut c: Cuda) needs { std.sys.Stdio, Cudas } fails { GpuFailure } {
+    let vectors: u64 = 512
+    let x = c.span(vectors * 12544 * 4)?
+    c.fill(x, 0, 0x3c003c00, x.size / 4)?
+    let y = c.span(vectors * 17408 * 4)?
+    // Format, columns that are used, rows: the matrices that a token goes through.
+    let sheets: [(Kind, u64, u64)] = [(.Q5_0, 3136, 17408), (.Q4_K, 7680, 3136), (.Q5_0, 3136, 12544), (.Q4_K, 12544, 3136), (.Q6_K, 12544, 3136)]
+    for (kind, used, rows) in sheets {
+        let cols = (used + 255) / 256 * 256
+        let (w, size) = c.made_up(kind, cols, rows)?
+        let name = "${kind.ggml()} $rows by $used"
+        for most: u64 in [1u64, 4, 8, 16] {
+            let k = c.load(row_program(Rowing { kind, cols, used, most }))?
+            c.time_starts("$name, one vector, up to $most warps a row", k, [w.at, x.at, y.at], [rows.to_u32()], rows, 1, size)?
+            c.unload(k)?
+        }
+        for (tall, wide) in [(16u64, 32u64), (32, 32), (64, 32), (16, 64), (32, 64)] {
+            let k = c.load(half_program(Halving { kind, cols, tall, wide }))?
+            // A group takes all `TIMED` starts' weights anew, so this is for all vectors.
+            c.time_starts("$name, $vectors vectors, groups of $tall rows by $wide", k, [w.at, x.at, y.at], [rows.to_u32(), vectors.to_u32(), rows.to_u32()], vectors / wide, rows / tall, size)?
+            c.unload(k)?
+        }
+        c.drop_span(w)?
+    }
+    let norm = c.load(add_norm_program(3136, 1e-5))?
+    c.time_starts("a norm of 3136 numbers", norm, [x.at, y.at, x.at, x.at], [], 1, 1, 0)?
+    c.unload(norm)?
+    let small = c.load(add_program(4))?
+    c.time_starts("a step with next to nothing to do", small, [x.at, x.at], [], 1, 1, 0)?
+    c.unload(small)?
+    for s in [x, y] { c.drop_span(s)? }
+}
