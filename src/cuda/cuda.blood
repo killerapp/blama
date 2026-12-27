@@ -1,0 +1,430 @@
+namespace blama
+
+// This is the base of Ichor, blama's own engine for NVIDIA cards: all files whose names start with cuda, and ptx.blood.
+// It works through CUDA, by way of the library that comes with the graphics driver. It takes programs as PTX text
+// (see ptx.blood) and compiles them for the card, so neither NVIDIA's toolkit nor any C is needed.
+// https://docs.nvidia.com/cuda/cuda-driver-api/ describes the functions.
+
+/// CUDA's functions by the shape of their arguments, like `Call` for Vulkan's. `fp` is the function's address.
+pub shareable extern service CudaCall {
+    @indirect priv fn c0(fp: u64) -> i32;
+    @indirect priv fn c1(fp: u64, a: u64) -> i32;
+    @indirect priv fn c2(fp: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn c3(fp: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn c4(fp: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect priv fn n1(fp: u64, a: u32) -> i32;
+    @indirect priv fn device(fp: u64, out: u64, nth: i32) -> i32;
+    @indirect priv fn about(fp: u64, out: u64, what: i32, dev: i32) -> i32;
+    @indirect priv fn called(fp: u64, out: u64, n: i32, dev: i32) -> i32;
+    @indirect priv fn of_device(fp: u64, out: u64, dev: i32) -> i32;
+    @indirect priv fn let_go(fp: u64, dev: i32) -> i32;
+    @indirect priv fn load(fp: u64, out: u64, text: u64, n: u32, options: u64, values: u64) -> i32;
+    @indirect priv fn find(fp: u64, out: u64, module: u64, name: std.ffi.CStr) -> i32;
+    @indirect priv fn set(fp: u64, func: u64, what: i32, to: i32) -> i32;
+    @indirect priv fn ask(fp: u64, out: u64, what: i32, func: u64) -> i32;
+    @indirect priv fn launch(fp: u64, func: u64, x: u32, y: u32, z: u32, tx: u32, ty: u32, tz: u32, shared: u32, stream: u64, args: u64, extra: u64) -> i32;
+    @indirect priv fn event(fp: u64, out: u64, flags: u32) -> i32;
+    @indirect priv fn fill(fp: u64, to: u64, what: u32, n: std.ffi.CSize) -> i32;
+}
+
+/// What code for CUDA needs.
+pub bundle Cudas = { Sys, CudaCall, std.Unsafe }
+
+@derive(Copy)
+priv struct CudaCalls {
+    alloc: u64, free: u64, put: u64, take: u64, copy: u64, fill: u64, load: u64, find: u64, set: u64, ask: u64, launch: u64
+    finish: u64, event: u64, note: u64, between: u64, current: u64, unload: u64, pin: u64, unpin: u64, put_later: u64, take_later: u64, wait: u64, let_go: u64
+}
+
+/// An NVIDIA card opened for work. Everything it is told to do happens in that order, so steps need no
+/// waits between them. It belongs to the thread that opened it, until another calls `use_here`.
+pub struct Cuda {
+    priv nest: Nest, priv call: CudaCalls, priv context: u64, priv dev: i32
+    pub name: str
+    /// What the graphics driver can do at most, such as 13050 for CUDA 13.5.
+    pub version: u64
+    /// All of its memory in bytes, how many cores it has, and how much a group can share.
+    pub memory: u64, pub cores: u64, pub shared: u64
+    /// How many bytes of it are set aside.
+    pub held: u64
+    /// Bytes that were free when it was opened. Other programs have the rest.
+    pub spare: u64
+    /// Its generation, such as 89 for a 4090.
+    pub kind: u64
+    /// Moments noted by `mark`, with what each is the end of. The events are used again after `add_up`.
+    priv events: Vec<u64>, priv names: Vec<str>, priv timing: bool
+    /// Nanoseconds spent on each kind of step.
+    pub spent: Vec<(str, u64)>
+    /// Holds one list instead of a card, for `Cuda.on_paper`, or none.
+    pub paper: Vec<Jotter>
+}
+
+/// One thing a card was told to do, in order. Addresses are those `Cuda.on_paper` gave out.
+pub enum Did {
+    Room(Span_)
+    Drop(Span_)
+    Give { at: u64, words: Vec<u32> }
+    Copy { from: u64, to: u64, size: u64 }
+    Run { program: u64, addresses: Vec<u64>, counts: Vec<u32>, x: u64, y: u64 }
+}
+pub struct Jotter { pub programs: Vec<Program>, pub did: Vec<Did>, priv next: u64 }
+
+/// No card, but something that notes what it is told, so that tests can follow a whole pass without one. Reading from
+/// it gives zeros.
+pub fn Cuda.on_paper() -> Cuda {
+    let none = CudaCalls {
+        alloc: 0, free: 0, put: 0, take: 0, copy: 0, fill: 0, load: 0, find: 0, set: 0, ask: 0, launch: 0, finish: 0, event: 0, note: 0, between: 0, current: 0,
+        unload: 0, pin: 0, unpin: 0, put_later: 0, take_later: 0, wait: 0, let_go: 0,
+    }
+    Cuda {
+        nest: Nest { base: 0, used: 0 }, call: none, context: 0, dev: 0, name: "paper", version: 0, memory: 24 << 30, held: 0, spare: 24 << 30, cores: 128, shared: 101376, kind: 89,
+        events: [], names: [], timing: false, spent: [], paper: [Jotter { programs: [], did: [], next: 1 << 20 }],
+    }
+}
+priv fn Cuda.noted(mut c: Cuda, move what: Did) -> bool {
+    if c.paper.len() == 0 { return false }
+    c.paper[0].did.push(what)
+    true
+}
+priv fn Jotter.room(mut p: Jotter, size: u64) -> Span_ {
+    let s = Span_ { at: p.next, size }
+    p.next = (p.next + size + 131072) / 256 * 256
+    p.did.push(.Room(s))
+    s
+}
+
+/// A compiled program.
+@derive(Copy)
+pub struct Kernel { priv func: u64, priv module: u64, priv threads: u32, priv shared: u32, priv addresses: u64, priv counts: u64, pub registers: u64 }
+
+/// Memory on the card. `at` is its address there, which programs may add to.
+@derive(Copy)
+pub struct Span_ { pub at: u64, pub size: u64 }
+
+/// NVIDIA's library, or 0.
+priv fn cuda_library() -> u64 needs { Cudas } {
+    // As with Vulkan, only Windows' own folder is searched, where the graphics driver puts it.
+    if std.os.target() is .Windows { return Sys.load_library(c"nvcuda.dll", 0, 0x800) }
+    if std.os.target() is .Linux { return Sys.dlopen(c"libcuda.so.1", 2) }
+    0
+}
+priv fn cuda_fun(lib: u64, name: std.ffi.CStr) -> u64 needs { Cudas } fails { GpuFailure } {
+    let fp: u64 = 0
+    if std.os.target() is .Windows { fp = Sys.get_address(lib, name) }
+    if std.os.target() is .Linux { fp = Sys.dlsym(lib, name) }
+    if fp == 0 { fail GpuFailure { what: "the NVIDIA driver is too old for blama's CUDA" } }
+    fp
+}
+
+priv fn cuda_check(code: i32, what: str) fails { GpuFailure } {
+    if code == 0 { return }
+    let why = match code {
+        2 => "out of memory", 3 => "the driver isn't ready", 100 => "no NVIDIA card", 201 => "no context", 218 => "the driver can't read the program",
+        222 => "the driver doesn't know this version of PTX", 700 => "a program used memory outside its own", 702 => "the card took too long", _ => "CUDA error $code",
+    }
+    fail GpuFailure { what: "$what: $why" }
+}
+
+/// Opens NVIDIA card `nth`. Fails, without harm, where there is none.
+pub fn Cuda.open(nth: u64) -> Cuda needs { Cudas } fails { GpuFailure } {
+    let lib = cuda_library()
+    if lib == 0 { fail GpuFailure { what: "there is no NVIDIA driver with CUDA" } }
+    let nest = Nest { base: Sys.calloc(std.ffi.CSize.from_u64(NEST), std.ffi.CSize.from_u64(1)), used: 0 }
+    if nest.base == 0 { fail GpuFailure { what: "out of memory" } }
+    cuda_check(CudaCall.n1(cuda_fun(lib, c"cuInit")?, 0), "starting CUDA")?
+    let out = nest.put<u64>(0)
+    cuda_check(CudaCall.c1(cuda_fun(lib, c"cuDriverGetVersion")?, out), "asking for the driver's version")?
+    let version = peek<u32>(out).to_u64()
+    cuda_check(CudaCall.device(cuda_fun(lib, c"cuDeviceGet")?, out, nth.to_i32()), "looking for NVIDIA card $nth")?
+    let dev = peek<i32>(out)
+    let room = nest.room(256)
+    cuda_check(CudaCall.called(cuda_fun(lib, c"cuDeviceGetName")?, room, 256, dev), "asking for the card's name")?
+    let name: Vec<u8> = []
+    for i: u64 in 0..256 { let b = peek<u8>(room + i); if b == 0 { break }; name.push(b) }
+    cuda_check(CudaCall.of_device(cuda_fun(lib, c"cuDeviceTotalMem_v2")?, out, dev), "asking for the card's memory")?
+    let memory = peek<u64>(out)
+    let ask = cuda_fun(lib, c"cuDeviceGetAttribute")?
+    let facts: [u64; 4] = [0, 0, 0, 0]
+    // Cores, the most a group can share if a program asks for it, and the two halves of its generation.
+    for (i, what) in [(0u64, 16i32), (1, 97), (2, 75), (3, 76)] {
+        std.ffi.MutPtr.from_raw<u32>(out).write(0)
+        cuda_check(CudaCall.about(ask, out, what, dev), "asking what the card can do")?
+        facts[i] = peek<u32>(out).to_u64()
+    }
+    let call = CudaCalls {
+        alloc: cuda_fun(lib, c"cuMemAlloc_v2")?, free: cuda_fun(lib, c"cuMemFree_v2")?, put: cuda_fun(lib, c"cuMemcpyHtoD_v2")?, take: cuda_fun(lib, c"cuMemcpyDtoH_v2")?,
+        copy: cuda_fun(lib, c"cuMemcpyDtoD_v2")?, fill: cuda_fun(lib, c"cuMemsetD32_v2")?, load: cuda_fun(lib, c"cuModuleLoadDataEx")?, find: cuda_fun(lib, c"cuModuleGetFunction")?,
+        set: cuda_fun(lib, c"cuFuncSetAttribute")?, ask: cuda_fun(lib, c"cuFuncGetAttribute")?, launch: cuda_fun(lib, c"cuLaunchKernel")?, finish: cuda_fun(lib, c"cuCtxSynchronize")?,
+        event: cuda_fun(lib, c"cuEventCreate")?, note: cuda_fun(lib, c"cuEventRecord")?, between: cuda_fun(lib, c"cuEventElapsedTime")?, current: cuda_fun(lib, c"cuCtxSetCurrent")?,
+        unload: cuda_fun(lib, c"cuModuleUnload")?, pin: cuda_fun(lib, c"cuMemAllocHost_v2")?, unpin: cuda_fun(lib, c"cuMemFreeHost")?,
+        put_later: cuda_fun(lib, c"cuMemcpyHtoDAsync_v2")?, take_later: cuda_fun(lib, c"cuMemcpyDtoHAsync_v2")?,
+        wait: cuda_fun(lib, c"cuEventSynchronize")?, let_go: cuda_fun(lib, c"cuDevicePrimaryCtxRelease_v2")?,
+    }
+    cuda_check(CudaCall.of_device(cuda_fun(lib, c"cuDevicePrimaryCtxRetain")?, out, dev), "opening the card")?
+    let c = Cuda {
+        nest, call, context: peek<u64>(out), dev, name: std.text.from_utf8_lossy(name), version, memory, held: 0, spare: 0, cores: facts[0], shared: facts[1], kind: facts[2] * 10 + facts[3],
+        events: [], names: [], timing: false, spent: [], paper: [],
+    }
+    c.use_here()?
+    c.spare = c.free()?
+    c
+}
+
+/// How many bytes of the card nobody uses right now.
+pub fn Cuda.free(mut c: Cuda) -> u64 needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() > 0 { return c.spare }
+    let two = c.nest.room(16)
+    cuda_check(CudaCall.c2(cuda_fun(cuda_library(), c"cuMemGetInfo_v2")?, two, two + 8), "asking for the card's free memory")?
+    peek<u64>(two)
+}
+
+/// Makes the calling thread the one that uses the card.
+pub fn Cuda.use_here(c: Cuda) needs { Cudas } fails { GpuFailure } { if c.paper.len() == 0 { cuda_check(CudaCall.c1(c.call.current, c.context), "switching to the card")? } }
+
+/// Gives back the card with everything on it. Nothing else may be asked of `c` after that.
+pub fn Cuda.close(move c: Cuda) needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() > 0 { return }
+    c.finish()?
+    cuda_check(CudaCall.let_go(c.call.let_go, c.dev), "closing the card")?
+    Sys.free(c.nest.base)
+}
+
+pub fn Cuda.span(mut c: Cuda, size: u64) -> Span_ needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() > 0 { c.held += size; return c.paper[0].room(size) }
+    let out = c.nest.put<u64>(0)
+    cuda_check(CudaCall.c2(c.call.alloc, out, std.num.max(size, 16)), "setting aside $size bytes on the card")?
+    c.held += size
+    Span_ { at: peek<u64>(out), size }
+}
+/// Waits for the card first, since it may still use that memory.
+pub fn Cuda.drop_span(mut c: Cuda, s: Span_) needs { Cudas } fails { GpuFailure } {
+    if c.noted(.Drop(s)) { c.held -= s.size; return }
+    c.finish()?
+    cuda_check(CudaCall.c1(c.call.free, s.at), "giving memory back")?
+    c.held -= s.size
+}
+
+/// Copies between this computer and the card, `at` bytes into `s`, after what the card was told to do before. When
+/// they return, the numbers here may be changed or used.
+pub fn Cuda.write(mut c: Cuda, s: Span_, at: u64, bytes: [u8]) needs { Cudas } fails { GpuFailure } {
+    assert at + bytes.len() <= s.size
+    if c.paper.len() > 0 {
+        assert bytes.len() % 4 == 0
+        let _ = c.noted(.Give { at: s.at + at, words: [word_at(bytes, i * 4) for i in 0..bytes.len() / 4] })
+        return
+    }
+    let i: u64 = 0
+    // Through the nest, which has a fixed address.
+    while i < bytes.len() {
+        let n = std.num.min(bytes.len() - i, NEST / 2)
+        let room = c.nest.room(n)
+        let _ = Sys.give(room, bytes[i..i + n], std.ffi.CSize.from_u64(n))
+        cuda_check(CudaCall.c3(c.call.put, s.at + at + i, room, n), "copying to the card")?
+        i += n
+    }
+}
+pub fn Cuda.write_f32(mut c: Cuda, s: Span_, at: u64, numbers: [f32]) needs { Cudas } fails { GpuFailure } {
+    assert at + numbers.len() * 4 <= s.size
+    if c.noted(.Give { at: s.at + at, words: [v.to_bits() for v in numbers] }) { return }
+    let i: u64 = 0
+    while i < numbers.len() {
+        let n = std.num.min(numbers.len() - i, NEST / 8)
+        let room = c.nest.room(n * 4)
+        let _ = Sys.give_f32(room, numbers[i..i + n], std.ffi.CSize.from_u64(n * 4))
+        cuda_check(CudaCall.c3(c.call.put, s.at + at + i * 4, room, n * 4), "copying to the card")?
+        i += n
+    }
+}
+pub fn Cuda.read_f32(mut c: Cuda, s: Span_, at: u64, count: u64) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+    assert at + count * 4 <= s.size
+    let all: Vec<f32> = Vec.filled(count, 0.0)
+    if c.paper.len() > 0 { return all }
+    let i: u64 = 0
+    while i < count {
+        let n = std.num.min(count - i, NEST / 8)
+        let room = c.nest.room(n * 4)
+        cuda_check(CudaCall.c3(c.call.take, room, s.at + at + i * 4, n * 4), "copying from the card")?
+        let _ = Sys.take_f32(mut all.items.slice_mut(i, i + n), room, std.ffi.CSize.from_u64(n * 4))
+        i += n
+    }
+    all
+}
+/// Copies on the card itself. The two places may not overlap.
+pub fn Cuda.carry(mut c: Cuda, a: Span_, at: u64, b: Span_, to: u64, size: u64) needs { Cudas } fails { GpuFailure } {
+    assert at + size <= a.size && to + size <= b.size
+    if c.noted(.Copy { from: a.at + at, to: b.at + to, size }) { return }
+    cuda_check(CudaCall.c3(c.call.copy, b.at + to, a.at + at, size), "copying on the card")?
+}
+/// Memory of this computer that the card can reach by itself. Its `at` is no address on the card.
+pub struct Near_ { priv at: u64, pub size: u64 }
+pub fn Cuda.near(mut c: Cuda, size: u64) -> Near_ needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() > 0 { return Near_ { at: c.paper[0].room(size).at, size } }
+    let out = c.nest.put<u64>(0)
+    cuda_check(CudaCall.c2(c.call.pin, out, std.num.max(size, 16)), "setting aside $size bytes here")?
+    Near_ { at: peek<u64>(out), size }
+}
+pub fn Cuda.drop_near(mut c: Cuda, move n: Near_) needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() > 0 { return }
+    c.finish()?
+    cuda_check(CudaCall.c1(c.call.unpin, n.at), "giving memory back")?
+}
+/// Copies between that and the card as one more step in order, without waiting for it. What is in `n` counts
+/// only after `finish`, and may not be changed before that.
+pub fn Cuda.bring(mut c: Cuda, n: Near_, at: u64, s: Span_, to: u64, size: u64) needs { Cudas } fails { GpuFailure } {
+    assert at + size <= n.size && to + size <= s.size
+    if c.noted(.Copy { from: n.at + at, to: s.at + to, size }) { return }
+    cuda_check(CudaCall.c4(c.call.put_later, s.at + to, n.at + at, size, 0), "copying to the card")?
+}
+pub fn Cuda.keep(mut c: Cuda, s: Span_, at: u64, n: Near_, to: u64, size: u64) needs { Cudas } fails { GpuFailure } {
+    assert at + size <= s.size && to + size <= n.size
+    if c.noted(.Copy { from: s.at + at, to: n.at + to, size }) { return }
+    cuda_check(CudaCall.c4(c.call.take_later, n.at + to, s.at + at, size, 0), "copying from the card")?
+}
+/// Copies between two such memories, at once.
+pub fn Cuda.pass_on(mut c: Cuda, a: Near_, at: u64, b: Near_, to: u64, size: u64) needs { Cudas } {
+    assert at + size <= a.size && to + size <= b.size
+    if c.noted(.Copy { from: a.at + at, to: b.at + to, size }) { return }
+    let _ = Sys.shift(b.at + to, a.at + at, std.ffi.CSize.from_u64(size))
+}
+/// Puts `numbers` at `at` in `n`. Nothing the card was told before may still use them there.
+pub fn Cuda.lay(mut c: Cuda, n: Near_, at: u64, numbers: [f32]) needs { Cudas } {
+    assert at + numbers.len() * 4 <= n.size
+    if c.noted(.Give { at: n.at + at, words: [v.to_bits() for v in numbers] }) { return }
+    let _ = Sys.give_f32(n.at + at, numbers, std.ffi.CSize.from_u64(numbers.len() * 4))
+}
+
+/// The same with bytes, a multiple of 4.
+pub fn Cuda.lay_bytes(mut c: Cuda, n: Near_, at: u64, bytes: [u8]) needs { Cudas } {
+    assert at + bytes.len() <= n.size && bytes.len() % 4 == 0
+    if c.paper.len() > 0 {
+        let _ = c.noted(.Give { at: n.at + at, words: [word_at(bytes, i * 4) for i in 0..bytes.len() / 4] })
+        return
+    }
+    let _ = Sys.give(n.at + at, bytes, std.ffi.CSize.from_u64(bytes.len()))
+}
+
+/// A point in the order of steps that this computer can wait for.
+@derive(Copy)
+pub struct Moment_ { priv event: u64 }
+pub fn Cuda.moment(mut c: Cuda) -> Moment_ needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() > 0 { return Moment_ { event: 0 } }
+    let out = c.nest.put<u64>(0)
+    cuda_check(CudaCall.event(c.call.event, out, 0), "getting a clock")?
+    Moment_ { event: peek<u64>(out) }
+}
+/// From now on `m` is when everything told so far is done.
+pub fn Cuda.set_moment(c: Cuda, m: Moment_) needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() == 0 { cuda_check(CudaCall.c2(c.call.note, m.event, 0), "marking a point to wait for")? }
+}
+/// Waits for it. One that was never set is over.
+pub fn Cuda.wait_for(c: Cuda, m: Moment_) needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() == 0 { cuda_check(CudaCall.c1(c.call.wait, m.event), "waiting for the card")? }
+}
+
+/// Fills `count` words of `s` with `what`, `at` bytes in.
+pub fn Cuda.fill(mut c: Cuda, s: Span_, at: u64, what: u32, count: u64) needs { Cudas } fails { GpuFailure } {
+    assert at + count * 4 <= s.size
+    if c.paper.len() > 0 {
+        let _ = c.noted(.Give { at: s.at + at, words: Vec.filled(count, what) })
+        return
+    }
+    cuda_check(CudaCall.fill(c.call.fill, s.at + at, what, std.ffi.CSize.from_u64(count)), "filling memory")?
+}
+
+/// Has the driver compile a program. It keeps the result on disk, so that later starts are quick.
+pub fn Cuda.load(mut c: Cuda, p: Program) -> Kernel needs { Cudas } fails { GpuFailure } {
+    if p.shared > c.shared { fail GpuFailure { what: "${p.name}: the card's groups share ${c.shared} bytes at most, not ${p.shared}" } }
+    let addresses: u64 = 0
+    for t in p.takes { if t == "b64" { addresses += 1 } }
+    if c.paper.len() > 0 {
+        let k = Kernel { func: c.paper[0].programs.len(), module: 0, threads: p.threads.to_u32(), shared: p.shared.to_u32(), addresses, counts: p.takes.len() - addresses, registers: 0 }
+        c.paper[0].programs.push(p.clone())
+        return k
+    }
+    // The text with a zero at its end, and room for what the driver has to say about it. The nest is too small for these.
+    let (size, log) = (p.text.len(), 8192u64)
+    let room = Sys.calloc(std.ffi.CSize.from_u64(size + 1 + log), std.ffi.CSize.from_u64(1))
+    if room == 0 { fail GpuFailure { what: "out of memory" } }
+    let _ = Sys.give(room, std.bytes.of_str(p.text), std.ffi.CSize.from_u64(size))
+    let said = room + size + 1
+    // The errors' buffer (5) and its size (6). A value takes the place of a pointer.
+    let options = c.nest.put<[u32; 2]>([5, 6])
+    let values = c.nest.put<[u64; 2]>([said, log])
+    let out = c.nest.put<u64>(0)
+    let code = CudaCall.load(c.call.load, out, room, 2, options, values)
+    let why: Vec<u8> = []
+    if code != 0 { for i in 0..log - 1 { let b = peek<u8>(said + i); if b == 0 { break }; why.push(b) } }
+    Sys.free(room)
+    cuda_check(code, "compiling ${p.name} (${std.text.from_utf8_lossy(why)})")?
+    let module = peek<u64>(out)
+    cuda_check(CudaCall.find(c.call.find, out, module, c"go"), "finding ${p.name}")?
+    let func = peek<u64>(out)
+    if p.shared > 0 { cuda_check(CudaCall.set(c.call.set, func, 8, p.shared.to_i32()), "letting groups of ${p.name} share ${p.shared} bytes")? }
+    std.ffi.MutPtr.from_raw<u32>(out).write(0)
+    cuda_check(CudaCall.ask(c.call.ask, out, 4, func), "asking about ${p.name}")?
+    let registers = peek<u32>(out).to_u64()
+    std.ffi.MutPtr.from_raw<u32>(out).write(0)
+    cuda_check(CudaCall.ask(c.call.ask, out, 0, func), "asking about ${p.name}")?
+    if peek<u32>(out).to_u64() < p.threads { fail GpuFailure { what: "${p.name}: the card can't run ${p.threads} threads with $registers registers each" } }
+    Kernel { func, module, threads: p.threads.to_u32(), shared: p.shared.to_u32(), addresses, counts: p.takes.len() - addresses, registers }
+}
+pub fn Cuda.unload(mut c: Cuda, k: Kernel) needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() > 0 { return }
+    c.finish()?
+    cuda_check(CudaCall.c1(c.call.unload, k.module), "forgetting a program")?
+}
+
+/// Starts `x` by `y` groups of `k`, after everything before is done. Doesn't wait for them.
+pub fn Cuda.run(mut c: Cuda, k: Kernel, addresses: [u64], counts: [u32], x: u64, y: u64) needs { Cudas } fails { GpuFailure } {
+    assert addresses.len() == k.addresses && counts.len() == k.counts
+    if x == 0 || y == 0 { return }
+    if c.noted(.Run { program: k.func, addresses: addresses.to_vec(), counts: counts.to_vec(), x, y }) { return }
+    // The driver wants an address for each parameter, and copies them all before it returns.
+    let all = addresses.len() + counts.len()
+    let args = c.nest.room(all * 16)
+    for i in 0..all {
+        let at = args + (all + i) * 8
+        if i < addresses.len() { std.ffi.MutPtr.from_raw<u64>(at).write(addresses[i]) } else { std.ffi.MutPtr.from_raw<u32>(at).write(counts[i - addresses.len()]) }
+        std.ffi.MutPtr.from_raw<u64>(args + i * 8).write(at)
+    }
+    cuda_check(CudaCall.launch(c.call.launch, k.func, x.to_u32(), y.to_u32(), 1, k.threads, 1, 1, k.shared, 0, args, 0), "starting a step")?
+}
+
+/// Waits until the card has done everything.
+pub fn Cuda.finish(c: Cuda) needs { Cudas } fails { GpuFailure } { if c.paper.len() == 0 { cuda_check(CudaCall.c0(c.call.finish), "waiting for the card")? } }
+
+/// Starts to time steps. From here on, `mark` notes the end of a step, and `add_up` adds the times to `spent`.
+pub fn Cuda.time_steps(mut c: Cuda) needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() > 0 { return }
+    c.timing = true
+    c.names.clear()
+    c.mark("")?
+}
+pub fn Cuda.stop_timing(mut c: Cuda) { c.timing = false; c.names.clear(); c.spent.clear() }
+pub fn Cuda.mark(mut c: Cuda, what: str) needs { Cudas } fails { GpuFailure } {
+    if !c.timing { return }
+    if c.names.len() == c.events.len() {
+        let out = c.nest.put<u64>(0)
+        cuda_check(CudaCall.event(c.call.event, out, 0), "getting a clock")?
+        c.events.push(peek<u64>(out))
+    }
+    cuda_check(CudaCall.c2(c.call.note, c.events[c.names.len()], 0), "reading the card's clock")?
+    c.names.push(what.clone())
+}
+/// Waits for the card, and starts anew with a first moment.
+pub fn Cuda.add_up(mut c: Cuda) needs { Cudas } fails { GpuFailure } {
+    if !c.timing { return }
+    c.finish()?
+    let out = c.nest.put<f32>(0.0)
+    for i in 1..c.names.len() {
+        cuda_check(CudaCall.c3(c.call.between, out, c.events[i - 1], c.events[i]), "reading the card's clock")?
+        let took = (peek<f32>(out).to_f64() * 1000000.0).to_u64()
+        let known = false
+        for s in mut c.spent { if s.0 == c.names[i] { s.1 += took; known = true } }
+        if !known { c.spent.push((c.names[i].clone(), took)) }
+    }
+    c.names.clear()
+    c.mark("")?
+}
+
+priv fn word_at(d: [u8], at: u64) -> u32 { d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16 | d[at + 3].to_u32() << 24 }

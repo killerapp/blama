@@ -1,0 +1,642 @@
+namespace blama
+
+/// The file needs something this engine doesn't do.
+@derive(Show)
+pub struct Unsupported { pub what: str }
+
+@derive(Copy, Eq)
+pub enum Family { Llama, MuseGlimmer, Nemotron }
+
+@derive(Copy)
+pub struct Shape {
+    pub family: Family
+    pub layers: u64
+    pub width: u64
+    pub hidden: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub head: u64
+    pub words: u64
+    pub train_ctx: u64
+    pub eps: f32
+    pub window: u64
+    pub logit_scale: f32
+    pub logit_cap: f32
+}
+
+/// The matrices of a layer that a LoRA can adjust.
+@derive(Copy, Eq)
+pub enum Spot { Q, K, V, O, Up, Gate, Down, AttnGate }
+
+/// A LoRA's adjustment to one matrix: `b` times `a` times the input is added to its result.
+/// Both live in `Model.extra`.
+@derive(Copy)
+pub struct Bend { pub part: Spot, pub a: Tensor, pub b: Tensor }
+
+pub struct Layer {
+    pub bends: Vec<Bend>
+    pub q: Tensor, pub k: Tensor, pub v: Tensor, pub o: Tensor
+    pub up: Tensor, pub gate: Tensor, pub down: Tensor
+    pub attn_gate: Option<Tensor>
+    pub attn_norm: Vec<f32>, pub ffn_norm: Vec<f32>
+    pub attn_post: Vec<f32>, pub ffn_post: Vec<f32>
+    pub q_norm: Vec<f32>, pub k_norm: Vec<f32>
+    /// Attends only to the last `Shape.window` tokens.
+    pub sliding: bool
+}
+
+pub struct Model {
+    pub shape: Shape
+    pub vocab: Vocab
+    pub embed: Tensor
+    pub out: Tensor
+    pub out_norm: Vec<f32>
+    pub layers: Vec<Layer>
+    /// How far each pair of values turns per position.
+    pub turn: Vec<f32>
+    /// Whether the file's chat template is the one of Glimmer 1.5, the only one with tools here.
+    pub calls_tools: bool
+    /// The LoRA's numbers, if one is loaded.
+    pub extra: Vec<u8>
+    /// The pictures it was shown.
+    pub pictures: Album = Album {}
+    /// The layers of a hybrid Nemotron, which are of other kinds than `layers`; that is empty then.
+    pub hybrid: Vec<Hybrid> = []
+}
+
+pub struct Reader { pub info: gguf.Info }
+
+pub fn Reader.find(f: Reader, d: [u8], name: str) -> Option<Tensor> fails { Unsupported } {
+    let .Some(t) = gguf.find_tensor(d, f.info, name) else { return .None }
+    let .Some(kind) = Kind.from_ggml(t.elem_type) else { fail Unsupported { what: "number format ${t.elem_type} (tensor $name)" } }
+    let .Some(span) = gguf.tensor_data_span(f.info, t) else { fail Unsupported { what: "position of tensor $name" } }
+    if t.dims[0] % kind.span() != 0 { fail Unsupported { what: "row length of $name" } }
+    .Some(Tensor { kind, at: span.offset, cols: t.dims[0], rows: t.dims[1] })
+}
+
+pub fn Reader.need(f: Reader, d: [u8], name: str) -> Tensor fails { Unsupported } {
+    match f.find(d, name)? { .Some(t) => t, .None => fail Unsupported { what: "file without $name" } }
+}
+
+pub fn Reader.numbers(f: Reader, d: [u8], name: str) -> Vec<f32> fails { Unsupported } {
+    let out: Vec<f32> = []
+    read_row(d, f.need(d, name)?, 0, mut out)
+    out
+}
+
+/// The largest of the numbers under `key`, which has one for every layer.
+priv fn most_of(d: [u8], key: str) -> u64 {
+    let .Some(e) = gguf.find_kv(d, key) else { return 0 }
+    let .Some(a) = e.as_array_info(d) else { return (gguf.get_u32(d, key) ?? 0).to_u64() }
+    let most: u64 = 0
+    for i in 0..a.count { most = std.num.max(most, word(d, a.data_offset + i * 4).to_u64()) }
+    most
+}
+
+priv fn turns(base: f32, head: u64) -> Vec<f32> {
+    // ggml multiplies its way along the pairs, so this does too.
+    let step = std.f32.pow(base, -2.0 / head.to_f32())
+    let out: Vec<f32> = []
+    let v: f32 = 1.0
+    for _i in 0..head / 2 { out.push(v); v = v * step }
+    out
+}
+
+pub fn Model.load(d: [u8]) -> Model fails { Unsupported } {
+    let info = gguf.inspect(d, d.len())
+    if !info.is_ok() { fail Unsupported { what: "damaged or incomplete GGUF file" } }
+    let arch = gguf.get_str(d, "general.architecture") ?? ""
+    let family: Family = if arch == "llama" { .Llama } else if arch == "muse-glimmer" { .MuseGlimmer } else if arch == "nemotron_h" { .Nemotron } else { fail Unsupported { what: "model family $arch" } }
+    if (gguf.get_u32(d, "$arch.expert_count") ?? 0) > 0 { fail Unsupported { what: "mixture-of-experts models" } }
+    if (gguf.get_str(d, "$arch.rope.scaling.type") ?? "none") != "none" { fail Unsupported { what: "stretched context (rope scaling)" } }
+    let f = Reader { info }
+    let embed = f.need(d, "token_embd.weight")?
+    let width = (gguf.get_u32(d, "$arch.embedding_length") ?? 0).to_u64()
+    let heads = (gguf.get_u32(d, "$arch.attention.head_count") ?? 0).to_u64()
+    if heads == 0 || width == 0 || embed.cols != width { fail Unsupported { what: "model shape" } }
+    let head = (gguf.get_u32(d, "$arch.attention.key_length") ?? (width / heads).to_u32()).to_u64()
+    let usual = gguf.get_f32(d, "$arch.rope.freq_base") ?? 10000.0
+    let base = if family == .MuseGlimmer { gguf.get_f32(d, "$arch.rope.freq_base_swa") ?? usual } else { usual }
+    let shape = Shape {
+        family, width, heads, head,
+        layers: if family == .Nemotron { 0 } else { (gguf.get_u32(d, "$arch.block_count") ?? 0).to_u64() },
+        hidden: (gguf.get_u32(d, "$arch.feed_forward_length") ?? 0).to_u64(),
+        // A Nemotron names its key heads layer by layer, with 0 where a layer doesn't attend.
+        kv_heads: if family == .Nemotron { most_of(d, "$arch.attention.head_count_kv") } else { (gguf.get_u32(d, "$arch.attention.head_count_kv") ?? heads.to_u32()).to_u64() },
+        words: embed.rows,
+        train_ctx: (gguf.get_u32(d, "$arch.context_length") ?? 2048).to_u64(),
+        eps: gguf.get_f32(d, "$arch.attention.layer_norm_rms_epsilon") ?? 1e-5,
+        window: (gguf.get_u32(d, "$arch.attention.sliding_window") ?? 0).to_u64(),
+        logit_scale: gguf.get_f32(d, "$arch.logit_scale") ?? 1.0,
+        logit_cap: gguf.get_f32(d, "$arch.final_logit_softcapping") ?? 0.0,
+    }
+    let glimmer = family == .MuseGlimmer
+    let turn = turns(base, head)
+    if f.find(d, "rope_freqs.weight")? is .Some(_) {
+        let by = f.numbers(d, "rope_freqs.weight")?
+        for i in 0..turn.len() { turn[i] = turn[i] / by[i] }
+    }
+    let pattern: Option<u64> = if gguf.find_kv(d, "$arch.attention.sliding_window_pattern") is .Some(e) {
+        if e.as_array_info(d) is .Some(a) { .Some(a.data_offset) } else { .None }
+    } else { .None }
+    let layers: Vec<Layer> = []
+    for i in 0..shape.layers {
+        let p = "blk.$i"
+        layers.push(Layer {
+            bends: [],
+            q: f.need(d, "$p.attn_q.weight")?, k: f.need(d, "$p.attn_k.weight")?, v: f.need(d, "$p.attn_v.weight")?, o: f.need(d, "$p.attn_output.weight")?,
+            up: f.need(d, "$p.ffn_up.weight")?, gate: f.need(d, "$p.ffn_gate.weight")?, down: f.need(d, "$p.ffn_down.weight")?,
+            attn_gate: if glimmer { .Some(f.need(d, "$p.attn_gate.weight")?) } else { .None },
+            attn_norm: f.numbers(d, "$p.attn_norm.weight")?, ffn_norm: f.numbers(d, "$p.ffn_norm.weight")?,
+            attn_post: if glimmer { f.numbers(d, "$p.post_attention_norm.weight")? } else { [] },
+            ffn_post: if glimmer { f.numbers(d, "$p.post_ffw_norm.weight")? } else { [] },
+            q_norm: if glimmer { f.numbers(d, "$p.attn_q_norm.weight")? } else { [] },
+            k_norm: if glimmer { f.numbers(d, "$p.attn_k_norm.weight")? } else { [] },
+            sliding: glimmer && (if pattern is .Some(at) { d[at + i] != 0 } else { i % 4 != 3 }),
+        })
+    }
+    let out: Tensor = match f.find(d, "output.weight")? { .Some(t) => t, .None => embed }
+    let hybrid: Vec<Hybrid> = []
+    if family == .Nemotron {
+        if shape.kv_heads == 0 || heads % shape.kv_heads != 0 { fail Unsupported { what: "model shape" } }
+        hybrid.push(Hybrid.load(f, d, shape)?)
+    }
+    Model {
+        hybrid,
+        shape, embed, out, layers, turn,
+        extra: [],
+        calls_tools: glimmer && (gguf.get_str(d, "tokenizer.chat_template") ?? "").contains("reasoning_effort_map"),
+        out_norm: f.numbers(d, "output_norm.weight")?,
+        vocab: Vocab.load(d)?,
+    }
+}
+
+/// How many tokens to read at once. A processor gains nothing from more, and answers sooner to a
+/// client that hangs up.
+pub fn Memory.stride(mem: Memory) -> u64 { if mem.cuda.len() > 0 { mem.cuda[0].batch } else if mem.on_card() { BATCH } else { 32 } }
+
+priv const PARTS: [(str, Spot); 8] = [
+    ("attn_q", .Q), ("attn_k", .K), ("attn_v", .V), ("attn_output", .O),
+    ("ffn_up", .Up), ("ffn_gate", .Gate), ("ffn_down", .Down), ("attn_gate", .AttnGate),
+]
+
+pub fn Layer.part(y: Layer, p: Spot) -> Option<Tensor> {
+    match p {
+        .Q => .Some(y.q), .K => .Some(y.k), .V => .Some(y.v), .O => .Some(y.o),
+        .Up => .Some(y.up), .Gate => .Some(y.gate), .Down => .Some(y.down), .AttnGate => y.attn_gate,
+    }
+}
+
+/// Adds a LoRA from the GGUF file `d`, at `strength` times its own scale. Fails rather than leave
+/// out a part of it.
+pub fn Model.adapt(mut m: Model, d: [u8], strength: f32) fails { Unsupported } {
+    let info = gguf.inspect(d, d.len())
+    if !info.is_ok() { fail Unsupported { what: "damaged or incomplete LoRA file" } }
+    if (gguf.get_str(d, "adapter.type") ?? "") != "lora" { fail Unsupported { what: "the LoRA file, which isn't a GGUF LoRA" } }
+    let arch = gguf.get_str(d, "general.architecture") ?? ""
+    if m.shape.family == .Nemotron { fail Unsupported { what: "a LoRA for a Nemotron" } }
+    let ours = if m.shape.family == .MuseGlimmer { "muse-glimmer" } else { "llama" }
+    if arch != ours { fail Unsupported { what: "a LoRA for $arch with a $ours model" } }
+    let alpha = gguf.get_f32(d, "adapter.lora.alpha") ?? 0.0
+    let f = Reader { info }
+    let used: u64 = 0
+    for i in 0..m.layers.len() {
+        for (name, part) in PARTS {
+            let .Some(a) = f.find(d, "blk.$i.$name.weight.lora_a")? else { continue }
+            let b = f.need(d, "blk.$i.$name.weight.lora_b")?
+            let .Some(whole) = m.layers[i].part(part) else { fail Unsupported { what: "a LoRA for $name" } }
+            if a.cols != whole.cols || b.rows != whole.rows || a.rows != b.cols || a.rows == 0 { fail Unsupported { what: "the LoRA's shape for blk.$i.$name" } }
+            // As in llama.cpp, an alpha of 0 means no scale of its own.
+            let k = if alpha == 0.0 { strength } else { strength * alpha / a.rows.to_f32() }
+            // A card takes 4 or 16 of the numbers in between at a time, so there are zeros up to there.
+            let rank = if a.rows <= 4 { 4 } else { (a.rows + 15) / 16 * 16 }
+            let a = unpack(mut m.extra, d, a, 1.0, rank, a.cols)
+            let b = unpack(mut m.extra, d, b, k, b.rows, rank)
+            m.layers[i].bends.push(Bend { part, a, b })
+            used += 2
+        }
+    }
+    if used == 0 || used != f.info.tensor_count { fail Unsupported { what: "the LoRA, which changes parts blama can't adjust" } }
+}
+
+/// Appends `t`, times `k`, as 32-bit floats, with zeros after it to make it `rows` by `cols`.
+priv fn unpack(mut all: Vec<u8>, d: [u8], t: Tensor, k: f32, rows: u64, cols: u64) -> Tensor {
+    let at = all.len()
+    for r in 0..rows {
+        let row: Vec<f32> = []
+        if r < t.rows { read_row(d, t, r, mut row) }
+        while row.len() < cols { row.push(0.0) }
+        for v in row {
+            let w = (v * k).to_bits()
+            for i: u32 in 0..4 { all.push(((w >> (i * 8)) & 255).to_u8()) }
+        }
+    }
+    Tensor { kind: .F32, at, cols, rows }
+}
+
+/// One of a layer's matrices times `n` vectors, with the LoRA's adjustment if there is one.
+priv fn Model.times(m: Model, d: [u8], y: Layer, part: Spot, t: Tensor, x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = mul(d, t, x, n)
+    for b in y.bends {
+        if b.part == part {
+            let small = mul(m.extra, b.a, x, n)
+            let more = mul(m.extra, b.b, small, n)
+            axpy(mut out.items.slice_mut(0, n * t.rows), 1.0, more)
+        }
+    }
+    out
+}
+
+/// Everything the model remembers of the conversation so far.
+///
+/// Layers that run on a GPU keep their part there. Room on a GPU is for one conversation, so a
+/// `Memory` that has a GPU is rewound and used again, not replaced. `gpu` holds one GPU or none, and so does `cuda`, which has all
+/// layers on an NVIDIA card. Only one of them is ever there. Next to `cuda` there may be `looker`, a GPU that only looks
+/// at pictures.
+pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>>, pub gpu: Vec<Gpu>, pub cuda: Vec<CudaModel>, pub looker: Vec<Gpu>, pub recurrent: Vec<Trace> }
+
+pub fn Memory.new(m: Model, move gpu: Vec<Gpu>) -> Memory {
+    let keys: Vec<Vec<f32>> = []
+    let values: Vec<Vec<f32>> = []
+    for _i in 0..m.shape.layers { keys.push([]); values.push([]) }
+    let recurrent = if m.hybrid.len() > 0 { m.hybrid[0].fresh() } else { [] }
+    Memory { len: 0, keys, values, gpu: move gpu, cuda: [], looker: [], recurrent }
+}
+
+/// Whether a card does the last layers, and so answers with the likeliest tokens.
+pub fn Memory.on_card(mem: Memory) -> bool { mem.gpu.len() + mem.cuda.len() > 0 }
+
+/// Which conversation it is at. Only `CudaModel` can hold several.
+pub fn Memory.who(mem: Memory) -> u64 { if mem.cuda.len() > 0 { mem.cuda[0].now } else { 0 } }
+/// Goes to conversation `who` of those on the card. All else here is about the one it is at.
+pub fn Memory.turn_to(mut mem: Memory, who: u64) {
+    if who == mem.who() { return }
+    mem.cuda[0].talks[mem.cuda[0].now].len = mem.len
+    mem.cuda[0].now = who
+    mem.len = mem.cuda[0].talks[who].len
+}
+
+/// See `Gpu.keep`.
+pub fn Memory.keep(mut mem: Memory, start: u64, taken: Vec<u64>) {
+    if mem.gpu.len() > 0 { mem.gpu[0].keep(start, taken) }
+    if mem.cuda.len() > 0 { mem.cuda[0].keep(start, taken) }
+}
+/// How the next `read` answers: see `brief` and `before` in `Gpu`.
+pub fn Memory.ask(mut mem: Memory, brief: u64, before: Vec<u64>) {
+    if mem.gpu.len() > 0 { mem.gpu[0].brief = brief; mem.gpu[0].before = before.clone() }
+    if mem.cuda.len() > 0 { mem.cuda[0].brief = brief; mem.cuda[0].before = before.clone() }
+}
+/// Every score after the `i`th token the last `read` answered for.
+pub fn Memory.row(mut mem: Memory, m: Model, i: u64) -> Vec<f32> needs { Native, CudaCall } fails { GpuFailure } {
+    if mem.cuda.len() > 0 { mem.cuda[0].row(i)? } else { mem.gpu[0].row(m, i)? }
+}
+
+/// Forgets everything after the first `n` tokens. A GPU just writes over what it forgot. If it no longer has what
+/// its layers saw there, it goes back further. Answers how many tokens are left; the rest must be read again.
+pub fn Memory.rewind(mut mem: Memory, m: Model, n: u64) -> u64 {
+    if n >= mem.len { return mem.len }
+    // A Mamba layer's state can't be turned back: it starts over, and the caller reads again.
+    if m.hybrid.len() > 0 {
+        mem.recurrent = m.hybrid[0].fresh()
+        mem.len = 0
+        return 0
+    }
+    let n = if mem.gpu.len() > 0 { mem.gpu[0].forget.rewind(n) } else if mem.cuda.len() > 0 { mem.cuda[0].talks[mem.cuda[0].now].past.forget.rewind(n) } else { n }
+    let w = m.shape.kv_heads * m.shape.head
+    for l in 0..mem.keys.len() { mem.keys[l].truncate(n * w); mem.values[l].truncate(n * w) }
+    mem.len = n
+    n
+}
+
+/// Marks this point of the conversation as one to go back to, such as the end of a prompt.
+pub fn Memory.mark(mut mem: Memory) {
+    if mem.gpu.len() > 0 { mem.gpu[0].forget.mark(mem.len) }
+    if mem.cuda.len() > 0 { mem.cuda[0].talks[mem.cuda[0].now].past.forget.mark(mem.len) }
+}
+
+/// Scales `x` to unit root-mean-square, then by `by` when it isn't empty.
+pub fn rms_norm(mut x: [f32], by: [f32], eps: f32) {
+    let sum: f64 = 0.0
+    for v in x { sum += (v * v).to_f64() }
+    let k = 1.0 / ((sum / x.len().to_f64()).to_f32() + eps).sqrt()
+    if by.len() == 0 { for i in 0..x.len() { x[i] = x[i] * k } } else { for i in 0..x.len() { x[i] = x[i] * k * by[i] } }
+}
+
+priv fn norm_all(mut x: Vec<f32>, width: u64, by: Vec<f32>, eps: f32) {
+    let n = x.len() / width
+    for t in 0..n { rms_norm(mut x.items.slice_mut(t * width, (t + 1) * width), by, eps) }
+}
+
+/// Turns each pair of values in every head by an angle that grows with position.
+priv fn rotate(mut x: Vec<f32>, heads: u64, head: u64, start: u64, turn: Vec<f32>) {
+    let n = x.len() / (heads * head)
+    for t in 0..n {
+        for i in 0..head / 2 {
+            let (s, c) = std.f32.sin_cos((start + t).to_f32() * turn[i])
+            for h in 0..heads {
+                let p = (t * heads + h) * head + i * 2
+                let a = x[p]
+                let b = x[p + 1]
+                x[p] = a * c - b * s
+                x[p + 1] = a * s + b * c
+            }
+        }
+    }
+}
+
+pub fn softmax(mut x: Vec<f32>) {
+    let top = std.f32.NEG_INFINITY
+    for v in x { if v > top { top = v } }
+    let sum: f64 = 0.0
+    for i in 0..x.len() { x[i] = (x[i] - top).exp(); sum += x[i].to_f64() }
+    let k = (1.0 / sum).to_f32()
+    for i in 0..x.len() { x[i] = x[i] * k }
+}
+
+@derive(Copy)
+pub struct Look { pub heads: u64, pub head: u64, pub share: u64, pub kw: u64, pub start: u64, pub scale: f32, pub window: u64 }
+
+/// One head's answer for one token: a blend of the values it finds most relevant.
+/// `c` counts heads across tokens.
+pub fn attend(a: Look, q: [f32], keys: [f32], values: [f32], c: u64, mut out: [f32]) {
+    let g = c % a.heads / a.share
+    let last = a.start + c / a.heads
+    let from: u64 = if last >= a.window { last + 1 - a.window } else { 0 }
+    let ask = q[c * a.head..(c + 1) * a.head]
+    let w: Vec<f32> = Vec.with_capacity(last + 1 - from)
+    for p in from..last + 1 {
+        let at = p * a.kw + g * a.head
+        w.push(dot_f32(ask, keys[at..at + a.head]) * a.scale)
+    }
+    softmax(mut w)
+    for p in from..last + 1 {
+        let at = p * a.kw + g * a.head
+        axpy(mut out, w[p - from], values[at..at + a.head])
+    }
+}
+
+/// Adds the vectors that `tokens` begin as to `x`. Those of pictures must be in the album.
+pub fn Model.embed_all(m: Model, d: [u8], tokens: [u32], mut x: Vec<f32>) {
+    let from = x.len()
+    x.reserve(tokens.len() * m.shape.width)
+    for t in tokens { if t >= PICTURED { m.pictures.piece(t, m.shape.width, mut x) } else { read_row(d, m.embed, t.to_u64(), mut x) } }
+    if m.shape.family != .MuseGlimmer { return }
+    for i in 0..tokens.len() { rms_norm(mut x.items.slice_mut(from + i * m.shape.width, from + (i + 1) * m.shape.width), [], m.shape.eps) }
+}
+
+/// Reads `tokens` after what `mem` holds. Answers next-token scores for every token read, or for
+/// the last one only. Takes at most `BATCH` tokens, or
+/// `SCORED` for all their scores.
+/// `coming` are tokens that will be read right after these. If there are any, these get no scores on a GPU, and
+/// it goes on to the next ones without a break.
+pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, coming: Vec<u32> = []) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+    let s = m.shape
+    let n = tokens.len()
+    let glimmer = s.family == .MuseGlimmer
+    let kw = s.kv_heads * s.head
+    let start = mem.len
+    let x: Vec<f32> = []
+    if mem.gpu.len() > 0 {
+        if n > 0 && std.slice.to_vec(tokens) == mem.gpu[0].prompt.coming && mem.gpu[0].prompt.ready.len() == n * s.width { std.mem.swap(mut x, mut mem.gpu[0].prompt.ready) }
+        mem.gpu[0].prompt.ready = []
+        mem.gpu[0].prompt.coming = coming.clone()
+    }
+    // An NVIDIA card makes the vectors itself, unless there are pictures among them.
+    let there = mem.cuda.len() > 0 && mem.cuda[0].knows(m, tokens)
+    if x.len() == 0 && !there { m.embed_all(d, tokens, mut x) }
+    let here: u64 = if mem.gpu.len() > 0 { mem.gpu[0].first } else if mem.cuda.len() > 0 { 0 } else { s.layers }
+    if m.hybrid.len() > 0 { m.hybrid[0].pass(d, s, mut x, n, start, mut mem.recurrent) }
+    for l in 0..here {
+        let y = m.layers.get_view(l)
+        let .Some(y) = y else { break }
+        let a = x.clone()
+        norm_all(mut a, s.width, y.attn_norm, s.eps)
+        let q = m.times(d, y, .Q, y.q, a, n)
+        let k = m.times(d, y, .K, y.k, a, n)
+        let v = m.times(d, y, .V, y.v, a, n)
+        if glimmer {
+            norm_all(mut q, s.head, y.q_norm, s.eps)
+            norm_all(mut k, s.head, y.k_norm, s.eps)
+        }
+        // Glimmer's full-attention layers get no position signal at all.
+        if !glimmer || y.sliding {
+            rotate(mut q, s.heads, s.head, start, m.turn)
+            rotate(mut k, s.kv_heads, s.head, start, m.turn)
+        }
+        mem.keys[l].append_copy(k)
+        mem.values[l].append_copy(v)
+        let keys = mem.keys[l].view_of()
+        let values = mem.values[l].view_of()
+        let mixed: Vec<f32> = Vec.filled(n * s.heads * s.head, 0.0)
+        let scale = 1.0 / s.head.to_f32().sqrt()
+        let share = s.heads / s.kv_heads
+        let sliding = y.sliding
+        let look = Look { heads: s.heads, head: s.head, share, kw, start, scale, window: if sliding { s.window } else { std.u64.MAX } }
+        if n * (start + n) * s.heads * s.head < SOLO {
+            for c in 0..n * s.heads { attend(look, q, keys, values, c, mut mixed.items.slice_mut(c * s.head, (c + 1) * s.head)) }
+        } else {
+            std.tasks.par_for_chunks_mut(mut mixed.items.slice_mut(0, n * s.heads * s.head), s.head) { c, mut out =>
+                attend(look, q, keys, values, c, mut out)
+            }
+        }
+        if y.attn_gate is .Some(gate) {
+            let open = m.times(d, y, .AttnGate, gate, a, n)
+            for i in 0..mixed.len() { mixed[i] = mixed[i] / (1.0 + (0.0 - open[i]).exp()) }
+        }
+        let o = m.times(d, y, .O, y.o, mixed, n)
+        if glimmer { norm_all(mut o, s.width, y.attn_post, 1e-8) }
+        axpy(mut x.items.slice_mut(0, n * s.width), 1.0, o)
+        let b = x.clone()
+        norm_all(mut b, s.width, y.ffn_norm, s.eps)
+        let up = m.times(d, y, .Up, y.up, b, n)
+        let gate = m.times(d, y, .Gate, y.gate, b, n)
+        for i in 0..up.len() { let z = gate[i]; up[i] = up[i] * z / (1.0 + (0.0 - z).exp()) }
+        let down = m.times(d, y, .Down, y.down, up, n)
+        if glimmer { norm_all(mut down, s.width, y.ffn_post, 1e-8) }
+        axpy(mut x.items.slice_mut(0, n * s.width), 1.0, down)
+    }
+    mem.len = start + n
+    let scores: Vec<f32> = if mem.gpu.len() > 0 {
+        mem.gpu[0].read(m, x, start, n, all, d)?
+    } else if mem.cuda.len() > 0 {
+        if there { mem.cuda[0].read_tokens(m, d, tokens, start, all, coming.len() > 0)? } else { mem.cuda[0].read(m, x, start, n, all, coming.len() > 0)? }
+    } else {
+        let from: u64 = if all { 0 } else { n - 1 }
+        let tail = std.slice.to_vec(x[from * s.width..n * s.width])
+        norm_all(mut tail, s.width, m.out_norm, s.eps)
+        mul(d, m.out, tail, n - from)
+    }
+    if glimmer && !mem.on_card() {
+        for i in 0..scores.len() {
+            let v = scores[i] * s.logit_scale
+            scores[i] = if s.logit_cap > 0.0 { (v / s.logit_cap).tanh() * s.logit_cap } else { v }
+        }
+    }
+    scores
+}
+
+/// Reads the next tokens of several conversations in one go: `bunches` says whose each part of `tokens` is, one after the other. Answers
+/// the likeliest `brief` tokens after every one of them, as `CudaModel.read` does. Only an NVIDIA card can do that. The conversation it
+/// is at stays the same.
+pub fn Model.read_together(m: Model, d: [u8], mut mem: Memory, tokens: [u32], bunches: Vec<Bunch>, brief: u64) -> Vec<f32> needs { Native, CudaCall } fails { GpuFailure } {
+    let x: Vec<f32> = []
+    if !mem.cuda[0].knows(m, tokens) { m.embed_all(d, tokens, mut x) }
+    let now = mem.who()
+    for b in bunches {
+        mem.turn_to(b.who)
+        assert mem.len == b.start
+        mem.len = b.start + b.n
+    }
+    mem.turn_to(now)
+    mem.cuda[0].brief = brief
+    let rows = try mem.cuda[0].read_together(m, d, x, if x.len() > 0 { tokens[0..0] } else { tokens }, bunches)
+    mem.cuda[0].brief = 0
+    rows?
+}
+
+/// Reads a whole prompt a few tokens at a time and answers the scores for what comes next.
+pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+    let scores: Vec<f32> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        let to = std.num.min(at + mem.stride(), ids.len())
+        scores = m.read(d, mut mem, ids[at..to], false, std.slice.to_vec(ids[to..std.num.min(to + mem.stride(), ids.len())]))?
+        at = to
+    }
+    scores
+}
+
+/// How to choose the next token, with llama.cpp's settings. A `heat` of 0 always takes the likeliest.
+@derive(Copy)
+pub struct Taste {
+    pub heat: f32 = 0.0, pub top_k: u64 = 40, pub top_p: f32 = 0.95, pub seed: u64 = 1
+    /// Tokens less than this many times as likely as the likeliest are left out.
+    pub min_p: f32 = 0.05
+    /// What a token that came up already loses. `again` divides its score or, below 0, multiplies it. `once` is taken from it, and `each`
+    /// for every time it came up. Only the last `back` tokens count.
+    pub again: f32 = 1.0, pub once: f32 = 0.0, pub each: f32 = 0.0, pub back: u64 = 64
+}
+
+/// Whether tokens lose something for having come up already.
+pub fn Taste.minds(t: Taste) -> bool { t.back > 0 && (t.again != 1.0 || t.once != 0.0 || t.each != 0.0) }
+
+/// The likeliest tokens and their scores, highest first and the earlier of equals.
+pub struct Tops { pub ids: Vec<u32>, pub scores: Vec<f32> }
+
+/// How many of the likeliest tokens a choice is made from. One that came up already may fall behind others, so then it takes more.
+pub fn Taste.needs_top(t: Taste) -> u64 { if t.minds() { std.num.max(t.top_k, TOPS) } else if t.heat <= 0.0 { 1 } else { t.top_k } }
+
+/// Chooses with the score of every token. `said` are the tokens so far.
+pub fn Taste.pick(mut t: Taste, scores: [f32], said: [u32]) -> u32 {
+    if t.heat > 0.0 || t.minds() { return t.choose(tops_of(scores, t.needs_top()), said) }
+    let best: u64 = 0
+    for i in 0..scores.len() { if scores[i] > scores[best] { best = i } }
+    best.to_u32()
+}
+
+/// `from` once every token has lost what it does for being among the last ones of `said`.
+pub fn Taste.weigh(t: Taste, from: Tops, said: [u32]) -> Tops {
+    let out = Tops { ids: [], scores: [] }
+    let late = said[said.len() - std.num.min(t.back, said.len())..said.len()]
+    for i in 0..from.ids.len() {
+        let (id, score) = (from.ids[i], from.scores[i])
+        let times: f32 = 0.0
+        for s in late { if s == id { times += 1.0 } }
+        if times > 0.0 { score = (if score <= 0.0 { score * t.again } else { score / t.again }) - times * t.each - t.once }
+        // Most stay where they are.
+        let at = out.ids.len()
+        out.ids.push(id)
+        out.scores.push(score)
+        while at > 0 && out.scores[at - 1] < score {
+            out.ids[at] = out.ids[at - 1]
+            out.scores[at] = out.scores[at - 1]
+            at -= 1
+        }
+        out.ids[at] = id
+        out.scores[at] = score
+    }
+    out
+}
+
+/// The `n` best, kept sorted by insertion.
+pub fn tops_of(scores: [f32], n: u64) -> Tops {
+    let ids: Vec<u64> = []
+    for i in 0..scores.len() {
+        if ids.len() == n && scores[i] <= scores[ids[ids.len() - 1]] { continue }
+        if ids.len() == n { ids.truncate(n - 1) }
+        ids.push(i)
+        let j = ids.len() - 1
+        while j > 0 && scores[ids[j - 1]] < scores[ids[j]] {
+            let swap = ids[j]
+            ids[j] = ids[j - 1]
+            ids[j - 1] = swap
+            j -= 1
+        }
+    }
+    let out = Tops { ids: [], scores: [] }
+    for i in ids { out.ids.push(i.to_u32()); out.scores.push(scores[i]) }
+    out
+}
+
+/// Chooses among the likeliest tokens, at least `needs_top` of them if there are that many. What is left out is decided in llama.cpp's
+/// order: what came up already loses first, then `top_k`, `top_p` and `min_p` leave tokens out, and `heat` comes last.
+pub fn Taste.choose(mut t: Taste, from: Tops, said: [u32]) -> u32 {
+    if t.minds() { let plain = t; plain.back = 0; let next = plain.choose(t.weigh(from, said), []); t.seed = plain.seed; return next }
+    if t.heat <= 0.0 { return from.ids[0] }
+    let p: Vec<f32> = []
+    // What a form rules out has no chance at all.
+    for i in 0..std.num.min(t.top_k, from.ids.len()) { if from.scores[i] > std.f32.NEG_INFINITY { p.push(from.scores[i]) } }
+    if p.len() == 0 { return from.ids[0] }
+    softmax(mut p)
+    let kept: u64 = 0
+    let sum: f32 = 0.0
+    while kept < p.len() && (kept == 0 || (sum < t.top_p && p[kept] >= t.min_p * p[0])) { sum += p[kept]; kept += 1 }
+    p = [s / t.heat for s in from.scores[0..kept]]
+    softmax(mut p)
+    t.seed = random_step(t.seed)
+    let aim = (t.seed >> 11).to_f64().to_f32() / 9007199254740992.0
+    for i in 0..kept { aim -= p[i]; if aim <= 0.0 { return from.ids[i] } }
+    from.ids[kept - 1]
+}
+
+/// How likely a token was before anything was ruled out, as a natural logarithm, and the likeliest ones in its place.
+pub struct Odds { pub id: u32, pub chance: f32, pub others: Tops }
+/// What the model thought of token `id`, and of the `n` likeliest, from the scores of all.
+pub fn odds_of(scores: [f32], id: u32, n: u64) -> Odds {
+    let high = std.f32.NEG_INFINITY
+    for s in scores { high = std.num.max(high, s) }
+    let all: f64 = 0.0
+    for s in scores { all += std.f32.exp(s - high).to_f64() }
+    let less = high + std.f64.ln(all).to_f32()
+    let others = tops_of(scores, n)
+    for i in 0..others.scores.len() { others.scores[i] -= less }
+    Odds { id, chance: scores[id.to_u64()] - less, others }
+}
+
+@overflow(wrap)
+pub fn random_step(seed: u64) -> u64 {
+    let z = seed + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+/// Times every step on the card from now on.
+pub fn Memory.watch(mut mem: Memory) needs { Native, CudaCall } fails { GpuFailure } {
+    if mem.gpu.len() > 0 { mem.gpu[0].watch()? }
+    if mem.cuda.len() > 0 { mem.cuda[0].c.time_steps()? }
+    if mem.looker.len() > 0 { mem.looker[0].watch()? }
+}
+/// The same as `spent`, for looking at pictures.
+pub fn Memory.spent_looking(mut mem: Memory) -> Vec<(str, u64)> needs { Native, CudaCall } fails { GpuFailure } {
+    if mem.cuda.len() > 0 && mem.cuda[0].gaze.len() > 0 { return mem.spent()? }
+    if mem.looker.len() > 0 { return mem.looker[0].spent() }
+    if mem.gpu.len() > 0 { mem.gpu[0].spent() } else { [] }
+}
+/// Nanoseconds spent on each kind of step since the last time this was asked.
+pub fn Memory.spent(mut mem: Memory) -> Vec<(str, u64)> needs { Native, CudaCall } fails { GpuFailure } {
+    if mem.gpu.len() > 0 { return mem.gpu[0].spent() }
+    let spent: Vec<(str, u64)> = []
+    if mem.cuda.len() > 0 { mem.cuda[0].c.add_up()?; std.mem.swap(mut spent, mut mem.cuda[0].c.spent) }
+    spent
+}

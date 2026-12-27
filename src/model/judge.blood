@@ -1,0 +1,324 @@
+namespace blama
+
+// How much 8-bit rounding changes what the model makes of a text. Two readings of the same text are
+// compared on how likely they find each next token. That says more than two replies side by side: one
+// near tie that falls the other way words the rest of a reply differently, but not worse.
+
+/// How many of the likeliest tokens are compared one by one. The rest count as one.
+priv const KEPT: u64 = 64
+/// What is kept for each token read: how surprising the next one was, the likeliest token (as bits),
+/// then `KEPT` tokens (as bits) and the logarithms of their chances.
+priv const NOTE: u64 = 2 + KEPT * 2
+
+/// What a second reading of a text gave, next to the first.
+pub struct Verdict {
+    /// The mean surprise at the next token in either reading, in nats, and one standard error of the
+    /// difference.
+    pub before: f64, pub after: f64, pub give: f64
+    /// How far apart the chances are (Kullback-Leibler, in nats), and how often the likeliest token is
+    /// the same.
+    pub apart: f64, pub same: f64
+    /// How many times another token became the likeliest though the first reading gave its own at least
+    /// an even chance. Near ties fall either way for the smallest reason; these shouldn't.
+    pub swung: u64
+}
+
+/// Notes on the scores after one token, which `next` follows. `ids` are the tokens to keep, or empty
+/// for the likeliest ones.
+priv fn note(scores: [f32], next: Option<u32>, ids: [f32], mut out: [f32]) {
+    let tops = tops_of(scores, if ids.len() == 0 { KEPT } else { 1 })
+    let high = tops.scores[0]
+    let sum: f64 = 0.0
+    for v in scores { sum += (v - high).exp().to_f64() }
+    let all = high.to_f64() + std.f64.ln(sum)
+    out[0] = if next is .Some(t) { (all - scores[t.to_u64()].to_f64()).to_f32() } else { 0.0 }
+    out[1] = std.f32.from_bits(tops.ids[0])
+    for i in 0..KEPT {
+        // A tiny vocabulary may have fewer.
+        let id = if ids.len() > 0 { ids[i].to_bits() } else if i < tops.ids.len() { tops.ids[i] } else { scores.len().to_u32() }
+        out[2 + i] = std.f32.from_bits(id)
+        out[2 + KEPT + i] = if id.to_u64() < scores.len() { (scores[id.to_u64()].to_f64() - all).to_f32() } else { std.f32.NEG_INFINITY }
+    }
+}
+
+/// Reads `ids` from the start, `batch` at a time, and answers notes on each. `like` holds an earlier
+/// reading's, to keep the same tokens, or nothing.
+pub fn Model.sit(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, batch: u64, like: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+    let _ = mem.rewind(m, 0)
+    let notes: Vec<f32> = Vec.filled(ids.len() * NOTE, 0.0)
+    let words = m.shape.words
+    let at: u64 = 0
+    while at < ids.len() {
+        let to = std.num.min(at + batch, ids.len())
+        let from = at
+        let scores = m.read(d, mut mem, ids[from..to], true)?
+        // Those of a large batch come in parts.
+        let done = from
+        while done < to {
+            if done > from { 
+                let (first, count) = (done - from, std.num.min(SCORED, to - done))
+                scores = if mem.cuda.len() > 0 { mem.cuda[0].scores_of(first, count)? } else { mem.gpu[0].scores_of(m, first, count)? }
+            }
+            let (start, end) = (done, done + scores.len() / words)
+            std.tasks.par_for_chunks_mut(mut notes.items.slice_mut(start * NOTE, end * NOTE), NOTE) { i, mut out =>
+                let t = start + i
+                let next: Option<u32> = if t + 1 < ids.len() { .Some(ids[t + 1]) } else { .None }
+                let kept = if like.len() > 0 { like[t * NOTE + 2..t * NOTE + 2 + KEPT] } else { like[0..0] }
+                note(scores[i * words..(i + 1) * words], next, kept, mut out)
+            }
+            done = end
+        }
+        at = to
+    }
+    notes
+}
+
+/// What a reading noted as the chance of token `id`, or 0 if it wasn't kept.
+priv fn chance_of(x: [f32], id: u32) -> f64 {
+    for i in 2..2 + KEPT { if x[i].to_bits() == id { return std.f64.exp(x[i + KEPT].to_f64()) } }
+    0.0
+}
+
+/// Compares the notes of two readings of one text, of at least two tokens.
+pub fn weigh(a: Vec<f32>, b: Vec<f32>) -> Verdict {
+    let n = a.len() / NOTE
+    let swung: u64 = 0
+    let (before, after, square, apart, same) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for t in 0..n {
+        let (x, y) = (a[t * NOTE..(t + 1) * NOTE], b[t * NOTE..(t + 1) * NOTE])
+        let more = y[0].to_f64() - x[0].to_f64()
+        before += x[0].to_f64()
+        after += y[0].to_f64()
+        square += more * more
+        if x[1].to_bits() == y[1].to_bits() { same += 1.0 } else if chance_of(x, x[1].to_bits()) >= 0.5 { swung += 1 }
+        let (left, others) = (1.0f64, 1.0f64)
+        for i in 2 + KEPT..NOTE {
+            let p = std.f64.exp(x[i].to_f64())
+            if p == 0.0 { continue }
+            apart += p * (x[i].to_f64() - y[i].to_f64())
+            left -= p
+            others -= std.f64.exp(y[i].to_f64())
+        }
+        // Below this, what is left is rounding.
+        if left > 1e-6 && others > 1e-6 { apart += left * std.f64.ln(left / others) }
+    }
+    // Nothing follows the last token.
+    let known = (n - 1).to_f64()
+    let mean = (after - before) / known
+    Verdict {
+        before: before / known, after: after / known, give: std.f64.sqrt(std.num.max(square / known - mean * mean, 0.0) / known),
+        apart: apart / n.to_f64(), same: same / n.to_f64(), swung,
+    }
+}
+
+priv fn places_of(x: f64, digits: u64) -> str {
+    let scale: f64 = 1.0
+    for _i in 0..digits { scale *= 10.0 }
+    let n = (x.abs() * scale).round().to_u64()
+    let one = scale.to_u64()
+    let tail = "${n % one}"
+    while tail.len() < digits { tail = "0$tail" }
+    "${if x < 0.0 && n > 0 { "-" } else { "" }}${n / one}.$tail"
+}
+
+pub fn Verdict.line(v: Verdict) -> str {
+    "surprise ${places_of(v.after, 4)}, ${if v.after < v.before { "" } else { "+" }}${places_of(v.after - v.before, 4)} (give or take ${places_of(v.give, 4)}); chances ${places_of(v.apart, 6)} apart; same likeliest token ${places_of(v.same * 100.0, 2)}%, ${v.swung} sure ones changed"
+}
+
+/// The notes on a reading of the text `ids`, kept in a file so that another start can compare its own with them.
+pub struct Sat { pub ids: Vec<u32>, pub notes: Vec<f32> }
+
+/// The first word of such a file, "bjn1".
+priv const SAT: u32 = 0x316e6a62
+
+/// Puts readings in the form of a file: `SAT`, `KEPT`, the model's mark in two words, how many texts there are, and
+/// for each how many tokens it has, the tokens and the notes. Every word has 4 bytes, the lowest first.
+pub fn pack_sat(all: Vec<Sat>, mark: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(20)
+    for v in [SAT, KEPT.to_u32(), (mark & 0xffffffff).to_u32(), (mark >> 32).to_u32(), all.len().to_u32()] { b.push_u32_le(v) }
+    for s in all {
+        b.push_u32_le(s.ids.len().to_u32())
+        for id in s.ids { b.push_u32_le(id) }
+        for v in s.notes { b.push_u32_le(v.to_bits()) }
+    }
+    std.slice.to_vec(b.view_of())
+}
+
+/// Takes them out again, or answers why it can't.
+pub fn unpack_sat(d: [u8], mark: u64) -> Vec<Sat> fails { GpuFailure } {
+    let words = d.len() / 4
+    if d.len() % 4 != 0 || words < 5 || word(d, 0) != SAT || word(d, 4).to_u64() != KEPT { fail GpuFailure { what: "the file for --judge-with isn't one that this blama's --judge-save wrote" } }
+    if word(d, 8).to_u64() | (word(d, 12).to_u64() << 32) != mark { fail GpuFailure { what: "the readings for --judge-with are of another model" } }
+    let all: Vec<Sat> = []
+    let at: u64 = 5
+    for _i in 0..word(d, 16).to_u64() {
+        let n = if at < words { word(d, at * 4).to_u64() } else { words }
+        if at + 1 + n * (1 + NOTE) > words { fail GpuFailure { what: "the file for --judge-with ends too early" } }
+        at += 1
+        let ids: Vec<u32> = [word(d, (at + i) * 4) for i in 0..n]
+        at += n
+        let notes: Vec<f32> = [std.f32.from_bits(word(d, (at + i) * 4)) for i in 0..n * NOTE]
+        at += n * NOTE
+        all.push(Sat { ids, notes })
+    }
+    all
+}
+
+/// The ways of rounding that `judge_cuda` compares, from the finest on.
+priv const WAYS: [(Bytes8, str); 3] = [(.Blocks(2), "2 columns apart"), (.Blocks(1), "1 column apart"), (.Token, "one scale a token")]
+
+/// Reads each text through CUDA with every way of rounding to 8 bits, and prints how the readings compare with each
+/// other, and with the 16-bit ones in `plain` if there are any. Takes at most `most` tokens of a text.
+pub fn judge_cuda(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64, plain: Vec<Sat>) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
+    // Nobody should wait for the readings to learn that there is nothing to compare one with.
+    let all: Vec<(str, Vec<u32>, Vec<f32>)> = []
+    for (name, text) in texts {
+        let ids = m.vocab.encode(text, true)
+        ids.truncate(most)
+        if ids.len() < 2 { continue }
+        let like: Vec<f32> = []
+        for s in plain { if s.ids == ids { like = s.notes.clone() } }
+        if plain.len() > 0 && like.len() == 0 { fail GpuFailure { what: "the file for --judge-with has no reading of $name with these ${ids.len()} tokens" } }
+        all.push((name.clone(), ids, like))
+    }
+    let first = mem.cuda[0].its_weighers()
+    let ways: Vec<Weighers> = []
+    for (rounds, _) in WAYS {
+        mem.cuda[0].round_by(rounds)?
+        // The start only tried the way it was going to use.
+        mem.cuda[0].prove(m, d)?
+        ways.push(mem.cuda[0].its_weighers())
+    }
+    for (name, ids, like) in all {
+        std.sys.Stdio.eprintln("blama: $name, ${ids.len()} tokens, $SCORED at a time${if like.len() > 0 { ", in 16 bits: surprise ${places_of(weigh(like, like).before, 4)}" } else { "" }}")
+        let read: Vec<Vec<f32>> = []
+        for i in 0..WAYS.len() {
+            mem.cuda[0].use_weighers(ways[i])
+            let notes = m.sit(d, mut mem, ids, SCORED, if like.len() > 0 { like } else if i > 0 { read[0] } else { [] })?
+            if like.len() > 0 { std.sys.Stdio.eprintln("blama:   ${WAYS[i].1}, after 16 bits: ${weigh(like, notes).line()}") }
+            else if i == 0 { std.sys.Stdio.eprintln("blama:   ${WAYS[0].1}: surprise ${places_of(weigh(notes, notes).before, 4)}") }
+            for j in 0..i { std.sys.Stdio.eprintln("blama:   ${WAYS[i].1}, after ${WAYS[j].1}: ${weigh(read[j], notes).line()}") }
+            // A column is chosen once for a whole batch, so a prompt's large ones may do worse.
+            let large = m.sit(d, mut mem, ids, mem.stride(), if like.len() > 0 { like } else { read.get(0) ?? notes })?
+            std.sys.Stdio.eprintln("blama:   the same ${mem.stride()} at a time, after ${if like.len() > 0 { "16 bits" } else { WAYS[0].1 }}: ${weigh(if like.len() > 0 { like } else { read.get(0) ?? notes }, large).line()}")
+            read.push(notes)
+        }
+    }
+    mem.cuda[0].use_weighers(first)
+}
+
+/// A reading next to other conversations: the notes on each token, and a number made of all bits of its scores.
+pub struct Company { pub notes: Vec<f32>, pub prints: Vec<u64> }
+
+/// How many wrong tokens follow the right ones in every batch of `sit_among`, like guesses that don't come true. They are forgotten again.
+priv const WRONG: u64 = 4
+
+/// Reads `ids` from the start as the last of several conversations, `batch` right tokens at a time. The others read one of `others` each, in the
+/// same batches. All of them are as long as `ids`. `like` is as for `sit`.
+pub fn Model.sit_among(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, others: Vec<Vec<u32>>, batch: u64, like: Vec<f32>) -> Company needs { Native, CudaCall } fails { GpuFailure } {
+    let (words, who) = (m.shape.words, others.len())
+    for p in 0..who + 1 { mem.turn_to(p); let _ = mem.rewind(m, 0) }
+    let out = Company { notes: Vec.filled(ids.len() * NOTE, 0.0), prints: [] }
+    let at: u64 = 0
+    while at < ids.len() {
+        let to = std.num.min(at + batch, ids.len())
+        let tokens: Vec<u32> = []
+        let bunches: Vec<Bunch> = []
+        for p in 0..who + 1 {
+            let mine = if p == who { ids } else { others[p] }
+            for i in at..to { tokens.push(mine[i]) }
+            for i in 0..WRONG { tokens.push(mine[(at + i * 7) % mine.len()]) }
+            bunches.push(Bunch { who: p, start: at, n: to - at + WRONG, before: [] })
+        }
+        let rows = m.read_together(d, mut mem, tokens, bunches, 0)?
+        let from = who * (to - at + WRONG)
+        for i in 0..to - at {
+            let scores = rows[(from + i) * words..(from + i + 1) * words]
+            let print: u64 = 14695981039346656037
+            for v in scores { print = (print ^ v.to_bits().to_u64()).wrapping_mul(1099511628211) }
+            out.prints.push(print)
+            let t = at + i
+            let kept = if like.len() > 0 { like[t * NOTE + 2..t * NOTE + 2 + KEPT] } else { like[0..0] }
+            note(scores, if t + 1 < ids.len() { .Some(ids[t + 1]) } else { .None }, kept, mut out.notes.items.slice_mut(t * NOTE, (t + 1) * NOTE))
+        }
+        for p in 0..who + 1 {
+            mem.turn_to(p)
+            if mem.rewind(m, to) != to { fail GpuFailure { what: "conversation $p has forgotten too much to go back $WRONG tokens" } }
+        }
+        at = to
+    }
+    mem.turn_to(0)
+    out
+}
+
+/// `n` texts as long as `ids`: the same one from other places on.
+priv fn neighbours(ids: Vec<u32>, n: u64, shift: u64) -> Vec<Vec<u32>> {
+    let all: Vec<Vec<u32>> = []
+    for p in 0..n { all.push([ids[(i + p * 101 + shift) % ids.len()] for i in 0..ids.len()]) }
+    all
+}
+
+/// How many of two readings' tokens have the same scores to the bit.
+pub fn alike_to_the_bit(a: Vec<u64>, b: Vec<u64>) -> u64 {
+    let same: u64 = 0
+    for i in 0..a.len() { if a[i] == b[i] { same += 1 } }
+    same
+}
+
+/// Whether conversations that share batches stay apart: reads each text next to `people` - 1 others, and compares that with reading it alone. Alone it
+/// is read in batches of two sizes, because the card adds up in another order then. That shows how much of a difference is only rounding. With `--round token`
+/// a token's numbers don't depend on the others in its batch, so different neighbours mustn't change a bit.
+pub fn judge_company(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64, people: u64, exact: bool) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
+    let batch = ABREAST / people - WRONG
+    for (name, text) in texts {
+        let ids = m.vocab.encode(text, true)
+        ids.truncate(std.num.min(most, m.shape.train_ctx) - WRONG)
+        if ids.len() < 2 { continue }
+        while mem.cuda[0].talks.len() < people { let _ = mem.cuda[0].open_talk(ids.len() + WRONG)? }
+        let alone = m.sit_among(d, mut mem, ids, [], batch, [])?
+        let other = m.sit_among(d, mut mem, ids, [], batch / 2, alone.notes)?
+        let among = m.sit_among(d, mut mem, ids, neighbours(ids, people - 1, 37), batch, alone.notes)?
+        let again = m.sit_among(d, mut mem, ids, neighbours(ids, people - 1, 59), batch, alone.notes)?
+        std.sys.Stdio.eprintln("blama: $name, ${ids.len()} tokens, $batch at a time for each of $people conversations")
+        std.sys.Stdio.eprintln("blama:   alone: surprise ${places_of(weigh(alone.notes, alone.notes).before, 4)}")
+        std.sys.Stdio.eprintln("blama:   alone, ${batch / 2} at a time: ${weigh(alone.notes, other.notes).line()}")
+        std.sys.Stdio.eprintln("blama:   with others: ${weigh(alone.notes, among.notes).line()}")
+        let same = alike_to_the_bit(among.prints, again.prints)
+        std.sys.Stdio.eprintln("blama:   with different others: $same of ${ids.len()} tokens' scores the same to the bit${if !exact { " (only --round token promises that)" } else if same == ids.len() { ", so the conversations stay apart" } else { ", so the conversations DISTURB each other" }}")
+    }
+}
+
+/// Reads each text in 16 bits, then with every kind of 8-bit step this `Gpu` was given, and prints how the
+/// readings compare. Takes at most `most` tokens of a text. Answers the 16-bit readings.
+pub fn judge(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64) -> Vec<Sat> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
+    let kept: Vec<Sat> = []
+    let (eight, prompt) = (mem.gpu[0].eight, mem.gpu[0].prompt.clone())
+    for (name, text) in texts {
+        let ids = m.vocab.encode(text, true)
+        ids.truncate(most)
+        if ids.len() < 2 { continue }
+        mem.gpu[0].eight = Pick.none()
+        mem.gpu[0].prompt = Prompt.none()
+        let plain = m.sit(d, mut mem, ids, SCORED, [])?
+        std.sys.Stdio.eprintln("blama: $name, ${ids.len()} tokens in 16 bits: surprise ${places_of(weigh(plain, plain).before, 4)}")
+        if eight.tall is .Some(_) || eight.short is .Some(_) {
+            mem.gpu[0].eight = eight
+            let v = weigh(plain, m.sit(d, mut mem, ids, FEW, plain)?)
+            mem.gpu[0].eight = Pick.none()
+            std.sys.Stdio.eprintln("blama:   --round, $FEW at a time: ${v.line()}")
+        }
+        let bulk = prompt.bulk != 0 || prompt.shapes.len() > 0
+        if bulk || prompt.together != 0 {
+            mem.gpu[0].prompt = prompt.clone()
+            // A column is chosen once for a whole batch, so a prompt's large ones may do worse.
+            for n in [SCORED, mem.stride()] {
+                let v = weigh(plain, m.sit(d, mut mem, ids, n, plain)?)
+                std.sys.Stdio.eprintln("blama:   ${if !bulk { "--together" } else if prompt.together == 0 { "--bulk" } else { "--bulk --together" }}, $n at a time: ${v.line()}")
+            }
+        }
+        kept.push(Sat { ids, notes: plain })
+    }
+    mem.gpu[0].eight = eight
+    mem.gpu[0].prompt = prompt
+    kept
+}

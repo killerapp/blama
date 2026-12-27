@@ -1,0 +1,89 @@
+namespace blama
+
+/// Glimmer's sizes, for NVIDIA's own assembler to look at where `BLAMA_PTX` names a folder.
+test "the small steps' texts" {
+    provide { std.sys.Host } {
+        let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
+        let h = Heading { head: 128, keep: false, scaled: true, turned: true, apart: false, eps: 1e-5 }
+        let n: u64 = 0
+        for p in [
+            rows_program(6656, 1e-5), norm_program(6656, 1e-5), join_program(6656, true, 1e-8, 1e-5), join_program(6656, false, 1e-8, 1e-5), heads_program(h), heads_program(Heading { keep: true, ..h }), heads_program(Heading { keep: true, apart: true, ..h }),
+            swish_program(19968), finals_program(202048, 0.196, 20.0), best_program(202048, 1, false), best_program(202048, TOPS, false), best_program(202048, TOPS, true),
+            lower_program(6656, 16), lower_program(6656, 4), raise_program(16, 4096), raise_program(4, 256),
+        ] {
+            std.sys.write_text("$to/steps-$n.ptx", p.text)?
+            n += 1
+        }
+    }
+}
+
+/// Runs every fourth case from `first` on, on the paper card, and says which went wrong.
+pub fn cases_right(cases: Vec<CudaCase>, first: u64) -> bool {
+    let right = true
+    for i in 0..cases.len() {
+        let .Some(t) = cases.get_view(i) else { break }
+        if i % 4 != first { continue }
+        let why = try { t.on_paper_quietly()? } catch { Fault { what } => what }
+        if why != "" { dbg("case $i, ${t.program.name}: $why"); right = false }
+    }
+    right
+}
+priv fn CudaCase.on_paper_quietly(t: CudaCase) -> str fails { Fault } {
+    let (card, at) = t.run_on_paper()?
+    // Only the answers that count have to be there.
+    let got: Vec<f32> = Vec.filled(t.words_wanted(), 0.0)
+    for (i, _) in t.want {
+        let w = if t.halves { i / 2 } else { i }
+        got[w] = card.floats(at[t.out] + w * 4, 1)?[0]
+    }
+    t.wrong(t.answers(move got)) ?? ""
+}
+pub fn CudaCase.run_on_paper(t: CudaCase) -> (PtxCard, Vec<u64>) fails { Fault } {
+    let card = PtxCard.new(t.program.text)?
+    let at: Vec<u64> = []
+    for g in t.given { at.push(match g { .Words(w) => card.give_words(w), .Room(n) => card.room(n * 4) }) }
+    let all = at.clone()
+    for v in t.counts { all.push(v.to_u64()) }
+    card.launch((t.x, t.y, 1), (t.program.threads, 1, 1), t.program.shared, all)?
+    (move card, at)
+}
+
+test "the small steps are right on the paper NVIDIA card, 1" { assert cases_right(step_cases(), 0) }
+test "the small steps are right on the paper NVIDIA card, 2" { assert cases_right(step_cases(), 1) }
+test "the small steps are right on the paper NVIDIA card, 3" { assert cases_right(step_cases(), 2) }
+test "the small steps are right on the paper NVIDIA card, 4" { assert cases_right(step_cases(), 3) }
+
+test "the likeliest tokens' places are right on the paper NVIDIA card" {
+    for (t, width, best, lists) in [(lists_case(9000, 1), 9000u64, 1u64, true), (lists_case(5000, TOPS), 5000, TOPS, true), (choose_case(9000, TOPS), 9000, TOPS, false)] {
+        let (card, at) = t.run_on_paper()?
+        let parts: u64 = if lists { (width + BEST_PART - 1) / BEST_PART } else { 1 }
+        let got: Vec<u32> = []
+        for i in 0..parts * 2 { got.append_copy(card.words(at[t.out] + i * best * 8, best)?); for _j in 0..best { got.push(0) } }
+        assert chosen_right(got, width, best, lists)
+    }
+}
+
+test "keys and values go to memory in 16 bits on the paper NVIDIA card" {
+    let s = Heading { keep: true, ..a_heading() }
+    // Two heads of two tokens, with their values after them.
+    let (heads, n): (u64, u64) = (2, 2)
+    let stride = heads * s.head * 2
+    let x: Vec<f32> = []
+    for i in 0..stride * n { x.push(((i * 7919) % 2001).to_f32() / 400.0 - 2.5) }
+    let (by, turn): (Vec<f32>, Vec<f32>) = ([], some_turns(s.head, n))
+    for i in 0..s.head { by.push(1.0 + i.to_f32() / 128.0) }
+    let p = heads_program(s)
+    let card = PtxCard.new(p.text)?
+    let from = card.give_floats(x)
+    let (keys, values) = (card.room(heads * s.head * n * 2), card.room(heads * s.head * n * 2))
+    card.launch((heads, n, 1), (p.threads, 1, 1), p.shared, [from, card.give_floats(by), card.give_floats(turn), from + heads * s.head * 4, keys, values, stride])?
+    for t in 0..n {
+        let want = plain_heads(s, x[t * stride..t * stride + heads * s.head], by, turn[t * s.head..(t + 1) * s.head])
+        let (k, v) = (card.words(keys + t * heads * s.head * 2, heads * s.head / 2)?, card.words(values + t * heads * s.head * 2, heads * s.head / 2)?)
+        for i in 0..heads * s.head {
+            let part = (i % 2 * 16).to_u32()
+            assert (std.f16.from_bits((k[i / 2] >> part & 0xffff).to_u16()).to_f32() - want[i]).abs() < 0.003
+            assert std.f16.from_bits((v[i / 2] >> part & 0xffff).to_u16()) == x[t * stride + heads * s.head + i].to_f16()
+        }
+    }
+}

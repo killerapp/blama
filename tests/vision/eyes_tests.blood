@@ -1,0 +1,55 @@
+namespace blama
+
+test "a picture is stretched to the size llama.cpp picks" {
+    // Worked out with a copy of muse_glimmer_grid_size, its function for this.
+    for (w, h, x, y) in [(1u64, 1u64, 1u64, 1u64), (28, 28, 1, 1), (640, 480, 23, 17), (1920, 1080, 42, 24), (1080, 1920, 24, 42), (4032, 3024, 36, 27), (10000, 10, 358, 1), (37, 911, 1, 32), (2000, 2000, 32, 32), (300, 20000, 3, 261)] {
+        assert fit(w, h, 28, 1024) == (x, y)
+    }
+    assert fit(4032, 3024, 28, 4096) == (73, 55)
+}
+
+test "gelu follows the error function" {
+    for (x, y) in [(-6.0f32, -5.9195259e-9f32), (-3.0, -0.004049694), (-1.0, -0.15865525), (-0.1, -0.046017216), (0.5, 0.34573123), (2.0, 1.9544997), (7.0, 7.0)] {
+        assert (gelu(x) - y).abs() <= y.abs() * 1e-6
+    }
+    assert gelu(0.0) == 0.0
+}
+
+test "patches go window by window, and are joined two by two" {
+    let o = Walk.of(6, 4, 4)
+    assert o.ends == [16, 24]
+    assert o.at[0] == (0, 0) && o.at[5] == (1, 1) && o.at[16] == (4, 0) && o.at[23] == (5, 3)
+    let fours = o.fours(6, 4)
+    assert fours.len() == 24
+    // The third token of the first row is in the second window: right and down of its first patch.
+    let third: Vec<(u64, u64)> = [o.at[i] for i in fours[8..12]]
+    assert third == [(4, 0), (5, 0), (4, 1), (5, 1)]
+}
+
+test "guesses stop before a picture" {
+    assert repeat_of([1, 2, 3, 4, PICTURED | 5, 6, 1, 2, 3], 15) == [4]
+    let ids: Vec<u32> = [i.to_u32() for i in 0..60]
+    ids[40] = PICTURED
+    ids.append_copy([i.to_u32() for i in 0..32])
+    assert copy_of(ids, 8) == .Some([32, 33, 34, 35, 36, 37, 38, 39])
+    assert copy_of(ids, 9) is .None
+}
+
+test "the album knows a picture again, and lets go of the oldest" {
+    let a = Album {}
+    let one = Shown.still(2, 2, [1, 2, 3])
+    let two = Shown.still(2, 2, [1, 2, 4])
+    // The same bytes in another shape are another picture.
+    let three = Shown.still(1, 4, [1, 2, 3])
+    assert a.page(one)? == 0 && a.page(two)? == 1 && a.page(three)? == 2 && a.page(one)? == 0
+    assert picture_ids(2, 3) == [0x80002000, 0x80002001, 0x80002002]
+    a.most = 5
+    a.keep(0, [1.0, 2.0])
+    a.keep(1, [3.0, 4.0])
+    assert a.has(0)
+    a.keep(2, [5.0, 6.0])
+    assert !a.has(1) && a.has(0) && a.has(2)
+    let x: Vec<f32> = []
+    a.piece(0x80002001, 1, mut x)
+    assert x == [6.0]
+}

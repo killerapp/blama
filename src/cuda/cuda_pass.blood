@@ -1,0 +1,395 @@
+namespace blama
+
+// A pass through Glimmer on an NVIDIA card: every step from tokens to scores, in the order of `Gpu.read`. The card does
+// one after the other, so nothing here waits except for answers, and to not write over what the card still has to fetch.
+
+/// Where a layer's fixed numbers are on the card.
+@derive(Copy)
+priv struct Fixed { attn: u64, ffn: u64, attn_post: u64, ffn_post: u64, q: u64, k: u64 }
+
+/// The small steps, compiled. Queries and keys come twice: without angles, and with them for layers with a window.
+@derive(Copy)
+priv struct Steady { rows: Kernel, norm: Kernel, join: Kernel, queries: [Kernel; 2], keys: [Kernel; 2], gate: Kernel, finals: Kernel, one: [Kernel; 2], many: [Kernel; 2] }
+
+/// The most tokens that several conversations have in one batch together. Every one of them gets scores, and up to so many are rounded and
+/// gated in one step (`READIED`).
+pub const ABREAST: u64 = 64
+
+/// The next tokens in a batch that belong to conversation `who`: `n` of them, after `start` earlier ones. `before` says which of
+/// them each one follows, as in `sights_of`.
+pub struct Bunch { pub who: u64, pub start: u64, pub n: u64, pub before: Vec<u64> }
+
+/// The same while a pass goes on: how many tokens of the batch come before, where these go in layers with a window, and what
+/// they see in layers that remember everything and in those with a window.
+priv struct Berthed { who: u64, start: u64, n: u64, first: u64, rolling: u64, far: Option<Outlook>, near: Option<Outlook> }
+
+/// Glimmer on a card, with the conversations it remembers (see cuda_talk.blood).
+pub struct CudaModel {
+    pub c: Cuda
+    pub shape: Shape
+    pub talks: Vec<CudaTalk>
+    /// Which of them it reads and guesses for. See `Memory.turn_to`.
+    pub now: u64
+    /// Conversations in the computer's memory. It takes none until `limit` is set.
+    pub attic: Attic
+    /// Whether layers with a window remember everything too.
+    whole: bool
+    /// How many it reads at once at most.
+    pub batch: u64
+    /// How many of the likeliest tokens to answer instead of all scores, and which new token each new one follows, as in `Gpu`.
+    pub brief: u64, pub before: Vec<u64>
+    spots: Spots, work: Span_, layers: Vec<Stored>, sliding: Vec<bool>, fixed: Vec<Fixed>, out: Joined, out_norm: u64
+    lookers: Lookers, weighers: Weighers, steady: Steady
+    /// Two places to put numbers for the card, used in turns, and when it is done with each.
+    stages: Vec<(Near_, Moment_)>, turn: u64
+    /// For its LoRAs, or none.
+    benders: Vec<Benders>
+    /// Its drafter, or none. See cuda_draft.blood.
+    pub draft: Vec<CudaDraft> = []
+    /// What it needs to look at pictures, or none. See cuda_gaze.blood.
+    pub gaze: Vec<CudaGaze> = []
+    /// What moves remembered tokens next to each other.
+    tidy: Kernel
+}
+
+/// Puts `m` on the card, with room for `room` remembered tokens at first. It reads up to `batch` tokens at once. With `whole`,
+/// layers with a window remember everything too. `rounds` is how
+/// vectors are rounded to 8 bits. If it fails, the card is given back.
+pub fn CudaModel.open(move c: Cuda, m: Model, d: [u8], batch: u64, room: u64, whole: bool, rounds: Bytes8) -> CudaModel needs { Cudas } fails { GpuFailure } {
+    let g = c.settle_in(m, d, batch, room, whole, rounds) catch { GpuFailure { what } => {
+        c.close()?
+        fail GpuFailure { what }
+    } }
+    std.mem.swap(mut g.c, mut c)
+    g
+}
+/// Everything of `open` that may fail. The model has a paper card, which `open` replaces.
+priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, whole: bool, rounds: Bytes8) -> CudaModel needs { Cudas } fails { GpuFailure } {
+    if not_for_cuda(m, d) is .Some(why) { fail GpuFailure { what: why } }
+    // Rounded vectors come in 128 at least.
+    assert batch >= 128
+    let s = m.shape
+    // Weights come in blocks of 256 columns, tokens' rows too.
+    assert s.width % 256 == 0
+    let kv = s.kv_heads * s.head
+    let (spots, floats) = spots(s, batch, room)
+    let work = c.span(floats * 4)?
+    let numbers: Vec<f32> = []
+    let places: Vec<[u64; 6]> = []
+    for y in m.layers {
+        places.push([tuck(mut numbers, y.attn_norm), tuck(mut numbers, y.ffn_norm), tuck(mut numbers, y.attn_post), tuck(mut numbers, y.ffn_post), tuck(mut numbers, y.q_norm), tuck(mut numbers, y.k_norm)])
+    }
+    let last = tuck(mut numbers, m.out_norm)
+    let norms = c.span(numbers.len() * 4)?
+    c.write_f32(norms, 0, numbers)?
+    let fixed: Vec<Fixed> = []
+    for p in places { fixed.push(Fixed { attn: norms.at + p[0] * 4, ffn: norms.at + p[1] * 4, attn_post: norms.at + p[2] * 4, ffn_post: norms.at + p[3] * 4, q: norms.at + p[4] * 4, k: norms.at + p[5] * 4 }) }
+    let by = c.splitter()?
+    let layers: Vec<Stored> = []
+    let sliding: Vec<bool> = []
+    for i in 0..m.layers.len() {
+        let y = m.layers.get_view(i)
+        let .Some(y) = y else { break }
+        layers.push(c.store(by, d, y)?)
+        sliding.push(y.sliding)
+    }
+    let out = c.join(by, d, [m.out])?
+    c.drop_splitter(by)?
+    let talks: Vec<CudaTalk> = [c.new_talk(s, sliding, batch, room, whole)?]
+    let weighers = c.weighers(sizes_of(s), s.hidden, rounds)?
+    let lookers = c.lookers(Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: true, asks: 0, branching: false })?
+    let h = Heading { head: s.head, keep: false, scaled: true, turned: false, apart: false, eps: s.eps }
+    let steady = Steady {
+        rows: c.load(rows_program(s.width, s.eps))?, norm: c.load(norm_program(s.width, s.eps))?, join: c.load(join_program(s.width, true, 1e-8, s.eps))?,
+        queries: [c.load(heads_program(h))?, c.load(heads_program(Heading { turned: true, ..h }))?],
+        keys: [c.load(heads_program(Heading { keep: true, ..h }))?, c.load(heads_program(Heading { keep: true, turned: true, ..h }))?],
+        gate: c.load(swish_program(s.hidden))?, finals: c.load(finals_program(s.words, s.logit_scale, s.logit_cap))?,
+        one: [c.load(best_program(s.words, 1, false))?, c.load(best_program(s.words, 1, true))?],
+        many: [c.load(best_program(s.words, TOPS, false))?, c.load(best_program(s.words, TOPS, true))?],
+    }
+    let stages: Vec<(Near_, Moment_)> = []
+    for _i: u64 in 0..2 { stages.push((c.near(batch * (s.width + s.head) * 4)?, c.moment()?)) }
+    CudaModel { c: Cuda.on_paper(), shape: s, talks: move talks, now: 0, attic: Attic.new(0), whole, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, benders: c.benders(m, batch)? }
+}
+
+/// The columns and rows of every matrix the weight step works on.
+priv fn sizes_of(s: Shape) -> Vec<(u64, u64)> {
+    [(s.width, (s.heads + s.kv_heads) * s.head * 2), (s.heads * s.head, s.width), (s.width, s.hidden * 2), (s.hidden, s.width), (s.width, s.words)]
+}
+
+/// Has the weight step round vectors by `rounds` from now on.
+pub fn CudaModel.round_by(mut g: CudaModel, rounds: Bytes8) needs { Cudas } fails { GpuFailure } {
+    g.c.use_here()?
+    g.weighers = g.c.weighers(sizes_of(g.shape), g.shape.hidden, rounds)?
+}
+/// The programs of the weight step, for `use_weighers` to go back to.
+pub fn CudaModel.its_weighers(g: CudaModel) -> Weighers { g.weighers.clone() }
+pub fn CudaModel.use_weighers(mut g: CudaModel, w: Weighers) { g.weighers = w.clone() }
+
+/// Multiplies `n` vectors at `x`, `stride` floats apart, by a matrix. `gated` is as for `Cuda.weigh`.
+priv fn CudaModel.weigh(mut g: CudaModel, j: Joined, x: u64, stride: u64, y: u64, n: u64, gated: bool = false) needs { Cudas } fails { GpuFailure } {
+    g.c.weigh(g.weighers, j, x, stride, y, n, g.work.at + g.spots.packed * 4, gated)?
+}
+
+/// Like `Gpu.read`: reads the `n` tokens in `x`, which follow `start` earlier ones, and answers scores for all of
+/// them or the last one, or with `brief` the likeliest tokens. With `more`, others follow and nobody needs scores for these, so it answers
+/// none and leaves the card at work. There is room for `SCORED` tokens' scores: with more tokens and `all`, it answers those of the
+/// first ones, and `scores_of` the others'.
+pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+    assert x.len() == n * g.shape.width
+    g.pass(m, x, [], [], [Bunch { who: g.now, start, n, before: g.before.clone() }], all, more)?
+}
+
+/// Whether `read_tokens` can take `tokens`: pieces of pictures aren't in the model's list.
+pub fn CudaModel.knows(g: CudaModel, m: Model, tokens: [u32]) -> bool {
+    if m.embed.kind != .Q4_K || m.embed.cols != g.shape.width { return false }
+    for t in tokens { if t.to_u64() >= m.embed.rows { return false } }
+    true
+}
+/// The same as `read`, but the card makes the vectors for `tokens` by itself. `d` is the model's file.
+pub fn CudaModel.read_tokens(mut g: CudaModel, m: Model, d: [u8], tokens: [u32], start: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+    g.pass(m, [], d, tokens, [Bunch { who: g.now, start, n: tokens.len(), before: g.before.clone() }], all, more)?
+}
+/// Reads the next tokens of several conversations in one go, and answers scores for all of them, or with `brief` the likeliest
+/// tokens. The weights take hardly longer for all of them than for one. As in `pass`, either `x` or `tokens` has them, one conversation's after the
+/// other's.
+pub fn CudaModel.read_together(mut g: CudaModel, m: Model, d: [u8], x: Vec<f32>, tokens: [u32], shares: Vec<Bunch>) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+    g.pass(m, x, d, tokens, shares, true, false)?
+}
+
+/// Either of these: the vectors are in `x`, or `tokens` say which rows of the model's list in `d` they are made from.
+/// `shares` says whose they are. Only attention and what is remembered differ between conversations; every other step takes all tokens
+/// alike.
+priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens: [u32], shares: Vec<Bunch>, all: bool, more: bool) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+    let s = g.shape
+    let n: u64 = 0
+    for a in shares { n += a.n }
+    assert n > 0 && n <= g.batch && (shares.len() == 1 || (all && !more && n <= ABREAST))
+    // A server's threads take turns.
+    g.c.use_here()?
+    let p = g.spots
+    let at = g.work.at
+    let (wide, kv, both) = (s.heads * s.head, s.kv_heads * s.head, s.hidden * 2)
+    let row = (wide + kv) * 2
+    let parts: Vec<Berthed> = []
+    let angles: Vec<f32> = Vec.with_capacity(n * s.head)
+    let first: u64 = 0
+    for a in shares {
+        assert a.n > 0
+        for b in parts { assert b.who != a.who }
+        g.tidy_up(a.who)?
+        g.grow(a.who, a.start + a.n)?
+        // From here on it differs from its copy in the attic.
+        if g.talks[a.who].stowed is .Some((id, same)) { g.talks[a.who].stowed = .Some((id, std.num.min(same, a.start))) }
+        let part = Berthed { who: a.who, start: a.start, n: a.n, first, rolling: g.c.make_way(mut g.talks[a.who].past, a.start, a.n)?, far: .None, near: .None }
+        if a.before.len() > 0 { part.far = .Some(sights_of(a.before, a.n, false, 0)); part.near = .Some(sights_of(a.before, a.n, false, s.window)) }
+        let deep = depths_of(a.before, a.n)
+        for t in 0..a.n {
+            for i in 0..s.head / 2 {
+                let (sin, cos) = std.f32.sin_cos((a.start + deep[t]).to_f32() * m.turn[i])
+                angles.push(sin)
+                angles.push(cos)
+            }
+        }
+        first += a.n
+        parts.push(move part)
+    }
+    let turn = g.turn
+    g.turn = (turn + 1) % g.stages.len()
+    let moment = g.stages[turn].1
+    g.c.wait_for(moment)?
+    let k = g.steady
+    let size = if tokens.len() > 0 { n * m.embed.stride() } else { x.len() * 4 }
+    g.c.lay(g.stages[turn].0, 0, angles)
+    g.c.bring(g.stages[turn].0, 0, g.work, p.angles * 4, angles.len() * 4)?
+    // Behind the most angles there can be, so that they begin at a multiple of 16.
+    let behind = g.batch * s.head * 4
+    if tokens.len() > 0 {
+        for i in 0..n {
+            let row = m.embed.at + tokens[i].to_u64() * m.embed.stride()
+            g.c.lay_bytes(g.stages[turn].0, behind + i * m.embed.stride(), d[row..row + m.embed.stride()])
+        }
+        // Nothing is where the layers' results go yet.
+        g.c.bring(g.stages[turn].0, behind, g.work, p.o * 4, size)?
+        g.c.set_moment(moment)?
+        g.c.run(k.rows, [at + p.o * 4, at + p.x * 4], [], n, 1)?
+    } else {
+        g.c.lay(g.stages[turn].0, behind, x)
+        g.c.bring(g.stages[turn].0, behind, g.work, p.x * 4, size)?
+        g.c.set_moment(moment)?
+    }
+
+    g.c.run(k.norm, [at + p.x * 4, at + p.a * 4, g.fixed[0].attn], [], n, 1)?
+    g.c.mark("norms")?
+    for l in 0..s.layers {
+        if g.draft.len() > 0 { g.c.tap(g.draft[0], l, at + p.x * 4, n)? }
+        let (on, f, sliding) = (g.layers[l].clone(), g.fixed[l], g.sliding[l])
+        let (looked, last) = (at + p.looked * 4, l + 1 == s.layers)
+        let y = m.layers.get_view(l)
+        let .Some(y) = y else { break }
+        g.weigh(on.looks, at + p.a * 4, s.width, looked, n)?
+        g.c.mark("weights")?
+        let first = on.looks.first.clone()
+        g.c.bend(g.benders, y, [(.Q, looked), (.K, looked + first[1] * 4), (.V, looked + first[2] * 4), (.AttnGate, looked + first[3] * 4)], at + p.a * 4, s.width, row, n)?
+        let turned: u64 = if sliding { 1 } else { 0 }
+        g.c.run(k.queries[turned], [looked, f.q, at + p.angles * 4], [row.to_u32()], s.heads, n)?
+        for a in parts {
+            // Where the new tokens' keys and values go in this layer's memory.
+            let (mine, off) = (looked + a.first * row * 4, (if sliding { a.rolling } else { a.start }) * kv * 2)
+            let (own_keys, own_values) = g.talks[a.who].layers[l]
+            g.c.run(k.keys[turned], [mine + wide * 4, f.k, at + (p.angles + a.first * s.head) * 4, mine + (wide + kv) * 4, own_keys.at + off, own_values.at + off], [row.to_u32()], s.kv_heads, a.n)?
+        }
+        g.c.mark("queries and keys")?
+        // The last layer's keys and values are all that later tokens need of it.
+        if last && more { break }
+        let window: u64 = if sliding { s.window } else { 0 }
+        for a in parts {
+            let mine = looked + a.first * row * 4
+            let (own_keys, own_values) = g.talks[a.who].layers[l]
+            let sight = if sliding { a.near.clone() } else { a.far.clone() }
+            g.c.look(g.lookers, mine, mine + (wide + kv * 2) * 4, at + (p.mixed + a.first * wide) * 4, own_keys, own_values, at + p.look * 4, g.work.size / 4 - p.look, if sliding { a.rolling } else { a.start }, window, a.n, sight, row, wide)?
+        }
+        g.c.mark("attention")?
+        // Nothing after the last layer's attention looks at other tokens. So where only the last token's
+        // scores are wanted, the rest of that layer is for it alone.
+        let skip: u64 = if last && !all { n - 1 } else { 0 }
+        let (many, o, fed) = (n - skip, at + p.o * 4, at + p.fed * 4)
+        let (x, a) = (at + (p.x + skip * s.width) * 4, at + (p.a + skip * s.width) * 4)
+        g.weigh(on.o, at + (p.mixed + skip * wide) * 4, wide, o, many)?
+        g.c.mark("weights")?
+        g.c.bend(g.benders, y, [(.O, o)], at + (p.mixed + skip * wide) * 4, wide, s.width, many)?
+        g.c.run(k.join, [o, x, a, f.attn_post, f.ffn], [], many, 1)?
+        g.c.mark("adding and norms")?
+        g.weigh(on.feeds, a, s.width, fed, many)?
+        g.c.mark("weights")?
+        g.c.bend(g.benders, y, [(.Up, fed), (.Gate, fed + s.hidden * 4)], a, s.width, both, many)?
+        // The gate goes together with rounding. Only a LoRA needs what it lets through in full size.
+        let bent = false
+        for b in y.bends { if b.part == .Down { bent = true } }
+        if bent {
+            g.c.run(k.gate, [fed, fed + s.hidden * 4], [both.to_u32()], parts_of(s.hidden), many)?
+            g.c.mark("feed-forward gate")?
+        }
+        g.weigh(on.down, fed, both, o, many, !bent)?
+        g.c.mark("weights")?
+        g.c.bend(g.benders, y, [(.Down, o)], fed, both, s.width, many)?
+        g.c.run(k.join, [o, x, a, f.ffn_post, if last { g.out_norm } else { g.fixed[l + 1].attn }], [], many, 1)?
+        g.c.mark("adding and norms")?
+    }
+    if more {
+        g.inform(shares)?
+        return []
+    }
+    let from: u64 = if all { 0 } else { n - 1 }
+    let count = std.num.min(n - from, if shares.len() > 1 { ABREAST } else { SCORED })
+    let scores = at + p.scores * 4
+    g.score(from, count)?
+    let few = std.num.min(g.brief, s.words)
+    if few == 0 {
+        g.c.mark("final scores")?
+        g.inform(shares)?
+        return g.c.read_f32(g.work, p.scores * 4, count * s.words)?
+    }
+    assert few <= TOPS
+    let (pair, asked) = if few == 1 { (k.one, 1u64) } else { (k.many, TOPS) }
+    g.c.run(pair[0], [scores, at + p.lists * 4], [], (s.words + BEST_PART - 1) / BEST_PART, count)?
+    g.c.run(pair[1], [at + p.lists * 4, at + p.tops * 4], [], 1, count)?
+    g.c.mark("final scores")?
+    g.inform(shares)?
+    g.c.read_f32(g.work, p.tops * 4, count * asked * 2)?
+}
+
+/// Leaves the scores for the `count` tokens from the `from`th on of the batch just read in `spots.scores`.
+priv fn CudaModel.score(mut g: CudaModel, from: u64, count: u64) needs { Cudas } fails { GpuFailure } {
+    assert count <= ABREAST
+    let (s, at) = (g.shape, g.work.at)
+    let scores = at + g.spots.scores * 4
+    g.weigh(g.out.clone(), at + (g.spots.a + from * s.width) * 4, s.width, scores, count)?
+    g.c.mark("weights")?
+    g.c.run(g.steady.finals, [scores], [], parts_of(s.words), count)?
+}
+/// The scores for `count` tokens from the `from`th on of the batch that `read` read last, with `all`.
+pub fn CudaModel.scores_of(mut g: CudaModel, from: u64, count: u64) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+    g.c.use_here()?
+    g.score(from, count)?
+    g.c.mark("final scores")?
+    g.c.read_f32(g.work, g.spots.scores * 4, count * g.shape.words)?
+}
+
+/// Lets the drafter remember what was just read. The card has the steps for the scores first, and nobody waits for these.
+priv fn CudaModel.inform(mut g: CudaModel, shares: Vec<Bunch>) needs { Cudas } fails { GpuFailure } {
+    if g.draft.len() > 0 { g.c.inform(mut g.draft[0], mut g.talks, shares)? }
+}
+
+/// Notes that of the batch read at `start`, the tokens at `taken` came true, one after the other. The first
+/// token of the batch isn't among them.
+pub fn CudaModel.keep(mut g: CudaModel, start: u64, taken: Vec<u64>) {
+    g.talks[g.now].untidy = .None
+    for i in 0..taken.len() { if taken[i] != i + 1 { g.talks[g.now].untidy = .Some((start, taken.clone())) } }
+}
+/// Every score after the `i`th token the last `read` answered for. They stay on the card until the next.
+pub fn CudaModel.row(mut g: CudaModel, i: u64) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+    assert i < ABREAST
+    g.c.use_here()?
+    g.c.read_f32(g.work, (g.spots.scores + i * g.shape.words) * 4, g.shape.words)?
+}
+
+/// Gives the card back.
+pub fn CudaModel.close(move g: CudaModel) needs { Cudas } fails { GpuFailure } {
+    let c = Cuda.on_paper()
+    std.mem.swap(mut c, mut g.c)
+    c.close()?
+}
+
+/// How far the card's weight steps may be from the processor's on average. Both round vectors to 8 bits, each in its
+/// own way, which makes 1 to 2 percent.
+priv const OFF: f64 = 0.06
+
+/// Tries the programs on this card before anything depends on them: the small steps and attention with numbers whose answers are
+/// known, and the first layer's own weights, and the scores', against the processor. Fails if one is wrong.
+pub fn CudaModel.prove(mut g: CudaModel, m: Model, d: [u8]) needs { Cudas, std.tasks.Tasks } fails { GpuFailure } {
+    for list in [step_cases(), look_cases()] { for t in list { let _ = g.c.try_case(t, 1)? } }
+    g.c.stop_timing()
+    let (s, p) = (g.shape, g.spots)
+    let y = m.layers.get_view(0)
+    let .Some(y) = y else { return }
+    let on = g.layers[0].clone()
+    let seed: u64 = 17
+    for n in [1u64, 16, 40, ABREAST, g.batch] {
+        g.check_weights(d, on.looks, [y.q, y.k, y.v, y.attn_gate ?? y.q], p.a, s.width, p.looked, n, mut seed)?
+        g.check_weights(d, on.o, [y.o], p.mixed, s.heads * s.head, p.o, n, mut seed)?
+        g.check_weights(d, on.feeds, [y.up, y.gate], p.a, s.width, p.fed, n, mut seed)?
+        g.check_weights(d, on.down, [y.down], p.fed, s.hidden * 2, p.o, n, mut seed)?
+        if n <= ABREAST { g.check_weights(d, g.out.clone(), [m.out], p.a, s.width, p.scores, n, mut seed)? }
+    }
+}
+
+/// Reads a batch of made-up tokens and then a single one, as `Gpu.warm` does. `prove` only uses the first layer, so this is the
+/// first time that the card touches all weights, and a card that has been idle is slow at first. Nothing remembers
+/// these tokens.
+pub fn CudaModel.warm(mut g: CudaModel, m: Model) needs { Cudas } fails { GpuFailure } {
+    for n in [std.num.min(g.batch, g.talks[g.now].room), 1u64] { let _ = g.read(m, Vec.filled(n * m.shape.width, 0.01), 0, n, false, false)? }
+}
+
+/// Multiplies `j`, which is made of `parts`, by `n` made-up vectors, and compares the first and last rows of each part
+/// for the first and last vector.
+priv fn CudaModel.check_weights(mut g: CudaModel, d: [u8], j: Joined, parts: [Tensor], x: u64, stride: u64, y: u64, n: u64, mut seed: u64) needs { Cudas, std.tasks.Tasks } fails { GpuFailure } {
+    let some = mixed_up(mut seed, j.cols * std.num.min(n, 8), 2.0)
+    for v in 0..n { g.c.write_f32(g.work, (x + v * stride) * 4, some[v % 8 * j.cols..(v % 8 + 1) * j.cols])? }
+    g.weigh(j, g.work.at + x * 4, stride, g.work.at + y * 4, n)?
+    let rows: u64 = 16
+    let ends: Vec<u64> = if n == 1 { [0] } else { [0, n - 1] }
+    for v in ends {
+        for i in 0..parts.len() {
+            for from in [0u64, parts[i].rows - rows] {
+                let t = Tensor { kind: .Q4_K, at: parts[i].at + from * (parts[i].cols / 256 * 144), cols: parts[i].cols, rows }
+                let want = mul(d, t, some[v % 8 * j.cols..(v % 8 + 1) * j.cols], 1)
+                let got = g.c.read_f32(g.work, (y + v * j.rows + j.first[i] + from) * 4, rows)?
+                let (off, all): (f64, f64) = (0.0, 0.0)
+                for r in 0..rows { let e = (got[r] - want[r]).to_f64(); off += e * e; all += want[r].to_f64() * want[r].to_f64() }
+                // Written so that what is no number counts as wrong.
+                if !(off <= OFF * OFF * all) { fail GpuFailure { what: "the weight step for $n vectors of ${j.cols} numbers is wrong on this card (row ${j.first[i] + from})" } }
+            }
+        }
+    }
+}

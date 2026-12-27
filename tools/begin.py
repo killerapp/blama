@@ -12,7 +12,7 @@ blama, model, options = sys.argv[1], sys.argv[2], sys.argv[3:]
 rules = open(os.path.join(here, '..', 'README.md'), encoding='utf-8').read()[:36000]
 
 def chat(port, system, question):
-    body = json.dumps({'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': question}], 'max_tokens': 40, 'temperature': 0}).encode()
+    body = json.dumps({'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': question}], 'max_tokens': 40, 'temperature': 0, 'reasoning_effort': 'low'}).encode()
     r = urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions', body, {'Content-Type': 'application/json'})
     return json.loads(urllib.request.urlopen(r, timeout=600).read())['timings']
 

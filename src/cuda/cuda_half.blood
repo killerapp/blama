@@ -1,0 +1,350 @@
+namespace blama
+
+// Weights times vectors in 16-bit floats, on NVIDIA cards. The drafter's go this way: Meta trained it with 16-bit
+// vectors, and some of its matrices aren't Q4_K.
+
+/// Rows of 256 numbers in shared memory, in 16 bits, with 16 bytes more so that the eight rows of a tile load
+/// don't all lie in the same bank.
+priv const HALF_ROW: i64 = 528
+
+/// How a group shares out the work: how many rows and vectors it makes. It has a warp for every 8 rows. Q8_0 and Q4_1 are
+/// as `line_up_program` leaves them, the other formats as in the file.
+@derive(Copy, Eq)
+pub struct Halving { pub kind: Kind, pub cols: u64, pub tall: u64, pub wide: u64 }
+
+/// Whether `half_program` can do this matrix.
+pub fn halves_well(t: Tensor) -> bool { t.cols % 256 == 0 && t.rows % 4 == 0 && (t.kind == .Q4_K || t.kind == .BF16 || t.kind == .F16 || t.kind == .F32) }
+
+/// Bytes that 256 weights take there. Of Q8_0 and Q4_1 the eight scales come first, with Q4_1 then the eight numbers to add,
+/// and then the packed weights, so that everything lies at multiples of 16.
+pub fn half_block(kind: Kind) -> u64 { match kind { .Q4_K => 144, .Q8_0 => 272, .Q4_1 => 160, .BF16 | .F16 => 512, .F32 => 1024, _ => 0 } }
+
+/// Puts the blocks of a Q8_0 or Q4_1 matrix, which are 34 and 20 bytes long in the file, in that order for `half_program`. A thread does
+/// one. Takes the matrix and where it goes, and how many blocks there are. Rows with an odd end leave a gap there, which has to be zeros.
+pub fn line_up_program(kind: Kind, cols: u64) -> Program {
+    assert cols % 32 == 0 && (kind == .Q8_0 || kind == .Q4_1)
+    let k = Ptx.new()
+    let (from, to, count) = (k.address(0), k.address(1), k.count(2))
+    let nth = k.times(k.given("%ctaid.x"), 256, k.given("%tid.x"))
+    let over = k.leap(k.asks("setp.lt.s32", [nth, count]), true)
+    let across = (cols / 32).to_i64()
+    let (row, b) = (k.words("div.u32", [nth, .Num(across)]), k.words("rem.u32", [nth, .Num(across)]))
+    let (big, part) = (k.words("shr.u32", [b, .Num(3)]), k.words("and.b32", [b, .Num(7)]))
+    let src = k.reach(from, nth, if kind == .Q8_0 { 34 } else { 20 })
+    let block = k.reach(to, k.times(row, ((cols + 255) / 256).to_i64(), big), half_block(kind).to_i64())
+    let scale = k.reach(block, part, 2)
+    let heads: i64 = if kind == .Q8_0 { 1 } else { 2 }
+    for i in 0..heads {
+        let h = k.half()
+        k.load("ld.global.b16", h, src, i * 2)
+        k.store("st.global.b16", scale, i * 16, h)
+    }
+    let body = k.reach(block, part, if kind == .Q8_0 { 32 } else { 16 })
+    let held: Vec<Val> = []
+    for i: i64 in 0..(if kind == .Q8_0 { 16i64 } else { 8 }) { let h = k.half(); k.load("ld.global.b16", h, src, heads * 2 + i * 2); held.push(h) }
+    for i in 0..held.len() / 4 { k.line("st.global.v4.b16 ${spot_text(body, heads * 16 + (i * 8).to_i64())}, ${braced(held[i * 4..i * 4 + 4])}") }
+    k.land(over)
+    k.done("lining up weights", 256, 0, 2, 1)
+}
+
+/// Puts vectors into 16 bits for `half_program`. x is 256 numbers of a vector, y the vector. Takes the vectors, where they go,
+/// and floats from one vector to the next one.
+pub fn halve_program(cols: u64) -> Program {
+    assert cols % 256 == 0
+    let k = Ptx.new()
+    let (from, to, stride) = (k.address(0), k.address(1), k.count(2))
+    let (me, x, y) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let within = k.times(k.times(x, 64, me), 4, .Num(0))
+    let v = k.load4(k.reach(from, k.words("mad.lo.s32", [y, stride, within]), 4), 0)
+    let small = [k.small(v[0]), k.small(v[1]), k.small(v[2]), k.small(v[3])]
+    k.line("st.global.v4.b16 ${spot_text(k.reach(to, k.times(y, cols.to_i64(), within), 2), 0)}, ${braced(small)}")
+    k.done("rounding to 16 bits", 64, 0, 2, 1)
+}
+
+/// A matrix times vectors that `halve_program` made. x is `wide` vectors, y `tall` rows: groups next to each other in x run
+/// together and take the same weights, so a long prompt fetches them from the card's memory once and not for every group. Takes the weights as they are in
+/// the model file, the vectors and where the results go. Then rows, vectors, and floats from one result to the next.
+pub fn half_program(s: Halving) -> Program {
+    assert s.cols % 256 == 0 && (s.tall == 16 || s.tall == 32 || s.tall == 64) && (s.wide == 16 || s.wide == 32)
+    let threads = s.tall * 4
+    let blocks = (s.cols / 256).to_i64()
+    let each = half_block(s.kind).to_i64()
+    let lined = s.kind == .Q8_0 || s.kind == .Q4_1
+    assert each > 0
+    let k = Ptx.new()
+    let (d, x, y) = (k.address(0), k.address(1), k.address(2))
+    let (rows, count, stride) = (k.count(3), k.count(4), k.count(5))
+    let (me, gx, gy) = (k.given("%tid.x"), k.given("%ctaid.y"), k.given("%ctaid.x"))
+    let stage = k.stage()
+    // Shared memory: this block's weights, and vectors for this block and for the next.
+    let at_x = s.tall.to_i64() * HALF_ROW
+    let x_size = s.wide.to_i64() * HALF_ROW
+    let warp = k.words("shr.u32", [me, .Num(5)])
+    let lane = k.words("and.b32", [me, .Num(31)])
+    let r0 = k.times(gx, s.tall.to_i64(), .Num(0))
+    let v0 = k.times(gy, s.wide.to_i64(), .Num(0))
+
+    // Weights: a thread unpacks a quarter of a row's block. Past the last row, that one is done again.
+    let row = k.words("shr.u32", [me, .Num(2)])
+    let quarter = k.words("and.b32", [me, .Num(3)])
+    let last_row = k.words("sub.s32", [rows, .Num(1)])
+    let from = k.reach(d, k.words("min.s32", [k.add(r0, row), last_row]), each * blocks)
+    let part = k.reach(from, quarter, if s.kind == .Q4_K || s.kind == .Q4_1 { 32 } else if s.kind == .Q8_0 { 64 } else { each / 4 })
+    // A quarter has two scales of its own there.
+    if lined { from = k.reach(from, quarter, 4) }
+    let put = k.times(row, HALF_ROW, k.times(quarter, 128, stage))
+    let held: Vec<Val> = []
+    for _i: u64 in 0..(match s.kind { .Q4_K => 12u64, .Q8_0 => 17, .Q4_1 => 10, .F32 => 64, _ => 0 }) { held.push(if s.kind == .F32 { k.real() } else { k.word() }) }
+    if s.kind == .F16 || s.kind == .BF16 { for _i: u64 in 0..64 { held.push(k.half()) } }
+
+    // Vectors: a thread fetches 16 bytes of some of them. Past the last vector, that one is fetched again.
+    let mine = k.words("shr.u32", [me, .Num(5)])
+    let piece = k.times(lane, 16, .Num(0))
+    let last = k.words("sub.s32", [count, .Num(1)])
+    let warps = threads / 32
+    let sources: Vec<Val> = []
+    for i in 0..s.wide / warps {
+        let v = k.words("min.s32", [k.add(k.add(v0, mine), .Num((i * warps).to_i64())), last])
+        sources.push(k.reach(k.reach(x, v, s.cols.to_i64() * 2), piece, 1))
+    }
+    let put_x = k.times(mine, HALF_ROW, k.add(piece, stage))
+    let slot = k.words("mov.b32", [.Num(at_x)])
+
+    // Warp w makes rows w / 2 * 16 and on, for half of the vectors: `per` tiles of 16 rows by 8 vectors.
+    let per = s.wide / 16
+    let which = k.words("shr.u32", [lane, .Num(3)])
+    let inner = k.words("and.b32", [lane, .Num(7)])
+    let below = k.times(k.words("and.b32", [which, .Num(1)]), 8, inner)
+    let left = k.times(k.times(k.words("shr.u32", [warp, .Num(1)]), 16, below), HALF_ROW, k.times(k.words("shr.u32", [which, .Num(1)]), 16, stage))
+    let side = k.words("and.b32", [warp, .Num(1)])
+    let right = k.times(k.times(side, (per * 8).to_i64(), inner), HALF_ROW, k.times(which, 16, stage))
+    let sums: Vec<Val> = []
+    for _i in 0..per * 4 { sums.push(k.reals("mov.f32", [.Float(0.0)])) }
+
+    k.ask_weights(s.kind, held, from, part)
+    k.ask_vectors(sources, put_x, slot, warps)
+    let b = k.words("mov.b32", [.Num(0)])
+    let round = k.label()
+    k.put_weights(s.kind, held, quarter, put)
+    // The next block is asked for while this one is multiplied. After the last, that one is asked for again.
+    let more = k.asks("setp.lt.s32", [b, .Num(blocks - 1)])
+    let on = k.longs("selp.b64", [.Num(each), .Num(0), more])
+    let on_x = k.longs("selp.b64", [.Num(512), .Num(0), more])
+    k.op("add.s64", from, [from, on])
+    k.op("add.s64", part, [part, on])
+    for v in sources { k.op("add.s64", v, [v, on_x]) }
+    k.ask_weights(s.kind, held, from, part)
+    k.fetched()
+    k.meet()
+    let here = k.words("add.s32", [right, slot])
+    // The other of the two places.
+    k.op("sub.s32", slot, [.Num(at_x * 2 + x_size), slot])
+    k.ask_vectors(sources, put_x, slot, warps)
+    for half: u64 in 0..8 {
+        // 32 columns at a time, which is two steps for the tensor cores.
+        let (a0, a1) = ([k.word(), k.word(), k.word(), k.word()], [k.word(), k.word(), k.word(), k.word()])
+        k.tiles(a0, left, (half * 64).to_i64(), false)
+        k.tiles(a1, left, (half * 64 + 32).to_i64(), false)
+        for j in 0..per {
+            let c = [k.word(), k.word(), k.word(), k.word()]
+            k.tiles(c, here, (j * 8).to_i64() * HALF_ROW + (half * 64).to_i64(), false)
+            let to = [sums[j * 4], sums[j * 4 + 1], sums[j * 4 + 2], sums[j * 4 + 3]]
+            k.tensor_half(to, a0, [c[0], c[1]], to)
+            k.tensor_half(to, a1, [c[2], c[3]], to)
+        }
+    }
+    k.meet()
+    k.op("add.s32", b, [b, .Num(1)])
+    k.again(round, k.asks("setp.lt.s32", [b, .Num(blocks)]))
+    k.fetched()
+
+    // A thread has two vectors next to each other, of two rows that are 8 apart.
+    let nth = k.words("shr.u32", [lane, .Num(2)])
+    let pair = k.times(k.words("and.b32", [lane, .Num(3)]), 2, .Num(0))
+    let r = k.add(r0, k.times(k.words("shr.u32", [warp, .Num(1)]), 16, nth))
+    for j in 0..per { for e: u64 in 0..4 {
+        let v = k.add(k.add(v0, k.times(side, (per * 8).to_i64(), pair)), .Num((j * 8 + e % 2).to_i64()))
+        let q = k.add(r, .Num((e / 2 * 8).to_i64()))
+        let there = k.asks("and.pred", [k.asks("setp.lt.s32", [v, count]), k.asks("setp.lt.s32", [q, rows])])
+        let to = k.reach(y, k.words("mad.lo.s32", [v, stride, q]), 4)
+        k.only(there, "st.global.f32 ${spot_text(to, 0)}, ${sums[j * 4 + e].text()}")
+    } }
+    k.done("weights in 16 bits", threads, (at_x + x_size * 2).to_u64(), 3, 3)
+}
+
+/// Starts to copy 256 numbers of each vector.
+priv fn Ptx.ask_vectors(mut k: Ptx, sources: [Val], put: Val, slot: Val, warps: u64) {
+    let to = k.words("add.s32", [put, slot])
+    for i in 0..sources.len() { k.fetch16(to, (i * warps).to_i64() * HALF_ROW, sources[i], 0) }
+    k.line("cp.async.commit_group")
+}
+
+/// Loads a quarter of a block of a row, as it is in the file.
+priv fn Ptx.ask_weights(mut k: Ptx, kind: Kind, held: [Val], block: Val, part: Val) {
+    if kind == .Q4_K {
+        // The two scales of the block with their packed numbers, and then 64 weights of 4 bits.
+        k.line("ld.global.v4.b32 ${braced(held[0..4])}, ${spot_text(block, 0)}")
+        for i: u64 in 0..2 { k.line("ld.global.v4.b32 ${braced(held[4 + i * 4..8 + i * 4])}, ${spot_text(part, 16 + (i * 16).to_i64())}") }
+        return
+    }
+    if kind == .Q8_0 || kind == .Q4_1 {
+        let heads: u64 = if kind == .Q8_0 { 1 } else { 2 }
+        for i in 0..heads { k.load("ld.global.b32", held[i], block, (i * 16).to_i64()) }
+        for i in 0..(held.len() - heads) / 4 { k.line("ld.global.v4.b32 ${braced(held[heads + i * 4..heads + i * 4 + 4])}, ${spot_text(part, ((heads + i) * 16).to_i64())}") }
+        return
+    }
+    let (op, size) = if kind == .F32 { ("ld.global.v4.f32", 16i64) } else { ("ld.global.v4.b16", 8i64) }
+    for i in 0..held.len() / 4 { k.line("$op ${braced(held[i * 4..i * 4 + 4])}, ${spot_text(part, i.to_i64() * size)}") }
+}
+
+/// Puts them into shared memory as 16-bit floats.
+priv fn Ptx.put_weights(mut k: Ptx, kind: Kind, held: [Val], quarter: Val, put: Val) {
+    let small: Vec<Val> = []
+    if kind == .Q4_K {
+        let (whole, least) = (k.real(), k.real())
+        let low = k.half()
+        k.op("cvt.u16.u32", low, [held[0]])
+        k.op("cvt.f32.f16", whole, [low])
+        k.op("cvt.u16.u32", low, [k.words("shr.u32", [held[0], .Num(16)])])
+        k.op("cvt.f32.f16", least, [low])
+        // Eight scales and then eight offsets of 6 bits: the first four of each lie in the low bits of a word's bytes. The
+        // others have 4 bits in the third word, and their upper 2 at the top of those bytes.
+        let byte = k.times(quarter, 16, .Num(0))
+        let late = k.asks("setp.ge.s32", [quarter, .Num(2)])
+        let place = k.words("and.b32", [byte, .Num(16)])
+        for g: i64 in 0..2 {
+            let shift = k.add(place, .Num(g * 8))
+            let (a, b, c) = (k.words("shr.u32", [held[1], shift]), k.words("shr.u32", [held[2], shift]), k.words("shr.u32", [held[3], shift]))
+            let scale_late = k.words("bfi.b32", [k.words("bfe.u32", [a, .Num(6), .Num(2)]), k.words("and.b32", [c, .Num(15)]), .Num(4), .Num(2)])
+            let least_late = k.words("bfi.b32", [k.words("bfe.u32", [b, .Num(6), .Num(2)]), k.words("bfe.u32", [c, .Num(4), .Num(4)]), .Num(4), .Num(2)])
+            let scale = k.words("selp.b32", [scale_late, k.words("and.b32", [a, .Num(63)]), late])
+            let less = k.words("selp.b32", [least_late, k.words("and.b32", [b, .Num(63)]), late])
+            let by = k.reals("mul.rn.f32", [whole, k.reals("cvt.rn.f32.u32", [scale])])
+            let off = k.reals("neg.f32", [k.reals("mul.rn.f32", [least, k.reals("cvt.rn.f32.u32", [less])])])
+            for w in 0..8 { for n: i64 in 0..4 {
+                let q = k.reals("cvt.rn.f32.u32", [k.words("bfe.u32", [held[4 + w], .Num(n * 8 + g * 4), .Num(4)])])
+                let h = k.half()
+                k.op("cvt.rn.f16.f32", h, [k.reals("fma.rn.f32", [q, by, off])])
+                small.push(h)
+            } }
+        }
+    } else if kind == .Q8_0 || kind == .Q4_1 {
+        let low = k.half()
+        for g: u64 in 0..2 {
+            let two: Vec<Val> = []
+            for i in 0..(if kind == .Q8_0 { 1u64 } else { 2 }) {
+                let x = k.real()
+                k.op("cvt.u16.u32", low, [if g == 0 { held[i] } else { k.words("shr.u32", [held[i], .Num(16)]) }])
+                k.op("cvt.f32.f16", x, [low])
+                two.push(x)
+            }
+            for n: u64 in 0..32 {
+                let h = k.half()
+                if kind == .Q8_0 {
+                    let q = k.reals("cvt.rn.f32.s32", [k.words("bfe.s32", [held[1 + g * 8 + n / 4], .Num((n % 4 * 8).to_i64()), .Num(8)])])
+                    k.op("cvt.rn.f16.f32", h, [k.reals("mul.rn.f32", [q, two[0]])])
+                } else {
+                    // The first 16 lie in the low halves of the bytes.
+                    let q = k.reals("cvt.rn.f32.u32", [k.words("bfe.u32", [held[2 + g * 4 + n % 16 / 4], .Num((n % 4 * 8 + n / 16 * 4).to_i64()), .Num(4)])])
+                    k.op("cvt.rn.f16.f32", h, [k.reals("fma.rn.f32", [q, two[0], two[1]])])
+                }
+                small.push(h)
+            }
+        }
+    } else if kind == .F32 {
+        for v in held { small.push(k.small(v)) }
+    } else if kind == .BF16 {
+        for v in held {
+            // It is the upper half of a 32-bit float.
+            let w = k.word()
+            k.op("cvt.u32.u16", w, [v])
+            let f = k.reals("mov.b32", [k.words("shl.b32", [w, .Num(16)])])
+            small.push(k.small(f))
+        }
+    } else { for v in held { small.push(v) } }
+    for i in 0..small.len() / 4 { k.line("st.shared.v4.b16 ${spot_text(put, (i * 8).to_i64())}, ${braced(small[i * 4..i * 4 + 4])}") }
+}
+
+/// Matrices that take the same vectors, on the card: a result has the rows of the first, then those of the second and so
+/// on. Neighbours in the same format are multiplied in one step.
+pub struct Halved { pub cols: u64, pub rows: u64, priv parts: Vec<HalfPart> }
+@derive(Copy)
+priv struct HalfPart { kind: Kind, at: u64, rows: u64, first: u64, stride: u64 }
+
+/// The kernels for those, by what they are made for, and those that round vectors by how long the vectors are.
+pub struct Halvers { priv many: Vec<(Halving, Kernel)>, priv rounds: Vec<(u64, Kernel)> }
+pub fn Halvers.new() -> Halvers { Halvers { many: [], rounds: [] } }
+
+/// How many rows a group should make: many need fewer reads of the vectors, but all cores should have some. The numbers are a
+/// guess until --bench-cuda has run `long_half_cases` on a card.
+priv fn tall_for(rows: u64) -> u64 { if rows >= 64 * 128 { 64 } else if rows >= 32 * 128 { 32 } else { 16 } }
+priv fn wide_for(n: u64) -> u64 { if n > 16 { 32 } else { 16 } }
+
+/// Matrices as if they were all of `parts`, wherever each of them is.
+pub fn halved(parts: [(Tensor, u64)]) -> Halved {
+    let all = Halved { cols: parts[0].0.cols, rows: 0, parts: [] }
+    for (t, at) in parts {
+        assert t.cols == all.cols && halves_well(t)
+        let last = all.parts.len()
+        if last > 0 && all.parts[last - 1].kind == t.kind && all.parts[last - 1].at + all.parts[last - 1].rows * t.stride() == at { all.parts[last - 1].rows += t.rows }
+        else { all.parts.push(HalfPart { kind: t.kind, at, rows: t.rows, first: all.rows, stride: t.stride() }) }
+        all.rows += t.rows
+    }
+    all
+}
+/// Copies matrices of the file `d` to the card, one behind the other.
+pub fn Cuda.halve_all(mut c: Cuda, d: [u8], parts: [Tensor]) -> Halved needs { Cudas } fails { GpuFailure } {
+    let size: u64 = 0
+    for t in parts { size += t.size() }
+    let span = c.span(size)?
+    let (at, placed): (u64, Vec<(Tensor, u64)>) = (0, [])
+    for t in parts {
+        c.write(span, at, d[t.at..t.at + t.size()])?
+        placed.push((t, span.at + at))
+        at += t.size()
+    }
+    halved(placed)
+}
+/// The matrices from row `first` on.
+pub fn Halved.after(h: Halved, first: u64) -> Halved {
+    let out = Halved { cols: h.cols, rows: h.rows - first, parts: [] }
+    for p in h.parts {
+        if p.first + p.rows <= first { continue }
+        let cut = if p.first < first { first - p.first } else { 0 }
+        out.parts.push(HalfPart { kind: p.kind, at: p.at + cut * p.stride, rows: p.rows - cut, first: p.first + cut - first, stride: p.stride })
+    }
+    out
+}
+
+/// Has the kernels compiled that `h` needs for up to `most` vectors.
+pub fn Cuda.halvers(mut c: Cuda, mut all: Halvers, h: Halved, most: u64) needs { Cudas } fails { GpuFailure } {
+    let known = false
+    for (cols, _) in all.rounds { if cols == h.cols { known = true } }
+    if !known { all.rounds.push((h.cols, c.load(halve_program(h.cols))?)) }
+    for p in h.parts { for wide: u64 in [16u64, 32] {
+        if wide > wide_for(most) { continue }
+        let s = Halving { kind: p.kind, cols: h.cols, tall: tall_for(p.rows), wide }
+        let known = false
+        for (t, _) in all.many { if t == s { known = true } }
+        if !known { all.many.push((s, c.load(half_program(s))?)) }
+    } }
+}
+
+/// Rounds `n` vectors of `cols` numbers for `times_half`. They are `stride` floats apart, and go to `packed`.
+pub fn Cuda.round_half(mut c: Cuda, all: Halvers, cols: u64, from: u64, stride: u64, packed: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+    for (known, kernel) in all.rounds { if known == cols { c.run(kernel, [from, packed], [stride.to_u32()], cols / 256, n)?; return } }
+    fail GpuFailure { what: "vectors of $cols numbers have no step that rounds them" }
+}
+/// Multiplies matrices by what `round_half` made. Results are `stride` floats apart from `to` on.
+pub fn Cuda.times_half(mut c: Cuda, all: Halvers, h: Halved, packed: u64, to: u64, stride: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+    for p in h.parts {
+        let s = Halving { kind: p.kind, cols: h.cols, tall: tall_for(p.rows), wide: wide_for(n) }
+        let found = false
+        for (t, kernel) in all.many {
+            if t != s { continue }
+            c.run(kernel, [p.at, packed, to + p.first * 4], [p.rows.to_u32(), n.to_u32(), stride.to_u32()], (n + s.wide - 1) / s.wide, (p.rows + s.tall - 1) / s.tall)?
+            found = true
+        }
+        if !found { fail GpuFailure { what: "no step for a matrix of ${p.rows} rows and $n vectors" } }
+    }
+}

@@ -1,0 +1,181 @@
+namespace blama
+
+/// Most tokens guessed at once. With the one before them they make 16, which is what the shaders
+/// for small batches take in one go. Through CUDA it can be `CUDA_ROUND`.
+priv const GUESSES: u64 = 15
+/// How many of the latest tokens must have come up before, in the same order, to guess from there.
+priv const ALIKE: u64 = 3
+/// With this many, what followed then is guessed again even if there is a drafter. It takes the drafter about
+/// a sixth of a round to guess, and it would have to get 12 of 15 right to be worth that here.
+priv const SURE: u64 = 32
+
+/// Guesses of what comes next, read together with the last sure token. A graphics card spends most of
+/// a token's time fetching weights, and fetching them once for several tokens costs little more. Only
+/// guesses that equal the token chosen from the model's own scores are kept, so a wrong one costs a
+/// little time and never changes the reply.
+pub struct Ahead {
+    priv on: bool
+    /// How many tokens are guessed at once, at most.
+    priv count: u64
+    guess: Vec<u32>
+    /// Which token of the batch each one follows, if guesses branch. The first is the sure token.
+    pub before: Vec<u64>
+    /// The likeliest tokens after the sure token and after each guess, as `Gpu.read` answers them, how
+    /// many of each there are, and the places in the batch of the guesses that have come true.
+    priv rows: Vec<f32>, priv each: u64, priv taken: Vec<u64>
+    /// Where the batch begins among all tokens that were read with it.
+    base: u64
+    /// Whether guesses may branch.
+    pub branch: bool = true
+    pub tried: u64, pub right: u64
+}
+
+/// What may come next: its likeliest tokens or, where those won't do, the score of every token.
+pub struct After { pub tops: Tops, pub all: Vec<f32> }
+
+pub fn Ahead.new(on: bool, count: u64) -> Ahead { Ahead { on, count, guess: [], before: [], rows: [], each: 0, taken: [], base: 0, tried: 0, right: 0 } }
+
+/// What follows `ids`. All but the last of them must have been read. `want` is how many of the
+/// likeliest tokens the choice is made from, or 0 if it takes every score.
+pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, want: u64) -> After needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+    if a.ready(m, mut mem, ids, want)? is .Some(after) { return after }
+    let batch = a.prepare(m, d, mut mem, ids, CUDA_ROUND)?
+    if !mem.on_card() { return After { tops: Tops { ids: [], scores: [] }, all: m.read(d, mut mem, batch, false)? } }
+    // Copying every score back and looking through them takes longer than the card needs to choose.
+    let each = asked_of(m, want)
+    mem.ask(each, a.before)
+    let rows = try m.read(d, mut mem, batch, true)
+    mem.ask(0, [])
+    a.take(move rows?, each, 0)
+    a.after(m, mut mem, want)?
+}
+
+/// How many of the likeliest tokens the card should answer with where a choice takes `want`.
+pub fn asked_of(m: Model, want: u64) -> u64 { std.num.min(if want == 1 { 1 } else { TOPS }, m.shape.words) }
+
+/// Whether the last of `ids` was guessed, so that what follows it is known without asking the model.
+pub fn Ahead.knows(a: Ahead, ids: Vec<u32>) -> bool { a.found(ids[ids.len() - 1]) is .Some(_) }
+
+/// What follows `ids` if the last of them was guessed, and nothing otherwise. Scores of the batch it was guessed in must still be
+/// on the card.
+pub fn Ahead.ready(mut a: Ahead, m: Model, mut mem: Memory, ids: Vec<u32>, want: u64) -> Option<After> needs { Native, CudaCall } fails { GpuFailure } {
+    let .Some(at) = a.found(ids[ids.len() - 1]) else { return .None }
+    a.taken.push(at)
+    // Guesses of other branches may lie between those that came true.
+    mem.keep(ids.len() - 1 - a.taken.len(), a.taken)
+    a.right += 1
+    .Some(a.after(m, mut mem, want)?)
+}
+
+/// Gets the next batch ready, of at most `most` tokens: the last of `ids`, and guesses of what follows it. `a.before` says how those
+/// branch. After reading them, `take` wants the answers.
+pub fn Ahead.prepare(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, most: u64) -> Vec<u32> needs { Native, CudaCall } fails { GpuFailure } {
+    let next = ids[ids.len() - 1]
+    // Forget the guesses that were wrong.
+    // They are always recent enough, since nothing is ever dropped after the last sure token.
+    let left = mem.rewind(m, ids.len() - 1)
+    assert left + 1 == ids.len()
+    a.taken = []
+    a.before = []
+    a.guess = if !a.on || !mem.on_card() || most < 2 { [] }
+        else if !mem.has_drafter() { repeat_of(ids, a.count) }
+        else {
+            let count = std.num.min(std.num.min(a.count, most - 1), if mem.cuda.len() > 0 { CUDA_ROUND - 1 } else { GUESSES })
+            if mem.noting() {
+                // Every token gets guesses, so none is kept to be checked with the ones after it.
+                let _ = mem.guess(m, d, next, ids.len() - 1, count)?
+                []
+            } else if copy_of(ids, count) is .Some(same) { same }
+            else if a.branch && mem.can_branch() {
+                let (guess, before) = mem.branch(m, d, next, ids.len() - 1, count)?
+                a.before = before
+                guess
+            } else { mem.guess(m, d, next, ids.len() - 1, count)? }
+        }
+    // Only guesses from repeated text can be more than that, and they follow one another.
+    if a.guess.len() + 1 > most && a.before.len() == 0 { a.guess.truncate(most - 1) }
+    assert a.guess.len() < std.num.max(most, 1)
+    let batch: Vec<u32> = [next]
+    batch.append_copy(a.guess)
+    a.tried += a.guess.len()
+    batch
+}
+
+/// Takes the likeliest `each` tokens after every token of the batch that `prepare` made. Others may have been read with it: its first was the
+/// `base`th.
+pub fn Ahead.take(mut a: Ahead, move rows: Vec<f32>, each: u64, base: u64) { a.rows = rows; a.each = each; a.base = base }
+
+/// A drafter goes with whichever card has the model. These hand on to it: see `Gpu.guess` and `Gpu.branch`.
+priv fn Memory.has_drafter(mem: Memory) -> bool { if mem.cuda.len() > 0 { mem.cuda[0].draft.len() > 0 } else { mem.gpu[0].draft.len() > 0 } }
+priv fn Memory.noting(mem: Memory) -> bool { if mem.cuda.len() > 0 { mem.cuda[0].draft[0].noting } else { mem.gpu[0].draft[0].noting } }
+priv fn Memory.can_branch(mem: Memory) -> bool { mem.cuda.len() > 0 || mem.gpu[0].recall.asks != 0 }
+priv fn Memory.guess(mut mem: Memory, m: Model, d: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Native, CudaCall } fails { GpuFailure } {
+    if mem.cuda.len() > 0 { mem.cuda[0].guess(m, d, last, start, count)? } else { mem.gpu[0].guess(m, d, last, start, count)? }
+}
+priv fn Memory.branch(mut mem: Memory, m: Model, d: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Native, CudaCall } fails { GpuFailure } {
+    if mem.cuda.len() > 0 { mem.cuda[0].branch(m, d, last, start, count)? } else { mem.gpu[0].branch(m, d, last, start, count)? }
+}
+/// Starts to note what the drafter weighs, for `--log-guesses`.
+pub fn Memory.note_guesses(mut mem: Memory) { if mem.cuda.len() > 0 { mem.cuda[0].draft[0].noting = true } else { mem.gpu[0].draft[0].noting = true } }
+pub fn Memory.guess_notes(mem: Memory) -> Vec<u8> { if mem.cuda.len() > 0 { mem.cuda[0].draft[0].notes.clone() } else { mem.gpu[0].draft[0].notes.clone() } }
+
+/// Where in the batch `next` was guessed to follow the last guess that came true.
+priv fn Ahead.found(a: Ahead, next: u32) -> Option<u64> {
+    let last = a.last()
+    for i in 0..a.guess.len() {
+        if a.guess[i] == next && (if a.before.len() > 0 { a.before[i + 1] } else { i }) == last { return .Some(i + 1) }
+    }
+    .None
+}
+
+/// The place in the batch of the last token that is sure by now.
+priv fn Ahead.last(a: Ahead) -> u64 { if a.taken.len() > 0 { a.taken[a.taken.len() - 1] } else { 0 } }
+
+/// What follows the last guess that came true. The card still has every score of that batch.
+pub fn Ahead.after(a: Ahead, m: Model, mut mem: Memory, want: u64) -> After needs { Native, CudaCall } fails { GpuFailure } {
+    let tops = Tops { ids: [], scores: [] }
+    if want == 0 || (want > a.each && a.each < m.shape.words) { return After { tops, all: mem.row(m, a.base + a.last())? } }
+    let size = a.rows.len() / (a.guess.len() + 1)
+    let from = a.last() * size
+    for i in 0..a.each { tops.ids.push(a.rows[from + i].to_bits()); tops.scores.push(a.rows[from + size / 2 + i]) }
+    After { tops, all: [] }
+}
+
+/// What followed the last time the text went like it does now: the longest match wins, and the latest
+/// of equals. Gives `most` guesses at most, and more than 7 only after a longer match. The model never writes a picture, so guesses
+/// end before one.
+pub fn repeat_of(ids: Vec<u32>, most: u64) -> Vec<u32> {
+    let (best, from) = match_of(ids)
+    if best < ALIKE { return [] }
+    let count = std.num.min(most, if best < 8 { 7 } else { GUESSES })
+    let out = std.slice.to_vec(ids[from..std.num.min(from + count, ids.len())])
+    for i in 0..out.len() { if out[i] >= PICTURED { out.truncate(i); break } }
+    out
+}
+
+/// The `count` tokens that followed then, if the text has gone the same way for so long that it is likely to
+/// go on so. A wrong guess ends the match, so the next round is the drafter's again.
+pub fn copy_of(ids: Vec<u32>, count: u64) -> Option<Vec<u32>> {
+    let (best, from) = match_of(ids)
+    if best < SURE || from + count > ids.len() { return .None }
+    for t in ids[from..from + count] { if t >= PICTURED { return .None } }
+    .Some(std.slice.to_vec(ids[from..from + count]))
+}
+
+/// How many of the latest tokens came up before in the same order, at most `SURE`, and where the token after
+/// them is.
+priv fn match_of(ids: Vec<u32>) -> (u64, u64) {
+    let n = ids.len()
+    if n <= ALIKE { return (0, 0) }
+    let best: u64 = 0
+    let from: u64 = 0
+    let end = n - 1
+    // `end` tokens come before the one that would be the first guess.
+    while end >= ALIKE && best < SURE {
+        let same: u64 = 0
+        while same < end && same < SURE && ids[end - 1 - same] == ids[n - 1 - same] { same += 1 }
+        if same > best { best = same; from = end }
+        end -= 1
+    }
+    (best, from)
+}

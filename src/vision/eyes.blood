@@ -1,0 +1,570 @@
+namespace blama
+
+// How Muse Glimmer sees. A picture is cut into patches of 14 by 14 pixels. Those go through a transformer of
+// their own, 50 layers in Glimmer 1.5, and every 2 by 2 of them become one vector that the language model reads
+// as if it were a token. This file loads that part, prepares pictures for it, and runs it on the processor.
+// gaze.blood runs it on a graphics card, cuda_gaze.blood does so through CUDA, and film.blood takes videos apart.
+// Two frames of a video are looked at as one picture, which Glimmer 1.5 then shrinks to half its width and height.
+
+/// One layer: attention, where every patch looks at the others, and a feed-forward step.
+pub struct EyeLayer {
+    pub q: Tensor, pub k: Tensor, pub v: Tensor, pub o: Tensor, pub up: Tensor, pub down: Tensor
+    pub q_more: Vec<f32>, pub k_more: Vec<f32>, pub v_more: Vec<f32>, pub o_more: Vec<f32>, pub up_more: Vec<f32>, pub down_more: Vec<f32>
+    pub attn_norm: Level, pub ffn_norm: Level
+}
+
+/// What a vector is multiplied by, and what is then added, once its mean is 0 and its variance 1.
+pub struct Level { pub by: Vec<f32>, pub more: Vec<f32> }
+
+/// The part of a model that reads pictures, from the file llama.cpp takes with `--mmproj`.
+pub struct Eyes {
+    pub layers: Vec<EyeLayer>
+    pub width: u64, pub hidden: u64, pub heads: u64, pub head: u64, pub eps: f32
+    /// Pixels along a side of a patch.
+    pub patch: u64
+    /// Patches along a side of the windows that most layers look at, and of the grid of `spots`.
+    pub side: u64
+    /// For every number of a patch's vector, the weights of its pixels in one frame and then in the next, with
+    /// zeros up to a multiple of 32.
+    pub cells: Vec<f32>, pub cell: u64
+    /// A vector for each place of a grid, stretched over the picture.
+    pub spots: Vec<f32>
+    /// Whether that grid lies on its side, as in Glimmer 1.0.
+    pub turned: bool
+    pub first: Level, pub last: Level
+    /// Three matrices that turn 2 by 2 patches into a token's vector.
+    pub joins: [Tensor; 3]
+    /// The most tokens a picture may take.
+    pub most: u64
+    /// What a model takes of a video.
+    pub film: FilmRules
+    /// Where videos are unpacked: the folder for temporary files.
+    pub scratch: str
+    /// On 8-bit matrix hardware the first so many layers are done in 16 bits and the others in 8. In Glimmer 1.0's 50
+    /// layers, rounding the first ten to 8 bits did most of the harm.
+    pub exact: u64
+}
+
+/// The most tokens two frames of a video may take, the most frames, and whether 2 by 2 patches of them are
+/// averaged before they are joined.
+@derive(Copy)
+pub struct FilmRules { pub tokens: u64, pub frames: u64, pub pooled: bool }
+
+/// A picture cut to size, or two frames of a video. `wide` and `high` count patches. `rgb` has 3 bytes a pixel,
+/// and both frames one after the other. It is empty for a video that isn't unpacked yet.
+pub struct Shown { pub wide: u64, pub high: u64, pub rgb: Vec<u8>, pub pair: bool = false, pub pooled: bool = false, pub mark: [u8; 32] }
+/// Patches along a side of what becomes one token.
+pub fn Shown.lot(p: Shown) -> u64 { if p.pooled { 4 } else { 2 } }
+pub fn Shown.tokens(p: Shown) -> u64 { p.wide / p.lot() * (p.high / p.lot()) }
+/// A still picture, with a mark that tells it from others.
+pub fn Shown.still(wide: u64, high: u64, move rgb: Vec<u8>) -> Shown {
+    let all: Vec<u8> = Vec.with_capacity(rgb.len() + 8)
+    for v in [wide, high] { for k: u64 in 0..4 { all.push((v >> (k * 8) & 255).to_u8()) } }
+    all.append_copy(rgb)
+    Shown { wide, high, rgb: move rgb, mark: std.crypto.sha256(all) }
+}
+/// The most patches that are looked at in one go.
+pub fn Eyes.patches(e: Eyes) -> u64 { std.num.max(e.most * 4, e.film.tokens * (if e.film.pooled { 16 } else { 4 })) }
+
+/// Every fourth layer, and the last, lets all patches see each other. The others only see their own window.
+pub fn Eyes.sees_all(e: Eyes, l: u64) -> bool { (l + 1) % 4 == 0 || l + 1 == e.layers.len() }
+
+/// The usual limit, which is llama.cpp's too. Glimmer can take up to `MOST_SEEN`.
+pub const SEEN: u64 = 1024
+pub const MOST_SEEN: u64 = 4096
+/// Patches the processor puts through a feed-forward step at once.
+priv const LOT: u64 = 256
+
+priv fn Reader.level(f: Reader, d: [u8], name: str) -> Level fails { Unsupported } {
+    Level { by: f.numbers(d, "$name.weight")?, more: f.numbers(d, "$name.bias")? }
+}
+
+priv fn vision_count(d: [u8], name: str) -> u64 { (gguf.get_u32(d, "clip.vision.$name") ?? 0).to_u64() }
+
+/// Reads what the picture file `d` says about the pictures of `m`.
+pub fn Eyes.load(d: [u8], m: Model, most: u64, scratch: str, exact: u64) -> Eyes fails { Unsupported } {
+    let info = gguf.inspect(d, d.len())
+    if !info.is_ok() { fail Unsupported { what: "damaged or incomplete picture file" } }
+    let kind = gguf.get_str(d, "clip.vision.projector_type") ?? gguf.get_str(d, "clip.projector_type") ?? ""
+    if m.shape.family != .MuseGlimmer || (kind != "muse-glimmer" && kind != "muse-glimmer-1.5") { fail Unsupported { what: "pictures, except with Muse Glimmer and its own picture file" } }
+    if m.vocab.find("<|image_start|>") is .None || m.vocab.find("<|image_end|>") is .None { fail Unsupported { what: "pictures, since it has no tokens around them" } }
+    let f = Reader { info }
+    let (width, heads, patch) = (vision_count(d, "embedding_length"), vision_count(d, "attention.head_count"), vision_count(d, "patch_size"))
+    if width == 0 || heads == 0 || width % heads != 0 || width / heads % 4 != 0 || patch == 0 || patch > 64 { fail Unsupported { what: "the picture file's shape" } }
+    if (gguf.get_u32(d, "clip.vision.spatial_merge_size") ?? 2) != 2 { fail Unsupported { what: "pictures that aren't joined 2 by 2" } }
+    let grid = f.need(d, "v.position_embd.weight")?
+    let side: u64 = 1
+    while side * side < grid.rows { side += 1 }
+    if side * side != grid.rows || grid.cols != width { fail Unsupported { what: "the picture file's grid" } }
+    let spots: Vec<f32> = []
+    for r in 0..grid.rows { read_row(d, grid, r, mut spots) }
+    let layers: Vec<EyeLayer> = []
+    for i in 0..vision_count(d, "block_count") {
+        let p = "v.blk.$i"
+        layers.push(EyeLayer {
+            q: f.need(d, "$p.attn_q.weight")?, k: f.need(d, "$p.attn_k.weight")?, v: f.need(d, "$p.attn_v.weight")?, o: f.need(d, "$p.attn_out.weight")?,
+            up: f.need(d, "$p.ffn_up.weight")?, down: f.need(d, "$p.ffn_down.weight")?,
+            q_more: f.numbers(d, "$p.attn_q.bias")?, k_more: f.numbers(d, "$p.attn_k.bias")?, v_more: f.numbers(d, "$p.attn_v.bias")?, o_more: f.numbers(d, "$p.attn_out.bias")?,
+            up_more: f.numbers(d, "$p.ffn_up.bias")?, down_more: f.numbers(d, "$p.ffn_down.bias")?,
+            attn_norm: f.level(d, "$p.ln1")?, ffn_norm: f.level(d, "$p.ln2")?,
+        })
+    }
+    if layers.len() == 0 { fail Unsupported { what: "the picture file, which has no layers" } }
+    let hidden = layers[0].up.rows
+    for y in layers {
+        for t in [y.q, y.k, y.v, y.o] { if t.cols != width || t.rows != width { fail Unsupported { what: "the picture file's shape" } } }
+        if y.up.cols != width || y.up.rows != hidden || y.down.cols != hidden || y.down.rows != width { fail Unsupported { what: "the picture file's shape" } }
+    }
+    let joins = [f.need(d, "mm.0.weight")?, f.need(d, "mm.1.weight")?, f.need(d, "mm.2.weight")?]
+    if joins[0].cols != width * 4 || joins[1].cols != joins[0].rows || joins[2].cols != joins[1].rows { fail Unsupported { what: "the picture file's shape" } }
+    if joins[2].rows != m.shape.width { fail Unsupported { what: "a picture file for another model" } }
+    let pixels = patch * patch * 3
+    let cell = (pixels * 2 + 31) / 32 * 32
+    Eyes {
+        layers, width, hidden, heads, head: width / heads, patch, side, cells: f.cells(d, width, pixels, cell)?, cell, spots, joins, most, scratch: scratch.clone(), exact,
+        eps: gguf.get_f32(d, "clip.vision.attention.layer_norm_epsilon") ?? 1e-5, turned: kind == "muse-glimmer",
+        film: if kind == "muse-glimmer" { FilmRules { tokens: 144, frames: 96, pooled: false } } else { FilmRules { tokens: 256, frames: 600, pooled: true } },
+        first: f.level(d, "v.pre_ln")?, last: f.level(d, "v.post_ln")?,
+    }
+}
+
+/// There is a set of weights for each of the two frames of a video. A still picture is the same frame twice. An
+/// older file may only have the sum of both sets, and then both frames count the same.
+priv fn Reader.cells(f: Reader, d: [u8], width: u64, pixels: u64, cell: u64) -> Vec<f32> fails { Unsupported } {
+    let out: Vec<f32> = Vec.filled(width * cell, 0.0)
+    let names = ["v.patch_embd.weight", "v.patch_embd.weight.1"]
+    let alone = f.find(d, names[1])? is .None
+    for part: u64 in 0..2 {
+        let name = if alone { names[0] } else { names[part] }
+        let t = f.need(d, name)?
+        let size = t.kind.size()
+        // Here `rows` is only the second of four sizes, so the numbers are read as one long row.
+        if t.kind.span() != 1 || t.at + width * pixels * size > d.len() { fail Unsupported { what: "the format of $name" } }
+        let all: Vec<f32> = []
+        read_row(d, Tensor { kind: t.kind, at: t.at, cols: width * pixels, rows: 1 }, 0, mut all)
+        let k: f32 = if alone { 0.5 } else { 1.0 }
+        for r in 0..width { for i in 0..pixels { out[r * cell + part * pixels + i] = all[r * pixels + i] * k } }
+    }
+    out
+}
+
+/// How many lots of 28 by 28 pixels, across and down, a picture is stretched to. As in Hugging Face's
+/// transformers: at most `most`, with sides as close to the picture's own as whole numbers get.
+pub fn fit(w: u64, h: u64, lot: u64, most: u64) -> (u64, u64) {
+    let down = h.to_f64() / lot.to_f64()
+    let across = w.to_f64() / lot.to_f64()
+    let ratio = across / down
+    if down * across > most.to_f64() {
+        down = (most.to_f64() / ratio).sqrt()
+        across = down * ratio
+    }
+    let want = h.to_f64() / w.to_f64()
+    let best: Option<(u64, u64)> = .None
+    let far: f64 = 0.0
+    for y in [down.floor().to_u64(), down.ceil().to_u64()] {
+        for x in [across.floor().to_u64(), across.ceil().to_u64()] {
+            if x < 1 || y < 1 || x * y > most { continue }
+            let off = (y.to_f64() / x.to_f64() - want).abs()
+            let better = if best is .Some(b) { off < far || (off == far && x * y > b.0 * b.1) } else { true }
+            if better { best = .Some((x, y)); far = off }
+        }
+    }
+    best ?? (std.num.clamp((across + 0.5).floor().to_u64(), 1, most), std.num.clamp((down + 0.5).floor().to_u64(), 1, most))
+}
+
+/// Reads a picture file, such as a PNG or JPEG, and stretches it to whole patches. What is see-through in it is
+/// shown in full.
+pub fn Eyes.show(e: Eyes, file: [u8]) -> Shown fails { BadChat } {
+    let seen = image.decode(file, image.Caps { max_pixels: 64000000, max_chunks: 65536 }) catch {
+        image.Error.Malformed => fail BadChat { why: "a picture can't be read: it is damaged, or not a picture" }
+        image.Error.Unsupported => fail BadChat { why: "a picture is of a kind that can't be read here" }
+        image.Error.PixelLimit { w, h } => fail BadChat { why: "a picture of $w by $h pixels is too large" }
+    }
+    for i in 0..seen.pixels.len() / 4 { seen.pixels[i * 4 + 3] = 255 }
+    let (x, y) = fit(seen.w.to_u64(), seen.h.to_u64(), e.patch * 2, e.most)
+    let small = image.resample(seen, (x * e.patch * 2).to_u32(), (y * e.patch * 2).to_u32(), .Lanczos) catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail BadChat { why: "a picture can't be brought to size" }
+    }
+    let n = small.pixels.len() / 4
+    let rgb: Vec<u8> = Vec.with_capacity(n * 3)
+    for i in 0..n { for c: u64 in 0..3 { rgb.push(small.pixels[i * 4 + c]) } }
+    Shown.still(x * 2, y * 2, move rgb)
+}
+
+/// The patches of a picture, one window after the other: across and down for each, and where each window ends.
+pub struct Walk { pub at: Vec<(u64, u64)>, pub ends: Vec<u64> }
+
+pub fn Walk.of(wide: u64, high: u64, side: u64) -> Walk {
+    let out = Walk { at: [], ends: [] }
+    let y: u64 = 0
+    while y < high {
+        let x: u64 = 0
+        while x < wide {
+            for b in y..std.num.min(y + side, high) { for a in x..std.num.min(x + side, wide) { out.at.push((a, b)) } }
+            out.ends.push(out.at.len())
+            x += side
+        }
+        y += side
+    }
+    out
+}
+
+/// Which patches are joined, four for each token, by their places in `at`.
+pub fn Walk.fours(o: Walk, wide: u64, high: u64) -> Vec<u64> {
+    let place: Vec<u64> = Vec.filled(wide * high, 0)
+    for i in 0..o.at.len() { place[o.at[i].1 * wide + o.at[i].0] = i }
+    let out: Vec<u64> = Vec.with_capacity(wide * high)
+    for y in 0..high / 2 { for x in 0..wide / 2 {
+        for (a, b) in [(0u64, 0u64), (1, 0), (0, 1), (1, 1)] { out.push(place[(y * 2 + b) * wide + x * 2 + a]) }
+    } }
+    out
+}
+
+/// The numbers of the patches each token is made of, when they lie row by row.
+pub fn plain_fours(wide: u64, high: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(wide * high)
+    for y in 0..high / 2 { for x in 0..wide / 2 { for (a, b) in [(0u64, 0u64), (1, 0), (0, 1), (1, 1)] { out.push((y * 2 + b) * wide + x * 2 + a) } } }
+    out
+}
+
+/// The pixels of every patch as numbers from -1 to 1: all its red, then green, then blue, and the same for the
+/// second frame, which for a still picture is the first one again.
+pub fn Eyes.pixels(e: Eyes, p: Shown, o: Walk) -> Vec<f32> needs { std.tasks.Tasks } {
+    let level: Vec<f32> = []
+    for v: u32 in 0..256 { level.push((v.to_f32() / 255.0 - 0.5) / 0.5) }
+    let line = p.wide * e.patch
+    let size = o.at.len() * e.cell
+    let out: Vec<f32> = Vec.filled(size, 0.0)
+    let next = if p.pair { p.rgb.len() / 2 } else { 0 }
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, size), e.cell) { t, mut to =>
+        let (a, b) = o.at[t]
+        let k: u64 = 0
+        for frame in [0u64, next] { for c: u64 in 0..3 { for y in 0..e.patch {
+            let from = frame + ((b * e.patch + y) * line + a * e.patch) * 3 + c
+            for x in 0..e.patch { to[k] = level[p.rgb[from + x * 3].to_u64()]; k += 1 }
+        } } }
+    }
+    out
+}
+
+/// Where place `i` of `n` lies among the `side` along the grid: the ones before and after, and how far between.
+priv fn between(i: u64, n: u64, side: u64) -> (u64, u64, f32) {
+    let x = (i.to_f32() + 0.5) / (n.to_f32() / side.to_f32()) - 0.5
+    let low = x.floor()
+    let a = if low < 0.0 { 0 } else { std.num.min(low.to_u64(), side - 1) }
+    let b = if low < -1.0 { 0 } else { std.num.min((low + 1.0).to_u64(), side - 1) }
+    (a, b, std.num.clamp(x - a.to_f32(), 0.0, 1.0))
+}
+
+/// Which four of `spots` each patch blends, and how much of each.
+pub fn Eyes.blends(e: Eyes, p: Shown, o: Walk) -> Vec<[(u64, f32); 4]> {
+    let out: Vec<[(u64, f32); 4]> = Vec.with_capacity(o.at.len())
+    for (a, b) in o.at {
+        // Glimmer 1.0 goes through a grid of the turned picture, but in this one's order.
+        let n = b * p.wide + a
+        let (x, y, w, h) = if e.turned { (n % p.high, n / p.high, p.high, p.wide) } else { (a, b, p.wide, p.high) }
+        let (x0, x1, dx) = between(x, w, e.side)
+        let (y0, y1, dy) = between(y, h, e.side)
+        out.push([(y0 * e.side + x0, (1.0 - dx) * (1.0 - dy)), (y0 * e.side + x1, dx * (1.0 - dy)), (y1 * e.side + x0, (1.0 - dx) * dy), (y1 * e.side + x1, dx * dy)])
+    }
+    out
+}
+
+/// How far each pair of a quarter of a head turns per patch.
+pub fn Eyes.turns(e: Eyes) -> Vec<f32> {
+    let step = std.f32.pow(10000.0, -4.0 / e.head.to_f32())
+    let out: Vec<f32> = []
+    let v: f32 = 1.0
+    for _i in 0..e.head / 4 { out.push(v); v = v * step }
+    out
+}
+
+/// x times the chance that a normally distributed number is below x. The error function in it follows
+/// Numerical Recipes, whose relative error is at most 0.00000012.
+pub fn gelu(x: f32) -> f32 {
+    let z = x.abs().to_f64() * 0.7071067811865476
+    let t = 1.0 / (1.0 + 0.5 * z)
+    let p: f64 = 0.17087277
+    for c in [-0.82215223f64, 1.48851587, -1.13520398, 0.27886807, -0.18628806, 0.09678418, 0.37409196, 1.00002368, -1.26551223] { p = p * t + c }
+    let tail = 0.5 * t * (p - z * z).exp()
+    (x.to_f64() * (if x < 0.0 { tail } else { 1.0 - tail })).to_f32()
+}
+
+priv fn Level.apply(l: Level, mut x: [f32], eps: f32) {
+    let sum: f64 = 0.0
+    for v in x { sum += v.to_f64() }
+    let mean = (sum / x.len().to_f64()).to_f32()
+    let square: f64 = 0.0
+    for v in x { square += ((v - mean) * (v - mean)).to_f64() }
+    let k = 1.0 / ((square / x.len().to_f64()).to_f32() + eps).sqrt()
+    for i in 0..x.len() { x[i] = (x[i] - mean) * k * l.by[i] + l.more[i] }
+}
+priv fn Level.all(l: Level, mut x: Vec<f32>, eps: f32) {
+    let w = l.by.len()
+    for i in 0..x.len() / w { l.apply(mut x.items.slice_mut(i * w, (i + 1) * w), eps) }
+}
+
+priv fn add_each(mut x: Vec<f32>, more: Vec<f32>) {
+    let w = more.len()
+    for i in 0..x.len() / w { axpy(mut x.items.slice_mut(i * w, (i + 1) * w), 1.0, more) }
+}
+
+/// Turns the pairs of each head: those of its first half by the place across, of its second by the one down.
+priv fn Eyes.rotate(e: Eyes, mut x: Vec<f32>, o: Walk, turns: Vec<f32>) {
+    let half = e.head / 2
+    for t in 0..o.at.len() {
+        for part: u64 in 0..2 {
+            let at = (if part == 0 { o.at[t].0 } else { o.at[t].1 }) + 1
+            for i in 0..turns.len() {
+                let (s, c) = std.f32.sin_cos(at.to_f32() * turns[i])
+                for h in 0..e.heads {
+                    let p = t * e.width + h * e.head + part * half + i * 2
+                    let (a, b) = (x[p], x[p + 1])
+                    x[p] = a * c - b * s
+                    x[p + 1] = a * s + b * c
+                }
+            }
+        }
+    }
+}
+
+/// Writes one head's answer for one patch, which sees those from `from` up to `to`, at `at` in `out`.
+priv fn look(q: [f32], keys: [f32], values: [f32], width: u64, from: u64, to: u64, mut out: [f32], at: u64) {
+    let w: Vec<f32> = Vec.with_capacity(to - from)
+    let scale = 1.0 / q.len().to_f32().sqrt()
+    for p in from..to { w.push(dot_f32(q, keys[p * width..p * width + q.len()]) * scale) }
+    softmax(mut w)
+    let sum: Vec<f32> = Vec.filled(q.len(), 0.0)
+    for p in from..to { axpy(mut sum.items.slice_mut(0, q.len()), w[p - from], values[p * width..p * width + q.len()]) }
+    for i in 0..q.len() { out[at + i] = sum[i] }
+}
+
+/// What the language model sees of a picture: a vector for each of its tokens. `d` is the picture file.
+pub fn Eyes.see(e: Eyes, d: [u8], p: Shown) -> Vec<f32> needs { std.tasks.Tasks } {
+    let o = Walk.of(p.wide, p.high, e.side)
+    let (n, w) = (o.at.len(), e.width)
+    let cells: Vec<f32> = e.pixels(p, o)
+    let x: Vec<f32> = Vec.filled(n * w, 0.0)
+    std.tasks.par_for_chunks_mut(mut x.items.slice_mut(0, n * w), w) { t, mut out =>
+        for r in 0..w { out[r] = dot_f32(cells[t * e.cell..(t + 1) * e.cell], e.cells[r * e.cell..(r + 1) * e.cell]) }
+    }
+    let blends = e.blends(p, o)
+    for t in 0..n { for (spot, k) in blends[t] { axpy(mut x.items.slice_mut(t * w, (t + 1) * w), k, e.spots[spot * w..(spot + 1) * w]) } }
+    e.first.all(mut x, e.eps)
+    let turns = e.turns()
+    // Where the window of each patch begins and ends.
+    let window: Vec<(u64, u64)> = []
+    for end in o.ends { let from = window.len(); while window.len() < end { window.push((from, end)) } }
+    for l in 0..e.layers.len() {
+        let y = e.layers.get_view(l)
+        let .Some(y) = y else { break }
+        let a = x.clone()
+        y.attn_norm.all(mut a, e.eps)
+        let (q, k, v) = (mul(d, y.q, a, n), mul(d, y.k, a, n), mul(d, y.v, a, n))
+        add_each(mut q, y.q_more)
+        add_each(mut k, y.k_more)
+        add_each(mut v, y.v_more)
+        e.rotate(mut q, o, turns)
+        e.rotate(mut k, o, turns)
+        let mixed: Vec<f32> = Vec.filled(n * w, 0.0)
+        let all = e.sees_all(l)
+        std.tasks.par_for_chunks_mut(mut mixed.items.slice_mut(0, n * w), w) { t, mut out =>
+            let from: u64 = if all { 0 } else { window[t].0 }
+            let to: u64 = if all { n } else { window[t].1 }
+            for h in 0..e.heads {
+                let at = h * e.head
+                look(q[t * w + at..t * w + at + e.head], k[at..n * w], v[at..n * w], w, from, to, mut out, at)
+            }
+        }
+        let made = mul(d, y.o, mixed, n)
+        add_each(mut made, y.o_more)
+        axpy(mut x.items.slice_mut(0, n * w), 1.0, made)
+        let t: u64 = 0
+        while t < n {
+            let to = std.num.min(t + LOT, n)
+            let b = std.slice.to_vec(x[t * w..to * w])
+            y.ffn_norm.all(mut b, e.eps)
+            let up = mul(d, y.up, b, to - t)
+            add_each(mut up, y.up_more)
+            for i in 0..up.len() { up[i] = gelu(up[i]) }
+            let down = mul(d, y.down, up, to - t)
+            add_each(mut down, y.down_more)
+            axpy(mut x.items.slice_mut(t * w, to * w), 1.0, down)
+            t = to
+        }
+    }
+    e.last.all(mut x, e.eps)
+    let fours = o.fours(p.wide, p.high)
+    if p.pooled {
+        let small: Vec<f32> = Vec.with_capacity(n / 4 * w)
+        for t in 0..n / 4 { for c in 0..w {
+            let sum: f32 = 0.0
+            for s: u64 in 0..4 { sum += x[fours[t * 4 + s] * w + c] }
+            small.push(sum * 0.25)
+        } }
+        x = move small
+        fours = plain_fours(p.wide / 2, p.high / 2)
+        n = n / 4
+    }
+    let joined: Vec<f32> = Vec.with_capacity(n * w)
+    for t in 0..n / 4 { for c in 0..w { for s: u64 in 0..4 { joined.push(x[fours[t * 4 + s] * w + c]) } } }
+    let one = mul(d, e.joins[0], joined, n / 4)
+    for i in 0..one.len() { one[i] = gelu(one[i]) }
+    let two = mul(d, e.joins[1], one, n / 4)
+    for i in 0..two.len() { two[i] = gelu(two[i]) }
+    mul(d, e.joins[2], two, n / 4)
+}
+
+/// Token ids from here on stand for a piece of a picture: 19 bits say which picture and 12 which piece. The same
+/// picture always gets the same ids, so a conversation that comes back with it needn't be read again.
+pub const PICTURED: u32 = 0x80000000
+/// How many numbers of pictures to keep, 512 MB of them. Older pictures are looked at again when needed.
+priv const KEPT_NUMBERS: u64 = 134217728
+
+/// What is known of one picture. `vectors` is empty until it was looked at, and again once it's too old.
+pub struct Page { pub mark: [u8; 32], pub vectors: Vec<f32> = [], pub used: u64 = 0 }
+/// The pictures seen so far, and what is known of the last videos. `most` is how many numbers it keeps.
+pub struct Album { pub pages: Vec<Page> = [], pub films: Vec<Known> = [], pub clock: u64 = 0, pub most: u64 = KEPT_NUMBERS }
+
+/// The number of a picture, the same one each time.
+pub fn Album.page(mut a: Album, p: Shown) -> u64 fails { BadChat } {
+    for i in 0..a.pages.len() { if a.pages[i].mark == p.mark { return i } }
+    if a.pages.len() == 524288 { fail BadChat { why: "too many different pictures since the start" } }
+    a.pages.push(Page { mark: p.mark })
+    a.pages.len() - 1
+}
+
+/// The ids of a picture's `n` pieces.
+pub fn picture_ids(page: u64, n: u64) -> Vec<u32> { [PICTURED | (page * 4096 + i).to_u32() for i in 0..n] }
+
+/// Whether the vectors of a page are there. They count as used now.
+pub fn Album.has(mut a: Album, page: u64) -> bool {
+    a.clock += 1
+    a.pages[page].used = a.clock
+    a.pages[page].vectors.len() > 0
+}
+
+/// Keeps what was seen on `page`, and lets go of the pictures not needed for the longest time when there are too
+/// many.
+pub fn Album.keep(mut a: Album, page: u64, move vectors: Vec<f32>) {
+    a.pages[page].vectors = move vectors
+    let _ = a.has(page)
+    while true {
+        let all: u64 = 0
+        let oldest = page
+        for i in 0..a.pages.len() {
+            all += a.pages[i].vectors.len()
+            if a.pages[i].vectors.len() > 0 && a.pages[i].used < a.pages[oldest].used { oldest = i }
+        }
+        if all <= a.most || oldest == page { return }
+        a.pages[oldest].vectors = []
+    }
+}
+
+/// The vector of a piece of a picture.
+pub fn Album.piece(a: Album, id: u32, width: u64, mut x: Vec<f32>) {
+    let at = (id & 4095).to_u64()
+    for v in a.pages[((id - PICTURED) >> 12).to_u64()].vectors[at * width..(at + 1) * width] { x.push(v) }
+}
+
+/// Something of a request to look at: a picture, or a video with all its pairs of frames. `times` says for each
+/// pair when it is, and is empty for a picture. `film` is the video's file.
+pub struct Scene { pub shown: Vec<Shown>, pub times: Vec<str> = [], pub film: Vec<u8> = [] }
+
+/// Stands for picture or video `n` of a request in the text of a prompt. Unicode has set this character aside
+/// for a program's own use.
+pub fn picture_mark(n: u64) -> str { "\u{10FFFE}$n\u{10FFFE}" }
+
+/// The tokens of a prompt that may hold marks of the `scenes`. Also answers where the pieces of each picture
+/// begin, and its page.
+pub fn Model.encode(mut m: Model, prompt: str, scenes: Vec<Scene>) -> (Vec<u32>, Vec<Framed>) fails { BadChat } {
+    if scenes.len() == 0 { return (m.vocab.encode(prompt, true), []) }
+    let ids: Vec<u32> = []
+    let looks: Vec<Framed> = []
+    let text = ""
+    let parts = prompt.split("\u{10FFFE}")
+    // Someone's text may hold that character too, so a mark is a number between two of them.
+    let closed = true
+    for i in 0..parts.len() {
+        let which: Option<u64> = .None
+        if !closed && i + 1 < parts.len() { for n in 0..scenes.len() { if parts[i] == "$n" { which = .Some(n) } } }
+        closed = which is .Some(_)
+        let .Some(n) = which else { text.push(parts[i]); continue }
+        let film = scenes[n].times.len() > 0
+        text.push(if film { "<|vid_start|>" } else { "<|image_start|>" })
+        for k in 0..scenes[n].shown.len() {
+            if k > 0 { text.push("<|vid_frame_separator|>") }
+            if film { text.push("Time: ${scenes[n].times[k]}s") }
+            ids.append_copy(m.vocab.encode(text, ids.len() == 0))
+            text = ""
+            let page = m.pictures.page(scenes[n].shown[k])?
+            looks.push(Framed { at: ids.len(), page, scene: n, nth: k, tokens: scenes[n].shown[k].tokens() })
+            ids.append_copy(picture_ids(page, scenes[n].shown[k].tokens()))
+        }
+        text.push(if film { "<|vid_end|>" } else { "<|image_end|>" })
+    }
+    ids.append_copy(m.vocab.encode(text, ids.len() == 0))
+    (ids, looks)
+}
+
+/// Where the pieces of a picture begin in a prompt, how many there are, and its page in the album. It is number
+/// `nth` of the request's scene number `scene`.
+@derive(Copy)
+pub struct Framed { pub at: u64, pub page: u64, pub scene: u64, pub nth: u64, pub tokens: u64 }
+
+/// The bytes of a `data:` address. `what` names what it should hold.
+pub fn unpack_url(url: str, what: str) -> Vec<u8> fails { BadChat } {
+    let comma = url.find(",") ?? 0
+    if !url.starts_with("data:") || comma == 0 || !url[0..comma].ends_with(";base64") { fail BadChat { why: "${what}s must come inside the request, as data:$what/...;base64,... addresses" } }
+    unpack_base64(url[comma + 1..url.len()], what)?
+}
+pub fn unpack_base64(text: str, what: str) -> Vec<u8> fails { BadChat } {
+    let bytes: Vec<u8> = []
+    let n = std.enc.base64_decode_with(std.bytes.of_str(text), .Standard, .Lenient, mut bytes.items) catch { std.Malformed { .. } => fail BadChat { why: "a $what isn't whole base64" } }
+    bytes.truncate(n)
+    bytes
+}
+
+/// What the language model sees of a few pictures, on the card if it is ready for that. `d` is the picture file.
+pub fn Memory.see(mut mem: Memory, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Native, CudaCall } fails { GpuFailure } {
+    if mem.cuda.len() > 0 && mem.cuda[0].gaze.len() > 0 { return mem.cuda[0].gaze[0].see(mut mem.cuda[0].c, e, d, many)? }
+    if mem.looker.len() > 0 { return mem.looker[0].see(e, d, many)? }
+    if mem.gpu.len() > 0 && mem.gpu[0].gaze.len() > 0 { return mem.gpu[0].see(e, d, many)? }
+    let out: Vec<Vec<f32>> = []
+    for p in many { out.push(e.see(d, p)) }
+    out
+}
+
+/// Pictures to look at next, starting with number `first`: that one, and those after it that weren't looked at yet, as many
+/// as go together.
+pub fn Eyes.gather(e: Eyes, mut a: Album, looks: Vec<Framed>, first: u64, scenes: Vec<Scene>) -> Vec<Framed> {
+    let out: Vec<Framed> = []
+    let all = Sheaf {}
+    for i in first..looks.len() {
+        let l = looks[i]
+        let new = !a.has(l.page)
+        for o in out { new = new && o.page != l.page }
+        if !new { continue }
+        let p = scenes[l.scene].shown.get_view(l.nth)
+        let .Some(p) = p else { break }
+        all = all.with(p)
+        if out.len() > 0 && !e.holds(all) { break }
+        out.push(l)
+    }
+    out
+}
+
+/// Looks at `now`, and keeps what was seen. Frames that were let go are unpacked again first.
+pub fn Model.look_at(mut m: Model, mut mem: Memory, e: Eyes, d: [u8], now: Vec<Framed>, mut scenes: Vec<Scene>) needs { std.tasks.Tasks, Native, CudaCall, std.sys.Process, std.sys.Fs } fails { GpuFailure, BadChat } {
+    let many: Vec<Shown> = []
+    for l in now {
+        if scenes[l.scene].shown[l.nth].rgb.len() == 0 { scenes[l.scene].unpack(e)? }
+        many.push(scenes[l.scene].shown[l.nth].clone())
+    }
+    let seen = mem.see(e, d, many)?
+    for i in 0..now.len() {
+        m.pictures.keep(now[i].page, seen[i].clone())
+        // The frames of a long video take a lot of memory, and can be unpacked again.
+        if scenes[now[i].scene].film.len() > 0 { scenes[now[i].scene].shown[now[i].nth].rgb = [] }
+    }
+}

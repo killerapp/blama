@@ -1,0 +1,91 @@
+namespace blama
+
+/// A server on the processor whose model has a few hundred words and no sense.
+pub fn wordy_desk() -> (Desk, Vec<u8>) {
+    let m = wordy_glimmer()
+    let (_, d) = small_glimmer()
+    while m.vocab.text.len() < m.shape.words { m.vocab.text.push(std.slice.to_vec(std.bytes.of_str("zz${m.vocab.text.len()} ").view_of())); m.vocab.kind.push(1) }
+    for i in 0..m.vocab.text.len() { let _ = m.vocab.ids.insert(m.vocab.text[i].clone(), i.to_u32()) }
+    let mem = Memory.new(m, [])
+    (Desk { seat: Seat { model: move m, mem: move mem, places: [Place {}], most: 1, room: 512, effort: .Low, guess: false, guesses: 0 }, open: [] }, move d)
+}
+priv const ME: http.ConnId = http.ConnId { slot: 0, gen: 1 }
+
+/// All that is sent for one request.
+priv fn all_of(mut k: Desk, d: [u8], voice: Voice, body: str) -> str needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall, std.sys.Process, std.sys.Fs } fails { BadChat, GpuFailure } {
+    let _ = k.take_on(ME, voice, std.bytes.of_str(body).view_of(), std.sys.Clock.now(), 0, "2026-12-26")?
+    let out = ""
+    while true {
+        for s in k.work(d, [], "small")? {
+            out.push(s.bytes)
+            if s.last { k.drop_reply(ME); return out }
+        }
+    }
+    out
+}
+/// What follows `name` in JSON where its value is text, all through `s`, put together.
+priv fn texts(s: str, name: str) -> str {
+    let parts = s.split("\"$name\":")
+    let out = ""
+    for p in parts[1..] {
+        let end: u64 = 1
+        while p.byte(end) != '"' { end += if p.byte(end) == '\\' { 2 } else { 1 } }
+        out.push(std.json.decode<str>(p[0..end + 1]) ?? "?")
+    }
+    out
+}
+
+test "a plain completion says the same whole and streamed, in OpenAI's and llama-server's form, and is counted" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let (k, d) = wordy_desk()
+        let rest = "\"prompt\":[7,8,9],\"max_tokens\":12"
+        let whole = all_of(mut k, d, .Text, "{$rest}")?
+        let streamed = all_of(mut k, d, .Text, "{$rest,\"stream\":true}")?
+        dbg(whole.clone())
+        assert whole.starts_with("200 ") && texts(whole, "text") != "" && texts(whole, "text") == texts(streamed, "text")
+        assert streamed.ends_with("data: [DONE]\n\n")
+        let native = all_of(mut k, d, .Native, "{\"prompt\":[7,8,9],\"n_predict\":12}")?
+        let flowing = all_of(mut k, d, .Native, "{\"prompt\":[7,8,9],\"n_predict\":12,\"stream\":true}")?
+        assert texts(native, "content") == texts(whole, "text") && texts(flowing, "content") == texts(whole, "text")
+        // Of three tokens, the last is always read again.
+        let t = k.tally
+        assert t.wrote == 48 && t.read + t.kept == 12 && t.kept == 6 && t.longest == 15 && t.reading > 0 && t.writing > 0
+        assert k.metrics(0).contains("\nllamacpp:tokens_predicted_total 48\n")
+    } }
+}
+
+test "a client of Anthropic's messages is told when the card fails" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        for live in [true, false] {
+            let (k, d) = wordy_desk()
+            let body = std.bytes.of_str("{\"max_tokens\":20,\"stream\":$live,\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}")
+            let _ = k.take_on(ME, .Claude, body.view_of(), 0, 0, "2026-12-26")?
+            let _ = k.work(d, [], "small")?
+            assert k.slots().contains("\"is_processing\":true")
+            let out = k.give_up("it caught fire")
+            assert out.len() == 1 && out[0].last && out[0].bytes.starts_with(if live { "event: error\ndata: {\"type\":\"error\",\"error\":{" } else { "500 " })
+            assert out[0].bytes.contains("\"message\":\"it caught fire\"") && out[0].bytes.contains("\"type\":\"api_error\"")
+        }
+    } }
+}
+
+test "Responses say the same whole and streamed, go on from what was said before, and end when the card fails" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let (k, d) = wordy_desk()
+        let rest = "\"input\":[{\"role\":\"user\",\"content\":\"a\"},{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"b\"}]},{\"role\":\"user\",\"content\":\"c\"}],\"max_output_tokens\":30"
+        let whole = all_of(mut k, d, .Response, "{$rest}")?
+        let streamed = all_of(mut k, d, .Response, "{$rest,\"stream\":true}")?
+        assert whole.starts_with("200 ") && whole.contains("\"output_tokens\":30") && streamed.starts_with("event: response.created\n")
+        // Every text comes once in the whole reply. Streamed, it also comes in pieces, and in the events that end it.
+        assert texts(whole, "text") == texts(streamed, "delta") && texts(whole, "text") != ""
+        let _ = k.take_on(ME, .Response, std.bytes.of_str("{\"input\":\"a\",\"stream\":true}").view_of(), 0, 0, "2026-12-26")?
+        let _ = k.work(d, [], "small")?
+        let out = k.give_up("it caught fire")
+        assert out.len() == 1 && out[0].bytes.starts_with("event: response.failed\ndata: {") && out[0].bytes.contains("\"message\":\"it caught fire\"")
+    } }
+}
+
+test "the changing number at the start of Claude Code's instructions is evened out, and nothing else" {
+    assert steady("x-anthropic-billing-header: v=2; cch=0a1b2; Be brief.") == "x-anthropic-billing-header: v=2; cch=fffff; Be brief."
+    for s in ["Be brief. cch=0a1b2;", "x-anthropic-billing-header: v=2;", "x-anthropic-billing-header: cch=0a1b2", "x-anthropic-billing-header: cch=0a1b23;", "x-anthropic-billing-header: cch=", "x-anthropic-billing-header: cch=1éé;", ""] { assert steady(s) == s }
+}
