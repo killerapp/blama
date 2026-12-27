@@ -22,6 +22,7 @@ python tools/works.py ./blama
 - When you give a speed, give the card, the model, the options, the length of the prompt and the number of runs.
 - After changing an option or a route, change the documentation too. `python tools/docs.py` finds what no longer matches.
 - After changing a shader, run `shaders/build.sh`.
+- blama is under the MIT License, and so is what you add to it. What follows ninfer in `cuda_read.blood` and `cuda_few.blood` stays under the Apache License 2.0 ([LICENSE-ninfer](LICENSE-ninfer)).
 
 ## With a coding agent
 
