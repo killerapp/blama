@@ -37,7 +37,7 @@ Every scene asks for something with a known answer where it can, so speed bought
 
 - **Models.** blama runs Muse Glimmer 1.0 and 1.5 and plain Llama models, and only Glimmer in Q4_K gets the fast engine. Qwen, Inkling and NVIDIA's small models (Nemotron, Minitron) don't run. llama.cpp runs a great many.
 - **Pictures** are hardly faster than with llama.cpp.
-- **Missing answers.** The build that was measured refuses OpenAI's Responses API, several answers to one question and `logprobs`. The main branch has Responses and `logprobs` since the same day, but nobody has tried them on a card.
+- **Missing answers.** The build that was measured refuses OpenAI's Responses API, several answers to one question and `logprobs`. The main branch has Responses and `logprobs` since the same day, and both worked on the card in `tools/dropin.py`.
 - **Long chats.** On the same card, llama.cpp is set up for 196,608 tokens, with its memory in 8 bits. blama's chat model is set up for 32,768, and its memory takes more room for each token. Past 65,536 it is untested on the card.
 - **Pictures in 8 bits** are faster but move what the model sees by up to 43%. That is off unless asked for, and only exists in the Vulkan engine. So it isn't something people run into, and there is no scene for it.
 - **Several people.** Four can write at once, but the longest wait for a first token was no shorter than with llama.cpp.

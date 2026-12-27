@@ -38,7 +38,7 @@ All of these were seen on an RTX 4090 with Muse Glimmer 1.5 between 25 and 27 De
 | Guessing ahead with Glimmer's drafter | yes |
 | Requests as OpenAI and as Anthropic have them | yes |
 
-These are newer. They are checked without a card, and nobody has tried them on one yet: OpenAI's Responses, `min_p` and the penalties, `logprobs`, `--api-key`, `--alias`, and starting blama with a whole llama-server command.
+These are newer. They are checked without a card, and were tried once on an RTX 4090, on 27 December 2026: OpenAI's Responses, `min_p` and the penalties, `logprobs`, `--api-key`, `--alias`, and [starting blama with a whole llama-server command](from-llama-cpp.md#options).
 
 ## Speed
 
