@@ -105,10 +105,11 @@ ASKED = {'temperature': 0, 'effort': 'low'}
 def choosing(): return {'temperature': ASKED['temperature']} | ({'top_k': 64, 'top_p': 0.95, 'min_p': 0.05} if ASKED['temperature'] else {})
 
 class Engine:
-    def __init__(self, name, url, watch, show): self.name, self.url, self.watch, self.show = name, url, watch, show
+    def __init__(self, name, url, watch, show, key=None): self.name, self.url, self.watch, self.show, self.key = name, url, watch, show, key
+    def head(self): return {'Content-Type': 'application/json', **({'Authorization': 'Bearer ' + self.key} if self.key else {})}
     def post(self, path, body):
         self.watch.check()
-        r = urllib.request.Request(self.url + path, json.dumps(body).encode(), {'Content-Type': 'application/json'})
+        r = urllib.request.Request(self.url + path, json.dumps(body).encode(), self.head())
         try:
             with urllib.request.urlopen(r, timeout=max(5, self.watch.end - time.time())) as f: return json.load(f)
         except (OSError, ValueError):
@@ -117,7 +118,7 @@ class Engine:
         """Streams a reply. Gives its text, the seconds to the first token (thoughts count) and to the end, and the engine's own timings."""
         self.watch.check()
         body = {'model': self.name, 'messages': turns, 'max_tokens': room, **choosing(), 'stream': True, 'reasoning_effort': effort or ASKED['effort'], 'chat_template_kwargs': {'reasoning_effort': effort or ASKED['effort']}, **more}
-        r = urllib.request.Request(self.url + '/v1/chat/completions', json.dumps(body).encode(), {'Content-Type': 'application/json'})
+        r = urllib.request.Request(self.url + '/v1/chat/completions', json.dumps(body).encode(), self.head())
         start, first, spoke, said, times, why, thinking = time.time(), None, None, '', {}, None, False
         try:
             with urllib.request.urlopen(r, timeout=max(5, self.watch.end - time.time())) as f:
@@ -312,7 +313,7 @@ def free_port():
 
 class Served:
     """An engine that was started here, or that runs already where its entry has a url."""
-    def __init__(self, name, command, watch, show, log): self.name, self.command, self.watch, self.show, self.log = name, command, watch, show, log
+    def __init__(self, name, command, watch, show, log, key=None): self.name, self.command, self.watch, self.show, self.log, self.key = name, command, watch, show, log, key
     def __enter__(self):
         port = free_port()
         self.watch.check(); self.watch.peak = 0; start = time.time()
@@ -326,7 +327,7 @@ class Served:
                 except (OSError, http.client.HTTPException): time.sleep(0.1)
         except BaseException: self.__exit__(); raise
         self.ready = time.time() - start
-        return Engine(self.name, f'http://127.0.0.1:{port}', self.watch, self.show)
+        return Engine(self.name, f'http://127.0.0.1:{port}', self.watch, self.show, self.key)
     def __exit__(self, *_): self.run.kill(); self.run.wait(); self.watch.server = None; self.errors.close()
 
 def load(path):

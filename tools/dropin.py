@@ -82,7 +82,7 @@ def responses_streamed(c, _):
 def responses_tool(c, _):
     v = c.get('/v1/responses', {'model': 'any', 'input': 'What is the weather in Oslo now? Use the tool.', 'tools': [{'type': 'function', **WEATHER}], 'max_output_tokens': 600, 'reasoning': {'effort': 'low'}})
     return v, any(i['type'] == 'function_call' and i['name'] == 'get_weather' and json.loads(i['arguments'])['city'].startswith('Oslo') for i in v['output'])
-def anthropic(c, _): v = c.get('/v1/messages', {'model': 'any', 'messages': [sides.user(ASK)], 'max_tokens': 600}); return v, 'Paris' in ''.join(b.get('text') or '' for b in v['content'])
+def anthropic(c, _): v = c.get('/v1/messages', {'model': 'any', 'messages': [sides.user(ASK)], 'max_tokens': 8000}); return v, 'Paris' in ''.join(b.get('text') or '' for b in v['content'])
 def completion(c, _): v = c.get('/v1/completions', {'model': 'any', 'prompt': 'One, two, three, four,', 'max_tokens': 8, 'temperature': 0}); return v, 'five' in v['choices'][0]['text']
 def picture(c, options):
     if '--mmproj' not in options and '-mm' not in options: return {}, None

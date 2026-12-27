@@ -16,7 +16,7 @@ def text(name, size): return open(os.path.join(here, '..', name), encoding='utf-
 
 def chat(port, turns, most=400):
     if time.time() > end or os.path.exists(os.path.join(here, 'stop')): raise SystemExit('stopped')
-    body = json.dumps({'messages': turns, 'max_tokens': most, 'temperature': 0}).encode()
+    body = json.dumps({'messages': turns, 'max_tokens': most, 'temperature': 0, 'reasoning_effort': 'low'}).encode()
     r = urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions', body, {'Content-Type': 'application/json'})
     a = json.loads(urllib.request.urlopen(r, timeout=600).read())
     m = a['choices'][0]['message']
