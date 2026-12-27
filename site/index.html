@@ -135,15 +135,15 @@ footer ul{padding-left:20px;margin:0}footer li{margin-bottom:10px;max-width:66ch
 <div class="note"><p><b>This is alpha software, without any warranty. Don’t use it in production.</b> The language it is written in is alpha too. <a href="#disclaimer">Read the disclaimer.</a></p></div>
 
 <section id="swap">
-  <h2>Change the program, keep the rest</h2>
-  <p>If you run Muse Glimmer with llama.cpp, blama takes the same model, picture file, drafter and LoRA, and the common options have the same names. For any other model, stay with llama.cpp.</p>
+  <h2>Change one word, keep the rest</h2>
+  <p>If you run Muse Glimmer with llama.cpp, blama takes the same model, picture file, drafter and LoRA, and a whole llama-server command. For any other model, stay with llama.cpp.</p>
   <div class="swap">
-    <div><p>Before</p><pre>llama-server -m glimmer.gguf --mmproj mmproj.gguf -c 32768 --port 8000 <b>-ngl 99</b></pre></div>
-    <div><p>After</p><pre><b>blama</b> -m glimmer.gguf --mmproj mmproj.gguf -c 32768 --port 8000 <b>--cuda</b></pre></div>
+    <div><p>Before</p><pre><b>llama-server</b> -m glimmer.gguf --mmproj mmproj.gguf -c 32768 --port 8000 -ngl 99</pre></div>
+    <div><p>After</p><pre><b>blama</b> -m glimmer.gguf --mmproj mmproj.gguf -c 32768 --port 8000 -ngl 99</pre></div>
   </div>
   <div class="two" style="margin-top:36px">
-    <div><h3>Your apps don’t notice</h3><p>Chats and completions as OpenAI has them, Anthropic’s messages, and llama-server’s own pages such as <code>/health</code>, <code>/props</code>, <code>/slots</code> and <code>/metrics</code>. It fits behind llama-swap too.</p></div>
-    <div><h3>Watch out for two things</h3><p>In blama, <code>-t</code> is the temperature, not the number of threads. And <code>min_p</code> and the penalties are ignored. The <a href="https://github.com/killerapp/blama/blob/main/docs/from-llama-cpp.md">full comparison</a> lists every difference.</p></div>
+    <div><h3>Your apps don’t notice</h3><p>Chats, completions and Responses as OpenAI has them, Anthropic’s messages, and llama-server’s own pages such as <code>/health</code>, <code>/props</code>, <code>/slots</code> and <code>/metrics</code>. It fits behind llama-swap too.</p></div>
+    <div><h3>Watch out for two things</h3><p>A request that sets no temperature gets the likeliest words, not llama-server’s 0.8. And blama answers only your own computer. The <a href="https://github.com/killerapp/blama/blob/main/docs/from-llama-cpp.md">full comparison</a> lists every difference.</p></div>
   </div>
 </section>
 

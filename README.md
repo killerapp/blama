@@ -24,7 +24,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 | Tokenizers | SentencePiece, GPT-2, SmolLM, and the o200k-style splitter Glimmer uses |
 | Graphics cards | any with Vulkan 1.1 and 16-bit storage, for every number format above. Layers that don't fit stay on the CPU |
 | LoRA | one GGUF LoRA on top of the model, on the CPU or a card |
-| Running | several threads, conversation memory, temperature / top-k / top-p |
+| Running | several threads, conversation memory, temperature / top-k / top-p / min-p, penalties for repeating |
 | Serving | chats as OpenAI and as Anthropic have them, plain completions, all with or without streaming, counting tokens, and llama-server's pages about its state, on this machine only (see "The API") |
 | Tool calls | with Muse Glimmer 1.5, several at once, in the shape llama-server returns them |
 | Fixed forms | replies that keep to a JSON schema or a grammar (`response_format`, `json_schema`, `grammar`), asked for as with llama-server |
@@ -296,21 +296,28 @@ With `--gpu` or on the processor there is room for one conversation, and request
 | | |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI's chat |
+| `POST /v1/responses` | OpenAI's Responses, which newer agents use, with thinking, tools, pictures and streaming |
 | `POST /v1/messages` | Anthropic's messages, with thinking, tools, pictures and streaming |
 | `POST /v1/completions` | text that goes on from a `prompt`: text, a list of tokens, or a list of both |
 | `POST /completion` | the same as llama-server has it, with `n_predict` and `return_tokens` |
-| `POST /v1/messages/count_tokens`, `/v1/chat/completions/input_tokens` | how many tokens such a request has, without answering it |
+| `POST /v1/messages/count_tokens`, `/v1/chat/completions/input_tokens`, `/v1/responses/input_tokens` | how many tokens such a request has, without answering it |
 | `POST /tokenize`, `/detokenize`, `/apply-template` | text to tokens and back, and the prompt a chat becomes |
 | `GET /health`, `/v1/models`, `/props` | whether it is ready, and what the model is and can do |
 | `GET /slots`, `/metrics` | what each conversation is doing, without its text, and the totals since the start, for Prometheus |
 
-`/v1/health`, `/models`, `/chat/completions`, `/chat/completions/input_tokens` and `/completions` (for `/completion`) work too, as in llama-server.
+`/v1/health`, `/models`, `/chat/completions`, `/chat/completions/input_tokens`, `/responses`, `/responses/input_tokens` and `/completions` (for `/completion`) work too, as in llama-server.
 
-- **Messages.** `system`, `tools`, `tool_choice`, `stop_sequences`, `temperature`, `top_p`, `top_k` and `max_tokens` (4,096 unless set) are used. `output_config` can set the `effort`, where `max` means `xhigh`, and a JSON schema as the `format`. `thinking` only counts when it is `disabled`, which means the least effort: Glimmer always thinks a little, and a `budget_tokens` is ignored. Tools that Anthropic runs itself, such as its web search, are refused. A reply that a stop text ended says `stop_sequence`, as Anthropic's does; llama-server says `end_turn`.
-- **Completions.** One prompt and one answer in a request. `echo`, `suffix`, `logprobs`, and `n` or `best_of` above 1 are refused. The prompt goes to the model as it is, without its chat format.
+- **Choosing tokens.** Every kind of request can set `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `repeat_penalty` (or `repetition_penalty`), `repeat_last_n`, `presence_penalty` and `frequency_penalty`. They do what they do in llama.cpp, in its order: tokens that came up already lose first, then `top_k`, `top_p` and `min_p` leave tokens out, and the temperature comes last. What a request leaves out is as the server was started, with `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`, `--frequency-penalty` and `-n`. Without those it is as in llama-server, but for two things: the temperature is 0, not 0.8, and the seed is 1, not another one each time (`--seed -1` does that). `top_k` is 64 at most, also for 0, since the card picks out the 64 likeliest tokens, and the penalties look at those 64 only. Meta recommends 64 for Glimmer 1.5, with a `temperature` of 1.0 and a `top_p` of 0.95, which is `--temp 1 --top-k 64`.
+- **Likelihoods.** `logprobs` and `top_logprobs` in a chat, `logprobs` in a completion and `n_probs` in llama-server's own say how likely each token of the answer was, and up to 64 others in its place. They count before anything is left out, as in llama-server, and don't cover thoughts. A chat with them is slower, since every score has to come back from the card.
+- **Responses.** `input` as text or as items (messages, `reasoning`, `function_call`, `function_call_output`), `instructions`, function `tools`, `tool_choice`, `reasoning.effort`, `text.format`, `max_output_tokens` and llama-server's `extra_params` are used. This server keeps no replies, so `previous_response_id` is refused, and clients have to send the whole conversation. Tools of other kinds, such as OpenAI's web search, are left out, as in llama-server.
+
+- **Messages.** `system`, `tools`, `tool_choice`, `stop_sequences`, and `max_tokens` (4,096 unless set) are used. `output_config` can set the `effort`, where `max` means `xhigh`, and a JSON schema as the `format`. `thinking` only counts when it is `disabled`, which means the least effort: Glimmer always thinks a little, and a `budget_tokens` is ignored. Tools that Anthropic runs itself, such as its web search, are refused. A reply that a stop text ended says `stop_sequence`, as Anthropic's does; llama-server says `end_turn`.
+- **Completions.** One prompt and one answer in a request. `echo`, `suffix`, and `n` or `best_of` above 1 are refused. The prompt goes to the model as it is, without its chat format.
 - **State.** `n_ctx` is what `--ctx` says, or without it the length the model was trained for, since the room grows as needed. `/metrics` has those of llama-server's numbers that blama knows, and both pages are there without an option.
 
-There is no Responses API, no embeddings and no reranking yet.
+- **Keys.** With `--api-key KEY`, or `--api-key-file FILE` with one on each line, a request must bring a key as `Authorization: Bearer KEY` or `X-Api-Key: KEY`. `/health` and `/v1/models` answer without, as in llama-server. blama answers only this computer either way. A key on the command line can be seen by other programs, so a file is better.
+
+There are no embeddings and no reranking yet.
 
 ### Behind llama-swap
 
@@ -320,7 +327,7 @@ models:
     cmd: C:\path\to\blama.exe C:\path\to\model.gguf --serve ${PORT} --gpu
 ```
 
-`-m FILE` names the model too, as in llama-server. `/health` answers once the model is loaded, which is what llama-swap waits for. Replies are written one after the other, or up to N at the same time with `--cuda --at-once N` (see "Several people at once"). A request that starts like an earlier one that is still remembered only reads the part that differs. `temperature`, `top_p`, `top_k`, `seed`, `stop` and the token limits are used; other options, such as `min_p` and the penalties, are ignored. `top_k` is 40 unless the request says otherwise, and 64 at most, also for 0, since the card picks out the 64 likeliest tokens. Meta recommends 64 for Glimmer 1.5, with a `temperature` of 1.0 and a `top_p` of 0.95, which is `-t 1 --top-k 64` for a single prompt.
+A `cmd` written for llama-server works too, with only the program changed: see [Coming from llama.cpp](docs/from-llama-cpp.md). `/health` answers once the model is loaded, which is what llama-swap waits for. Replies are written one after the other, or up to N at the same time with `--cuda --at-once N` (see "Several people at once"). A request that starts like an earlier one that is still remembered only reads the part that differs. Fields that blama doesn't know are ignored.
 
 ### Tool calls
 
@@ -342,7 +349,7 @@ Measured on an RTX 4090 with the drafter, seven requests for JSON, with the same
 
 ### Thinking
 
-Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` sets how much, and a request can choose for itself with `reasoning_effort`, where `minimal` and `none` also mean `low`. blama starts at `low`, while Glimmer 1.5's own template starts at `xhigh`. A reply ends after 8,192 tokens unless the request sets `max_tokens`.
+Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` sets how much, and a request can choose for itself with `reasoning_effort`, where `minimal` and `none` also mean `low`. blama starts at `low`, while Glimmer 1.5's own template starts at `xhigh`. A reply ends after 8,192 tokens unless the request sets `max_tokens` or the server was started with `-n`.
 
 ## Windows
 

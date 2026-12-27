@@ -1,0 +1,195 @@
+namespace blama
+
+/// A request to OpenAI's Responses, which newer agents use instead of chat completions. This server keeps no replies, so a request brings
+/// the whole conversation with it.
+@derive(std.Json)
+pub struct Errand {
+    /// Text, or a list of messages, calls, their results, and thoughts.
+    pub input: std.json.Value = .Null
+    pub instructions: std.json.Value = .Null
+    pub max_output_tokens: Option<i64> = .None
+    pub stream: Option<bool> = .None
+    pub stop: std.json.Value = .Null
+    /// Tools of any kind. Only functions can be used here.
+    pub tools: std.json.Value = .Null
+    pub tool_choice: std.json.Value = .Null
+    pub parallel_tool_calls: Option<bool> = .None
+    pub reasoning: std.json.Value = .Null
+    pub text: std.json.Value = .Null
+    pub chat_template_kwargs: std.json.Value = .Null
+    pub previous_response_id: Option<str> = .None
+    pub conversation: std.json.Value = .Null
+}
+
+/// Such a request as this server's own kind, and its conversation.
+priv fn read_errand(m: Model, e: Errand, usual: Effort, today: str) -> (Ask, Request) fails { BadChat } {
+    if (e.previous_response_id.clone() ?? "") != "" || !(e.conversation is .Null) { fail BadChat { why: "this server keeps no replies, so previous_response_id and conversation can't be used: send the whole conversation as input" } }
+    let sent: Vec<Sent> = []
+    let turns: Vec<Turn> = []
+    let rules = words(e.instructions, mut sent)?
+    if rules != "" { turns.push(Turn { role: "system", content: rules }) }
+    let before = turns.len()
+    match e.input {
+        .Str { value } => turns.push(Turn { role: "user", content: value.clone() }),
+        .List { items } => {
+            let names: Map<str, str> = Map.new()
+            for n in 0..items.len() { push_item(items.get(n), mut names, mut sent, mut turns)? }
+        }
+        _ => fail BadChat { why: "input must be text, or a list of items" },
+    }
+    if turns.len() == before { fail BadChat { why: "input must hold at least one message" } }
+
+    let tools: Vec<Offered> = []
+    for t in listed(e.tools) {
+        // Those that OpenAI runs itself are left out, as in llama-server: agents offer them to every model.
+        if word_in(t, "type") != "function" { continue }
+        let about = word_in(t, "description")
+        tools.push(Offered { function: .Some(OfferedFunction { name: word_in(t, "name"), description: if about == "" { .None } else { .Some(about) }, parameters: member(t, "parameters") }) })
+    }
+    // A chosen function has its name one level higher here than in a chat.
+    let which = e.tool_choice.clone()
+    if word_in(which, "type") == "function" { which = std.json.decode<std.json.Value>("{\"function\":{\"name\":${std.json.encode(word_in(which, "name"))}}}") ?? std.json.Value.Null }
+    let effort = word_in(e.reasoning, "effort")
+    let ask = Ask {
+        messages: [], max_tokens: e.max_output_tokens, stop: e.stop.clone(), stream: e.stream, tools: .Some(move tools), tool_choice: which, parallel_tool_calls: e.parallel_tool_calls,
+        reasoning_effort: if effort == "" { .None } else { .Some(effort) }, chat_template_kwargs: e.chat_template_kwargs.clone(), response_format: member(e.text, "format"),
+    }
+    let q = lay_out(m, ask, turns, move sent, usual, today)?
+    (move ask, move q)
+}
+
+/// Adds one item of the input to the conversation. Thoughts, words and calls that follow one another are one turn of the model's.
+priv fn push_item(i: std.json.Value, mut names: Map<str, str>, mut sent: Vec<Sent>, mut turns: Vec<Turn>) fails { BadChat } {
+    let kind = word_in(i, "type")
+    if kind == "function_call_output" {
+        let id = word_in(i, "call_id")
+        let tool = names.get_cloned(id) ?? id
+        if tool == "" { fail BadChat { why: "a function_call_output needs a call_id" } }
+        turns.push(Turn { role: "tool", content: words(member(i, "output"), mut sent)?, tool })
+        return
+    }
+    let role = if kind == "" || kind == "message" { word_in(i, "role") } else { "assistant" }
+    if role == "" { fail BadChat { why: "a message in input needs a role" } }
+    let turn = Turn { role: role.clone(), content: "" }
+    if kind == "reasoning" {
+        for part in listed(member(i, "content")) { turn.thought.push(word_in(part, "text")) }
+        // Some clients leave out what this server can't take back, and only a summary is left, or nothing.
+        if turn.thought == "" { return }
+    } else if kind == "function_call" {
+        let (id, name) = (word_in(i, "call_id"), word_in(i, "name"))
+        let said = word_in(i, "arguments")
+        let args = std.json.decode<std.json.Value>(if std.text.trim(said) == "" { "{}" } else { said }) catch { std.json.Bad { .. } => fail BadChat { why: "the arguments of a call to $name aren't JSON" } }
+        if !(args is .Object { .. }) { fail BadChat { why: "the arguments of a call to $name aren't an object" } }
+        let _ = names.insert(id.clone(), name.clone())
+        turn.calls.push(ToolCall { id, name, args })
+    } else if kind == "" || kind == "message" { turn.content = words(member(i, "content"), mut sent)? }
+    else { fail BadChat { why: "input can hold messages, reasoning, function_call and function_call_output, not $kind" } }
+
+    // Thoughts begin a new turn, words go on with one that has only thoughts, and calls go on with any.
+    let last = turns.len()
+    if role == "assistant" && last > 0 && turns[last - 1].role == "assistant" && turn.thought == "" && turns[last - 1].calls.len() == 0 || turn.calls.len() > 0 && last > 0 && turns[last - 1].role == "assistant" {
+        turns[last - 1].content.push(turn.content)
+        for c in turn.calls { turns[last - 1].calls.push(c.clone()) }
+        return
+    }
+    turns.push(move turn)
+}
+
+/// One of the events of a streamed reply. `rest` is JSON that goes after its number.
+pub fn Open.tell(mut o: Open, mut out: str, name: str, rest: str) {
+    out.push("event: $name\ndata: {\"type\":\"$name\",\"sequence_number\":${o.told}$rest}\n\n")
+    o.told += 1
+}
+
+/// The reply itself, as far as it is, or as it ended.
+pub fn Open.response(o: Open, model: str, now: u64) -> str {
+    let over = o.reply.why != ""
+    let short = o.reply.why == "length"
+    let status = if !over { "in_progress" } else if short { "incomplete" } else { "completed" }
+    let usage = if !over { "null" } else {
+        "{\"input_tokens\":${o.reply.asked},\"input_tokens_details\":{\"cached_tokens\":${o.reply.reused},\"cache_write_tokens\":0},\"output_tokens\":${o.reply.made},\"output_tokens_details\":{\"reasoning_tokens\":${o.mused}},\"total_tokens\":${o.reply.asked + o.reply.made}}"
+    }
+    let timings = if over { ",\"timings\":${std.json.encode(o.reply.timings(now))}" } else { "" }
+    "{\"id\":\"${o.name()}\",\"object\":\"response\",\"created_at\":${o.reply.stamp},\"status\":\"$status\",\"error\":null,\"incomplete_details\":${if short { "{\"reason\":\"max_output_tokens\"}" } else { "null" }},\"instructions\":null,\"metadata\":{},\"model\":${std.json.encode(model)},\"output\":[${with_commas(o.items)}],\"parallel_tool_calls\":${o.reply.many},\"previous_response_id\":null,\"store\":false,\"temperature\":${std.json.encode(o.reply.taste.heat)},\"tool_choice\":\"${if o.reply.ear.must { "required" } else { "auto" }}\",\"tools\":[],\"top_p\":${std.json.encode(o.reply.taste.top_p)},\"usage\":$usage$timings}"
+}
+
+/// The item that is being written, or has just ended. Thoughts and words are in `bits`.
+pub fn Open.item(o: Open, status: str) -> str {
+    let begun = status == "in_progress"
+    let text = std.json.encode(o.bits)
+    if o.block == "reasoning" { return "{\"id\":\"${o.part_name()}\",\"type\":\"reasoning\",\"summary\":[],\"content\":[${if begun { "" } else { "{\"type\":\"reasoning_text\",\"text\":$text}" }}],\"encrypted_content\":\"\",\"status\":\"$status\"}" }
+    "{\"id\":\"${o.part_name()}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"$status\",\"content\":[${if begun { "" } else { "{\"type\":\"output_text\",\"annotations\":[],\"logprobs\":[],\"text\":$text}" }}]}"
+}
+/// A name for that item that no other has.
+pub fn Open.part_name(o: Open) -> str { "${if o.block == "reasoning" { "rs_" } else if o.block == "message" { "msg_" } else { "fc_" }}${random_step(o.reply.stamp * 1000000 + o.reply.key)}_${o.blocks}" }
+
+/// Ends the item that is being written, if there is one.
+pub fn Open.end_item(mut o: Open, mut out: str, status: str) {
+    if o.block == "" { return }
+    let at = ",\"item_id\":\"${o.part_name()}\",\"output_index\":${o.blocks},\"content_index\":0"
+    let text = std.json.encode(o.bits)
+    if o.block == "reasoning" { o.tell(mut out, "response.reasoning_text.done", "$at,\"text\":$text") } else {
+        o.tell(mut out, "response.output_text.done", "$at,\"logprobs\":[],\"text\":$text")
+        o.tell(mut out, "response.content_part.done", "$at,\"part\":{\"type\":\"output_text\",\"annotations\":[],\"logprobs\":[],\"text\":$text}")
+    }
+    let item = o.item(status)
+    o.tell(mut out, "response.output_item.done", ",\"output_index\":${o.blocks},\"item\":$item")
+    o.items.push(item)
+    o.block = ""
+    o.bits = ""
+    o.blocks += 1
+}
+
+/// What to send of a streamed reply to Responses: `bit` is new text. At its end, `response` has all of it.
+pub fn Open.write_response(mut o: Open, model: str, part: Part, bit: str, now: u64) -> str {
+    let out = ""
+    if !o.greeted {
+        // It hasn't ended for those who are only told that it begins.
+        let why = o.reply.why.clone()
+        o.reply.why = ""
+        let fresh = o.response(model, now)
+        o.reply.why = why
+        o.tell(mut out, "response.created", ",\"response\":$fresh")
+        o.tell(mut out, "response.in_progress", ",\"response\":$fresh")
+        o.greeted = true
+    }
+    if bit != "" {
+        let kind = if part == .Thought { "reasoning" } else { "message" }
+        if o.block != kind {
+            o.end_item(mut out, "completed")
+            o.block = kind.clone()
+            o.tell(mut out, "response.output_item.added", ",\"output_index\":${o.blocks},\"item\":${o.item("in_progress")}")
+            if kind == "message" { o.tell(mut out, "response.content_part.added", ",\"item_id\":\"${o.part_name()}\",\"output_index\":${o.blocks},\"content_index\":0,\"part\":{\"type\":\"output_text\",\"annotations\":[],\"logprobs\":[],\"text\":\"\"}") }
+        }
+        o.bits.push(bit)
+        let more = if kind == "message" { ",\"logprobs\":[]" } else { "" }
+        o.tell(mut out, if kind == "message" { "response.output_text.delta" } else { "response.reasoning_text.delta" }, ",\"item_id\":\"${o.part_name()}\",\"output_index\":${o.blocks},\"content_index\":0,\"delta\":${std.json.encode(bit)}$more")
+    }
+    while o.reply.told < o.reply.calls.len() {
+        let c = o.reply.calls[o.reply.told].clone()
+        o.end_item(mut out, "completed")
+        let (id, args) = (o.part_name(), std.json.encode(c.function.arguments))
+        let whose = "{\"id\":\"$id\",\"type\":\"function_call\",\"call_id\":${std.json.encode(c.id)},\"name\":${std.json.encode(c.function.name)}"
+        let at = ",\"item_id\":\"$id\",\"output_index\":${o.blocks}"
+        o.tell(mut out, "response.output_item.added", ",\"output_index\":${o.blocks},\"item\":$whose,\"arguments\":\"\",\"status\":\"in_progress\"}")
+        o.tell(mut out, "response.function_call_arguments.delta", "$at,\"delta\":$args")
+        o.tell(mut out, "response.function_call_arguments.done", "$at,\"name\":${std.json.encode(c.function.name)},\"arguments\":$args")
+        let item = "$whose,\"arguments\":$args,\"status\":\"completed\"}"
+        o.tell(mut out, "response.output_item.done", ",\"output_index\":${o.blocks},\"item\":$item")
+        o.items.push(item)
+        o.blocks += 1
+        o.reply.told += 1
+    }
+    if o.reply.why != "" {
+        let short = o.reply.why == "length"
+        o.end_item(mut out, if short { "incomplete" } else { "completed" })
+        let all = o.response(model, now)
+        o.tell(mut out, if short { "response.incomplete" } else { "response.completed" }, ",\"response\":$all")
+    }
+    out
+}
+
+/// The last event of one that the card broke off.
+pub fn Open.failed_response(o: Open, what: str) -> str {
+    "event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":${o.told},\"response\":{\"id\":\"${o.name()}\",\"object\":\"response\",\"created_at\":${o.reply.stamp},\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":${std.json.encode(what)}},\"output\":[]}}\n\n"
+}

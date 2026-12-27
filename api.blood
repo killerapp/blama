@@ -11,6 +11,8 @@ pub enum Voice {
     Native
     /// Anthropic's messages.
     Claude
+    /// OpenAI's Responses.
+    Response
 }
 
 /// A text to go on from, as OpenAI's and llama-server's completions take it. What the two fields after `prompt` have in common is
@@ -21,10 +23,6 @@ pub struct Opening {
     pub prompt: std.json.Value = .Null
     pub max_tokens: Option<i64> = .None
     pub n_predict: Option<i64> = .None
-    pub temperature: Option<f64> = .None
-    pub top_p: Option<f64> = .None
-    pub top_k: Option<i64> = .None
-    pub seed: Option<i64> = .None
     pub stop: std.json.Value = .Null
     pub stream: Option<bool> = .None
     pub response_format: std.json.Value = .Null
@@ -37,7 +35,6 @@ pub struct Opening {
     pub suffix: Option<str> = .None
     pub n: Option<i64> = .None
     pub best_of: Option<i64> = .None
-    pub logprobs: std.json.Value = .Null
 }
 
 /// A request to Anthropic's messages.
@@ -47,9 +44,6 @@ pub struct Letter {
     /// Text, or a list of text blocks.
     pub system: std.json.Value = .Null
     pub max_tokens: Option<i64> = .None
-    pub temperature: Option<f64> = .None
-    pub top_p: Option<f64> = .None
-    pub top_k: Option<i64> = .None
     pub stop_sequences: std.json.Value = .Null
     pub stream: Option<bool> = .None
     pub tools: Option<Vec<Utility>> = .None
@@ -100,10 +94,8 @@ priv fn read_opening(m: Model, p: Opening) -> (Ask, Request) fails { BadChat } {
     if p.echo ?? false { fail BadChat { why: "echo isn't supported" } }
     if (p.suffix.clone() ?? "") != "" { fail BadChat { why: "suffix isn't supported" } }
     if (p.n ?? 1) > 1 || (p.best_of ?? 1) > 1 { fail BadChat { why: "this server writes one answer to a request, so n and best_of can only be 1" } }
-    let odds = match p.logprobs { .Null => false, .Bool { value } => value, .Number { value } => value.text != "0", _ => true }
-    if odds { fail BadChat { why: "logprobs aren't supported" } }
     let ask = Ask {
-        messages: [], max_tokens: match p.n_predict { .Some(n) => .Some(n), .None => p.max_tokens }, temperature: p.temperature, top_p: p.top_p, top_k: p.top_k, seed: p.seed,
+        messages: [], max_tokens: either(p.n_predict, p.max_tokens),
         stop: p.stop.clone(), stream: p.stream, response_format: p.response_format.clone(), json_schema: p.json_schema.clone(), grammar: p.grammar.clone(),
     }
     let form = form_of(ask)?
@@ -148,13 +140,11 @@ priv fn read_letter(m: Model, l: Letter, usual: Effort, today: str) -> (Ask, Req
     else if choice != "" { which = .Str { value: choice } }
     let alone = if member(l.tool_choice, "disable_parallel_tool_use") is .Bool { value } { value } else { false }
 
-    // The most Anthropic has goes by another name here.
     let effort = word_in(l.output_config, "effort")
-    if effort == "max" { effort = "xhigh" }
     if word_in(l.thinking, "type") == "disabled" { effort = "none" }
     let format = member(l.output_config, "format")
     let ask = Ask {
-        messages: [], max_tokens: .Some(l.max_tokens ?? 4096), temperature: l.temperature, top_p: l.top_p, top_k: l.top_k, stop: l.stop_sequences.clone(), stream: l.stream,
+        messages: [], max_tokens: .Some(l.max_tokens ?? 4096), stop: l.stop_sequences.clone(), stream: l.stream,
         tools: .Some(move tools), tool_choice: which, parallel_tool_calls: .Some(!alone), reasoning_effort: if effort == "" { .None } else { .Some(effort) },
         chat_template_kwargs: l.chat_template_kwargs.clone(), json_schema: member(format, "schema"),
     }
@@ -195,6 +185,11 @@ priv fn push_turns(h: Heard, mut names: Map<str, str>, mut sent: Vec<Sent>, mut 
 /// What `id` stands for, also when it is a special token.
 priv fn spelled(v: Vocab, id: u32, mut out: std.bytes.Bytes) {
     if v.kind[id.to_u64()] == 3 { out.push_bytes(v.text[id.to_u64()].view_of()) } else { v.decode(id, mut out) }
+}
+priv fn text_bytes(v: Vocab, id: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    spelled(v, id, mut b)
+    std.slice.to_vec(b.view_of())
 }
 priv fn text_of(v: Vocab, ids: [u32]) -> str {
     let b = std.bytes.Bytes.new()
@@ -247,6 +242,33 @@ pub struct Rejoined { pub content: str }
 pub fn join_text(v: Vocab, p: Pieces) -> Rejoined fails { BadChat } {
     for id in p.tokens { if id.to_u64() >= v.text.len() { fail BadChat { why: "there is no token $id: the model has ${v.text.len()}" } } }
     Rejoined { content: text_of(v, p.tokens) }
+}
+
+/// What a token is, and how likely it was, in the words that OpenAI's chats and llama-server share.
+priv fn told_chance(v: Vocab, id: u32, chance: f32) -> str {
+    // JSON has no number for what can't be.
+    "\"id\":$id,\"token\":${std.json.encode(text_of(v, [id]))},\"bytes\":${std.json.encode(text_bytes(v, id))},\"logprob\":${std.json.encode(std.num.max(chance, -9999.0))}"
+}
+pub fn told_odds(v: Vocab, all: [Odds]) -> str {
+    let out: Vec<str> = []
+    for o in all {
+        let others: Vec<str> = []
+        for i in 0..o.others.ids.len() { others.push("{${told_chance(v, o.others.ids[i], o.others.scores[i])}}") }
+        out.push("{${told_chance(v, o.id, o.chance)},\"top_logprobs\":[${with_commas(others)}]}")
+    }
+    "[${with_commas(out)}]"
+}
+/// The same for a plain completion: in llama-server's form, and next to it in the one OpenAI has for those.
+priv fn listed_odds(v: Vocab, all: [Odds]) -> str {
+    let (tokens, chances, others): (Vec<str>, Vec<f32>, Vec<str>) = ([], [], [])
+    for o in all {
+        tokens.push(text_of(v, [o.id]))
+        chances.push(std.num.max(o.chance, -9999.0))
+        let each: Vec<str> = []
+        for i in 0..o.others.ids.len() { each.push("${std.json.encode(text_of(v, [o.others.ids[i]]))}:${std.json.encode(std.num.max(o.others.scores[i], -9999.0))}") }
+        others.push("{${with_commas(each)}}")
+    }
+    "{\"content\":${told_odds(v, all)},\"tokens\":${std.json.encode(tokens)},\"token_logprobs\":${std.json.encode(chances)},\"top_logprobs\":[${with_commas(others)}]}"
 }
 
 /// These with commas between them.
@@ -325,13 +347,17 @@ pub fn Reply.parting(r: Reply) -> str { if r.why == "tool_calls" { "tool_use" } 
 pub fn Reply.stopped_by(r: Reply) -> str { if r.halt == "" { "null" } else { std.json.encode(r.halt) } }
 
 /// What to send of a plain completion: all of it at its end, or `bit`, the text that is new, of a streamed one.
-pub fn Open.write_text(o: Open, model: str, bit: str, now: u64) -> str {
+pub fn Open.write_text(mut o: Open, v: Vocab, model: str, bit: str, now: u64) -> str {
     let last = o.reply.why != ""
     let head = "{\"id\":\"${o.name()}\",\"object\":\"text_completion\",\"created\":${o.reply.stamp},\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":"
-    let end = ",\"logprobs\":null,\"finish_reason\":\"${o.reply.why}\"}],\"usage\":${std.json.encode(o.reply.usage_of())},\"timings\":${std.json.encode(o.reply.timings(now))}}"
-    if !o.live { return "$head${std.json.encode(o.answer)}$end" }
-    let out = if bit == "" { "" } else { "data: $head${std.json.encode(bit)},\"logprobs\":null,\"finish_reason\":null}]}\n\n" }
-    if last { "${out}data: $head\"\"$end\n\ndata: [DONE]\n\n" } else { out }
+    let end = ",\"finish_reason\":\"${o.reply.why}\"}],\"usage\":${std.json.encode(o.reply.usage_of())},\"timings\":${std.json.encode(o.reply.timings(now))}}"
+    // The tokens nobody was told of go with whatever is sent next.
+    let odds = if o.reply.weighed.len() == o.weighed { ",\"logprobs\":null" } else { ",\"logprobs\":${listed_odds(v, o.reply.weighed[o.weighed..])}" }
+    if !o.live { return "$head${std.json.encode(o.answer)}$odds$end" }
+    if bit == "" { return if last { "data: $head\"\"$odds$end\n\ndata: [DONE]\n\n" } else { "" } }
+    o.weighed = o.reply.weighed.len()
+    let out = "data: $head${std.json.encode(bit)}$odds,\"finish_reason\":null}]}\n\n"
+    if last { "${out}data: $head\"\",\"logprobs\":null$end\n\ndata: [DONE]\n\n" } else { out }
 }
 
 /// The same as llama-server's own completion.
@@ -341,19 +367,25 @@ pub fn Open.write_native(mut o: Open, m: Model, model: str, bit: str, now: u64) 
     let place = o.reply.place ?? 0
     let fresh = std.json.encode(std.slice.to_vec(o.reply.ids[o.reply.asked + o.listed..]))
     if o.live { o.listed = o.reply.ids.len() - o.reply.asked }
+    let news = o.reply.weighed.len() > o.weighed
+    let odds = if news { ",\"completion_probabilities\":${told_odds(m.vocab, o.reply.weighed[o.weighed..])}" } else { "" }
     let counts = "\"id_slot\":$place,\"tokens_predicted\":${o.reply.made},\"tokens_evaluated\":${o.reply.asked}"
-    let out = if !o.live || (bit == "" && fresh == "[]") { "" } else { "data: {\"index\":0,\"content\":${std.json.encode(bit)},\"tokens\":$fresh,\"stop\":false,$counts}\n\n" }
+    let out = if !o.live || (bit == "" && fresh == "[]") { "" } else { "data: {\"index\":0,\"content\":${std.json.encode(bit)},\"tokens\":$fresh,\"stop\":false,$counts$odds}\n\n" }
+    if o.live && out != "" { o.weighed = o.reply.weighed.len(); odds = "" }
     if !last { return out }
     let (text, tokens) = if o.live { ("", "[]") } else { (o.answer.clone(), if o.lists { fresh } else { "[]" }) }
     let kind = if o.reply.halt != "" { "word" } else if o.reply.why == "length" { "limit" } else { "eos" }
     let settings = "{\"n_predict\":${o.reply.limit},\"stop\":${std.json.encode(o.reply.stops)},\"stream\":${o.live},${o.reply.taste.told()}}"
-    let all = "{\"index\":0,\"content\":${std.json.encode(text)},\"tokens\":$tokens,\"stop\":true,$counts,\"model\":${std.json.encode(model)},\"generation_settings\":$settings,\"prompt\":${std.json.encode(text_of(m.vocab, o.reply.ids[0..o.reply.asked]))},\"has_new_line\":${o.broke},\"truncated\":false,\"stop_type\":\"$kind\",\"stopping_word\":${std.json.encode(o.reply.halt)},\"tokens_cached\":${o.reply.at},\"timings\":${std.json.encode(o.reply.timings(now))}}"
+    let all = "{\"index\":0,\"content\":${std.json.encode(text)},\"tokens\":$tokens,\"stop\":true,$counts$odds,\"model\":${std.json.encode(model)},\"generation_settings\":$settings,\"prompt\":${std.json.encode(text_of(m.vocab, o.reply.ids[0..o.reply.asked]))},\"has_new_line\":${o.broke},\"truncated\":false,\"stop_type\":\"$kind\",\"stopping_word\":${std.json.encode(o.reply.halt)},\"tokens_cached\":${o.reply.at},\"timings\":${std.json.encode(o.reply.timings(now))}}"
     if o.live { "${out}data: $all\n\n" } else { all }
 }
-pub fn Taste.told(t: Taste) -> str { "\"temperature\":${std.json.encode(t.heat)},\"top_k\":${t.top_k},\"top_p\":${std.json.encode(t.top_p)},\"seed\":${t.seed}" }
+pub fn Taste.told(t: Taste) -> str {
+    let back = if t.back == std.u64.MAX { "-1" } else { "${t.back}" }
+    "\"temperature\":${std.json.encode(t.heat)},\"top_k\":${t.top_k},\"top_p\":${std.json.encode(t.top_p)},\"min_p\":${std.json.encode(t.min_p)},\"repeat_penalty\":${std.json.encode(t.again)},\"repeat_last_n\":$back,\"presence_penalty\":${std.json.encode(t.once)},\"frequency_penalty\":${std.json.encode(t.each)},\"seed\":${t.seed}"
+}
 
 /// A name for the reply that no other has. Claude Code takes two messages with the same one for the same message.
-pub fn Open.name(o: Open) -> str { "${if o.voice == .Claude { "msg_" } else { "cmpl-" }}${random_step(o.reply.stamp * 1000000 + o.reply.key)}" }
+pub fn Open.name(o: Open) -> str { "${if o.voice == .Claude { "msg_" } else if o.voice == .Response { "resp_" } else { "cmpl-" }}${random_step(o.reply.stamp * 1000000 + o.reply.key)}" }
 
 /// What the server has done since it started.
 @derive(Copy, Eq, Show)
@@ -424,12 +456,18 @@ pub fn Desk.slots(k: Desk) -> str {
     "[${with_commas(all)}]"
 }
 
-/// llama-server's `/props`: what the model is and can do. `layout` is the chat template in its file.
-pub fn Desk.props(k: Desk, path: str, layout: str) -> str {
+/// The list of models, which has one.
+pub fn Desk.cards(k: Desk, name: str) -> str {
+    let s = k.seat.model.shape
+    "{\"object\":\"list\",\"data\":[{\"id\":${std.json.encode(name)},\"object\":\"model\",\"created\":0,\"owned_by\":\"blama\",\"meta\":{\"n_vocab\":${s.words},\"n_ctx\":${k.seat.longest()},\"n_ctx_train\":${s.train_ctx},\"n_embd\":${s.width}}}]}"
+}
+
+/// llama-server's `/props`: what the model is and can do. `name` is what it is called, and `layout` is the chat template in its file.
+pub fn Desk.props(k: Desk, path: str, name: str, layout: str) -> str {
     let sees = k.seat.eyes is .Some(_)
     let first = if k.seat.model.vocab.bos is .Some(id) { text_of(k.seat.model.vocab, [id]) } else { "" }
     let end = ""
     for id in 0..k.seat.model.vocab.text.len() { if end == "" && k.seat.model.vocab.stops.contains(id.to_u32()) { end = text_of(k.seat.model.vocab, [id.to_u32()]) } }
-    let usual = "\"n_predict\":$LONGEST,\"stop\":[],\"stream\":false,${Taste {}.told()}"
-    "{\"default_generation_settings\":{\"params\":{$usual},\"n_ctx\":${k.seat.longest()}},\"total_slots\":${k.seat.most},\"model_alias\":${std.json.encode(model_name(path))},\"model_path\":${std.json.encode(path)},\"modalities\":{\"vision\":$sees,\"video\":$sees,\"audio\":false},\"endpoint_slots\":true,\"endpoint_props\":false,\"endpoint_metrics\":true,\"chat_template\":${std.json.encode(layout)},\"bos_token\":${std.json.encode(first)},\"eos_token\":${std.json.encode(end)},\"build_info\":\"blama\",\"is_sleeping\":false}"
+    let usual = "\"n_predict\":${k.seat.limit},\"stop\":[],\"stream\":false,${k.seat.taste.told()}"
+    "{\"default_generation_settings\":{\"params\":{$usual},\"n_ctx\":${k.seat.longest()}},\"total_slots\":${k.seat.most},\"model_alias\":${std.json.encode(name)},\"model_path\":${std.json.encode(path)},\"modalities\":{\"vision\":$sees,\"video\":$sees,\"audio\":false},\"endpoint_slots\":true,\"endpoint_props\":false,\"endpoint_metrics\":true,\"chat_template\":${std.json.encode(layout)},\"bos_token\":${std.json.encode(first)},\"eos_token\":${std.json.encode(end)},\"build_info\":\"blama\",\"is_sleeping\":false}"
 }

@@ -1,0 +1,54 @@
+namespace blama
+
+test "options that change nothing here are known, with or without a value, and those that would change something aren't" {
+    for a in ["-kvu", "--no-mmap", "--metrics", "--no-ui"] { assert idle_option(a) == .Some(false) }
+    for a in ["-fa", "-ctk", "-ub", "--threads", "--spec-type"] { assert idle_option(a) == .Some(true) }
+    for a in ["", "-", "-t", "--host", "--chat-template", "--samplers", "--ssl-key-file", "--api-key", "--ignore-eos", "-hf", "--no-such-option"] { assert idle_option(a) is .None }
+}
+
+test "llama-server's settings for the chat format say how much to think" {
+    let left: Vec<str> = []
+    assert effort_in("{\"reasoning_effort\":\"high\",\"enable_thinking\":false}", mut left)? == .Some("high")
+    assert effort_in("{\"enable_thinking\":false}", mut left)? == .Some("none")
+    assert effort_in("{\"enable_thinking\":true}", mut left)? is .None && left.len() == 0
+    assert effort_in("{\"preserve_thinking\":true}", mut left)? is .None && left == ["preserve_thinking"]
+    assert keys_in(" a,b ,,", ",") == ["a", "b"] && keys_in("a\r\n\nb\n", "\n") == ["a", "b"]
+}
+
+test "a token that came up already loses, most for the ones that came up often" {
+    let from = Tops { ids: [5, 6, 7, 8], scores: [4.0, 3.0, 1.0, -1.0] }
+    let t = Taste { again: 2.0, once: 0.25, each: 0.5, back: 3 }
+    // 5 is too long ago. 6 came up twice, 8 once.
+    let out = t.weigh(from, [5, 6, 8, 6])
+    assert out.ids == [5, 7, 6, 8] && out.scores == [4.0, 1.0, 0.25, -2.75]
+    assert t.choose(from, [5, 6, 8, 6]) == 5 && t.choose(from, [6, 5]) == 5 && t.choose(from, [5, 5, 5]) == 6
+    assert t.needs_top() == TOPS && Taste { again: 2.0, back: 0 }.needs_top() == 1 && Taste { heat: 1.0, top_k: 9 }.needs_top() == 9
+    // The same from the scores of all tokens.
+    let all: Vec<f32> = [0.0, 3.0, 2.5]
+    assert t.pick(all, [1]) == 2 && t.pick(all, []) == 1
+    let plain = Taste {}
+    assert plain.pick(all, [1]) == 1
+}
+
+test "unlikely tokens are left out before heat evens them, and ruled out ones are never chosen" {
+    let gone = std.f32.NEG_INFINITY
+    // Likely by 0.64, 0.24, 0.09 and 0.03.
+    let from = Tops { ids: [1, 2, 3, 4, 5], scores: [3.0, 2.0, 1.0, 0.0, gone] }
+    for (least, sum, count) in [(0.0f32, 1.0f32, 4u64), (0.05, 1.0, 3), (0.2, 1.0, 2), (0.9, 1.0, 1), (0.0, 0.5, 1), (0.0, 0.7, 2), (2.0, 1.0, 1)] {
+        let seen: Vec<u64> = [0, 0, 0, 0, 0, 0]
+        let t = Taste { heat: 50.0, min_p: least, top_p: sum }
+        for _i in 0..300 { seen[t.choose(from, []).to_u64()] += 1 }
+        for i in 1..6u64 { assert (seen[i] > 0) == (i <= count) }
+    }
+    let none = Tops { ids: [7], scores: [gone] }
+    let t = Taste { heat: 1.0 }
+    assert t.choose(none, []) == 7
+}
+
+test "how likely a token was adds up over all of them" {
+    let scores: Vec<f32> = [200.0, 201.0, 199.0, 100.0]
+    let all: f32 = 0.0
+    for i in 0..4u32 { all += std.f32.exp(odds_of(scores, i, 2).chance) }
+    let o = odds_of(scores, 2, 2)
+    assert std.f32.abs(all - 1.0) < 1e-5 && o.others.ids == [1, 0] && std.f32.abs(o.others.scores[0] - o.chance - 2.0) < 1e-4
+}

@@ -33,11 +33,9 @@ pub struct Ask {
     /// Below 0 means no limit but the usual one, as in llama-server.
     pub max_tokens: Option<i64> = .None
     pub max_completion_tokens: Option<i64> = .None
-    pub temperature: Option<f64> = .None
-    pub top_p: Option<f64> = .None
-    pub top_k: Option<i64> = .None
-    /// Below 0 means a different one each time.
-    pub seed: Option<i64> = .None
+    pub n_predict: Option<i64> = .None
+    /// How many answers to write. This server writes one.
+    pub n: Option<i64> = .None
     /// Text that ends the reply and isn't part of it: a string, or a list of them.
     pub stop: std.json.Value = .Null
     pub stream: Option<bool> = .None
@@ -55,10 +53,82 @@ pub struct Ask {
     pub grammar: Option<str> = .None
 }
 
+/// How to choose tokens, in a request of any kind. What it doesn't say is as the server was started.
+@derive(std.Json)
+pub struct Manner {
+    pub temperature: Option<f64> = .None
+    pub top_p: Option<f64> = .None
+    pub top_k: Option<i64> = .None
+    pub min_p: Option<f64> = .None
+    /// Below 0 means a different one each time.
+    pub seed: Option<i64> = .None
+    /// llama-server's name for it, and vLLM's.
+    pub repeat_penalty: Option<f64> = .None
+    pub repetition_penalty: Option<f64> = .None
+    /// How many of the last tokens the penalties look at. Below 0 means all.
+    pub repeat_last_n: Option<i64> = .None
+    pub presence_penalty: Option<f64> = .None
+    pub frequency_penalty: Option<f64> = .None
+    /// Whether to say how likely each token was, or, in OpenAI's completions, for how many others too. The other two say for how many.
+    pub logprobs: std.json.Value = .Null
+    pub top_logprobs: Option<i64> = .None
+    pub n_probs: Option<i64> = .None
+    pub post_sampling_probs: Option<bool> = .None
+    /// In Responses, llama-server takes settings that OpenAI doesn't have in here.
+    pub extra_params: std.json.Value = .Null
+}
+
+/// The settings in `body`. Those that are inside `extra_params` count where it has none of its own.
+priv fn manner_in(body: [u8]) -> Manner fails { BadChat } {
+    let a = std.json.decode_bytes<Manner>(body) catch { std.json.Bad { .. } => fail BadChat { why: UNFIT } }
+    if !(a.extra_params is .Object { .. }) { return a }
+    let b = std.json.decode<Manner>(std.json.encode(a.extra_params)) catch { std.json.Bad { .. } => fail BadChat { why: UNFIT } }
+    Manner {
+        temperature: either(a.temperature, b.temperature), top_p: either(a.top_p, b.top_p), top_k: either(a.top_k, b.top_k), min_p: either(a.min_p, b.min_p), seed: either(a.seed, b.seed),
+        repeat_penalty: either(a.repeat_penalty, b.repeat_penalty), repetition_penalty: either(a.repetition_penalty, b.repetition_penalty), repeat_last_n: either(a.repeat_last_n, b.repeat_last_n),
+        presence_penalty: either(a.presence_penalty, b.presence_penalty), frequency_penalty: either(a.frequency_penalty, b.frequency_penalty), logprobs: a.logprobs.clone(), top_logprobs: a.top_logprobs, n_probs: a.n_probs,
+    }
+}
+priv const UNFIT: str = "a setting such as temperature, top_k or seed isn't a number"
+priv fn either<T: Copy>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .Some(_) { a } else { b } }
+
+/// These settings for a server that was started with `usual`. `chance` is for those that ask for a different seed each time, as a server
+/// with `lucky` does by itself.
+priv fn Manner.taste(m: Manner, usual: Taste, lucky: bool, chance: u64) -> Taste fails { BadChat } {
+    let again = m.repeat_penalty ?? m.repetition_penalty ?? usual.again.to_f64()
+    if again <= 0.0 { fail BadChat { why: "repeat_penalty must be above 0" } }
+    // The card hands back the likeliest `TOPS` tokens, so that is the most to choose from. Unasked, it is as many as in llama-server.
+    let top_k = if m.top_k is .Some(k) { if k <= 0 { TOPS } else { k.to_u64() } } else { usual.top_k }
+    let seed = if m.seed is .Some(n) { if n < 0 { chance } else { n.to_u64() } } else if lucky { chance } else { usual.seed }
+    Taste {
+        heat: (m.temperature ?? usual.heat.to_f64()).to_f32(), top_p: (m.top_p ?? usual.top_p.to_f64()).to_f32(), min_p: (m.min_p ?? usual.min_p.to_f64()).to_f32(), top_k: std.num.min(top_k, TOPS), seed,
+        again: again.to_f32(), once: (m.presence_penalty ?? usual.once.to_f64()).to_f32(), each: (m.frequency_penalty ?? usual.each.to_f64()).to_f32(),
+        back: if m.repeat_last_n is .Some(n) { if n < 0 { std.u64.MAX } else { n.to_u64() } } else { usual.back },
+    }
+}
+
+/// For how many of the likeliest tokens a request wants to know how likely they were, next to the chosen one, if it does.
+priv fn Manner.odds(m: Manner, voice: Voice) -> Option<u64> fails { BadChat } {
+    if m.post_sampling_probs ?? false { fail BadChat { why: "post_sampling_probs isn't supported: this server tells how likely tokens were before any were left out" } }
+    let others = std.num.max(m.top_logprobs ?? 0, 0)
+    if voice == .Claude { return .None }
+    if voice == .Response { if others > 0 { fail BadChat { why: "top_logprobs isn't supported here, but it is in /v1/chat/completions" } }; return .None }
+    if m.n_probs is .Some(n) && n > 0 { return .Some(std.num.min(n.to_u64(), TOPS)) }
+    match m.logprobs {
+        .Bool { value } if value => .Some(std.num.min(others.to_u64(), TOPS)),
+        .Number { value } => {
+            let n = std.num.parse_u64(value.text) catch { _ => fail BadChat { why: "logprobs must be true, false or a number" } }
+            if n > 0 { .Some(std.num.min(n, TOPS)) } else { .None }
+        }
+        .Null | .Bool { .. } => if others > 0 { fail BadChat { why: "top_logprobs needs logprobs to be true" } } else { .None },
+        _ => fail BadChat { why: "logprobs must be true, false or a number" },
+    }
+}
+
 @derive(std.Json)
 pub struct Said { pub role: str, pub content: Option<str>, pub reasoning_content: str, @std.Json(omit_empty: true) pub tool_calls: Vec<Called> }
 @derive(std.Json)
-pub struct Choice { pub index: u64, pub message: Said, pub finish_reason: str }
+pub struct Choice { pub index: u64, pub message: Said, pub logprobs: std.json.Value, pub finish_reason: str }
 @derive(std.Json, Copy)
 pub struct Usage { pub prompt_tokens: u64, pub completion_tokens: u64, pub total_tokens: u64, pub prompt_tokens_details: Remembered }
 /// Tokens of the prompt that didn't have to be read again.
@@ -74,14 +144,10 @@ pub struct Timings {
 }
 @derive(std.Json)
 pub struct Answer { pub id: str, pub object: str, pub created: u64, pub model: str, pub choices: Vec<Choice>, pub usage: Usage, pub timings: Timings }
-@derive(std.Json)
-pub struct Card { pub id: str, pub object: str }
-@derive(std.Json)
-pub struct Cards { pub object: str, pub data: Vec<Card> }
-
 /// The model, and the conversations it remembers. A new request that starts like one of them only reads what differs. There may be
 /// `most` of them, each for one reply at a time; only an NVIDIA card takes more than one. `room` is how many tokens a new one gets memory for.
-pub struct Seat { pub model: Model, pub mem: Memory, pub places: Vec<Place>, pub most: u64, pub room: u64, pub effort: Effort, pub guess: bool, pub guesses: u64, pub eyes: Option<Eyes> = .None, priv clock: u64 = 0, priv refused: u64 = 0 }
+/// `taste` and `limit` are how to choose tokens and how many to write where a request doesn't say, and `lucky` is for another seed each time.
+pub struct Seat { pub model: Model, pub mem: Memory, pub places: Vec<Place>, pub most: u64, pub room: u64, pub effort: Effort, pub guess: bool, pub guesses: u64, pub eyes: Option<Eyes> = .None, pub taste: Taste = Taste {}, pub lucky: bool = false, pub limit: u64 = LONGEST, priv clock: u64 = 0, priv refused: u64 = 0 }
 
 /// A conversation in the model's memory, number so and so of `CudaModel.talks`: the tokens behind it, the reply that has it now, or 0, and
 /// when one last had it. Its last prompt was the first `asked` of those tokens.
@@ -155,6 +221,8 @@ pub struct Reply {
     /// The call being written, and the finished ones, `told` of which have been sent.
     priv call: str, priv calls: Vec<Called>, priv told: u64
     priv usage: bool
+    /// How many other tokens to tell the likelihood of with each token of the answer, if anyone asked, and what there is to tell so far.
+    priv odds: Option<u64> = .None, priv weighed: Vec<Odds> = []
 }
 
 /// A picture or video of a request: a `data:` address, or bare base64.
@@ -176,10 +244,11 @@ priv fn words(v: std.json.Value, mut sent: Vec<Sent>) -> str fails { BadChat } {
 /// The same for one part of a message.
 priv fn part_words(i: std.json.Value, mut sent: Vec<Sent>) -> str fails { BadChat } {
     let .Str { value: kind } = i.get("type") ?? std.json.Value.Null else { fail BadChat { why: MIXED } }
-    if kind == "text" {
+    if kind == "text" || kind == "input_text" || kind == "output_text" {
         let .Str { value: t } = i.get("text") ?? std.json.Value.Null else { fail BadChat { why: MIXED } }
         return t.clone()
     }
+    if kind == "refusal" { return word_in(i, "refusal") }
     if kind == "input_audio" || kind == "audio_url" { fail BadChat { why: "this model can't hear: it takes text, pictures and videos" } }
     let mark = picture_mark(sent.len())
     // Anthropic's form for pictures: {"type": "base64", "data": ...} or {"type": "url", "url": ...}.
@@ -191,10 +260,10 @@ priv fn part_words(i: std.json.Value, mut sent: Vec<Sent>) -> str fails { BadCha
         sent.push(Sent { text, film: false, bare })
         return mark
     }
-    if kind != "image_url" && kind != "video_url" && kind != "input_video" { fail BadChat { why: MIXED } }
+    if kind != "image_url" && kind != "input_image" && kind != "video_url" && kind != "input_video" { fail BadChat { why: MIXED } }
     // OpenAI's form for pictures, {"url": ...}, the address alone, or llama-server's {"data": ...}.
-    let place = i.get(kind) ?? std.json.Value.Null
-    let film = kind != "image_url"
+    let place = member(i, if kind == "input_image" { "image_url" } else { kind })
+    let film = kind == "video_url" || kind == "input_video"
     if place is .Str { value: u } { sent.push(Sent { text: u.clone(), film }); return mark }
     if (place.get("url") ?? std.json.Value.Null) is .Str { value: u } { sent.push(Sent { text: u.clone(), film }); return mark }
     let .Str { value: u } = place.get("data") ?? std.json.Value.Null else { fail BadChat { why: MIXED } }
@@ -208,6 +277,7 @@ priv const MIXED: str = "messages can hold text, pictures and videos only"
 priv struct Request { priv prompt: str, priv ids: Vec<u32> = [], priv chat: bool = true, priv tools: Vec<Tool>, priv must: bool, priv sent: Vec<Sent>, priv form: Vec<Follow> }
 
 priv fn read_request(m: Model, ask: Ask, usual: Effort, today: str) -> Request fails { BadChat } {
+    if (ask.n ?? 1) > 1 { fail BadChat { why: "this server writes one answer to a request, so n can only be 1" } }
     let turns: Vec<Turn> = []
     let names: Map<str, str> = Map.new()
     let sent: Vec<Sent> = []
@@ -271,6 +341,8 @@ priv fn lay_out(m: Model, ask: Ask, turns: Vec<Turn>, move sent: Vec<Sent>, usua
     if must && tools.len() == 0 { fail BadChat { why: "tool_choice asks for a tool that isn't offered" } }
     let effort = usual
     let asked = ask.reasoning_effort.clone()
+    // How Qwen's clients turn thinking off. Glimmer thinks the least it can then.
+    if member(ask.chat_template_kwargs, "enable_thinking") is .Bool { value } && !value { asked = .Some("none") }
     if (ask.chat_template_kwargs.get("reasoning_effort") ?? std.json.Value.Null) is .Str { value } { asked = .Some(value.clone()) }
     if asked is .Some(word) {
         let .Some(e) = Effort.named(word) else { fail BadChat { why: "reasoning_effort can be low, medium, high or xhigh, not $word" } }
@@ -360,20 +432,16 @@ priv fn Seat.take_in(mut s: Seat, q: Request) -> (Vec<u32>, Vec<Framed>, Vec<Sce
 }
 
 /// `now` counts nanoseconds from any start, `stamp` seconds from 1970.
-priv fn Reply.new(mut s: Seat, ask: Ask, move q: Request, now: u64, stamp: u64) -> Reply needs { std.sys.Process, std.sys.Fs } fails { BadChat } {
+priv fn Reply.new(mut s: Seat, ask: Ask, how: Manner, odds: Option<u64>, move q: Request, now: u64, stamp: u64) -> Reply needs { std.sys.Process, std.sys.Fs } fails { BadChat } {
+    let taste = how.taste(s.taste, s.lucky, random_step(now))?
     let (ids, looks, scenes) = s.take_in(q)?
-    // The card hands back the likeliest `TOPS` tokens, so that is the most to choose from. Unasked, it is as many as in llama-server.
-    let k = ask.top_k ?? 40
-    let top_k = if k <= 0 { TOPS } else { std.num.min(k.to_u64(), TOPS) }
-    let start = ask.seed ?? 1
-    let seed = if start < 0 { random_step(now) } else { start.to_u64() }
-    let taste = Taste { heat: (ask.temperature ?? 0.0).to_f32(), top_p: (ask.top_p ?? 0.95).to_f32(), top_k, seed }
     let usage = if ask.stream_options is .Some(o) { o.include_usage ?? false } else { false }
     let names: Vec<str> = []
     for t in q.tools { names.push(t.name.clone()) }
-    let plain = Reply.plain(s.model, ids, room(ask.max_completion_tokens ?? ask.max_tokens ?? -1), now)
+    let limit = if either(either(ask.max_completion_tokens, ask.max_tokens), ask.n_predict) is .Some(n) { room(n) } else { s.limit }
+    let plain = Reply.plain(s.model, ids, limit, now)
     Reply {
-        scenes, looks, taste, ear: Listener.new(s.model, q.chat, names, q.must, move q.form), stops: stops_of(ask.stop)?, stamp, usage, tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true,
+        odds, scenes, looks, taste, ear: Listener.new(s.model, q.chat, names, q.must, move q.form), stops: stops_of(ask.stop)?, stamp, usage, tools: q.tools.clone(), many: ask.parallel_tool_calls ?? true,
         ..move plain
     }
 }
@@ -446,7 +514,7 @@ pub fn Reply.due(r: Reply) -> Due {
     if r.ahead.knows(r.ids) { .Known } else { .Round }
 }
 /// How many of the likeliest tokens it chooses from, or 0 for all.
-priv fn Reply.wants(r: Reply) -> u64 { if r.ear.guides() { 0 } else if r.ear.shapes() { TOPS } else { r.taste.needs_top() } }
+priv fn Reply.wants(r: Reply) -> u64 { if r.ear.guides() || r.odds is .Some(_) { 0 } else if r.ear.shapes() { TOPS } else { r.taste.needs_top() } }
 
 /// Takes place `p`, and finds out how much of its conversation is there already, or in the attic. What the place had goes there if it
 /// was about something else.
@@ -550,9 +618,11 @@ priv fn Reply.step(mut r: Reply, m: Model, mut out: str) -> Part {
 
 priv fn Reply.write_one(mut r: Reply, m: Model, mut out: str) -> Part {
     if r.made >= r.limit { r.why = "length"; return .Nothing }
+    // What the model thought before anything is ruled out.
+    let thought: Vec<f32> = if r.odds is .Some(_) { r.next.all.clone() } else { [] }
     // The answer's form may ask for something that no token of the model can write.
     if r.next.all.len() > 0 && !r.ear.guide(m, mut r.next.all.items.slice_mut(0, r.next.all.len())) { r.why = "stop"; return .Nothing }
-    let next = if r.next.all.len() > 0 { r.taste.pick(r.next.all) } else { r.taste.choose(r.next.tops) }
+    let next = if r.next.all.len() > 0 { r.taste.pick(r.next.all, r.ids) } else { r.taste.choose(r.next.tops, r.ids) }
     r.made += 1
     if m.vocab.stops.contains(next) {
         out.push(r.end_call())
@@ -568,6 +638,7 @@ priv fn Reply.write_one(mut r: Reply, m: Model, mut out: str) -> Part {
         r.ids.push(next)
         return .Answer
     }
+    if part == .Answer && r.odds is .Some(others) { r.weighed.push(odds_of(thought, next, others)) }
     if part != .Nothing && n > 0 {
         let b = r.held.view_of()
         let text = std.text.from_utf8_lossy(b[0..n])
@@ -607,6 +678,10 @@ pub struct Open { pub id: http.ConnId, pub reply: Reply, pub live: bool, pub gre
     priv block: str = "", priv blocks: u64 = 0
     /// For llama-server's completions: whether to list the tokens, how many were, and whether a line has ended.
     priv lists: bool = false, priv listed: u64 = 0, priv broke: bool = false
+    /// For the likelihood of tokens: how many bytes the answer has, and how many tokens were told of.
+    priv length: u64 = 0, priv weighed: u64 = 0
+    /// For Responses: how many events were sent, the text of the item being written, the items before it, and how many tokens went into thoughts.
+    priv told: u64 = 0, priv bits: str = "", priv items: Vec<str> = [], priv mused: u64 = 0
 }
 /// What to send for a reply, and whether that is all.
 pub struct Sending { pub id: http.ConnId, pub live: bool, pub bytes: str, pub last: bool }
@@ -615,7 +690,8 @@ pub struct Sending { pub id: http.ConnId, pub live: bool, pub bytes: str, pub la
 pub fn Desk.take_on(mut k: Desk, id: http.ConnId, voice: Voice, body: [u8], now: u64, stamp: u64, day: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { BadChat } {
     let (ask, q, lists) = k.understand(voice, body, day)?
     let live = ask.stream ?? false
-    k.open.push(Open { id, reply: Reply.new(mut k.seat, ask, move q, now, stamp)?, live, voice, lists })
+    let how = manner_in(body)?
+    k.open.push(Open { id, reply: Reply.new(mut k.seat, ask, how, how.odds(voice)?, move q, now, stamp)?, live, voice, lists })
     live
 }
 /// The request in `body`. The last part says whether its answer lists tokens.
@@ -636,6 +712,11 @@ priv fn Desk.understand(k: Desk, voice: Voice, body: [u8], day: str) -> (Ask, Re
             let (ask, q) = read_letter(k.seat.model, l, k.seat.effort, day)?
             (move ask, move q, false)
         }
+        .Response => {
+            let e = std.json.decode_bytes<Errand>(body) catch { std.json.Bad { .. } => fail BadChat { why: "the request isn't one of OpenAI's Responses that this server can read" } }
+            let (ask, q) = read_errand(k.seat.model, e, k.seat.effort, day)?
+            (move ask, move q, false)
+        }
     }
 }
 /// How many tokens the prompt of such a request has.
@@ -646,7 +727,7 @@ priv fn Desk.count(mut k: Desk, voice: Voice, body: [u8], day: str) -> u64 needs
 }
 
 /// Which way of asking the routes that write something use.
-priv fn voice_of(route: u32) -> Option<Voice> { match route { 2 => .Some(.Chat), 4 => .Some(.Text), 5 => .Some(.Native), 6 => .Some(.Claude), _ => .None } }
+priv fn voice_of(route: u32) -> Option<Voice> { match route { 2 => .Some(.Chat), 4 => .Some(.Text), 5 => .Some(.Native), 6 => .Some(.Claude), 14 => .Some(.Response), _ => .None } }
 
 priv fn json_text(move text: str) -> http.Response { http.Response { status: 200, content_type: "application/json", headers: "", body: .Text(text) } }
 /// `text` is JSON, unless the request was a bad one.
@@ -658,8 +739,8 @@ priv fn told_or(move text: Result<str, BadChat>) -> http.Response {
 priv const ALSO: u32 = 100
 
 /// The parts of the OpenAI and Anthropic APIs that local apps need, and llama-server's own for plain text, tokens and its state.
-/// Replies are written between requests, by `serve_chat`.
-pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native, CudaCall, std.sys.Process } {
+/// Replies are written between requests, by `serve_chat`. `name` is what the model is called. With `keys`, a request must bring one of them.
+pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, name: str, keys: Vec<str>): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native, CudaCall, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
         b.add(.Get, "/v1/health", ALSO + 0)?
@@ -680,12 +761,23 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.
         b.add(.Get, "/props", 11)?
         b.add(.Get, "/slots", 12)?
         b.add(.Get, "/metrics", 13)?
+        b.add_stream(.Post, "/v1/responses", 14)?
+        b.add_stream(.Post, "/responses", ALSO + 14)?
+        b.add(.Post, "/v1/responses/input_tokens", 15)?
+        b.add(.Post, "/responses/input_tokens", ALSO + 15)?
     }
 
     fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
 
     fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
-        if voice_of(req.route_id() % ALSO) is .Some(voice) {
+        let route = if req.route_id() == http.NO_ROUTE { http.NO_ROUTE } else { req.route_id() % ALSO }
+        // Whether the model is ready, and its name, are told to anyone, as in llama-server.
+        if keys.len() > 0 && route > 1 && !keys.contains(key_of(req)) {
+            let why = "Invalid API Key"
+            http.write_response(mut tx, if route == 6 || route == 7 { returned(401, "authentication_error", why) } else { refusal(401, "authentication_error", why) }, date, close, .Full)
+            return .Respond
+        }
+        if voice_of(route) is .Some(voice) {
             let started = std.sync.Shared.with_mutex(desk, { mut k => try k.take_on(id, voice, req.body_bytes(), std.sys.Clock.now(), seconds(), today()) })
             match started {
                 .Ok(true) => return .StartSse { config: http.SseConfig {} },
@@ -700,9 +792,9 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.
                 }
             }
         }
-        let answer = match if req.route_id() == http.NO_ROUTE { http.NO_ROUTE } else { req.route_id() % ALSO } {
+        let answer = match route {
             0 => http.Response.json(200, Health { status: "ok" }),
-            1 => http.Response.json(200, Cards { object: "list", data: [Card { id: model_name(path), object: "model" }] }),
+            1 => json_text(std.sync.Shared.with_mutex(desk, { k => k.cards(name) })),
             // Shows the prompt a chat request would become, as llama-server does.
             3 => match std.sync.Shared.with_mutex(desk, { k => try k.understand(.Chat, req.body_bytes(), today()) }) {
                 .Ok((_, q, _)) => http.Response.json(200, Laid { prompt: q.prompt.clone() }),
@@ -726,10 +818,14 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str): http.
             }
             11 => {
                 let layout = layout_in(path)
-                json_text(std.sync.Shared.with_mutex(desk, { k => k.props(path, layout) }))
+                json_text(std.sync.Shared.with_mutex(desk, { k => k.props(path, name, layout) }))
             }
             12 => json_text(std.sync.Shared.with_mutex(desk, { k => k.slots() })),
             13 => http.Response { status: 200, content_type: "text/plain; version=0.0.4", headers: "", body: .Text(std.sync.Shared.with_mutex(desk, { k => k.metrics(std.sys.Clock.now()) })) },
+            15 => match std.sync.Shared.with_mutex(desk, { mut k => try k.count(.Response, req.body_bytes(), today()) }) {
+                .Ok(n) => json_text("{\"object\":\"response.input_tokens\",\"input_tokens\":$n}"),
+                .Err(BadChat { why }) => refusal(400, "invalid_request", why),
+            }
             _ => http.unmatched_response(req) ?? http.Response.status(404),
         }
         http.write_response(mut tx, move answer, date, close, .Full)
@@ -774,17 +870,19 @@ priv fn Seat.leave(mut s: Seat, r: Reply) {
     s.places[p].used = s.clock
 }
 
-priv fn model_name(path: str) -> str {
+/// What a model is called, unless someone gave it a name.
+pub fn model_name(path: str) -> str {
     let parts = path.replace("\\", "/").split("/")
     parts[parts.len() - 1].replace(".gguf", "")
 }
 
 /// A reply that is sent whole, without its `BEGINNING`.
-priv fn whole_reply(o: Open, model: str, now: u64) -> http.Response {
+priv fn whole_reply(o: Open, v: Vocab, model: str, now: u64) -> http.Response {
     let r = o.reply.calls.clone()
+    let odds = if o.reply.odds is .Some(_) { std.json.decode<std.json.Value>("{\"content\":${told_odds(v, o.reply.weighed)}}") ?? std.json.Value.Null } else { std.json.Value.Null }
     http.Response.json(200, Answer {
         id: "chatcmpl-blama", object: "chat.completion", created: o.reply.stamp, model: model.clone(),
-        choices: [Choice { index: 0, message: Said { role: "assistant", content: if o.answer == "" && r.len() > 0 { .None } else { .Some(o.answer.clone()) }, reasoning_content: o.thought.clone(), tool_calls: r }, finish_reason: o.reply.why.clone() }],
+        choices: [Choice { index: 0, message: Said { role: "assistant", content: if o.answer == "" && r.len() > 0 { .None } else { .Some(o.answer.clone()) }, reasoning_content: o.thought.clone(), tool_calls: r }, logprobs: odds, finish_reason: o.reply.why.clone() }],
         usage: o.reply.usage_of(), timings: o.reply.timings(now),
     })
 }
@@ -894,15 +992,24 @@ priv fn Open.write(mut o: Open, m: Model, model: str) -> Sending needs { std.sys
     let part = o.reply.step(m, mut bit)
     let last = o.reply.why != ""
     let now = std.sys.Clock.now()
+    if part == .Answer { o.length += bit.len() }
+    // A stop text isn't part of the answer, so nobody hears of its tokens either.
+    if last && o.reply.halt != "" { o.reply.trim_odds(m.vocab, o.length, o.weighed) }
+    if o.voice == .Response {
+        if part == .Thought { o.mused += 1 }
+        let events = o.write_response(model, part, bit, now)
+        let bytes = if o.live { events } else if last { ending(json_text(o.response(model, now))) } else { "" }
+        return Sending { id: o.id, live: o.live, bytes, last }
+    }
     if !o.live {
         match part { .Answer => o.answer.push(bit), .Thought => o.thought.push(bit), .Nothing | .Call => () }
         if bit.contains("\n") { o.broke = true }
         if !last { return Sending { id: o.id, live: false, bytes: "", last } }
-        let all = match o.voice { .Chat => whole_reply(o, model, now), .Text => json_text(o.write_text(model, "", now)), .Native => json_text(o.write_native(m, model, "", now)), .Claude => json_text(o.whole_letter(model, now)) }
+        let all = match o.voice { .Text => json_text(o.write_text(m.vocab, model, "", now)), .Native => json_text(o.write_native(m, model, "", now)), .Claude => json_text(o.whole_letter(model, now)), _ => whole_reply(o, m.vocab, model, now) }
         return Sending { id: o.id, live: false, bytes: ending(move all), last }
     }
     if o.voice != .Chat {
-        let bytes = match o.voice { .Claude => o.write_letter(model, part, bit, now), .Native => o.write_native(m, model, bit, now), _ => o.write_text(model, bit, now) }
+        let bytes = match o.voice { .Claude => o.write_letter(model, part, bit, now), .Native => o.write_native(m, model, bit, now), _ => o.write_text(m.vocab, model, bit, now) }
         return Sending { id: o.id, live: true, bytes, last }
     }
     let stamp = o.reply.stamp
@@ -911,7 +1018,7 @@ priv fn Open.write(mut o: Open, m: Model, model: str) -> Sending needs { std.sys
     o.greeted = true
     if bit != "" {
         let name = if part == .Thought { "reasoning_content" } else { "content" }
-        out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"$name\":${std.json.encode(bit)}},\"finish_reason\":null}]", ""))
+        out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"$name\":${std.json.encode(bit)}}${o.fresh_odds(m.vocab)},\"finish_reason\":null}]", ""))
     }
     // A call is sent whole, because its arguments are JSON only once all of them are there.
     while o.reply.told < o.reply.calls.len() {
@@ -922,17 +1029,38 @@ priv fn Open.write(mut o: Open, m: Model, model: str) -> Sending needs { std.sys
     }
     if last {
         let timings = std.json.encode(o.reply.timings(now))
-        out.push(event(stamp, model, "[{\"index\":0,\"delta\":{},\"finish_reason\":\"${o.reply.why}\"}]", ",\"timings\":$timings"))
+        out.push(event(stamp, model, "[{\"index\":0,\"delta\":{}${o.fresh_odds(m.vocab)},\"finish_reason\":\"${o.reply.why}\"}]", ",\"timings\":$timings"))
         if o.reply.usage { out.push(event(stamp, model, "[]", ",\"usage\":${std.json.encode(o.reply.usage_of())}")) }
         out.push("data: [DONE]\n\n")
     }
     Sending { id: o.id, live: true, bytes: out, last }
 }
 
+/// What a streamed chat says of the likelihood of the tokens in its next event, or nothing.
+priv fn Open.fresh_odds(mut o: Open, v: Vocab) -> str {
+    if o.reply.weighed.len() == o.weighed { return "" }
+    let news = told_odds(v, o.reply.weighed[o.weighed..])
+    o.weighed = o.reply.weighed.len()
+    ",\"logprobs\":{\"content\":$news}"
+}
+
+/// Forgets the last tokens after the first `bytes` bytes of the answer, but none of the `kept` that were told of.
+priv fn Reply.trim_odds(mut r: Reply, v: Vocab, bytes: u64, kept: u64) {
+    let all: u64 = 0
+    for o in r.weighed { all += text_bytes(v, o.id).len() }
+    while r.weighed.len() > kept {
+        let n = text_bytes(v, r.weighed[r.weighed.len() - 1].id).len()
+        if all - n < bytes { break }
+        all -= n
+        r.weighed.truncate(r.weighed.len() - 1)
+    }
+}
+
 /// Tells whoever waits for `o` that the card has failed.
 priv fn sorry(o: Open, what: str) -> str needs { std.sys.Clock } {
     let claude = o.voice == .Claude
     if !o.live { return ending(if claude { returned(500, "api_error", what) } else { refusal(500, "gpu", what) }) }
+    if o.voice == .Response { return o.failed_response(what) }
     if claude { posted("error", ",\"error\":${std.json.encode(Trouble { code: 500, message: what.clone(), kind: "api_error" })}") } else { failure(what) }
 }
 
@@ -954,13 +1082,12 @@ pub fn Desk.give_up(mut k: Desk, what: str) -> Vec<Sending> needs { std.sys.Cloc
 
 /// Serves the chat API on this machine only. One thread answers requests, and moves all
 /// replies on between them, so a client that hangs up stops its reply.
-pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, sight: str, port: u16) needs { http.StreamApp, std.tasks.Tasks, std.sys.Host, Native, CudaCall } fails { http.RouteConflict, std.sys.IoError } {
+pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, model: str, sight: str, port: u16) needs { http.StreamApp, std.tasks.Tasks, std.sys.Host, Native, CudaCall } fails { http.RouteConflict, std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer unmap(move map)
     // Without a picture file, the model's stands in for it, and nothing reads it.
     let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(if sight == "" { path } else { sight }))?
     defer unmap(move more)
-    let model = model_name(path)
     let router = http.compile_stream_app()?
     let listener = http.listen(port)?
     defer { std.sys.Net.close(move listener) ?? () }

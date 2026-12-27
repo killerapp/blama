@@ -69,6 +69,22 @@ test "a client of Anthropic's messages is told when the card fails" {
     } }
 }
 
+test "Responses say the same whole and streamed, go on from what was said before, and end when the card fails" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+        let (k, d) = wordy_desk()
+        let rest = "\"input\":[{\"role\":\"user\",\"content\":\"a\"},{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"b\"}]},{\"role\":\"user\",\"content\":\"c\"}],\"max_output_tokens\":30"
+        let whole = all_of(mut k, d, .Response, "{$rest}")?
+        let streamed = all_of(mut k, d, .Response, "{$rest,\"stream\":true}")?
+        assert whole.starts_with("200 ") && whole.contains("\"output_tokens\":30") && streamed.starts_with("event: response.created\n")
+        // Every text comes once in the whole reply. Streamed, it also comes in pieces, and in the events that end it.
+        assert texts(whole, "text") == texts(streamed, "delta") && texts(whole, "text") != ""
+        let _ = k.take_on(ME, .Response, std.bytes.of_str("{\"input\":\"a\",\"stream\":true}").view_of(), 0, 0, "2026-12-26")?
+        let _ = k.work(d, [], "small")?
+        let out = k.give_up("it caught fire")
+        assert out.len() == 1 && out[0].bytes.starts_with("event: response.failed\ndata: {") && out[0].bytes.contains("\"message\":\"it caught fire\"")
+    } }
+}
+
 test "the changing number at the start of Claude Code's instructions is evened out, and nothing else" {
     assert steady("x-anthropic-billing-header: v=2; cch=0a1b2; Be brief.") == "x-anthropic-billing-header: v=2; cch=fffff; Be brief."
     for s in ["Be brief. cch=0a1b2;", "x-anthropic-billing-header: v=2;", "x-anthropic-billing-header: cch=0a1b2", "x-anthropic-billing-header: cch=0a1b23;", "x-anthropic-billing-header: cch=", "x-anthropic-billing-header: cch=1éé;", ""] { assert steady(s) == s }

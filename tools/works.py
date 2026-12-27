@@ -57,14 +57,17 @@ def serves(blama, folder):
         sound = [{'type': 'input_audio', 'input_audio': {'data': 'AA', 'format': 'wav'}}]
         code, text = s.post('/v1/chat/completions', {'messages': [{'role': 'user', 'content': sound}]})
         assert code == 400 and "can't hear" in text, (code, text)
-        for path in ('/v1/embeddings', '/v1/responses'): assert s.post(path, {'input': 'x'})[0] == 404, path
+        assert s.post('/v1/embeddings', {'input': 'x'})[0] == 404
 
 def drops_in(blama, folder):
-    """llama-server's names for options work, and a request made for it gets the same kind of answer."""
+    """A whole command for llama-server works, and a request made for it gets the same kind of answer."""
     model = os.path.join(folder, 'dropped.gguf')
     write(model, 'muse-glimmer', T.Q4_K, False, *SHAPE)
     with socket.socket() as s: s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
-    with subprocess.Popen([blama, '-m', model, '--host', '127.0.0.1', '--port', str(port), '-c', '4096', '--jinja', '--temp', '0', '-s', '1'], stderr=subprocess.DEVNULL) as server:
+    # -ngl 0, so that no real card is used.
+    command = ['-m', model, '--host', '127.0.0.1', '--port', str(port), '-c', '4096', '-ngl', '0', '-t', '8', '-tb', '8', '-fa', 'on', '-ctk', 'q8_0', '-ctv', 'q8_0', '-b', '2048', '-ub', '512', '-np', '1', '--no-mmap', '--mlock', '--no-webui',
+               '--metrics', '--slots', '--jinja', '--reasoning-format', 'auto', '--temp', '0', '-s', '1', '--top-k', '64', '--min-p', '0.0', '--alias', 'glimmer', '--log-file', os.path.join(folder, 'no.log')]
+    with subprocess.Popen([blama, *command], stderr=subprocess.PIPE, text=True) as server:
         try:
             s = calls.Server.__new__(calls.Server); s.port = port
             for _ in range(200):
@@ -72,17 +75,23 @@ def drops_in(blama, folder):
                 except OSError: time.sleep(0.05)
             assert json.loads(s.read('/props'))['default_generation_settings']['n_ctx'] == 4096
             r = s.ask('/completion', {'prompt': 'hello', 'n_predict': 4, 'cache_prompt': True, 'temperature': 0})
+            assert json.loads(s.read('/v1/models'))['data'][0]['id'] == 'glimmer'
             assert r['tokens_predicted'] == 4 and {'content', 'stop', 'stop_type', 'timings', 'tokens_evaluated'} <= set(r), r
         finally: server.kill()
-    code, _, said = run(blama, '-m', model, '--host', '0.0.0.0', '--port', str(port))
-    assert code == 2 and 'only answers this computer' in said, (code, said)
+        said = server.stderr.read()
+        assert 'change nothing here' in said and all(o in said for o in ('-t 8 (threads', '-fa', '-ctk', '--mlock', '--log-file')) and '--top-k' not in said and not os.path.exists(os.path.join(folder, 'no.log')), said
+    # What would change replies, or who gets them, is refused and not passed over.
+    for options, why in ((['--host', '0.0.0.0'], 'only answers this computer'), (['--chat-template', 'chatml'], '--chat-template'), (['--ssl-key-file', 'x'], '--ssl-key-file'), (['--samplers', 'top_k'], '--samplers'), (['--embeddings', '-c', '1'], '--embeddings'),
+                         (['--reasoning-budget', '0'], '--reasoning-budget'), (['--reasoning-format', 'none'], '--reasoning-format'), (['--ignore-eos', '-c', '1'], '--ignore-eos'), (['--api-key', ' '], '--api-key')):
+        code, _, said = run(blama, '-m', model, '--port', str(port), *options)
+        assert code == 2 and why in said.split('\n')[0], (options, code, said)
 
 OWN = [('Bad files, unknown models and wrong options are refused with a reason', refuses),
        ('Llama-style and Glimmer-style models write text, and the same seed writes the same', writes),
        ('The server answers this computer only, and refuses sound', serves),
-       ("llama-server's names for the common options work, and so do requests made for it", drops_in)]
+       ("A whole command for llama-server starts blama too, and requests made for llama-server work", drops_in)]
 FORMATS = 'Eight of the ten number formats run (not tried here: BF16 and Q4_1), with and without a LoRA'
-TOOLS = [('Chats, tool calls, JSON schemas, stop texts and streaming, as OpenAI and Anthropic have them', 'calls.py'),
+TOOLS = [('Chats, tool calls, JSON schemas, stop texts, penalties, likelihoods, keys and streaming, as OpenAI, Anthropic and llama-server have them', 'calls.py'),
          (FORMATS, 'compare.py'),
          ('Long conversations: going on, going back and changing earlier text gives the replies of a fresh start', 'forget.py'),
          ('Pictures and videos, on the command line and over the API', 'pictures.py'),
