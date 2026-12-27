@@ -21,7 +21,7 @@ Your apps keep their address and don't notice. When it starts, blama names the o
 |---|---|
 | `-m`, `--mmproj`, `--lora`, `--lora-scaled`, `--image-max-tokens`, `--cache-ram`, `--port` | the same. Without a port or a prompt, `-m` starts a server at 8080 |
 | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`, `--frequency-penalty`, `-n` | the same: what counts where a request says nothing. Without them it is what the model's file says (`general.sampling.temp` and so on), and then llama-server's defaults, such as a temperature of 0.8 and another seed each time |
-| `--alias`, `--api-key`, `--api-key-file`, `--reasoning-effort` | the same |
+| `--alias`, `--api-key`, `--api-key-file`, `--reasoning-effort` | the same. Without the last, Glimmer thinks at `xhigh`, as in its own template |
 | `-ngl 99`, `-ngl all`, `-ngl auto` | the card does everything: with Ichor where it can, else through Vulkan. Without a card, the processor does, and blama says so. `--cuda` and `--gpu` choose for yourself, and `--gpu-layers N` always means Vulkan |
 | `-ngl 20`, fewer than the model has | that many layers go on the card, through Vulkan. `-ngl 0` is the processor |
 | `-c`, `--ctx-size` | room for each conversation, which grows when it has to. llama-server may share it out among slots |
@@ -44,7 +44,6 @@ Chats, OpenAI's Responses, plain completions, Anthropic's messages, tokenizing, 
 - `top_k` stops at 64, also for 0, and the penalties look at the 64 likeliest tokens.
 - `dry`, `xtc`, `typical_p`, `mirostat`, `logit_bias` and other ways to choose tokens are ignored.
 - Embeddings, reranking, filling in code (`/infill`), the web page and loading other models are missing.
-- Thinking starts at the effort `low`, where Glimmer's own template starts at `xhigh`. Set `reasoning_effort` in a request or `--reasoning-effort` at the start.
 - Some fields are missing: the second list, `models`, in `/v1/models`, which apps made for Ollama read, and sizes in the first; `chat_template_caps` and many settings in `/props`; some counters in `/metrics`; and `system_fingerprint` in replies.
 - `--no-mmproj-offload` changes nothing: with Ichor, the card looks at pictures.
 - A broken request is refused with 400 too, but the reason is less exact.

@@ -349,7 +349,7 @@ Measured on an RTX 4090 with the drafter, seven requests for JSON, with the same
 
 ### Thinking
 
-Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` sets how much, and a request can choose for itself with `reasoning_effort`, where `minimal` and `none` also mean `low`. blama starts at `low`, while Glimmer 1.5's own template starts at `xhigh`. A reply ends after 8,192 tokens unless the request sets `max_tokens` or the server was started with `-n`.
+Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` sets how much, and a request can choose for itself with `reasoning_effort`, where `minimal` and `none` also mean `low`. Without either, a server lets it think at `xhigh`, as Glimmer 1.5's own template and llama-server do, and a prompt in the command (`-p`) at `low`. A reply ends after 8,192 tokens unless the request sets `max_tokens` or the server was started with `-n`.
 
 ## Windows
 

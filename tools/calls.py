@@ -23,7 +23,7 @@ def recite(path, reply, second={}, **sampling):
     for t in reply: names.append(t if t in special else ''.join(BYTES[b] for b in t.encode())); kinds.append(3 if t in special else 1)
     V = len(names); W = V + V % 2
     w = GGUFWriter(path, 'muse-glimmer')
-    w.add_block_count(1); w.add_embedding_length(W); w.add_feed_forward_length(8); w.add_head_count(2); w.add_head_count_kv(1); w.add_key_length(4)
+    w.add_block_count(1); w.add_embedding_length(W); w.add_feed_forward_length(8); w.add_head_count(2); w.add_head_count_kv(1); w.add_key_length(4); w.add_value_length(4)
     w.add_layer_norm_rms_eps(1e-5); w.add_context_length(8192); w.add_rope_freq_base(10000.0); w.add_sliding_window(16)
     w.add_float32('muse-glimmer.logit_scale', 1.0); w.add_float32('muse-glimmer.final_logit_softcapping', 100.0)
     w.add_tokenizer_model('gpt2'); w.add_tokenizer_pre('gpt-4o'); w.add_token_list(names); w.add_token_types(kinds); w.add_token_merges(['a b'])
@@ -404,6 +404,9 @@ def settings(blama, model):
     with Server(blama, model, '--top-k', '9', '--seed', '3') as s:
         assert near(usual(s), [0, 9, 0.9, 0, 1.25, -1]), usual(s)
         assert s.ask('/completion', {'prompt': 'At'})['generation_settings']['seed'] == 3
+        # Glimmer's template lets it think the most.
+        laid = lambda **more: s.ask('/apply-template', {'messages': [{'role': 'user', 'content': 'hi'}], **more})['prompt']
+        assert laid() == laid(reasoning_effort='xhigh') != laid(reasoning_effort='low')
     recite(model, [*message('self', 'Hm', first=True), EOM, *message('user', 'one', ' two'), EOT])
     with Server(blama, model, '--alias', 'glim,other', '--api-key', 'k1,k2', '--temp', '0.25', '--top-k', '7', '--min-p', '0.5', '--repeat-penalty', '1.5', '--repeat-last-n', '-1', '--presence-penalty', '0.5', '--frequency-penalty', '0.125', '--seed', '-1', '-n', '9',
                 '--chat-template-kwargs', '{"reasoning_effort": "high"}') as s:

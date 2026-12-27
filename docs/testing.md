@@ -33,6 +33,7 @@ These use the whole card. Stop other programs that need it first.
 | `python tools/pictures.py ./blama --cuda` | compares pictures looked at on the card with the processor |
 | `python tools/shapes.py 5 ./blama model.gguf --cuda` | checks JSON schemas with the real model |
 | `python tools/dropin.py COMMAND.json OUT.json` | starts llama-server and blama with the same command, asks both what apps ask, and lists what differs |
+| `python tools/usual.py COMMAND.json OUT.json` | starts the same two, and compares what they do when a request names no temperature and no effort: the settings, which words they draw, how long they think and how fast they write |
 | `python tools/crowd.py PORT` | times several people at once, on a server started with `--at-once 4` |
 | `./blama model.gguf --cuda --judge FILE` | says how much rounding to 8 bits changes what the model expects |
 

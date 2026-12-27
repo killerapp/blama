@@ -71,4 +71,4 @@ Then give your app the address `http://127.0.0.1:8000/v1`. Any API key will do, 
 | `no graphics card found (see --gpus)` | Vulkan doesn't offer a real card. Leave out `--cuda` and `--gpu` to use the processor |
 | `can't run this model: model family ...` | blama only knows Muse Glimmer and Llama-style models |
 | `can't run this model: stretched context` | Llama 3.1 and later need this, and blama doesn't have it |
-| an empty reply that ends with `length` | Glimmer was still thinking. Allow more tokens, or ask with less `reasoning_effort` |
+| an empty reply that ends with `length` | Glimmer was still thinking. Allow more tokens, or ask with less `reasoning_effort`, such as `low`. A server starts at `xhigh`, the most |
