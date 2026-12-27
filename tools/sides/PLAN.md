@@ -3,43 +3,49 @@
 For people who run models on their own card and count tokens. `sides.py` puts both engines through the same scenes, one after the other, with the same model file, drafter, questions and room for the conversation. Each scene can be filmed by itself, and the numbers come out as a table and a CSV.
 
 - `sides.py`: the scenes. `example.json`: how each engine is started.
-- `measured.csv`: what is known already, with builds, dates and what to be careful about. It can be used today.
+- `measured.csv`: the results side by side, with builds, dates, ranges and what to be careful about. `2026-12-27.csv`: the same runs as `sides.py` wrote them.
 - `ICHOR.md`: how blama's CUDA engine gets its speed, for the video's script.
 
 ## The scenes
 
-| Scene | What it shows | Expected | Known so far |
+Measured on 27 December 2026 on one RTX 4090: blama `72bc69a` with Ichor against llama.cpp b13729, median of three unless noted. blama first.
+
+| Scene | What it shows | Better | Result |
 |---|---|---|---|
-| `reading` | new prompts of 800, 4,000 and 12,000 tokens | good | 1.5 to 1.9 times as fast |
-| `writing` | code, a story, an explanation, a table | a little good | 5 to 15% faster |
-| `back` | returning to a chat of 9,000 tokens after another one | open | blama 0.05 s; llama.cpp has a cache for this too, never timed |
-| `newchat` | a second chat with the same long instructions | open | blama 0.75 s; llama.cpp never timed |
-| `people` | 1, 2 and 4 people at once | open, probably bad for 4 | blama gains nothing after two; llama.cpp never timed |
-| `pictures` | new pictures of 64, 256 and 1,024 tokens | bad or even | llama.cpp was 1.5 times as fast up to 1,024 tokens. blama looks through Ichor since then, which wasn't compared |
-| `print` | 12 questions about one page of small print | good for the later questions | 0.08 s against 1.1. Newer llama.cpp builds sometimes keep the picture too |
-| `video` | a video of 20 seconds, then a second question | open | 6.7 s against 8.1, on different days |
-| `json` | replies that have to fit a schema | good | 237 tokens a second against 166 |
-| `long` | 8 questions about a list of 14,000 tokens | even | right answers, not speed |
-| `gaps` | embeddings, the Responses API, several answers, chances of tokens, sound | bad | blama refuses all five |
-| `families` | which model files each engine takes | very bad | blama only takes Glimmer and plain Llama models |
+| `reading` | new prompts of about 800, 4,000 and 12,000 tokens | blama | 5,215, 5,369 and 5,288 tokens a second against 2,682, 3,382 and 3,476 |
+| `writing` | code, a story, an explanation, a table | blama | 176, 97, 126 and 301 tokens a second against 131, 64, 90 and 229 |
+| `back` | returning to a chat of 9,000 tokens after another one | blama | first token after 0.15 s against 0.34. Both keep the chat |
+| `newchat` | a second chat with the same long instructions | blama | 0.12 s against 0.17. Both keep the instructions |
+| `people` | 1, 2 and 4 people at once | blama | 156, 165 and 254 tokens a second together against 119, 114 and 202. With 4, the longest wait for a first token is not clear: 0.32 s against 0.29 |
+| `pictures` | new pictures of 64, 256 and 1,024 tokens | even, then blama | 0.23, 0.28 and 0.64 s against 0.22, 0.31 and 0.69. The smallest is not clear |
+| `print` | 12 questions about one page of small print | blama for the later questions | first question 0.65 s against 0.72, played once. Later ones 0.07 against 0.69. 12 and 11 of 12 right, which is too close to rank them |
+| `video` | a video of 20 seconds, then a second question | blama | 6.9 s against 8.1, then 0.06 against 1.24 |
+| `json` | replies that have to fit a schema | not clear | 219 tokens a second against 154, but seven different requests spread so widely that the ranges overlap |
+| `long` | 8 questions about a list of 14,000 tokens | same | all right |
+| `gaps` | embeddings, the Responses API, several answers, chances of tokens, sound | llama.cpp | blama refused all five. llama.cpp took three, and can do embeddings with a flag of its own |
+| `families` | which model files each engine takes | llama.cpp | not run. blama only takes Glimmer and plain Llama models |
+
+The rows of `people` ask different things: one person asks for code, the second for a story, which is slower for both engines. So compare the engines within a row, not one row with the next. By the speeds in `writing`, blama would have needed about 1.7 times as long to answer the four one after the other, and llama.cpp almost 2 times. So llama.cpp gains a little more from sharing, from a lower start.
 
 Every scene asks for something with a known answer where it can, so speed bought with mistakes shows up.
 
 ## What to say about the bad side
 
 - **Models.** blama runs Muse Glimmer 1.0 and 1.5 and plain Llama models, and only Glimmer in Q4_K gets the fast engine. Qwen, Inkling and NVIDIA's small models (Nemotron, Minitron) don't run. llama.cpp runs a great many.
-- **Writing** is only 5 to 15% faster, and that is what one waits for most.
-- **Small pictures** were slower than with llama.cpp.
+- **Small pictures** are no faster than with llama.cpp.
+- **Missing answers.** The build that was measured refuses OpenAI's Responses API, several answers to one question and `logprobs`. The main branch has Responses and `logprobs` since the same day, but nobody has tried them on a card.
 - **Long chats.** On the same card, llama.cpp is set up for 196,608 tokens, with its memory in 8 bits. blama's chat model is set up for 32,768, and its memory takes more room for each token. Past 65,536 it is untested on the card.
 - **Pictures in 8 bits** are faster but move what the model sees by up to 43%. That is off unless asked for, and only exists in the Vulkan engine. So it isn't something people run into, and there is no scene for it.
-- **More than two people at once** gain nothing.
+- **Several people.** Four can write at once, but the longest wait for a first token was no shorter than with llama.cpp.
 - **No sound.** That is Glimmer's limit: llama.cpp can't do it with this model either.
 - **Alpha.** One author's project in a new language, tried on one RTX 4090.
 
 ## Fair play
 
-- llama.cpp should be its newest CUDA build, not the b13678 that the known numbers are from. It gets batches of 1,024 like blama, its memory in 16 bits, its picture part on the card, and its drafter. That comparison has never been made.
-- Prompts are new each time, so no cache helps, except in the scenes about caches. The script stops a reading scene if one did.
+- llama.cpp was its newest CUDA build of that day, b13729. It got batches of 1,024 like blama, its memory in 16 bits (its default, no option was given), its picture part on the card, and its drafter. It was started without `--swa-full`, and its log says that prompts aren't shared between its four places without that. Older comparisons gave it 8-bit memory and the build b13678.
+- The reading prompts really had 819 to 834, 3,979 to 4,054 and 11,877 to 12,067 tokens, without the chat template.
+- Prompts are new each time, so no cache helps, except in the scenes about caches. The one thing kept is the chat template's opening, about 150 tokens. blama kept it at all three sizes and llama.cpp only at 800, which is worth about 0.04 seconds of the wait. The script stops a reading scene if more was kept.
+- Writing was 5 to 15% faster in the comparison of 25 December and 31 to 52% in this one. The prompts, the builds and llama.cpp's settings all differ between the two, so nobody knows which of these made the difference.
 - Three times each, with the median and the range. If the ranges overlap, the table says "not clear".
 - Both have room for 16,384 tokens. In `people`, llama.cpp's four share those, while each of blama's gets its own, as long as the card has memory.
 - An engine that left less than 500 MB of the card free is marked, since that made llama.cpp ten times slower once.
@@ -59,7 +65,7 @@ Copy `example.json` to `my.json` and put in the paths. Python 3.11 or newer is e
 
 ## Runs that need Vaskin's yes
 
-Each needs its own, typed, naming the run. None has been made. The times are estimates.
+Each needs its own, typed, naming the run. A and B were made on 27 December 2026 and took about 5 and 3 minutes. C was begun that day. D hasn't been made.
 
 | Run | Card | What |
 |---|---|---|
@@ -68,10 +74,10 @@ Each needs its own, typed, naming the run. None has been made. The times are est
 | C | up to 14 minutes | film: `reading`, `back`, `people`, `print` and `video`, with `--show --times 1`. Each scene is its own command and loads both models again |
 | D | none, but the processor and memory for some minutes | `families` with the Qwen and Inkling files that are there already |
 
-Before A, a new llama.cpp build has to be put in a folder of its own. llama-swap's settings stay as they are.
+llama.cpp's build is in a folder of its own. llama-swap's settings stay as they are.
 
-**When somebody else needs the card.** With `llama_swap` set in the config, nothing starts while llama-swap has a model loaded. Models stay loaded for a while after their last use, so an idle one can hold a run up. During a run, the script looks twice a second. As soon as llama-swap is asked for any model, it stops its own server and gives the card back. The other person may still wait a moment longer for their model, or have to ask again. `turn_folder` names the folder by which other jobs on that computer take turns. If it exists, nothing starts.
+**When somebody else needs the card.** With `llama_swap` set in the config, nothing starts while llama-swap has a model loaded. If llama-swap asks for a key, put it in `LLAMA_SWAP_API_KEY`. Models stay loaded for a while after their last use, so an idle one can hold a run up. During a run, the script looks twice a second. As soon as llama-swap is asked for any model, it stops its own server and gives the card back. The other person may still wait a moment longer for their model, or have to ask again. `turn_folder` names the folder by which other jobs on that computer take turns. If it exists, nothing starts.
 
 ## What was tried without a card
 
-The scenes ran against blama and llama.cpp (`3c13a6e`, both on the processor) with tiny random models, which answer nonsense at any speed. So that shows that requests, timings and tables work, and says nothing about either engine. Right answers were tried with a stand-in that knows them, for the scenes that ask about lists. Giving way to llama-swap, a taken turn folder and stopping by hand were tried with stand-ins too. Nothing was tried on Windows or on a real card.
+The scenes ran against blama and llama.cpp (`3c13a6e`, both on the processor) with tiny random models, which answer nonsense at any speed. So that shows that requests, timings and tables work, and says nothing about either engine. Right answers were tried with a stand-in that knows them, for the scenes that ask about lists. Giving way to llama-swap, a taken turn folder and stopping by hand were tried with stand-ins too. After that, the runs on a real card, under Windows, showed three faults, which are fixed: the wait for an engine could connect to itself, the reading scene took the template's opening for a cache at work, and llama-swap can ask for a key.

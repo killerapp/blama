@@ -127,7 +127,7 @@ Timed on an RTX 4090 on 25 December 2026, with Glimmer 1.5 and its drafter. Toke
 | 3,959 tokens | 5,592 | 3,456 | 3,782 | 130 | 113 | 139 |
 | 11,694 tokens | 5,250 | 3,516 | 3,553 to 3,572 | 262 | 249 | 217 to 241 |
 
-Replies are worded differently, and some words are easier to guess, so writing speeds are partly chance. The card's memory peaked at 18.2 GB with `--cuda` and 18.8 with llama.cpp, about 1.9 of it other programs. A later build (`6d0c288`) read the same prompts at 5,507, 5,753 and 5,450. `tools/sides` compares the two engines in more ways, good and bad.
+Replies are worded differently, and some words are easier to guess, so writing speeds are partly chance. The card's memory peaked at 18.2 GB with `--cuda` and 18.8 with llama.cpp, about 1.9 of it other programs. A later build (`6d0c288`) read the same prompts at 5,507, 5,753 and 5,450. On 27 December, `72bc69a` and the newer llama.cpp b13729, with 16-bit keys and values, read other prompts of about 800, 4,000 and 12,000 tokens at 5,215, 5,369 and 5,288 against 2,682, 3,382 and 3,476 (medians of three), and blama wrote 1.3 to 1.5 times as fast. [`tools/sides`](tools/sides/PLAN.md) compares the two engines in more ways, good and bad.
 
 Three things made Ichor faster than its first version, which read at 4,474, 5,070 and 4,869. Rounding, voting for the columns to keep apart and the feed-forward gate are one step for up to 64 tokens instead of three. Tokens go to the card as rows of the file (4 bits a number) and are unpacked there. And prompts are read 1,024 tokens at a time instead of 512, where the card has room, because that leaves fewer of an RTX 4090's cores without work.
 
