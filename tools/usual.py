@@ -65,8 +65,7 @@ def main():
         for name, program in config['programs'].items():
             if a.names and name not in a.names: continue
             print(f'\n== {name}', flush=True)
-            with sides.Served(name, [program, *config['options']], watch, False, f'{a.out}.{name}.log') as e:
-                e.key = config.get('api_key')
+            with sides.Served(name, [program, *config['options']], watch, False, f'{a.out}.{name}.log', config.get('api_key')) as e:
                 seen[name] = look(Client(e.url, e.key, watch), e, a.quick, lambda what, v: print(f'  {what}: {v}', flush=True))
                 seen[name]['peak'] = watch.peak
             sides.save(a.out, seen)

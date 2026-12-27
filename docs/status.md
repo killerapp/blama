@@ -55,7 +55,7 @@ All of these were seen on an RTX 4090 with Muse Glimmer 1.5 between 25 and 27 De
 | Guessing ahead with Glimmer's drafter | yes |
 | Requests as OpenAI and as Anthropic have them | yes |
 
-These are newer. They are checked without a card, and were tried once on an RTX 4090, on 27 December 2026: OpenAI's Responses, `min_p` and the penalties, `logprobs`, `--api-key`, `--alias`, and [starting blama with a whole llama-server command](from-llama-cpp.md#options).
+These are newer. They are checked without a card, and were tried once on an RTX 4090, on 27 December 2026: OpenAI's Responses, `min_p` and the penalties, `logprobs`, `--api-key`, `--alias`, and [starting blama with a whole llama-server command](from-llama-cpp.md#options). So was [what blama does when nobody names a temperature or an effort](from-llama-cpp.md#when-nobody-names-a-temperature-or-an-effort).
 
 ## Speed
 
@@ -78,7 +78,7 @@ Tokens a second on one RTX 4090 with Glimmer 1.5 and its drafter, at temperature
 
 One person got 162 tokens a second here (llama.cpp 124), two asking at once got 173 together (llama.cpp 121), and four got 263 (llama.cpp 204). They asked different things, so these say nothing about how much a third and fourth person add.
 
-Read these with care. llama.cpp kept 9 to 16 processor cores busy while reading, and its log doesn't say whether all of its work ran on the card, so it might be faster set up differently. Other builds or settings may be faster. The two word their replies differently, and some words are easier to guess, so writing speed is partly luck. Nobody else has repeated this. [`tools/sides/measured.csv`](../tools/sides/measured.csv) has every result with its range, also those where blama isn't ahead.
+Read these with care. llama.cpp kept 9 to 16 processor cores busy while reading, and its log doesn't say whether all of its work ran on the card, so it might be faster set up differently. Other builds or settings may be faster. The two word their replies differently, and some words are easier to guess, so writing speed is partly luck. These replies were written at the thinking effort `low`; a server starts at `xhigh`, which writes as fast but more. The later build `a947221`, made with Blood 0.0.25, was as fast as `72bc69a` the same day. Nobody else has repeated this. [`tools/sides/measured.csv`](../tools/sides/measured.csv) has every result with its range, also those where blama isn't ahead.
 
 ## What doesn't work
 

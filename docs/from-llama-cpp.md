@@ -37,6 +37,24 @@ Without `-ngl`, `--gpu` or `--cuda`, blama uses the processor, where llama-serve
 
 This was tried once on an RTX 4090, on 27 December 2026. blama got a command that had been running Muse Glimmer 1.5 with llama-server behind llama-swap, with a drafter, pictures and `-c 196608`. Only the program was changed, and a name, a key, `--metrics` and `--slots` were added. It started with Ichor and passed the same 18 checks as llama-server b13729: chats, streaming, tools, a JSON schema, Responses, Anthropic's messages, a picture, `logprobs` and more. blama used about 1 GB more of the card, 21.2 GB with other programs. That command kept llama-server's picture part off the card, and blama puts its own there. No long conversation was tried, so it isn't known whether one that fills such a context fits. [`tools/dropin.py`](../tools/dropin.py) repeats this with your own command.
 
+### When nobody names a temperature or an effort
+
+Both programs then do the same. Later on 27 December, build `a947221` and llama-server b13729 ran next to each other on that RTX 4090 with Glimmer 1.5, started with the same command:
+
+- Both took a temperature of 1.0, `top_k` 64, `top_p` 0.95 and `min_p` 0.05, and laid out the prompt alike, with the thinking effort `xhigh`.
+- Asked 400 times for the next word, they drew different ones as often as chance alone would have it: 6.7% apart, where two runs of one program would typically be 7.0% apart. At a temperature of 0.8 and of 1.5 it was the same.
+- The same seed gave the same reply every time, and no seed gave another one each time.
+
+Thinking longer costs time. These are the tokens and seconds of whole replies at temperature 0, one try each. All of the answers were right, at `low` too:
+
+| Question | blama, `low` | blama, `xhigh` | llama-server, `low` | llama-server, `xhigh` |
+|---|---|---|---|---|
+| The capital of France | 20, 0.2 s | 324, 1.8 s | 20, 0.3 s | 388, 2.9 s |
+| How long a train ride takes | 172, 0.7 s | 506, 2.4 s | 172, 0.9 s | 505, 3.3 s |
+| Counting multiples of 3 or 5 | 420, 1.6 s | 923, 3.7 s | 401, 1.8 s | 988, 5.7 s |
+
+For short, quick answers, start blama with `--reasoning-effort low`. [`tools/usual.py`](../tools/usual.py) repeats all of this.
+
 ## The API
 
 Chats, OpenAI's Responses, plain completions, Anthropic's messages, tokenizing, `/health`, `/props`, `/slots` and `/metrics` have the shapes of llama-server's. So do `min_p`, the penalties and `logprobs`. [The API](api.md) lists every route. These differ:
