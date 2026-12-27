@@ -17,7 +17,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 
 | | |
 |---|---|
-| Model families | `llama` (Llama-style models such as SmolLM2), `muse-glimmer` (Muse Glimmer 1.0 and 1.5), `nemotron_h` (NVIDIA's hybrid Mamba-2 Nemotron, not yet run on a card; see below) |
+| Model families | `llama` (Llama-style models such as SmolLM2), `muse-glimmer` (Muse Glimmer 1.0 and 1.5), `nemotron_h` (NVIDIA's hybrid Mamba-2 Nemotron; see below) |
 | Pictures | with Muse Glimmer and its picture file (`--mmproj`), over the API and with `--image`: PNG, JPEG, GIF, WebP and BMP |
 | Videos | with the same picture file, over the API and with `--video`: what ffmpeg reads, without the sound |
 | Number formats | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q4_K, Q5_K, Q6_K |
@@ -33,7 +33,7 @@ It is a new, much smaller program that follows llama.cpp's file format, tokenize
 
 Sound (Glimmer can't hear), pictures and videos that a request only links to, mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
 
-## Hybrid Nemotron (not yet run on a card)
+## Hybrid Nemotron
 
 Nemotron 3 Nano 4B is mostly Mamba-2 layers, with 4 that attend. blama runs it on an NVIDIA card with `--cuda` (Ichor, `cuda_hybrid.blood`) or on the processor. There is no Vulkan path.
 
@@ -44,7 +44,9 @@ What has been checked, all without a graphics card:
 - NVIDIA's assembler takes every program.
 - The text splitter and chat format follow the model's own `tokenizer.json` and template.
 
-It has not loaded NVIDIA's own file, has not run on a real card and has not been timed. NVIDIA's file has Q5_0 and Q8_0 weights beside Q4_K; they cross to the card as they are or as Q8_0 with nothing lost, except Q6_K, which becomes 16 bits. Ichor checks its answers against the processor at every start and stops if they differ.
+On an RTX 4090 (2026-12-27, NVIDIA's Q4_K_M file) its answers were right on the same ten short questions as llama.cpp's. In tokens a second, blama beside llama.cpp: reading 786 tokens about 5,550 and 6,870, reading 3,834 tokens about 6,000 and 13,200, writing about 90 and 220. blama used about 4.4 GB of card memory at `--ctx 8192`, llama.cpp 3.1 GB. It has not been tuned for speed.
+
+NVIDIA's file has Q5_0 and Q8_0 weights beside Q4_K; they cross to the card as they are or as Q8_0 with nothing lost, except Q6_K, which becomes 16 bits. Ichor checks its answers against the processor at every start and stops if they differ.
 
 Not there yet: tools, guessing, several conversations at once, and going back in a conversation without reading it again (a Mamba state can't be turned back). Nemotron Nano 9B v2 has the same layers but is untried.
 
