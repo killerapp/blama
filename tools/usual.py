@@ -6,9 +6,8 @@ COMMAND.json is the one of tools/dropin.py. Its options must not set a temperatu
 compared. Each program gets the same requests, one program after the other. Exits with 1 if a check fails. The speeds and
 the lengths of thoughts are there to read, not to pass. With --quick only a few words are drawn and nothing is timed.
 """
-import argparse, collections, json, os, statistics, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sides'))
-import sides
+import argparse, collections, json, statistics, sys
+import serving
 from dropin import Client
 
 SETTINGS = 'temperature', 'top_k', 'top_p', 'min_p', 'repeat_penalty', 'repeat_last_n', 'presence_penalty', 'frequency_penalty'
@@ -26,7 +25,7 @@ def apart(a, b):
 def look(client, engine, quick, note):
     client.usual = client.get('/props')['default_generation_settings']['params']
     out = {'settings': {k: round(client.usual[k], 4) for k in SETTINGS}}; note('starts with', out['settings'])
-    out['prompt'] = client.get('/apply-template', {'messages': [sides.user('Hello')]})['prompt']
+    out['prompt'] = client.get('/apply-template', {'messages': [serving.user('Hello')]})['prompt']
     draw = lambda **more: client.get('/completion', {'prompt': OPEN, 'n_predict': 1, 'cache_prompt': True, **more})['content']
     times = 40 if quick else 400
     out['draws'] = {}
@@ -41,14 +40,14 @@ def look(client, engine, quick, note):
     out['speeds'] = {}
     for what, ask in WRITING.items():
         for heat in (0, None, 1.0):
-            got = [engine.chat([sides.user(ask)], 500, quiet=True, temperature=heat, **({'seed': n + 1} if heat != 0 else {})) for n in range(3)]
+            got = [engine.chat([serving.user(ask)], 500, quiet=True, temperature=heat, **({'seed': n + 1} if heat != 0 else {})) for n in range(3)]
             out['speeds'][f'{what}, {"unasked" if heat is None else heat}'] = [round(g['predicted_per_second'], 1) for g in got]
         note(f'{what}, tokens a second', {k.split(', ')[1]: v for k, v in out['speeds'].items() if k.startswith(what)})
     out['thinking'] = {}
     for what, ask in QUESTIONS.items():
         for effort in ('low', None):
             more = {'chat_template_kwargs': {'reasoning_effort': effort}, 'reasoning_effort': effort} if effort else {'chat_template_kwargs': {}, 'reasoning_effort': None}
-            got = engine.chat([sides.user(ask)], 8000, quiet=True, temperature=0, **more)
+            got = engine.chat([serving.user(ask)], 8000, quiet=True, temperature=0, **more)
             out['thinking'][f'{what}, {effort or "unasked"}'] = {'tokens': got['predicted_n'], 'seconds': round(got['all'], 1), 'why': got['why'], 'answer': got['text'][-200:]}
             note(f'{what}, thinking {effort or "unasked"}', f"{got['predicted_n']} tokens, {got['all']:.1f} s, {got['why']}: {got['text'][-80:]!r}")
     return out
@@ -60,16 +59,16 @@ def main():
     for o in ('--temp', '--temperature', '--seed', '-s', '--top-k', '--top-p', '--min-p', '--reasoning-effort', '--chat-template-kwargs'):
         if o in config['options']: sys.exit(f'{o} is in the options, so this would only compare that')
     seen, bad = {}, []
-    watch = sides.Watch(config, a.minutes, not a.no_card and sides.smi('total') is not None)
+    watch = serving.Watch(config, a.minutes, not a.no_card and serving.smi('total') is not None)
     try:
         for name, program in config['programs'].items():
             if a.names and name not in a.names: continue
             print(f'\n== {name}', flush=True)
-            with sides.Served(name, [program, *config['options']], watch, False, f'{a.out}.{name}.log', config.get('api_key')) as e:
+            with serving.Served(name, [program, *config['options']], watch, False, f'{a.out}.{name}.log', config.get('api_key')) as e:
                 seen[name] = look(Client(e.url, e.key, watch), e, a.quick, lambda what, v: print(f'  {what}: {v}', flush=True))
                 seen[name]['peak'] = watch.peak
-            sides.save(a.out, seen)
-    except sides.Stop as x: bad.append(f'STOPPED: {x}')
+            serving.save(a.out, seen)
+    except serving.Stop as x: bad.append(f'STOPPED: {x}')
     finally: watch.close()
     for name, s in seen.items():
         if len(s['draws']['at 0']) != 1: bad.append(f'{name}: at temperature 0 the first word changes')
@@ -83,7 +82,7 @@ def main():
         for how in ('unasked', 'at 0.8', 'at 1.5'):
             a_, b = (collections.Counter(s['draws'][how]) for s in (x, y))
             # What chance alone does: both draw from the two together, many times over.
-            both, dice, n, m = list((a_ + b).elements()), sides.random.Random(1), sum(a_.values()), sum(b.values()); far = []
+            both, dice, n, m = list((a_ + b).elements()), serving.random.Random(1), sum(a_.values()), sum(b.values()); far = []
             for _ in range(1000): dice.shuffle(both); far.append(apart(collections.Counter(both[:n]), collections.Counter(both[n:])))
             limit = sorted(far)[990]; d = apart(a_, b)
             print(f'{how}: {one} and {two} differ in {d:.1%} of the first words. Chance alone gives {statistics.median(far):.1%}, and {limit:.1%} once in a hundred times')
