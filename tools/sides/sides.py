@@ -13,7 +13,7 @@ On a computer with an NVIDIA card, CONFIG.json has to name llama-swap (or say "l
 nothing starts while a model is loaded there, and the run ends at once when one is asked for. --no-card is for tests on the processor.
 PLAN.md says what each scene shows, and what has to be agreed before a run.
 """
-import argparse, base64, csv, json, os, random, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, zlib
+import argparse, base64, csv, http.client, json, os, random, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, zlib
 
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, '..'))
@@ -54,7 +54,9 @@ class Watch:
         self.thread = threading.Thread(target=self.look, daemon=True); self.thread.start()
     def busy(self):
         if not self.swap: return ''
-        with urllib.request.urlopen(self.swap.rstrip('/') + '/running', timeout=5) as r: return ', '.join(m['model'] for m in json.load(r)['running'])
+        key = os.environ.get('LLAMA_SWAP_API_KEY') # for a llama-swap that asks for one
+        ask = urllib.request.Request(self.swap.rstrip('/') + '/running', headers={'Authorization': 'Bearer ' + key} if key else {})
+        with urllib.request.urlopen(ask, timeout=5) as r: return ', '.join(m['model'] for m in json.load(r)['running'])
     def look(self):
         while self.live:
             if time.time() > self.end: self.why = self.why or 'the time was up'
@@ -170,8 +172,8 @@ def reading(e, note, times):
         for i in range(times):
             facts, text = ledger(e, size, 1000 * i + size // 100); f = facts[len(facts) // 2]
             r = e.chat([user(f'{text}\n\nHow many things are in crate {f[0]}? Answer with the number only.')])
-            if r['cache_n'] > 256: raise RuntimeError(f"{r['cache_n']} tokens came from a cache, so this times nothing")
-            note(f'reading {size:,} new tokens', 'tokens/s', r['prompt_per_second']); note(f'first token after {size:,} new tokens', 's', r['first'])
+            if r['cache_n'] > 200: raise RuntimeError(f"{r['cache_n']} tokens came from a cache, so this times nothing")
+            note(f'reading {size:,} new tokens', 'tokens/s', r['prompt_per_second']); note(f'first token after {size:,} new tokens', 's', r['first']); note(f'tokens really read of {size:,}', 'tokens', r['prompt_n'])
             note('right about a list just read', 'right', str(f[1]) in numbers(r['text']))
 
 def writing(e, note, times):
@@ -285,7 +287,7 @@ class Served:
                 self.watch.check()
                 if self.run.poll() is not None: raise RuntimeError(f'{self.name} ended with {self.run.returncode}, see {self.log}')
                 try: urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=2).close(); break
-                except OSError: time.sleep(0.1)
+                except (OSError, http.client.HTTPException): time.sleep(0.1)
         except BaseException: self.__exit__(); raise
         self.ready = time.time() - start
         return Engine(self.name, f'http://127.0.0.1:{port}', self.watch, self.show)
