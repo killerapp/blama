@@ -1,0 +1,8 @@
+/// Ichor: an engine for NVIDIA cards. It writes PTX, has the graphics driver compile it, and runs it through CUDA.
+/// It knows nothing of blama.
+Package {
+    name: "ichor"
+    version: "0.1.0"
+    // The GPU driver is looked up while running, so a program also starts on computers without one.
+    ffi: .Some { value: Ffi { symbols: ["dlopen", "dlsym", "LoadLibraryExA", "GetProcAddress", "calloc", "free", "memcpy", "memmove", "@indirect"] } }
+}

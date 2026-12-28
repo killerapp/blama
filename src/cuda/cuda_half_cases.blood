@@ -1,7 +1,7 @@
 namespace blama
 
 /// A matrix of format `kind` with made-up numbers, as words.
-priv fn made_matrix(kind: Kind, cols: u64, rows: u64, mut seed: u64) -> Vec<u32> {
+priv fn made_matrix(kind: ichor.Kind, cols: u64, rows: u64, mut seed: u64) -> Vec<u32> {
     let out: Vec<u32> = []
     if kind == .Q4_K {
         for _b in 0..rows * cols / 256 {
@@ -37,8 +37,8 @@ priv fn made_matrix(kind: Kind, cols: u64, rows: u64, mut seed: u64) -> Vec<u32>
 
 priv fn as_words(d: Vec<u8>) -> Vec<u32> { [word(d, i * 4) for i in 0..d.len() / 4] }
 /// A Q8_0 or Q4_1 matrix as `line_up_program` should leave it.
-priv fn lined_up(kind: Kind, cols: u64, rows: u64, d: Vec<u32>) -> Vec<u32> {
-    let (from, long, wide): (Vec<u8>, u64, u64) = ([], if kind == .Q8_0 { 34 } else { 20 }, half_block(kind))
+priv fn lined_up(kind: ichor.Kind, cols: u64, rows: u64, d: Vec<u32>) -> Vec<u32> {
+    let (from, long, wide): (Vec<u8>, u64, u64) = ([], if kind == .Q8_0 { 34 } else { 20 }, ichor.half_block(kind))
     for w in d { put_word(mut from, w) }
     let across = (cols + 255) / 256
     let out: Vec<u8> = Vec.filled(rows * across * wide, 0)
@@ -52,7 +52,7 @@ priv fn lined_up(kind: Kind, cols: u64, rows: u64, d: Vec<u32>) -> Vec<u32> {
     as_words(out)
 }
 /// Rows of 640 weights, say, leave gaps.
-pub fn line_up_case(kind: Kind, cols: u64, rows: u64) -> CudaCase {
+pub fn line_up_case(kind: ichor.Kind, cols: u64, rows: u64) -> CudaCase {
     let seed: u64 = 22
     let d = made_matrix(kind, cols, rows, mut seed)
     let lined = lined_up(kind, cols, rows, d)
@@ -62,7 +62,7 @@ pub fn line_up_case(kind: Kind, cols: u64, rows: u64) -> CudaCase {
         let v = std.f16.from_bits((lined[i / 2] >> (i % 2 * 16).to_u32() & 0xffff).to_u16()).to_f32()
         if v.abs() <= 65504.0 { want.push((i, v)) }
     }
-    CudaCase { program: line_up_program(kind, cols), given: [.Words(d), .Words(Vec.filled(lined.len(), 0))], counts: [(rows * cols / 32).to_u32()], x: (rows * cols / 32 + 255) / 256, y: 1, out: 1, want, slack: 0.0, halves: true }
+    CudaCase { program: ichor.line_up_program(kind, cols), given: [.Words(d), .Words(Vec.filled(lined.len(), 0))], counts: [(rows * cols / 32).to_u32()], x: (rows * cols / 32 + 255) / 256, y: 1, out: 1, want, slack: 0.0, halves: true }
 }
 
 /// How far off a sum of these products may be when tensor cores add them up in 32 bits, 8 at a time. An RTX 40 (and, going by
@@ -86,7 +86,7 @@ fn tensor_bound(products: [f64]) -> f64 {
 }
 
 /// Checks `few` answers, spread out.
-pub fn half_case(s: Halving, rows: u64, n: u64, few: u64) -> CudaCase {
+pub fn half_case(s: ichor.Halving, rows: u64, n: u64, few: u64) -> CudaCase {
     let seed: u64 = 21
     let d = made_matrix(s.kind, s.cols, rows, mut seed)
     let bytes: Vec<u8> = []
@@ -100,7 +100,7 @@ pub fn half_case(s: Halving, rows: u64, n: u64, few: u64) -> CudaCase {
     for c in 0..few {
         let (r, v) = if few >= rows * n { (c % rows, c / rows % n) } else { (c * 37 % rows, c * 5 % n) }
         row.clear()
-        read_row(bytes, Tensor { kind: s.kind, at: 0, cols: s.cols, rows }, r, mut row)
+        read_row(bytes, ichor.Tensor { kind: s.kind, at: 0, cols: s.cols, rows }, r, mut row)
         let sum: f64 = 0.0
         products.clear()
         for i in 0..s.cols { let p = row[i].to_f16().to_f64() * x[v * s.cols + i].to_f64(); products.push(p); sum += p }
@@ -108,16 +108,16 @@ pub fn half_case(s: Halving, rows: u64, n: u64, few: u64) -> CudaCase {
         want.push((v * stride + r, sum.to_f32()))
     }
     CudaCase {
-        program: half_program(s), given: [.Words(if s.kind == .Q8_0 || s.kind == .Q4_1 { lined_up(s.kind, s.cols, rows, d) } else { d }), .Words(packed), .Room(n * stride)], counts: [rows.to_u32(), n.to_u32(), stride.to_u32()],
+        program: ichor.half_program(s), given: [.Words(if s.kind == .Q8_0 || s.kind == .Q4_1 { lined_up(s.kind, s.cols, rows, d) } else { d }), .Words(packed), .Room(n * stride)], counts: [rows.to_u32(), n.to_u32(), stride.to_u32()],
         x: (n + s.wide - 1) / s.wide, y: (rows + s.tall - 1) / s.tall, out: 2, want, slack: 0.0, bounds, weights: (rows * s.cols * n).to_f64() / 1000000000.0,
     }
 }
 pub fn half_cases() -> Vec<CudaCase> {
     [
-        half_case(Halving { kind: .Q4_K, cols: 768, tall: 64, wide: 16 }, 76, 16, 1216), half_case(Halving { kind: .Q4_K, cols: 256, tall: 32, wide: 32 }, 32, 40, 1280),
-        half_case(Halving { kind: .Q4_K, cols: 512, tall: 16, wide: 16 }, 16, 3, 48), half_case(Halving { kind: .BF16, cols: 512, tall: 16, wide: 16 }, 36, 15, 540),
-        half_case(Halving { kind: .F16, cols: 512, tall: 32, wide: 16 }, 32, 7, 224), half_case(Halving { kind: .F32, cols: 256, tall: 16, wide: 32 }, 20, 33, 660),
-        half_case(Halving { kind: .Q8_0, cols: 512, tall: 64, wide: 32 }, 68, 33, 2244), half_case(Halving { kind: .Q4_1, cols: 512, tall: 64, wide: 32 }, 68, 33, 2244),
+        half_case(ichor.Halving { kind: .Q4_K, cols: 768, tall: 64, wide: 16 }, 76, 16, 1216), half_case(ichor.Halving { kind: .Q4_K, cols: 256, tall: 32, wide: 32 }, 32, 40, 1280),
+        half_case(ichor.Halving { kind: .Q4_K, cols: 512, tall: 16, wide: 16 }, 16, 3, 48), half_case(ichor.Halving { kind: .BF16, cols: 512, tall: 16, wide: 16 }, 36, 15, 540),
+        half_case(ichor.Halving { kind: .F16, cols: 512, tall: 32, wide: 16 }, 32, 7, 224), half_case(ichor.Halving { kind: .F32, cols: 256, tall: 16, wide: 32 }, 20, 33, 660),
+        half_case(ichor.Halving { kind: .Q8_0, cols: 512, tall: 64, wide: 32 }, 68, 33, 2244), half_case(ichor.Halving { kind: .Q4_1, cols: 512, tall: 64, wide: 32 }, 68, 33, 2244),
         line_up_case(.Q8_0, 640, 8), line_up_case(.Q4_1, 640, 8), line_up_case(.Q8_0, 512, 24), line_up_case(.Q4_1, 512, 24),
     ]
 }
@@ -125,9 +125,9 @@ pub fn half_cases() -> Vec<CudaCase> {
 pub fn long_half_cases() -> Vec<CudaCase> {
     let all: Vec<CudaCase> = []
     for tall: u64 in [16u64, 32, 64] {
-        all.push(half_case(Halving { kind: .Q4_K, cols: 6656, tall, wide: 16 }, 19968, 16, 60))
-        all.push(half_case(Halving { kind: .BF16, cols: 6656, tall, wide: 16 }, 1664, 16, 60))
+        all.push(half_case(ichor.Halving { kind: .Q4_K, cols: 6656, tall, wide: 16 }, 19968, 16, 60))
+        all.push(half_case(ichor.Halving { kind: .BF16, cols: 6656, tall, wide: 16 }, 1664, 16, 60))
     }
-    for kind in [Kind.Q4_K, .BF16] { all.push(half_case(Halving { kind, cols: 13312, tall: 32, wide: 32 }, 6656, 512, 60)) }
+    for kind in [ichor.Kind.Q4_K, .BF16] { all.push(half_case(ichor.Halving { kind, cols: 13312, tall: 32, wide: 32 }, 6656, 512, 60)) }
     all
 }

@@ -12,8 +12,8 @@ priv fn half_done(l: Layout) -> Layout {
 }
 
 test "a wrong shader is never used on the card, however fast it is" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, Call } {
+        let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
         if cards.len() == 0 { return }
         let (m, _r, d) = small_pair()
         let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [])?
@@ -65,8 +65,8 @@ test "a wrong shader is never used on the card, however fast it is" {
 }
 
 test "the card finds the blocks with more than one scale" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, Call } {
+        let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
         if cards.len() == 0 { return }
         let (m, _r, d) = small_pair()
         // The last block of one matrix, and of no other.

@@ -144,8 +144,8 @@ test "a short conversation goes back to any point, and a long one to the end of 
 
 /// The shaders, on the first card Vulkan offers. Passes without checking when there is none.
 test "forgetting changes no bit on the card" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, Call } {
+        let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
         if cards.len() == 0 { return }
         for together in [false, true] {
             let all = long_talk(true, together)?
@@ -158,7 +158,7 @@ test "forgetting changes no bit on the card" {
 /// Batches of many sizes around the points where the memory runs full, which are 1,034 tokens apart at most, and
 /// then steps back. Answers the bits of every score. Steps back may read more again without `whole`, which mustn't
 /// show.
-priv fn long_talk(whole: bool, together: bool) -> Vec<u32> needs { Native, std.sys.Stdio } fails { GpuFailure } {
+priv fn long_talk(whole: bool, together: bool) -> Vec<u32> needs { Native, std.sys.Stdio } fails { ichor.GpuFailure } {
     let (m, _r, d) = small_pair()
     let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [], whole)?
     if together { g.hurry(m, d, [], true)? }
@@ -194,8 +194,8 @@ priv fn long_talk(whole: bool, together: bool) -> Vec<u32> needs { Native, std.s
 /// order, so one shape rounds differently from the next, with or without forgetting: on a card that picks its shape
 /// by the clock, two starts may differ in the last bits. With the same shape, forgetting must change nothing.
 test "with the same shape for prompts, forgetting changes no bit" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, Call } {
+        let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
         if cards.len() == 0 { return }
         let seen: Vec<Vec<u32>> = []
         for shape in 0..SHAPES.len() {
@@ -210,7 +210,7 @@ test "with the same shape for prompts, forgetting changes no bit" {
 }
 
 /// The bits of the scores after each batch of 1,324 tokens, or nothing if the card can't do that shape.
-priv fn streamed(shape: u64, whole: bool) -> Vec<u32> needs { Native, std.sys.Stdio } fails { GpuFailure } {
+priv fn streamed(shape: u64, whole: bool) -> Vec<u32> needs { Native, std.sys.Stdio } fails { ichor.GpuFailure } {
     let (m, _r, d) = small_pair(1536)
     let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [], whole)?
     g.hurry(m, d, std.slice.to_vec(BULK_FINE), true)?
@@ -234,8 +234,8 @@ priv fn streamed(shape: u64, whole: bool) -> Vec<u32> needs { Native, std.sys.St
 /// Guesses that came true are moved side by side only when more is read. By then the conversation may have gone
 /// back to a saved prompt, and that read may itself move the memory.
 test "guesses that branch, moves and steps back don't get in each other's way" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, Call } {
+        let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
         if cards.len() == 0 { return }
         let (plain, moved) = branched_talk(false)?
         let (scores, moved_too) = branched_talk(true)?
@@ -247,7 +247,7 @@ test "guesses that branch, moves and steps back don't get in each other's way" {
 /// Five guesses that come true, with wrong ones between them if `branched`, before each of: a read that moves the
 /// memory, a step back to the end of a prompt that is only saved by then, and a step back to one of the guesses.
 /// Answers the scores of these reads, and whether the memory moved and the prompt was put back.
-priv fn branched_talk(branched: bool) -> (Vec<f32>, bool) needs { Native, std.sys.Stdio } fails { GpuFailure } {
+priv fn branched_talk(branched: bool) -> (Vec<f32>, bool) needs { Native, std.sys.Stdio } fails { ichor.GpuFailure } {
     let (m, _r, d) = small_pair()
     let g = Gpu.open(m, d, .None, .Some(0), 4096, 0, [])?
     let text: Vec<u32> = []
@@ -272,7 +272,7 @@ priv fn branched_talk(branched: bool) -> (Vec<f32>, bool) needs { Native, std.sy
 }
 
 /// Reads the token at `at` and the five after it, which come true.
-priv fn Gpu.five_right(mut g: Gpu, m: Model, d: [u8], text: Vec<u32>, at: u64, branched: bool) needs { Native } fails { GpuFailure } {
+priv fn Gpu.five_right(mut g: Gpu, m: Model, d: [u8], text: Vec<u32>, at: u64, branched: bool) needs { Native } fails { ichor.GpuFailure } {
     let batch: Vec<u32> = std.slice.to_vec(text[at..at + 6])
     if branched {
         batch = [text[at], 7, 9, text[at + 1], 11, text[at + 2], text[at + 3], 13, text[at + 4], text[at + 5]]

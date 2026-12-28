@@ -262,7 +262,7 @@ pub fn has_twin(tiles: TileShape, shape: StreamShape, fine: bool) -> bool {
 
 /// stream.comp and mend.comp in one shape, or none if the card can't. With `fine`, also for vectors that all
 /// have the same column kept apart.
-pub fn Device.shaped(mut d: Device, tiles: TileShape, shape: StreamShape, fine: bool) -> Option<Shaped> needs { Native } fails { GpuFailure } {
+pub fn Device.shaped(mut d: Device, tiles: TileShape, shape: StreamShape, fine: bool) -> Option<Shaped> needs { Native } fails { ichor.GpuFailure } {
     if shape.group > d.group { return .None }
     let .Some(settings) = stream_settings(tiles, shape, fine) else { return .None }
     // A core runs up to 256 invocations of these well.
@@ -277,7 +277,7 @@ pub fn Device.shaped(mut d: Device, tiles: TileShape, shape: StreamShape, fine: 
 
 /// Turns on what was asked for and the card can do. `bulk` has bulk.comp's invocations, rows and vectors, or is
 /// `BULK_AUTO` or `BULK_FINE`.
-pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) needs { Native, std.sys.Stdio } fails { GpuFailure } {
+pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) needs { Native, std.sys.Stdio } fails { ichor.GpuFailure } {
     let .Some(tiles) = g.d.tiles else {
         std.sys.Stdio.eprintln("blama: this card has no matrix hardware for --bulk or --together")
         return
@@ -331,7 +331,7 @@ pub fn Gpu.hurry(mut g: Gpu, m: Model, d: [u8], bulk: Vec<u32>, together: bool) 
 }
 
 /// Notes the weights whose blocks all have one scale and one offset.
-priv fn Gpu.find_flat(mut g: Gpu, m: Model, d: [u8]) needs { Native } fails { GpuFailure } {
+priv fn Gpu.find_flat(mut g: Gpu, m: Model, d: [u8]) needs { Native } fails { ichor.GpuFailure } {
     if !g.scanned { g.find_uneven(m, d)? }
     for i in 0..g.layers.len() {
         let y = m.layers.get_view(g.first + i)
@@ -345,7 +345,7 @@ priv fn Gpu.find_flat(mut g: Gpu, m: Model, d: [u8]) needs { Native } fails { Gp
 }
 
 /// Q4_K weights times many vectors with stream.comp or bulk.comp. Answers false, and does nothing, if that can't be.
-pub fn Gpu.mul_bulk(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) -> bool needs { Native } {
+pub fn Gpu.mul_bulk(mut g: Gpu, t: ichor.Tensor, set: u64, x: u64, y: u64, n: u64) -> bool needs { Native } {
     if !g.bulks(t, set, x) { return false }
     let padded = (n + 15) / 16 * 16
     if g.holds != (x, n, t.cols) {
@@ -386,12 +386,12 @@ priv fn Gpu.round_off(mut g: Gpu, x: u64, cols: u64, n: u64, padded: u64, joint:
 priv fn Gpu.packer(g: Gpu) -> u64 { if g.prompt.pack != 0 { g.prompt.pack } else { g.pack } }
 
 /// Whether these weights and vectors suit `mul_bulk`.
-priv fn Gpu.bulks(g: Gpu, t: Tensor, set: u64, x: u64) -> bool {
+priv fn Gpu.bulks(g: Gpu, t: ichor.Tensor, set: u64, x: u64) -> bool {
     (g.prompt.bulk != 0 || g.prompt.shapes.len() > 0) && t.cols % 256 == 0 && x % 4 == 0 && g.packed % 4 == 0 && g.prompt.flat.contains(set)
 }
 
 /// Runs stream.comp on the vectors that `pack` left, shared out as `way` says.
-priv fn Gpu.stream(mut g: Gpu, way: Share, t: Tensor, set: u64, y: u64, n: u64, joint: bool = false) needs { Native } {
+priv fn Gpu.stream(mut g: Gpu, way: Share, t: ichor.Tensor, set: u64, y: u64, n: u64, joint: bool = false) needs { Native } {
     let s = g.prompt.shapes[way.shape]
     let carry = g.at.look + g.prompt.spare
     let tiles = (t.rows + s.tall - 1) / s.tall * ((n + s.wide - 1) / s.wide)
@@ -435,7 +435,7 @@ pub fn Gpu.look_ahead(mut g: Gpu, m: Model, d: [u8], part: u64, whole: u64) {
 /// Reads a batch of made-up tokens. A card that has been idle runs slowly at first, and some drivers only
 /// finish a shader when it is first used. So the first prompt shouldn't be the first thing it does.
 /// llama.cpp does the same. Nothing remembers these tokens.
-pub fn Gpu.warm(mut g: Gpu, m: Model) needs { Native } fails { GpuFailure } {
+pub fn Gpu.warm(mut g: Gpu, m: Model) needs { Native } fails { ichor.GpuFailure } {
     let n = std.num.min(BATCH, g.room)
     let _ = g.read(m, Vec.filled(n * m.shape.width, 0.01), 0, n, false, [])?
     let _ = g.read(m, Vec.filled(m.shape.width, 0.01), 0, 1, false, [])?
@@ -444,7 +444,7 @@ pub fn Gpu.warm(mut g: Gpu, m: Model) needs { Native } fails { GpuFailure } {
 /// Tries every shape of stream.comp on this model's own weights, with workgroups that make one tile and with
 /// ones that stop inside tiles. Those that give wrong answers on this card are dropped, and on a real card
 /// the others are timed, so that `share_out` needn't rely on estimates. `loud` tells how each one did.
-pub fn Gpu.size_up(mut g: Gpu, m: Model, loud: bool) needs { Native, std.sys.Stdio, std.sys.Clock } fails { GpuFailure } {
+pub fn Gpu.size_up(mut g: Gpu, m: Model, loud: bool) needs { Native, std.sys.Stdio, std.sys.Clock } fails { ichor.GpuFailure } {
     if g.prompt.shapes.len() == 0 || g.layers.len() == 0 { return }
     let t = m.layers[g.first].down
     let sets: Vec<u64> = []
@@ -518,7 +518,7 @@ pub fn Gpu.size_up(mut g: Gpu, m: Model, loud: bool) needs { Native, std.sys.Std
 
 /// Tries every shape of together.comp on made-up tokens, with and without a window. Those that differ from
 /// focus.comp on this card are dropped, and on a real card the others are timed, for `pick_looker`.
-pub fn Gpu.size_up_looks(mut g: Gpu, m: Model, loud: bool) needs { Native, std.sys.Stdio, std.sys.Clock } fails { GpuFailure } {
+pub fn Gpu.size_up_looks(mut g: Gpu, m: Model, loud: bool) needs { Native, std.sys.Stdio, std.sys.Clock } fails { ichor.GpuFailure } {
     if g.prompt.lookers.len() == 0 || g.layers.len() == 0 { return }
     let s = m.shape
     let (all, kv, y) = (s.heads * s.head, s.kv_heads * s.head, g.layers[0])

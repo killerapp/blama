@@ -43,7 +43,7 @@ priv fn note(scores: [f32], next: Option<u32>, ids: [f32], mut out: [f32]) {
 
 /// Reads `ids` from the start, `batch` at a time, and answers notes on each. `like` holds an earlier
 /// reading's, to keep the same tokens, or nothing.
-pub fn Model.sit(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, batch: u64, like: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+pub fn Model.sit(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, batch: u64, like: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let _ = mem.rewind(m, 0)
     let notes: Vec<f32> = Vec.filled(ids.len() * NOTE, 0.0)
     let words = m.shape.words
@@ -145,15 +145,15 @@ pub fn pack_sat(all: Vec<Sat>, mark: u64) -> Vec<u8> {
 }
 
 /// Takes them out again, or answers why it can't.
-pub fn unpack_sat(d: [u8], mark: u64) -> Vec<Sat> fails { GpuFailure } {
+pub fn unpack_sat(d: [u8], mark: u64) -> Vec<Sat> fails { ichor.GpuFailure } {
     let words = d.len() / 4
-    if d.len() % 4 != 0 || words < 5 || word(d, 0) != SAT || word(d, 4).to_u64() != KEPT { fail GpuFailure { what: "the file for --judge-with isn't one that this blama's --judge-save wrote" } }
-    if word(d, 8).to_u64() | (word(d, 12).to_u64() << 32) != mark { fail GpuFailure { what: "the readings for --judge-with are of another model" } }
+    if d.len() % 4 != 0 || words < 5 || word(d, 0) != SAT || word(d, 4).to_u64() != KEPT { fail ichor.GpuFailure { what: "the file for --judge-with isn't one that this blama's --judge-save wrote" } }
+    if word(d, 8).to_u64() | (word(d, 12).to_u64() << 32) != mark { fail ichor.GpuFailure { what: "the readings for --judge-with are of another model" } }
     let all: Vec<Sat> = []
     let at: u64 = 5
     for _i in 0..word(d, 16).to_u64() {
         let n = if at < words { word(d, at * 4).to_u64() } else { words }
-        if at + 1 + n * (1 + NOTE) > words { fail GpuFailure { what: "the file for --judge-with ends too early" } }
+        if at + 1 + n * (1 + NOTE) > words { fail ichor.GpuFailure { what: "the file for --judge-with ends too early" } }
         at += 1
         let ids: Vec<u32> = [word(d, (at + i) * 4) for i in 0..n]
         at += n
@@ -165,11 +165,11 @@ pub fn unpack_sat(d: [u8], mark: u64) -> Vec<Sat> fails { GpuFailure } {
 }
 
 /// The ways of rounding that `judge_cuda` compares, from the finest on.
-priv const WAYS: [(Bytes8, str); 3] = [(.Blocks(2), "2 columns apart"), (.Blocks(1), "1 column apart"), (.Token, "one scale a token")]
+priv const WAYS: [(ichor.Bytes8, str); 3] = [(.Blocks(2), "2 columns apart"), (.Blocks(1), "1 column apart"), (.Token, "one scale a token")]
 
 /// Reads each text through CUDA with every way of rounding to 8 bits, and prints how the readings compare with each
 /// other, and with the 16-bit ones in `plain` if there are any. Takes at most `most` tokens of a text.
-pub fn judge_cuda(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64, plain: Vec<Sat>) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
+pub fn judge_cuda(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64, plain: Vec<Sat>) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     // Nobody should wait for the readings to learn that there is nothing to compare one with.
     let all: Vec<(str, Vec<u32>, Vec<f32>)> = []
     for (name, text) in texts {
@@ -178,11 +178,11 @@ pub fn judge_cuda(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, mo
         if ids.len() < 2 { continue }
         let like: Vec<f32> = []
         for s in plain { if s.ids == ids { like = s.notes.clone() } }
-        if plain.len() > 0 && like.len() == 0 { fail GpuFailure { what: "the file for --judge-with has no reading of $name with these ${ids.len()} tokens" } }
+        if plain.len() > 0 && like.len() == 0 { fail ichor.GpuFailure { what: "the file for --judge-with has no reading of $name with these ${ids.len()} tokens" } }
         all.push((name.clone(), ids, like))
     }
     let first = mem.cuda[0].its_weighers()
-    let ways: Vec<Weighers> = []
+    let ways: Vec<ichor.Weighers> = []
     for (rounds, _) in WAYS {
         mem.cuda[0].round_by(rounds)?
         // The start only tried the way it was going to use.
@@ -215,7 +215,7 @@ priv const WRONG: u64 = 4
 
 /// Reads `ids` from the start as the last of several conversations, `batch` right tokens at a time. The others read one of `others` each, in the
 /// same batches. All of them are as long as `ids`. `like` is as for `sit`.
-pub fn Model.sit_among(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, others: Vec<Vec<u32>>, batch: u64, like: Vec<f32>) -> Company needs { Native, CudaCall } fails { GpuFailure } {
+pub fn Model.sit_among(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, others: Vec<Vec<u32>>, batch: u64, like: Vec<f32>) -> Company needs { Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let (words, who) = (m.shape.words, others.len())
     for p in 0..who + 1 { mem.turn_to(p); let _ = mem.rewind(m, 0) }
     let out = Company { notes: Vec.filled(ids.len() * NOTE, 0.0), prints: [] }
@@ -243,7 +243,7 @@ pub fn Model.sit_among(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, others
         }
         for p in 0..who + 1 {
             mem.turn_to(p)
-            if mem.rewind(m, to) != to { fail GpuFailure { what: "conversation $p has forgotten too much to go back $WRONG tokens" } }
+            if mem.rewind(m, to) != to { fail ichor.GpuFailure { what: "conversation $p has forgotten too much to go back $WRONG tokens" } }
         }
         at = to
     }
@@ -268,7 +268,7 @@ pub fn alike_to_the_bit(a: Vec<u64>, b: Vec<u64>) -> u64 {
 /// Whether conversations that share batches stay apart: reads each text next to `people` - 1 others, and compares that with reading it alone. Alone it
 /// is read in batches of two sizes, because the card adds up in another order then. That shows how much of a difference is only rounding. With `--round token`
 /// a token's numbers don't depend on the others in its batch, so different neighbours mustn't change a bit.
-pub fn judge_company(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64, people: u64, exact: bool) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
+pub fn judge_company(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64, people: u64, exact: bool) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let batch = ABREAST / people - WRONG
     for (name, text) in texts {
         let ids = m.vocab.encode(text, true)
@@ -290,7 +290,7 @@ pub fn judge_company(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>,
 
 /// Reads each text in 16 bits, then with every kind of 8-bit step this `Gpu` was given, and prints how the
 /// readings compare. Takes at most `most` tokens of a text. Answers the 16-bit readings.
-pub fn judge(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64) -> Vec<Sat> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall } fails { GpuFailure } {
+pub fn judge(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64) -> Vec<Sat> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let kept: Vec<Sat> = []
     let (eight, prompt) = (mem.gpu[0].eight, mem.gpu[0].prompt.clone())
     for (name, text) in texts {

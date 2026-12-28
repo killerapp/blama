@@ -5,8 +5,8 @@ namespace blama
 test "GPU kernels agree with plain arithmetic" {
     let seed: u64 = 7
     provide { std.Unsafe } {
-        provide { Sys, Call } {
-            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        provide { ichor.Sys, Call } {
+            let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
             for kind in KINDS {
                 compare(kind, MUL_SPV, [kind.ggml()], 43, 3, 0.00001, (8, 1), mut seed)?
@@ -22,8 +22,8 @@ test "GPU kernels agree with plain arithmetic" {
 
 /// Both halves of a LoRA, one after the other, against the same sums done here.
 test "a LoRA's two steps agree with plain arithmetic" {
-    provide { std.Unsafe } { provide { Sys, Call } {
-        let v = Vulkan.open() catch { GpuFailure { .. } => return }
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
+        let v = Vulkan.open() catch { ichor.GpuFailure { .. } => return }
         let cards = v.cards()?
         let card = cards.get_view(0)
         let .Some(card) = card else { return }
@@ -48,7 +48,7 @@ test "a LoRA's two steps agree with plain arithmetic" {
             d.hand_over()
             let base = d.pair(work, work)?
             let (one, two) = (d.pair(first, first)?, d.pair(second, second)?)
-            let (lower, wide, tall) = lift.of(Tensor { kind: .F32, at: 0, cols, rows: rank }, n)
+            let (lower, wide, tall) = lift.of(ichor.Tensor { kind: .F32, at: 0, cols, rows: rank }, n)
             d.run(lower, base, one, [cols.to_u32(), rank.to_u32(), 0, small.to_u32(), n.to_u32(), parts.to_u32()], rank / tall * parts, (n + wide - 1) / wide)
             d.settle()
             d.run(if rows % 4 == 0 { lift.raise.1 } else { lift.raise.0 }, base, two, [rank.to_u32(), rows.to_u32(), small.to_u32(), y_at.to_u32(), n.to_u32(), parts.to_u32()], (rows + 63) / 64, (n + 15) / 16)
@@ -78,8 +78,8 @@ test "a LoRA's two steps agree with plain arithmetic" {
 test "matrix hardware agrees with plain arithmetic" {
     let seed: u64 = 8
     provide { std.Unsafe } {
-        provide { Sys, Call } {
-            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        provide { ichor.Sys, Call } {
+            let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
             let .Some(shape) = cards[0].tiles else { return }
             // It rounds both sides to 16-bit floats, of 11 bits.
@@ -89,12 +89,12 @@ test "matrix hardware agrees with plain arithmetic" {
 }
 
 /// Every layout `Gpu.tune` may choose, odd ones out by turns so that no test takes long.
-test "layouts for guesses agree with plain arithmetic, even" { provide { std.Unsafe } { provide { Sys, Call } { check_layouts(0)? } } }
-test "layouts for guesses agree with plain arithmetic, odd" { provide { std.Unsafe } { provide { Sys, Call } { check_layouts(1)? } } }
+test "layouts for guesses agree with plain arithmetic, even" { provide { std.Unsafe } { provide { ichor.Sys, Call } { check_layouts(0)? } } }
+test "layouts for guesses agree with plain arithmetic, odd" { provide { std.Unsafe } { provide { ichor.Sys, Call } { check_layouts(1)? } } }
 
-priv fn check_layouts(turn: u64) needs { Native } fails { GpuFailure } {
+priv fn check_layouts(turn: u64) needs { Native } fails { ichor.GpuFailure } {
     let seed: u64 = 11 + turn
-    let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
     if cards.len() == 0 { return }
     let all = layouts(cards[0].tiles, cards[0].group)
     for i in 0..all.len() {
@@ -109,8 +109,8 @@ priv fn check_layouts(turn: u64) needs { Native } fails { GpuFailure } {
 test "8-bit matrix hardware agrees with plain arithmetic" {
     let seed: u64 = 9
     provide { std.Unsafe } {
-        provide { Sys, Call } {
-            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        provide { ichor.Sys, Call } {
+            let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
             let .Some(shape) = cards[0].tiles else { return }
             if shape.deep == 0 { return }
@@ -123,8 +123,8 @@ test "8-bit matrix hardware agrees with plain arithmetic" {
 test "every shape of the 8-bit step for rounds of guesses agrees with plain arithmetic" {
     let seed: u64 = 12
     provide { std.Unsafe } {
-        provide { Sys, Call } {
-            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        provide { ichor.Sys, Call } {
+            let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
             let .Some(tiles) = cards[0].tiles else { return }
             for shape in ROUND_SHAPES {
@@ -138,8 +138,8 @@ test "every shape of the 8-bit step for rounds of guesses agrees with plain arit
 test "the 8-bit step for whole prompts agrees with plain arithmetic" {
     let seed: u64 = 10
     provide { std.Unsafe } {
-        provide { Sys, Call } {
-            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        provide { ichor.Sys, Call } {
+            let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
             let .Some(tiles) = cards[0].tiles else { return }
             for shape in [(256u32, 64u32, 64u32), (128, 64, 32), (64, 32, 32)] {
@@ -154,8 +154,8 @@ test "the 8-bit step for whole prompts agrees with plain arithmetic" {
 test "the 8-bit step for whole prompts with a number apart agrees with plain arithmetic" {
     let seed: u64 = 14
     provide { std.Unsafe } {
-        provide { Sys, Call } {
-            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        provide { ichor.Sys, Call } {
+            let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
             let .Some(tiles) = cards[0].tiles else { return }
             for (group, tall, wide) in [(256u32, 64u32, 64u32), (128, 64, 32), (64, 32, 32)] {
@@ -171,8 +171,8 @@ test "the 8-bit step for whole prompts with a number apart agrees with plain ari
 test "the 8-bit step for whole prompts with one column apart agrees with plain arithmetic" {
     let seed: u64 = 15
     provide { std.Unsafe } {
-        provide { Sys, Call } {
-            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        provide { ichor.Sys, Call } {
+            let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
             let .Some(tiles) = cards[0].tiles else { return }
             for (shape, n) in [((256u32, 64u32, 64u32), 85u64), ((128, 64, 32), 23)] {
@@ -187,7 +187,7 @@ test "the 8-bit step for whole prompts with one column apart agrees with plain a
 
 test "blocks with one scale are told from others" {
     let w: Vec<u8> = Vec.filled(288, 0)
-    let t = Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 1 }
+    let t = ichor.Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 1 }
     assert flat(w, t)
     even_out(mut w)
     assert flat(w, t)
@@ -217,14 +217,14 @@ priv fn pick(mut seed: u64, n: u64) -> u64 {
 
 priv fn column_for(block: u64) -> u64 { 37 + block * 150 }
 
-priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, slack: f64, group: (u64, u64), mut seed: u64) needs { Native } fails { GpuFailure } {
+priv fn compare(kind: ichor.Kind, code: [u32], settings: [u32], rows: u64, n: u64, slack: f64, group: (u64, u64), mut seed: u64) needs { Native } fails { ichor.GpuFailure } {
     let v = Vulkan.open()?
     let cards = v.cards()?
     let card = cards.get_view(0)
     let .Some(card) = card else { return }
     let dev = v.device(card, 4)?
     // The callers' rows and vectors leave the last group part-filled.
-    let t = Tensor { kind, at: 0, cols: 512, rows }
+    let t = ichor.Tensor { kind, at: 0, cols: 512, rows }
     let w: Vec<u8> = []
     for _i in 0..t.size() { w.push(pick(mut seed, 256).to_u8()) }
     // Keep every scale small and finite.
@@ -332,15 +332,15 @@ priv fn compare(kind: Kind, code: [u32], settings: [u32], rows: u64, n: u64, sla
 
 /// Runs bytes.comp on the first card and on paper with the same numbers. Both must write the same places,
 /// and nearly the same results there. Does nothing on a card that can't.
-priv fn paper_agrees(code: [u32], settings: [u32], tall: u64, n: u64, whole: bool) needs { Native, std.test.Asserts } fails { GpuFailure, Fault } {
-    let v = Vulkan.open() catch { GpuFailure { .. } => return }
+priv fn paper_agrees(code: [u32], settings: [u32], tall: u64, n: u64, whole: bool) needs { Native, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
+    let v = Vulkan.open() catch { ichor.GpuFailure { .. } => return }
     let cards = v.cards()?
     let card = cards.get_view(0)
     let .Some(card) = card else { return }
     let .Some(tile) = card.tiles else { return }
     if tile.deep == 0 { return }
     let dev = v.device(card, 4)?
-    let t = Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 64 }
+    let t = ichor.Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 64 }
     let seed: u64 = 12
     let w: Vec<u8> = []
     for _i in 0..t.size() { w.push(pick(mut seed, 256).to_u8()) }
@@ -391,8 +391,8 @@ priv fn paper_agrees(code: [u32], settings: [u32], tall: u64, n: u64, whole: boo
 
 test "a card and the paper card agree on bytes.comp" {
     provide { std.Unsafe } {
-        provide { Sys, Call } {
-            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        provide { ichor.Sys, Call } {
+            let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
             let .Some(t) = cards[0].tiles else { return }
             let settings: Vec<u32> = []
@@ -404,8 +404,8 @@ test "a card and the paper card agree on bytes.comp" {
 
 test "a card and the paper card skip the same rows in the first version" {
     provide { std.Unsafe } {
-        provide { Sys, Call } {
-            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        provide { ichor.Sys, Call } {
+            let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
             let .Some(t) = cards[0].tiles else { return }
             // One subgroup takes two rows of tiles for 16 vectors, but lays them side by side.
@@ -418,8 +418,8 @@ test "a card and the paper card skip the same rows in the first version" {
 test "the highest numbers are found on the card" {
     let seed: u64 = 10
     provide { std.Unsafe } {
-        provide { Sys, Call } {
-            let cards = gpu_list() catch { GpuFailure { .. } => [] }
+        provide { ichor.Sys, Call } {
+            let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
             if cards.len() == 0 { return }
             // Fewer than one workgroup looks through, exactly as many, and a few times that and some more.
             for width: u64 in [300u64, 4096, 13001] {
@@ -432,7 +432,7 @@ test "the highest numbers are found on the card" {
     }
 }
 
-priv fn find_best(width: u64, best: u64, many: u64, mut seed: u64) needs { Native } fails { GpuFailure } {
+priv fn find_best(width: u64, best: u64, many: u64, mut seed: u64) needs { Native } fails { ichor.GpuFailure } {
     let v = Vulkan.open()?
     let cards = v.cards()?
     let card = cards.get_view(0)

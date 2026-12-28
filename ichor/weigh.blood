@@ -1,7 +1,7 @@
-namespace blama
+namespace ichor
 
-// Multiplying a Glimmer's weights on an NVIDIA card, with the programs of cuda_read.blood, cuda_few.blood and
-// cuda_round.blood.
+// Multiplying a Glimmer's weights on an NVIDIA card, with the programs of read.blood, few.blood and
+// round.blood.
 
 /// The weight step's programs on the card.
 pub struct Weighers { priv rounds: Bytes8, priv weigh: Vec<(u64, Weigh, Kernel)>, priv round: Vec<(Rounding, Kernel)> }

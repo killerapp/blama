@@ -325,7 +325,7 @@ priv fn walk(move p: Plan) -> verify.Proof<Move> {
     verify.spec<Plan, Moment, Move>(move p).try_explore(.{ name: "order of steps", deadlock: true }).verdict
 }
 
-priv fn mat(rows: u64, cols: u64) -> Tensor { Tensor { kind: .Q4_K, at: 0, cols, rows } }
+priv fn mat(rows: u64, cols: u64) -> ichor.Tensor { ichor.Tensor { kind: .Q4_K, at: 0, cols, rows } }
 
 /// A model with the sizes of `s` and no numbers. With `lora`, every matrix has an adjustment of rank 16.
 priv fn hollow(s: Shape, lora: bool) -> Model {
@@ -343,7 +343,7 @@ priv fn hollow(s: Shape, lora: bool) -> Model {
         if lora {
             for (_, part) in PARTS {
                 let .Some(t) = y.part(part) else { continue }
-                y.bends.push(Bend { part, a: Tensor { kind: .F32, at: 0, cols: t.cols, rows: 16 }, b: Tensor { kind: .F32, at: 0, cols: 16, rows: t.rows } })
+                y.bends.push(Bend { part, a: ichor.Tensor { kind: .F32, at: 0, cols: t.cols, rows: 16 }, b: ichor.Tensor { kind: .F32, at: 0, cols: 16, rows: t.rows } })
             }
         }
         layers.push(y)
@@ -354,7 +354,7 @@ priv fn hollow(s: Shape, lora: bool) -> Model {
     }
 }
 
-priv fn weights(mut d: Device) -> u64 needs { Native } fails { GpuFailure } {
+priv fn weights(mut d: Device) -> u64 needs { Native } fails { ichor.GpuFailure } {
     let b = d.buffer(1 << 30, false)?
     d.pair(b, b)?
 }
@@ -363,7 +363,7 @@ priv fn span(mut norms: u64, n: u64) -> u64 { norms += n; norms - n }
 
 /// `m` on a device that takes notes, with room for `room` remembered tokens. With `quick`, prompts are read
 /// with bulk.comp and together.comp, or with `even` too, with stream.comp and mend.comp.
-priv fn on_paper(m: Model, room: u64, quick: bool = false, even: bool = false) -> Gpu needs { Native } fails { GpuFailure } {
+priv fn on_paper(m: Model, room: u64, quick: bool = false, even: bool = false) -> Gpu needs { Native } fails { ichor.GpuFailure } {
     let s = m.shape
     let d = Device.dry()
     let (at, floats) = places(m, room)
@@ -417,10 +417,10 @@ priv fn on_paper(m: Model, room: u64, quick: bool = false, even: bool = false) -
 }
 
 /// What `Gpu.read` asks of the card for `n` tokens after `start` others. `without` leaves out one wait.
-priv fn noted(s: Shape, lora: bool, start: u64, n: u64, without: Option<u64>, quick: bool = false) -> Plan needs { Native } fails { GpuFailure } { noted_brief(s, lora, start, n, 0, without, quick)? }
+priv fn noted(s: Shape, lora: bool, start: u64, n: u64, without: Option<u64>, quick: bool = false) -> Plan needs { Native } fails { ichor.GpuFailure } { noted_brief(s, lora, start, n, 0, without, quick)? }
 
 /// The same when only the `brief` likeliest tokens are wanted.
-priv fn noted_brief(s: Shape, lora: bool, start: u64, n: u64, brief: u64, without: Option<u64>, quick: bool = false) -> Plan needs { Native } fails { GpuFailure } {
+priv fn noted_brief(s: Shape, lora: bool, start: u64, n: u64, brief: u64, without: Option<u64>, quick: bool = false) -> Plan needs { Native } fails { ichor.GpuFailure } {
     let m = hollow(s, lora)
     let g = on_paper(m, std.num.max(ROOM, start + n), quick)?
     g.brief = brief
@@ -436,7 +436,7 @@ priv fn Gpu.has_read(mut g: Gpu, n: u64) {
 }
 
 /// Gives `g` a drafter like Glimmer's, with two layers.
-priv fn Gpu.helped(mut g: Gpu, m: Model) needs { Native } fails { GpuFailure } {
+priv fn Gpu.helped(mut g: Gpu, m: Model) needs { Native } fails { ichor.GpuFailure } {
     let (width, hidden, heads, kv_heads, head): (u64, u64, u64, u64, u64) = (m.shape.width, 13312, 32, 8, 128)
     let blend = mat(2 * TAPS * (width / GROUP), width)
     let layers: Vec<DraftLayer> = []
@@ -445,7 +445,7 @@ priv fn Gpu.helped(mut g: Gpu, m: Model) needs { Native } fails { GpuFailure } {
         up: mat(hidden, width), gate: mat(hidden, width), down: mat(width, hidden), attn_blend: blend, ffn_blend: blend,
         attn_base: [], ffn_base: [], attn_norm: [], ffn_norm: [], q_norm: [], k_norm: [],
     }) }
-    let pair = Tensor { kind: .F32, at: 0, cols: 256, rows: m.shape.words }
+    let pair = ichor.Tensor { kind: .F32, at: 0, cols: 256, rows: m.shape.words }
     let r = Drafter {
         block: 16, top: 16, taps: [0, 1, 2, 3, 3], mask: 0, width, hidden, heads, kv_heads, head, window: 2048, eps: 1e-5, turn: Vec.filled(head / 2, 0.5),
         fuse: mat(width, 5 * width), fuse_norm: [], out_norm: [], layers, gate: mat(256, width), before: pair, after: pair, pairs: Vec.filled(1024, 0),
@@ -472,7 +472,7 @@ priv fn Gpu.helped(mut g: Gpu, m: Model) needs { Native } fails { GpuFailure } {
 /// A round of `n - 1` guesses after `start` tokens, of which the drafter remembers the last `held`: it
 /// guesses, the model reads them after the sure token, and the drafter guesses again. `way` is ROUND or
 /// HALVES for the shaders `Gpu.tune` may choose, or 0.
-priv fn round_of(n: u64, start: u64, held: u64, without: Option<u64>, way: u64 = 0) -> Plan needs { Native } fails { GpuFailure } {
+priv fn round_of(n: u64, start: u64, held: u64, without: Option<u64>, way: u64 = 0) -> Plan needs { Native } fails { ichor.GpuFailure } {
     let s = glimmer(4)
     let m = hollow(s, false)
     let g = on_paper(m, std.num.max(ROOM, start + n))?
@@ -484,7 +484,7 @@ priv fn round_of(n: u64, start: u64, held: u64, without: Option<u64>, way: u64 =
         if way == ROUND { g.eight = Pick { tall: l, short: l } } else { g.twice = Pick { tall: l, short: l } }
     }
     if way == TILES {
-        g.glimpse = Recall { glance: GLANCE + GLIMPSED, gather: GATHER + GLIMPSED, asks: GLIMPSED, crowd: CROWD, fewest: 1, grain: 64 }
+        g.glimpse = Recall { glance: GLANCE + GLIMPSED, gather: GATHER + GLIMPSED, asks: GLIMPSED, crowd: ichor.CROWD, fewest: 1, grain: 64 }
         g.draft[0].recall = Recall { gather: GATHER + UNGATED + GLIMPSED, ..g.glimpse }
     }
     g.draft[0].kept = Kept { from: start - held, held }
@@ -497,7 +497,7 @@ priv fn round_of(n: u64, start: u64, held: u64, without: Option<u64>, way: u64 =
 }
 
 /// A round of guesses that branch after `start` tokens, three of which come true, and the next round.
-priv fn branched(start: u64, held: u64, without: Option<u64>) -> Plan needs { Native } fails { GpuFailure } {
+priv fn branched(start: u64, held: u64, without: Option<u64>) -> Plan needs { Native } fails { ichor.GpuFailure } {
     let s = glimmer(4)
     let m = hollow(s, false)
     let g = on_paper(m, 8192)?
@@ -521,7 +521,7 @@ priv fn branched(start: u64, held: u64, without: Option<u64>) -> Plan needs { Na
 }
 
 test "guesses that branch are tidied up in time" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         for (start, held) in [(300u64, 300u64), (6000, 5110)] { walk(branched(start, held, .None)?).assert_proved() }
     } }
 }
@@ -541,7 +541,7 @@ priv fn smol() -> Shape {
 }
 
 test "no order of steps changes what a step of all of Glimmer reads" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         let p = noted(glimmer(52), false, 789, 1, .None)?
         // Ten for each layer, and before and after: numbers in, first norm, scores, their scaling, numbers out.
         assert p.waits == 52 * 10 + 5
@@ -550,7 +550,7 @@ test "no order of steps changes what a step of all of Glimmer reads" {
 }
 
 test "the same for batches, a LoRA, and Llama-style models" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         for (start, n) in [(789u64, 16u64), (0, 512), (6000, 512)] { walk(noted(glimmer(4), false, start, n, .None)?).assert_proved() }
         walk(noted(glimmer(1), true, 789, 1, .None)?).assert_proved()
         walk(noted(smol(), false, 100, 1, .None)?).assert_proved()
@@ -559,7 +559,7 @@ test "the same for batches, a LoRA, and Llama-style models" {
 }
 
 test "the same for prompts read with bulk.comp and together.comp" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         for (start, n) in [(0u64, 512u64), (6000, 512), (512, 33)] {
             let p = noted(glimmer(4), false, start, n, .None, true)?
             // Four more waits a layer than one token takes: one each time vectors are rounded. The last layer
@@ -574,9 +574,9 @@ test "the same for prompts read with bulk.comp and together.comp" {
 
 /// Reads `sizes` tokens, batch by batch, each knowing what comes next, on a device that takes notes. Its
 /// notes also say where each batch began.
-priv fn in_a_row(s: Shape, lora: bool, sizes: Vec<u64>, start: u64) -> (Gpu, Vec<u64>) needs { Native } fails { GpuFailure } {
+priv fn in_a_row(s: Shape, lora: bool, sizes: Vec<u64>, start: u64) -> (Gpu, Vec<u64>) needs { Native } fails { ichor.GpuFailure } {
     let m = hollow(s, lora)
-    m.embed = Tensor { kind: .F32, at: 0, cols: s.width, rows: s.words }
+    m.embed = ichor.Tensor { kind: .F32, at: 0, cols: s.width, rows: s.words }
     let g = on_paper(m, 8192, true, true)?
     let file: Vec<u8> = Vec.filled(m.embed.stride(), 0)
     let begun: Vec<u64> = []
@@ -595,7 +595,7 @@ priv fn in_a_row(s: Shape, lora: bool, sizes: Vec<u64>, start: u64) -> (Gpu, Vec
 }
 
 test "the same for batches that follow each other without a break, with stream.comp" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         for (s, lora, sizes, start) in [(glimmer(4), false, [512u64, 278u64, 0], 0u64), (glimmer(4), false, [512, 512, 33], 3000), (glimmer(2), true, [512, 100, 0], 0), (glimmer(4), false, [512, 512, 100], 4700), (smol(), false, [512, 40, 0], 0)] {
             let (g, begun) = in_a_row(s, lora, if sizes[2] == 0 { [sizes[0], sizes[1]] } else { sizes.to_vec() }, start)?
             // Every kind of step is in there, or this would show little.
@@ -627,7 +627,7 @@ test "the same for batches that follow each other without a break, with stream.c
 }
 
 test "batches that follow each other need every wait" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         let checks: Vec<verify.BreakVerdict> = []
         let (g, begun) = in_a_row(glimmer(2), false, [100, 100], 0)?
         let head = glimmer(2).head
@@ -642,7 +642,7 @@ test "batches that follow each other need every wait" {
 }
 
 test "prompts need every wait too" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         let waits = noted(glimmer(2), false, 0, 512, .None, true)?.waits
         let checks: Vec<verify.BreakVerdict> = []
         for i in 0..waits { checks.push(verify.breaks("without wait $i", walk(noted(glimmer(2), false, 0, 512, .Some(i), true)?), op: .Some("memory"), kind: .Some(.Custom("race")))) }
@@ -651,7 +651,7 @@ test "prompts need every wait too" {
 }
 
 test "the same when only the likeliest tokens are wanted" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         for brief in [1u64, TOPS] { for n in [1u64, 16] {
             walk(noted_brief(glimmer(2), false, 789, n, brief, .None)?).assert_proved()
             walk(noted_brief(smol(), true, 100, n, brief, .None)?).assert_proved()
@@ -660,7 +660,7 @@ test "the same when only the likeliest tokens are wanted" {
 }
 
 test "the same for rounds of guesses, of every size" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         for n in 2..=16u64 { walk(round_of(n, 789, 789, .None)?).assert_proved() }
         // Here the drafter has no room left, and moves what it still needs to the front.
         for n in [2u64, 9, 16] { walk(round_of(n, 9000, DRAFT_ROOM - 1, .None)?).assert_proved() }
@@ -670,7 +670,7 @@ test "the same for rounds of guesses, of every size" {
 }
 
 test "the same for rounds with 8-bit vectors, whole or cut in two" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         for (way, n) in [(ROUND, 5u64), (ROUND, 16), (HALVES, 5), (HALVES, 8)] {
             let p = round_of(n, 789, 789, .None, way)?
             // They are in use: rounding takes waits of its own.
@@ -681,14 +681,14 @@ test "the same for rounds with 8-bit vectors, whole or cut in two" {
 }
 
 test "rounds with 8-bit vectors have no more spare waits than others" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         let plain = spare_waits(0)?.len()
         for way in [ROUND, HALVES] { assert spare_waits(way)?.len() == plain }
     } }
 }
 
 /// The waits of a round of 8 that nothing needs.
-priv fn spare_waits(way: u64) -> Vec<u64> needs { Native } fails { GpuFailure } {
+priv fn spare_waits(way: u64) -> Vec<u64> needs { Native } fails { ichor.GpuFailure } {
     let out: Vec<u64> = []
     for i in 0..round_of(8, 789, 789, .None, way)?.waits { if walk(round_of(8, 789, 789, .Some(i), way)?) is .Proved { .. } { out.push(i) } }
     out
@@ -696,7 +696,7 @@ priv fn spare_waits(way: u64) -> Vec<u64> needs { Native } fails { GpuFailure } 
 
 /// Three batches of a prompt, the first of which overflows the drafter's room, and then guesses.
 test "the same for a long prompt with a drafter" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         let s = glimmer(4)
         let m = hollow(s, false)
         let g = on_paper(m, 12000)?
@@ -717,7 +717,7 @@ test "the same for a long prompt with a drafter" {
 
 /// The layers with a window run out of room (see forget.blood). They save what was in sight at the end of an
 /// earlier prompt and move the rest to the front, or first put back what they saved. Then a round follows.
-priv fn moving(back: bool, quick: bool, without: Option<u64>) -> Plan needs { Native } fails { GpuFailure } {
+priv fn moving(back: bool, quick: bool, without: Option<u64>) -> Plan needs { Native } fails { ichor.GpuFailure } {
     let s = glimmer(2)
     let m = hollow(s, false)
     let g = on_paper(m, 8192, quick, quick)?
@@ -736,7 +736,7 @@ priv fn moving(back: bool, quick: bool, without: Option<u64>) -> Plan needs { Na
 }
 
 test "the same when layers with a window run out of room" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         for back in [false, true] { for quick in [false, true] { walk(moving(back, quick, .None)?).assert_proved() } }
         // The wait between saving and moving, and the one after putting back.
         verify.assert_all_break([verify.breaks("moved while saving", walk(moving(false, false, .Some(0))?), op: .Some("memory"), kind: .Some(.Custom("race")))])
@@ -745,7 +745,7 @@ test "the same when layers with a window run out of room" {
 
 /// What docs/reference.md says long conversations take, in MB, from the buffers that Glimmer's layers get as they grow.
 test "a long conversation takes a fraction of the memory" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         for (n, whole, some) in [(4096u64, 416u64, 416u64), (8192, 832, 598), (32768, 3328, 1222), (131072, 13312, 3718)] {
             for all in [true, false] {
                 let m = hollow(glimmer(52), false)
@@ -764,7 +764,7 @@ test "a long conversation takes a fraction of the memory" {
 /// Without a window there is nothing to forget, so any point can be gone back to: with a Llama-style model, and with
 /// Glimmer when none of its layers with a window are on the card. Taking back a wrong guess relies on it.
 test "layers without a window go back to any point" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         let blind = hollow(glimmer(2), false)
         for i in 0..2 { blind.layers[i].sliding = false }
         for m in [hollow(smol(), false), blind] {
@@ -780,7 +780,7 @@ test "layers without a window go back to any point" {
 
 /// Also shows that the proofs above would notice a missing wait.
 test "every wait is needed" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         for (s, lora) in [(glimmer(4), false), (glimmer(1), true), (smol(), false)] {
             let waits = noted(s, lora, 789, 1, .None)?.waits
             let checks: Vec<verify.BreakVerdict> = []
@@ -795,7 +795,7 @@ test "every wait is needed" {
 /// The same for the likeliest tokens and the drafter. One wait is spare here: `Gpu.fetch` waits for the
 /// likeliest tokens, though `Gpu.inform` has just waited for them. Without a drafter it is needed.
 test "every wait of a round of guesses is needed" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         let waits = noted_brief(smol(), false, 789, 3, 1, .None)?.waits
         let checks: Vec<verify.BreakVerdict> = []
         for i in 0..waits {
@@ -817,10 +817,10 @@ test "every wait of a round of guesses is needed" {
 /// none. Nothing outside what `touches` says is written may change. What is written must come out the
 /// same after everything it doesn't say is read was replaced.
 test "shaders touch only what the proofs say" {
-    provide { std.Unsafe } { provide { Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
+        let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
         if cards.len() == 0 { return }
-        let q4 = Kind.Q4_K.ggml()
+        let q4 = ichor.Kind.Q4_K.ggml()
         let wide: u32 = if cards[0].group >= 512 { 512 } else { 64 }
         // Matrices: 512 columns, 44 rows, vectors at 64 and results at 16384.
         let one: [u32; 6] = [512, 44, 144, 64, 16384, 3]
@@ -856,7 +856,7 @@ test "shaders touch only what the proofs say" {
         if cards[0].tiles is .Some(shape) {
             for padded in [false, true] { if glimpse_settings(shape, 64, padded) is .Some(s) {
                 // Four new tokens of 32 heads would take more room than there is. Eight share a key here.
-                let (size, count) = cut_up(74, 1, 100, 4, 1, 64)
+                let (size, count) = ichor.cut_up(74, 1, 100, 4, 1, 64)
                 tried(GLANCE + GLIMPSED, GLIMPSE_SPV, s, std.slice.to_vec(sighted(sight_of([], 4, false, 0), [8, 8, 64, 70, 0, 512, 8192, 4, size.to_u32(), count.to_u32(), 4096, 6144])), count, 1, head)?
             } }
         }
@@ -911,7 +911,7 @@ test "shaders touch only what the proofs say" {
             // Three new tokens, for lots of 2 queries and of 4.
             for asks: u64 in [2u64, 4] { for block: u32 in 0..2 {
                 let rows = (3 * 2 + asks - 1) / asks * 2
-                let (size, count) = cut_up(if window == 0 { 73 } else { 11 }, rows, 100)
+                let (size, count) = ichor.cut_up(if window == 0 { 73 } else { 11 }, rows, 100)
                 let push = sighted(sight_of([], 3, block != 0, window.to_u64()), [4, 2, 128, 70, window, 512, 8192, 3, size.to_u32(), count.to_u32(), 4096, 6144])
                 let .Some((first, second)) = recall_settings(64, 2, true, 128) else { return }
                 tried(GLANCE + asks, GLANCE_SPV, [first[0], asks.to_u32(), first[2]], push, count, rows, head)?
@@ -931,8 +931,8 @@ priv fn sighted(s: Sight, first: [u32; 12]) -> Vec<u32> {
 
 /// The same with the largest of every 256 numbers kept apart.
 test "shaders that keep a number apart touch only what the proofs say" {
-    provide { std.Unsafe } { provide { Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
+        let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
         if cards.len() == 0 { return }
         let head: u64 = 64
         tried(FINE_PACK, PACK_SPV, [1], [512, 64, 24576, 11, 16], 2, 16, head)?
@@ -947,7 +947,7 @@ test "shaders that keep a number apart touch only what the proofs say" {
 
 priv const BED: u64 = 32768
 
-priv fn tried(pipe: u64, code: [u32], settings: [u32], push: [u32], x: u64, y: u64, head: u64) needs { Native } fails { GpuFailure } {
+priv fn tried(pipe: u64, code: [u32], settings: [u32], push: [u32], x: u64, y: u64, head: u64) needs { Native } fails { ichor.GpuFailure } {
     let v = Vulkan.open()?
     let cards = v.cards()?
     let card = cards.get_view(0)
@@ -996,7 +996,7 @@ priv fn noise(mut seed: u64, packed: bool) -> Vec<f32> {
 }
 
 /// Fills the four buffers, runs a shader, and answers what is in them then.
-priv fn Device.once(mut d: Device, stage: Buffer, four: [Buffer; 4], sets: (u64, u64), shader: u64, push: [u32], x: u64, y: u64, numbers: Vec<f32>) -> Vec<f32> needs { Native } fails { GpuFailure } {
+priv fn Device.once(mut d: Device, stage: Buffer, four: [Buffer; 4], sets: (u64, u64), shader: u64, push: [u32], x: u64, y: u64, numbers: Vec<f32>) -> Vec<f32> needs { Native } fails { ichor.GpuFailure } {
     stage.write_f32(0, numbers)
     for i in 0..4 { d.carry(stage, i * BED * 4, four[i], 0, BED * 4) }
     d.hand_over()

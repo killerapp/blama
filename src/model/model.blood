@@ -31,13 +31,13 @@ pub enum Spot { Q, K, V, O, Up, Gate, Down, AttnGate }
 /// A LoRA's adjustment to one matrix: `b` times `a` times the input is added to its result.
 /// Both live in `Model.extra`.
 @derive(Copy)
-pub struct Bend { pub part: Spot, pub a: Tensor, pub b: Tensor }
+pub struct Bend { pub part: Spot, pub a: ichor.Tensor, pub b: ichor.Tensor }
 
 pub struct Layer {
     pub bends: Vec<Bend>
-    pub q: Tensor, pub k: Tensor, pub v: Tensor, pub o: Tensor
-    pub up: Tensor, pub gate: Tensor, pub down: Tensor
-    pub attn_gate: Option<Tensor>
+    pub q: ichor.Tensor, pub k: ichor.Tensor, pub v: ichor.Tensor, pub o: ichor.Tensor
+    pub up: ichor.Tensor, pub gate: ichor.Tensor, pub down: ichor.Tensor
+    pub attn_gate: Option<ichor.Tensor>
     pub attn_norm: Vec<f32>, pub ffn_norm: Vec<f32>
     pub attn_post: Vec<f32>, pub ffn_post: Vec<f32>
     pub q_norm: Vec<f32>, pub k_norm: Vec<f32>
@@ -48,8 +48,8 @@ pub struct Layer {
 pub struct Model {
     pub shape: Shape
     pub vocab: Vocab
-    pub embed: Tensor
-    pub out: Tensor
+    pub embed: ichor.Tensor
+    pub out: ichor.Tensor
     pub out_norm: Vec<f32>
     pub layers: Vec<Layer>
     /// How far each pair of values turns per position.
@@ -64,15 +64,15 @@ pub struct Model {
 
 pub struct Reader { pub info: gguf.Info }
 
-pub fn Reader.find(f: Reader, d: [u8], name: str) -> Option<Tensor> fails { Unsupported } {
+pub fn Reader.find(f: Reader, d: [u8], name: str) -> Option<ichor.Tensor> fails { Unsupported } {
     let .Some(t) = gguf.find_tensor(d, f.info, name) else { return .None }
-    let .Some(kind) = Kind.from_ggml(t.elem_type) else { fail Unsupported { what: "number format ${t.elem_type} (tensor $name)" } }
+    let .Some(kind) = ichor.Kind.from_ggml(t.elem_type) else { fail Unsupported { what: "number format ${t.elem_type} (tensor $name)" } }
     let .Some(span) = gguf.tensor_data_span(f.info, t) else { fail Unsupported { what: "position of tensor $name" } }
     if t.dims[0] % kind.span() != 0 { fail Unsupported { what: "row length of $name" } }
-    .Some(Tensor { kind, at: span.offset, cols: t.dims[0], rows: t.dims[1] })
+    .Some(ichor.Tensor { kind, at: span.offset, cols: t.dims[0], rows: t.dims[1] })
 }
 
-pub fn Reader.need(f: Reader, d: [u8], name: str) -> Tensor fails { Unsupported } {
+pub fn Reader.need(f: Reader, d: [u8], name: str) -> ichor.Tensor fails { Unsupported } {
     match f.find(d, name)? { .Some(t) => t, .None => fail Unsupported { what: "file without $name" } }
 }
 
@@ -143,7 +143,7 @@ pub fn Model.load(d: [u8]) -> Model fails { Unsupported } {
             sliding: glimmer && (if pattern is .Some(at) { d[at + i] != 0 } else { i % 4 != 3 }),
         })
     }
-    let out: Tensor = match f.find(d, "output.weight")? { .Some(t) => t, .None => embed }
+    let out: ichor.Tensor = match f.find(d, "output.weight")? { .Some(t) => t, .None => embed }
     Model {
         shape, embed, out, layers, turn,
         extra: [],
@@ -162,7 +162,7 @@ priv const PARTS: [(str, Spot); 8] = [
     ("ffn_up", .Up), ("ffn_gate", .Gate), ("ffn_down", .Down), ("attn_gate", .AttnGate),
 ]
 
-pub fn Layer.part(y: Layer, p: Spot) -> Option<Tensor> {
+pub fn Layer.part(y: Layer, p: Spot) -> Option<ichor.Tensor> {
     match p {
         .Q => .Some(y.q), .K => .Some(y.k), .V => .Some(y.v), .O => .Some(y.o),
         .Up => .Some(y.up), .Gate => .Some(y.gate), .Down => .Some(y.down), .AttnGate => y.attn_gate,
@@ -201,7 +201,7 @@ pub fn Model.adapt(mut m: Model, d: [u8], strength: f32) fails { Unsupported } {
 }
 
 /// Appends `t`, times `k`, as 32-bit floats, with zeros after it to make it `rows` by `cols`.
-priv fn unpack(mut all: Vec<u8>, d: [u8], t: Tensor, k: f32, rows: u64, cols: u64) -> Tensor {
+priv fn unpack(mut all: Vec<u8>, d: [u8], t: ichor.Tensor, k: f32, rows: u64, cols: u64) -> ichor.Tensor {
     let at = all.len()
     for r in 0..rows {
         let row: Vec<f32> = []
@@ -212,11 +212,11 @@ priv fn unpack(mut all: Vec<u8>, d: [u8], t: Tensor, k: f32, rows: u64, cols: u6
             for i: u32 in 0..4 { all.push(((w >> (i * 8)) & 255).to_u8()) }
         }
     }
-    Tensor { kind: .F32, at, cols, rows }
+    ichor.Tensor { kind: .F32, at, cols, rows }
 }
 
 /// One of a layer's matrices times `n` vectors, with the LoRA's adjustment if there is one.
-priv fn Model.times(m: Model, d: [u8], y: Layer, part: Spot, t: Tensor, x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+priv fn Model.times(m: Model, d: [u8], y: Layer, part: Spot, t: ichor.Tensor, x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let out = mul(d, t, x, n)
     for b in y.bends {
         if b.part == part {
@@ -267,7 +267,7 @@ pub fn Memory.ask(mut mem: Memory, brief: u64, before: Vec<u64>) {
     if mem.cuda.len() > 0 { mem.cuda[0].brief = brief; mem.cuda[0].before = before.clone() }
 }
 /// Every score after the `i`th token the last `read` answered for.
-pub fn Memory.row(mut mem: Memory, m: Model, i: u64) -> Vec<f32> needs { Native, CudaCall } fails { GpuFailure } {
+pub fn Memory.row(mut mem: Memory, m: Model, i: u64) -> Vec<f32> needs { Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     if mem.cuda.len() > 0 { mem.cuda[0].row(i)? } else { mem.gpu[0].row(m, i)? }
 }
 
@@ -363,7 +363,7 @@ pub fn Model.embed_all(m: Model, d: [u8], tokens: [u32], mut x: Vec<f32>) {
 /// `SCORED` for all their scores.
 /// `coming` are tokens that will be read right after these. If there are any, these get no scores on a GPU, and
 /// it goes on to the next ones without a break.
-pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, coming: Vec<u32> = []) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, coming: Vec<u32> = []) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let s = m.shape
     let n = tokens.len()
     let glimmer = s.family == .MuseGlimmer
@@ -451,7 +451,7 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, 
 /// Reads the next tokens of several conversations in one go: `bunches` says whose each part of `tokens` is, one after the other. Answers
 /// the likeliest `brief` tokens after every one of them, as `CudaModel.read` does. Only an NVIDIA card can do that. The conversation it
 /// is at stays the same.
-pub fn Model.read_together(m: Model, d: [u8], mut mem: Memory, tokens: [u32], bunches: Vec<Bunch>, brief: u64) -> Vec<f32> needs { Native, CudaCall } fails { GpuFailure } {
+pub fn Model.read_together(m: Model, d: [u8], mut mem: Memory, tokens: [u32], bunches: Vec<Bunch>, brief: u64) -> Vec<f32> needs { Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let x: Vec<f32> = []
     if !mem.cuda[0].knows(m, tokens) { m.embed_all(d, tokens, mut x) }
     let now = mem.who()
@@ -468,7 +468,7 @@ pub fn Model.read_together(m: Model, d: [u8], mut mem: Memory, tokens: [u32], bu
 }
 
 /// Reads a whole prompt a few tokens at a time and answers the scores for what comes next.
-pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let scores: Vec<f32> = []
     let at: u64 = 0
     while at < ids.len() {
@@ -595,19 +595,19 @@ pub fn random_step(seed: u64) -> u64 {
 }
 
 /// Times every step on the card from now on.
-pub fn Memory.watch(mut mem: Memory) needs { Native, CudaCall } fails { GpuFailure } {
+pub fn Memory.watch(mut mem: Memory) needs { Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     if mem.gpu.len() > 0 { mem.gpu[0].watch()? }
     if mem.cuda.len() > 0 { mem.cuda[0].c.time_steps()? }
     if mem.looker.len() > 0 { mem.looker[0].watch()? }
 }
 /// The same as `spent`, for looking at pictures.
-pub fn Memory.spent_looking(mut mem: Memory) -> Vec<(str, u64)> needs { Native, CudaCall } fails { GpuFailure } {
+pub fn Memory.spent_looking(mut mem: Memory) -> Vec<(str, u64)> needs { Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     if mem.cuda.len() > 0 && mem.cuda[0].gaze.len() > 0 { return mem.spent()? }
     if mem.looker.len() > 0 { return mem.looker[0].spent() }
     if mem.gpu.len() > 0 { mem.gpu[0].spent() } else { [] }
 }
 /// Nanoseconds spent on each kind of step since the last time this was asked.
-pub fn Memory.spent(mut mem: Memory) -> Vec<(str, u64)> needs { Native, CudaCall } fails { GpuFailure } {
+pub fn Memory.spent(mut mem: Memory) -> Vec<(str, u64)> needs { Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     if mem.gpu.len() > 0 { return mem.gpu[0].spent() }
     let spent: Vec<(str, u64)> = []
     if mem.cuda.len() > 0 { mem.cuda[0].c.add_up()?; std.mem.swap(mut spent, mut mem.cuda[0].c.spent) }

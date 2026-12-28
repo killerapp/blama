@@ -8,7 +8,7 @@ namespace blama
 
 /// One layer: attention, where every patch looks at the others, and a feed-forward step.
 pub struct EyeLayer {
-    pub q: Tensor, pub k: Tensor, pub v: Tensor, pub o: Tensor, pub up: Tensor, pub down: Tensor
+    pub q: ichor.Tensor, pub k: ichor.Tensor, pub v: ichor.Tensor, pub o: ichor.Tensor, pub up: ichor.Tensor, pub down: ichor.Tensor
     pub q_more: Vec<f32>, pub k_more: Vec<f32>, pub v_more: Vec<f32>, pub o_more: Vec<f32>, pub up_more: Vec<f32>, pub down_more: Vec<f32>
     pub attn_norm: Level, pub ffn_norm: Level
 }
@@ -33,7 +33,7 @@ pub struct Eyes {
     pub turned: bool
     pub first: Level, pub last: Level
     /// Three matrices that turn 2 by 2 patches into a token's vector.
-    pub joins: [Tensor; 3]
+    pub joins: [ichor.Tensor; 3]
     /// The most tokens a picture may take.
     pub most: u64
     /// What a model takes of a video.
@@ -141,7 +141,7 @@ priv fn Reader.cells(f: Reader, d: [u8], width: u64, pixels: u64, cell: u64) -> 
         // Here `rows` is only the second of four sizes, so the numbers are read as one long row.
         if t.kind.span() != 1 || t.at + width * pixels * size > d.len() { fail Unsupported { what: "the format of $name" } }
         let all: Vec<f32> = []
-        read_row(d, Tensor { kind: t.kind, at: t.at, cols: width * pixels, rows: 1 }, 0, mut all)
+        read_row(d, ichor.Tensor { kind: t.kind, at: t.at, cols: width * pixels, rows: 1 }, 0, mut all)
         let k: f32 = if alone { 0.5 } else { 1.0 }
         for r in 0..width { for i in 0..pixels { out[r * cell + part * pixels + i] = all[r * pixels + i] * k } }
     }
@@ -526,7 +526,7 @@ pub fn unpack_base64(text: str, what: str) -> Vec<u8> fails { BadChat } {
 }
 
 /// What the language model sees of a few pictures, on the card if it is ready for that. `d` is the picture file.
-pub fn Memory.see(mut mem: Memory, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Native, CudaCall } fails { GpuFailure } {
+pub fn Memory.see(mut mem: Memory, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     if mem.cuda.len() > 0 && mem.cuda[0].gaze.len() > 0 { return mem.cuda[0].gaze[0].see(mut mem.cuda[0].c, e, d, many)? }
     if mem.looker.len() > 0 { return mem.looker[0].see(e, d, many)? }
     if mem.gpu.len() > 0 && mem.gpu[0].gaze.len() > 0 { return mem.gpu[0].see(e, d, many)? }
@@ -555,7 +555,7 @@ pub fn Eyes.gather(e: Eyes, mut a: Album, looks: Vec<Framed>, first: u64, scenes
 }
 
 /// Looks at `now`, and keeps what was seen. Frames that were let go are unpacked again first.
-pub fn Model.look_at(mut m: Model, mut mem: Memory, e: Eyes, d: [u8], now: Vec<Framed>, mut scenes: Vec<Scene>) needs { std.tasks.Tasks, Native, CudaCall, std.sys.Process, std.sys.Fs } fails { GpuFailure, BadChat } {
+pub fn Model.look_at(mut m: Model, mut mem: Memory, e: Eyes, d: [u8], now: Vec<Framed>, mut scenes: Vec<Scene>) needs { std.tasks.Tasks, Native, ichor.CudaCall, std.sys.Process, std.sys.Fs } fails { ichor.GpuFailure, BadChat } {
     let many: Vec<Shown> = []
     for l in now {
         if scenes[l.scene].shown[l.nth].rgb.len() == 0 { scenes[l.scene].unpack(e)? }

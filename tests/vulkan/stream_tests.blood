@@ -288,15 +288,15 @@ test "the proof of stream.comp notices a missing barrier" {
 /// The whole step on the first card Vulkan offers, against bulk.comp there: the same numbers in, and the same
 /// out but for the order in which floats are added. Does nothing on a card without matrix hardware.
 test "stream.comp agrees with bulk.comp on a card" {
-    provide { std.Unsafe } { provide { Sys, Call } {
-        let v = Vulkan.open() catch { GpuFailure { .. } => return }
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
+        let v = Vulkan.open() catch { ichor.GpuFailure { .. } => return }
         let cards = v.cards()?
         let card = cards.get_view(0)
         let .Some(card) = card else { return }
         let .Some(tiles) = card.tiles else { return }
         let .Some(settings) = bulk_settings(tiles, 128, 64, 32) else { return }
         let d = v.device(card, 2)?
-        let t = Tensor { kind: .Q4_K, at: 0, cols: 1024, rows: 203 }
+        let t = ichor.Tensor { kind: .Q4_K, at: 0, cols: 1024, rows: 203 }
         let (n, padded): (u64, u64) = (85, 96)
         let packed = t.cols * n
         let out = packed + padded * (t.cols / 4 + t.cols / 256 * 2)

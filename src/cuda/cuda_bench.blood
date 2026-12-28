@@ -6,7 +6,7 @@ namespace blama
 
 /// A program with numbers to work on and some of the answers it should give.
 pub struct CudaCase {
-    pub program: Program
+    pub program: ichor.Program
     /// What the program's addresses point to, in order: words to start with, or how many words of room.
     pub given: Vec<Given>, pub counts: Vec<u32>
     /// Groups across and down.
@@ -56,7 +56,7 @@ pub fn CudaCase.wrong(c: CudaCase, got: [f32]) -> Option<str> {
     if bad == 0 { .None } else { .Some("$bad of ${c.want.len()} answers are wrong, $first") }
 }
 
-/// Adds up `each` floats for each of `groups` groups, as ptx.blood's example does.
+/// Adds up `each` floats for each of `groups` groups, as ichor/ptx.blood's example does.
 pub fn sum_case(each: u64, groups: u64) -> CudaCase {
     let words: Vec<u32> = []
     for i in 0..each * groups { words.push((i % 1000).to_f32().to_bits()) }
@@ -67,7 +67,7 @@ pub fn sum_case(each: u64, groups: u64) -> CudaCase {
         for i in 0..each { sum += (g * each + i) % 1000 }
         want.push((g, sum.to_f32()))
     }
-    CudaCase { program: sum_program(), given: [.Words(words), .Room(groups)], counts: [each.to_u32()], x: groups, y: 1, out: 1, want, slack: 0.0 }
+    CudaCase { program: ichor.sum_program(), given: [.Words(words), .Room(groups)], counts: [each.to_u32()], x: groups, y: 1, out: 1, want, slack: 0.0 }
 }
 
 /// Small cases with every answer known. The first is the simplest: if it fails, nothing else will tell more.
@@ -81,16 +81,16 @@ priv fn cuda_cases() -> Vec<CudaCase> {
 
 /// Runs a case `times` times and answers the quickest run in nanoseconds and how many registers a thread has. Fails if
 /// an answer is wrong.
-pub fn Cuda.try_case(mut c: Cuda, t: CudaCase, times: u64) -> (u64, u64) needs { Cudas } fails { GpuFailure } {
-    let (all, used) = c.run_case(t, times, 0)?
+pub fn try_case(mut c: ichor.Cuda, t: CudaCase, times: u64) -> (u64, u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let (all, used) = run_case(mut c, t, times, 0)?
     (all[0], used)
 }
 
 /// The same, but goes on until the card has worked for `least` nanoseconds or did 300 runs. Answers what each run took,
 /// the quickest first.
-priv fn Cuda.run_case(mut c: Cuda, t: CudaCase, times: u64, least: u64) -> (Vec<u64>, u64) needs { Cudas } fails { GpuFailure } {
+priv fn run_case(mut c: ichor.Cuda, t: CudaCase, times: u64, least: u64) -> (Vec<u64>, u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let kernel = c.load(t.program)?
-    let spans: Vec<Span_> = []
+    let spans: Vec<ichor.Span_> = []
     let at: Vec<u64> = []
     for g in t.given {
         let s = match g {
@@ -127,20 +127,20 @@ priv fn Cuda.run_case(mut c: Cuda, t: CudaCase, times: u64, least: u64) -> (Vec<
     for s in spans { c.drop_span(s)? }
     let used = kernel.registers
     c.unload(kernel)?
-    if t.wrong(got) is .Some(why) { fail GpuFailure { what: "${t.program.name}: $why" } }
+    if t.wrong(got) is .Some(why) { fail ichor.GpuFailure { what: "${t.program.name}: $why" } }
     all.sort()
     (move all, used)
 }
 
 /// Runs a case for 40 ms of the card's time, since a card that did nothing before is slow at first, and says how it went.
-priv fn Cuda.time_case(mut c: Cuda, t: CudaCase) needs { std.sys.Stdio, Cudas } fails { GpuFailure } {
-    let (all, used) = c.run_case(t, 5, 40000000)?
+priv fn time_case(mut c: ichor.Cuda, t: CudaCase) needs { std.sys.Stdio, ichor.Cudas } fails { ichor.GpuFailure } {
+    let (all, used) = run_case(mut c, t, 5, 40000000)?
     let best = all[0]
     std.sys.Stdio.eprintln("${t.program.name}, ${t.x} by ${t.y} groups: right, ${best / 1000} us at best and ${all[all.len() / 2] / 1000} usually${if t.weights > 0.0 { ", ${(t.weights * 1000000000.0 / std.num.max(best, 1).to_f64()).round()} billion weights/s" } else { "" }}, $used registers")
 }
 
-pub fn bench_cuda(card: u64) needs { std.sys.Host, Cudas } fails { GpuFailure } {
-    let c = Cuda.open(card)?
+pub fn bench_cuda(card: u64) needs { std.sys.Host, ichor.Cudas } fails { ichor.GpuFailure } {
+    let c = ichor.Cuda.open(card)?
     std.sys.Stdio.eprintln("${c.name}, generation ${c.kind}, ${c.cores} cores, ${c.shared} bytes shared at most, driver up to CUDA ${c.version / 1000}.${c.version % 1000 / 10}")
     let bad: u64 = 0
     let cases = cuda_cases()
@@ -148,16 +148,16 @@ pub fn bench_cuda(card: u64) needs { std.sys.Host, Cudas } fails { GpuFailure } 
     for i in 0..all {
         let why = try {
             // The large weight steps are only made when it's their turn, since each takes a few hundred megabytes.
-            if cases.get_view(i) is .Some(t) { c.time_case(t)? } else { c.time_case(weigh_timing(i - cases.len()))? }
+            if cases.get_view(i) is .Some(t) { time_case(mut c, t)? } else { time_case(mut c, weigh_timing(i - cases.len()))? }
             ""
-        } catch { GpuFailure { what } => what }
+        } catch { ichor.GpuFailure { what } => what }
         if why == "" { continue }
         std.sys.Stdio.eprintln("WRONG: $why")
-        if i == 0 { fail GpuFailure { what: "the simplest program doesn't run right, so the others weren't tried" } }
+        if i == 0 { fail ichor.GpuFailure { what: "the simplest program doesn't run right, so the others weren't tried" } }
         bad += 1
         // After a fault in memory the driver refuses all further work.
-        if (try { c.finish()?; "" } catch { GpuFailure { what } => what }) != "" { fail GpuFailure { what: "the card gave up" } }
+        if (try { c.finish()?; "" } catch { ichor.GpuFailure { what } => what }) != "" { fail ichor.GpuFailure { what: "the card gave up" } }
     }
-    if bad > 0 { fail GpuFailure { what: "$bad of $all programs are wrong" } }
+    if bad > 0 { fail ichor.GpuFailure { what: "$bad of $all programs are wrong" } }
     std.sys.Stdio.eprintln("all $all programs are right")
 }

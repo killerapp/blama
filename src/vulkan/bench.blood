@@ -3,17 +3,17 @@ namespace blama
 /// `--bench CARD`: times the GPU's matrix steps by themselves on random weights, in several shapes,
 /// to see which one suits a card. Each result is also compared with that of the plainest shader, since
 /// a fast wrong answer is worth nothing.
-pub fn bench_card(card: u64) needs { std.sys.Host, Native } fails { GpuFailure } {
+pub fn bench_card(card: u64) needs { std.sys.Host, Native } fails { ichor.GpuFailure } {
     let v = Vulkan.open()?
     let cards = v.cards()?
     let c = cards.get_view(card)
-    let .Some(c) = c else { fail GpuFailure { what: "there is no GPU $card" } }
+    let .Some(c) = c else { fail ichor.GpuFailure { what: "there is no GPU $card" } }
     let dev = v.device(c, 8)?
     std.sys.Stdio.eprintln("${c.name}")
     // The size of Glimmer's feed-forward weights, both ways round. Twice, so that the card's own quick
     // memory can't hold them all.
-    let wide = Tensor { kind: .Q4_K, at: 0, cols: 6656, rows: 19968 }
-    let tall = Tensor { kind: .Q4_K, at: 0, cols: 19968, rows: 6656 }
+    let wide = ichor.Tensor { kind: .Q4_K, at: 0, cols: 6656, rows: 19968 }
+    let tall = ichor.Tensor { kind: .Q4_K, at: 0, cols: 19968, rows: 6656 }
     let weights = [dev.buffer(wide.size(), false)?, dev.buffer(wide.size(), false)?]
     let stage = dev.buffer(wide.size(), true)?
     let work = dev.buffer((wide.cols + wide.rows) * 512 * 4, false)?
@@ -150,7 +150,7 @@ pub fn bench_card(card: u64) needs { std.sys.Host, Native } fails { GpuFailure }
 }
 
 /// What every timing needs: two sets of the same weights, vectors, and the right answers for them.
-priv struct Bed { dev: Device, base: u64, sets: [u64; 2], work: Buffer, stage: Buffer, right: Vec<f32>, t: Tensor }
+priv struct Bed { dev: Device, base: u64, sets: [u64; 2], work: Buffer, stage: Buffer, right: Vec<f32>, t: ichor.Tensor }
 
 /// Where results go, counted in floats: after room for 512 vectors. Rounded vectors go after the
 /// results for 32.
@@ -158,7 +158,7 @@ priv fn Bed.out(b: Bed) -> u64 { if b.t.cols > b.t.rows { b.t.cols * 32 } else {
 priv fn Bed.packed(b: Bed) -> u64 { b.out() + b.t.rows * 32 }
 
 /// Lays out vectors for the weights `t`, taken from `x`, and works out the right answers.
-priv fn Bed.lie(mut b: Bed, t: Tensor, x: Vec<f32>) needs { Native } fails { GpuFailure } {
+priv fn Bed.lie(mut b: Bed, t: ichor.Tensor, x: Vec<f32>) needs { Native } fails { ichor.GpuFailure } {
     b.t = t
     b.stage.write_f32(0, x[0..t.cols * 16])
     let times: u64 = if t.cols > t.rows { 2 } else { 32 }
@@ -172,7 +172,7 @@ priv fn Bed.lie(mut b: Bed, t: Tensor, x: Vec<f32>) needs { Native } fails { Gpu
 }
 
 /// The results for `n` vectors from the one at `from` on.
-priv fn Bed.answer(mut b: Bed, from: u64, n: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
+priv fn Bed.answer(mut b: Bed, from: u64, n: u64) -> Vec<f32> needs { Native } fails { ichor.GpuFailure } {
     b.dev.hand_over()
     b.dev.carry(b.work, (b.out() + from * b.t.rows) * 4, b.stage, 0, n * b.t.rows * 4)
     b.dev.finish()?
@@ -184,7 +184,7 @@ priv fn Bed.answer(mut b: Bed, from: u64, n: u64) -> Vec<f32> needs { Native } f
 /// Runs one matrix step again and again until that takes long enough to time, and answers how long
 /// one took, or 0 if the result was wrong. `rows` and `vectors` are what one workgroup covers.
 /// `rounded` says that it takes vectors from pack.comp.
-priv fn Bed.timed(mut b: Bed, pipe: u64, rows: u64, vectors: u64, n: u64, what: str, rounded: bool) -> u64 needs { std.sys.Host, Native } fails { GpuFailure } {
+priv fn Bed.timed(mut b: Bed, pipe: u64, rows: u64, vectors: u64, n: u64, what: str, rounded: bool) -> u64 needs { std.sys.Host, Native } fails { ichor.GpuFailure } {
     let t = b.t
     let push: [u32; 6] = [t.cols.to_u32(), t.rows.to_u32(), (t.stride() / 2).to_u32(), if rounded { b.packed().to_u32() } else { 0 }, b.out().to_u32(), n.to_u32()]
     let (wide, high) = ((t.rows + rows - 1) / rows, (n + vectors - 1) / vectors)

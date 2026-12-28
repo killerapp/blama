@@ -3,19 +3,19 @@ namespace blama
 /// `--bench-prompts CARD`: times what reading a prompt is made of, by itself and on random numbers: the
 /// weight steps for up to 512 vectors in several shapes, and attention. Each new step is compared with
 /// the one blama uses without `--bulk` and `--together`, and says whether it is right.
-pub fn bench_prompts(card: u64) needs { std.sys.Host, Native } fails { GpuFailure } {
+pub fn bench_prompts(card: u64) needs { std.sys.Host, Native } fails { ichor.GpuFailure } {
     let v = Vulkan.open()?
     let cards = v.cards()?
     let c = cards.get_view(card)
-    let .Some(c) = c else { fail GpuFailure { what: "there is no GPU $card" } }
-    let .Some(tiles) = c.tiles else { fail GpuFailure { what: "${c.name} has no matrix hardware" } }
+    let .Some(c) = c else { fail ichor.GpuFailure { what: "there is no GPU $card" } }
+    let .Some(tiles) = c.tiles else { fail ichor.GpuFailure { what: "${c.name} has no matrix hardware" } }
     let dev = v.device(c, 8)?
     std.sys.Stdio.eprintln("${c.name}")
     let quick = c.kind == 4
     // Glimmer's feed-forward weights, both ways round, or a small part of them in software.
     let small: u64 = if quick { 13 } else { 1 }
-    let wide = Tensor { kind: .Q4_K, at: 0, cols: 6656 / small, rows: 19968 / small }
-    let tall = Tensor { kind: .Q4_K, at: 0, cols: 19968 / small, rows: 6656 / small }
+    let wide = ichor.Tensor { kind: .Q4_K, at: 0, cols: 6656 / small, rows: 19968 / small }
+    let tall = ichor.Tensor { kind: .Q4_K, at: 0, cols: 19968 / small, rows: 6656 / small }
     let batch: u64 = if quick { 128 } else { 512 }
     // Vectors, results, and rounded vectors.
     // After them, room for what workgroups of stream.comp leave that stop inside a tile.
@@ -246,7 +246,7 @@ pub fn even_weights(size: u64, mut seed: u64) -> Vec<u8> {
     bytes
 }
 
-priv fn pace(t: Tensor, n: u64, took: f64) -> str { "${tenth((t.cols * t.rows * n).to_f64() / took)} billion weights/s" }
+priv fn pace(t: ichor.Tensor, n: u64, took: f64) -> str { "${tenth((t.cols * t.rows * n).to_f64() / took)} billion weights/s" }
 
 /// Whether `got` is `right`, but for `slack` times the size of a usual number.
 pub fn verdict(got: Vec<f32>, right: Vec<f32>, slack: f64) -> str {
@@ -266,7 +266,7 @@ priv struct Shot { pipe: u64, base: u64, sets: [u64; 2], push: Vec<u32>, x: u64,
 
 /// How many nanoseconds `shots` take one after the other, done again and again until that is long
 /// enough to time.
-priv fn Device.again(mut d: Device, shots: Vec<Shot>) -> f64 needs { std.sys.Host, Native } fails { GpuFailure } {
+priv fn Device.again(mut d: Device, shots: Vec<Shot>) -> f64 needs { std.sys.Host, Native } fails { ichor.GpuFailure } {
     // Some drivers only compile a shader fully when it first runs.
     for s in shots { d.run(s.pipe, s.base, s.sets[0], s.push, s.x, s.y); d.settle() }
     d.finish()?
@@ -282,7 +282,7 @@ priv fn Device.again(mut d: Device, shots: Vec<Shot>) -> f64 needs { std.sys.Hos
     0.0
 }
 
-pub fn Device.results(mut d: Device, from: Buffer, stage: Buffer, at: u64, n: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
+pub fn Device.results(mut d: Device, from: Buffer, stage: Buffer, at: u64, n: u64) -> Vec<f32> needs { Native } fails { ichor.GpuFailure } {
     d.hand_over()
     d.carry(from, at * 4, stage, 0, n * 4)
     d.finish()?

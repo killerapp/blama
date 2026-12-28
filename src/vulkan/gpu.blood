@@ -46,7 +46,7 @@ priv struct Places {
 @derive(Copy)
 pub struct Pick { pub tall: Option<Placing>, pub short: Option<Placing> }
 pub fn Pick.none() -> Pick { Pick { tall: .None, short: .None } }
-priv fn Pick.of(p: Pick, t: Tensor) -> Option<Placing> { if t.rows >= TALL { p.tall } else { p.short } }
+priv fn Pick.of(p: Pick, t: ichor.Tensor) -> Option<Placing> { if t.rows >= TALL { p.tall } else { p.short } }
 
 /// The last layers of a model, and what turns their result into scores, held on a GPU.
 pub struct Gpu {
@@ -117,7 +117,7 @@ pub struct Gpu {
 pub struct Lift { pub thin: (u64, u64), pub lower: (u64, u64), pub raise: (u64, u64) }
 pub fn Lift.none() -> Lift { Lift { thin: (0, 0), lower: (0, 0), raise: (0, 0) } }
 
-pub fn Device.lift(mut dev: Device) -> Lift needs { Native } fails { GpuFailure } {
+pub fn Device.lift(mut dev: Device) -> Lift needs { Native } fails { ichor.GpuFailure } {
     let group: u32 = if dev.group >= 256 { 256 } else { 128 }
     Lift {
         thin: (dev.pipeline(LOWER_SPV, [128, 1, 1])?, dev.pipeline(LOWER_SPV, [128, 2, 1])?),
@@ -127,7 +127,7 @@ pub fn Device.lift(mut dev: Device) -> Lift needs { Native } fails { GpuFailure 
 }
 
 /// The shader for the first half of an adjustment for `n` vectors, and how many vectors and rows a workgroup takes.
-pub fn Lift.of(l: Lift, a: Tensor, n: u64) -> (u64, u64, u64) {
+pub fn Lift.of(l: Lift, a: ichor.Tensor, n: u64) -> (u64, u64, u64) {
     let (pipes, tall) = if a.rows == 4 { (l.thin, 4u64) } else { (l.lower, 16u64) }
     if n <= 4 { (pipes.0, 4, tall) } else { (pipes.1, 8, tall) }
 }
@@ -140,12 +140,8 @@ priv const MOST_PARTS: u64 = 8
 /// Whether lower.comp and raise.comp can do this adjustment. `Model.adapt` sees to the rest.
 priv fn Bend.even(b: Bend) -> bool { b.a.kind == .F32 && b.b.kind == .F32 && b.a.cols % 4 == 0 && (b.a.rows == 4 || b.a.rows % 16 == 0) }
 
-pub fn Kind.ggml(k: Kind) -> u32 {
-    match k { .F32 => 0, .F16 => 1, .Q4_0 => 2, .Q4_1 => 3, .Q5_0 => 6, .Q8_0 => 8, .Q4_K => 12, .Q5_K => 13, .Q6_K => 14, .BF16 => 30 }
-}
-pub const KINDS: [Kind; 10] = [.F32, .F16, .Q4_0, .Q4_1, .Q5_0, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .BF16]
+pub const KINDS: [ichor.Kind; 10] = [.F32, .F16, .Q4_0, .Q4_1, .Q5_0, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .BF16]
 
-pub fn Tensor.size(t: Tensor) -> u64 { t.stride() * t.rows }
 
 /// Whole 4-byte words, which is what Vulkan copies.
 pub fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
@@ -211,7 +207,7 @@ pub fn packed_size(cols: u64) -> u64 { BATCH * (cols / 4 + (cols / 256 + 1) * 3)
 pub fn lists_size(width: u64, best: u64) -> u64 { (width + CHUNK - 1) / CHUNK * best * 2 }
 
 /// Every card Vulkan offers.
-pub fn gpu_list() -> Vec<Graphics> needs { Native } fails { GpuFailure } {
+pub fn gpu_list() -> Vec<Graphics> needs { Native } fails { ichor.GpuFailure } {
     let v = Vulkan.open()?
     v.cards()?
 }
@@ -222,7 +218,7 @@ pub fn gpu_list() -> Vec<Graphics> needs { Native } fails { GpuFailure } {
 /// a drafter. `rounded` is for `Gpu.tune`: with bytes.comp's way, subgroups and tiles in it, that lets the card
 /// round vectors to 8 bits to check guesses. Empty, it never does. With `whole`, every layer remembers the whole
 /// conversation, also those that can't look back that far. The working buffer gets room for at least `least` numbers.
-pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room: u64, spare: u64, rounded: Vec<u32>, whole: bool = false, least: u64 = 0) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
+pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room: u64, spare: u64, rounded: Vec<u32>, whole: bool = false, least: u64 = 0) -> Gpu needs { Native, std.sys.Stdio } fails { ichor.GpuFailure } {
     let s = m.shape
     let v = Vulkan.open()?
     let cards = v.cards()?
@@ -232,10 +228,10 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
             for i in 0..cards.len() { if best is .None && cards[i].kind == want { best = .Some(i) } }
         }
     }
-    let .Some(best) = best else { fail GpuFailure { what: "no graphics card found (see --gpus)" } }
-    if best >= cards.len() { fail GpuFailure { what: "there is no GPU $best (see --gpus)" } }
+    let .Some(best) = best else { fail ichor.GpuFailure { what: "no graphics card found (see --gpus)" } }
+    if best >= cards.len() { fail ichor.GpuFailure { what: "there is no GPU $best (see --gpus)" } }
     let c = cards.get_view(best)
-    let .Some(c) = c else { fail GpuFailure { what: "there is no GPU $best (see --gpus)" } }
+    let .Some(c) = c else { fail ichor.GpuFailure { what: "there is no GPU $best (see --gpus)" } }
 
     let kv = s.kv_heads * s.head
     let forget = Forget.new(s.window, whole)
@@ -253,7 +249,7 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
                 if used > left { break }
                 n += 1
             }
-            if n == 0 { fail GpuFailure { what: "${c.name} is too small for this model" } }
+            if n == 0 { fail ichor.GpuFailure { what: "${c.name} is too small for this model" } }
             n
         }
     }
@@ -348,14 +344,14 @@ pub fn Gpu.open(m: Model, d: [u8], layers: Option<u64>, card: Option<u64>, room:
 
 /// A GPU with none of a language model on it, only for looking at pictures while CUDA does the rest: the card that is
 /// called `name`. Of several that are, the first.
-pub fn Gpu.only_pictures(e: Eyes, d: [u8], name: str) -> Gpu needs { Native, std.sys.Stdio } fails { GpuFailure } {
-    if !e.even() { fail GpuFailure { what: "its shaders can't do this picture file's shape" } }
+pub fn Gpu.only_pictures(e: Eyes, d: [u8], name: str) -> Gpu needs { Native, std.sys.Stdio } fails { ichor.GpuFailure } {
+    if !e.even() { fail ichor.GpuFailure { what: "its shaders can't do this picture file's shape" } }
     let v = Vulkan.open()?
     let cards = v.cards()?
     let at: u64 = 0
     while at < cards.len() && cards[at].name != name { at += 1 }
     let c = cards.get_view(at)
-    let .Some(c) = c else { fail GpuFailure { what: "it knows no $name" } }
+    let .Some(c) = c else { fail ichor.GpuFailure { what: "it knows no $name" } }
     let dev = v.device(c, GAZE_SETS.to_u32())?
     let work = dev.buffer(e.room().0 * 4, false)?
     let g = Gpu {
@@ -365,15 +361,15 @@ pub fn Gpu.only_pictures(e: Eyes, d: [u8], name: str) -> Gpu needs { Native, std
         rounded: [], pack: 0, split: 0, packed: 0, holds: (0, 0, 0), uneven: [], scanned: true, prompt: Prompt.none(), draft: [], recall: Recall.none(), glimpse: Recall.none(), lift: Lift.none(),
         norm: 0, norm_wide: 0, attend: 0, add: 0, silu: 0, finals: 0, join: 0, asks: 0, answers: 0,
     }
-    let why = try { g.watch_pictures(e, d)?; "" } catch { GpuFailure { what } => what }
+    let why = try { g.watch_pictures(e, d)?; "" } catch { ichor.GpuFailure { what } => what }
     // Nearly all that it took.
-    if why != "" { g.d.drop_buffer(work); fail GpuFailure { what: why } }
+    if why != "" { g.d.drop_buffer(work); fail ichor.GpuFailure { what: why } }
     g
 }
 
 /// The shaders that multiply matrices of one format: by one vector, by many, by a few, and by many on
 /// matrix hardware (0 without it).
-priv fn mul_shaders(mut dev: Device, kind: Kind) -> (u64, u64, u64, u64) needs { Native } fails { GpuFailure } {
+priv fn mul_shaders(mut dev: Device, kind: ichor.Kind) -> (u64, u64, u64, u64) needs { Native } fails { ichor.GpuFailure } {
     (
         dev.pipeline(MUL_SPV, [kind.ggml()])?, dev.pipeline(MANY_SPV, [kind.ggml(), 8, 2, 8])?, dev.pipeline(MANY_SPV, [kind.ggml(), 4, 2, 32])?,
         match dev.tiles { .Some(shape) => dev.pipeline(TENSOR_SPV, tile_settings(kind, shape))?, .None => 0 },
@@ -386,13 +382,13 @@ priv const SLIM: u64 = 4096
 priv const SLIM_ROWS: u64 = 16
 
 /// slim.comp for one format. Not for Q4_K, whose shaders are picked by timing them.
-pub fn slim_shader(mut dev: Device, kind: Kind) -> u64 needs { Native } fails { GpuFailure } {
+pub fn slim_shader(mut dev: Device, kind: ichor.Kind) -> u64 needs { Native } fails { ichor.GpuFailure } {
     if kind == .Q4_K { 0 } else { dev.pipeline(SLIM_SPV, slim_settings(kind, dev.group))? }
 }
-pub fn slim_settings(kind: Kind, group: u32) -> [u32; 3] { [kind.ggml(), if group >= 256 { 256 } else { 128 }, SLIM_ROWS.to_u32()] }
+pub fn slim_settings(kind: ichor.Kind, group: u32) -> [u32; 3] { [kind.ggml(), if group >= 256 { 256 } else { 128 }, SLIM_ROWS.to_u32()] }
 
 /// best.comp's two steps, for the `n` highest.
-pub fn Device.best_of(mut dev: Device, n: u64) -> (u64, u64) needs { Native } fails { GpuFailure } {
+pub fn Device.best_of(mut dev: Device, n: u64) -> (u64, u64) needs { Native } fails { ichor.GpuFailure } {
     (dev.pipeline(BEST_SPV, [n.to_u32(), 0])?, dev.pipeline(BEST_SPV, [n.to_u32(), 1])?)
 }
 
@@ -402,7 +398,7 @@ pub const TALL: u64 = 8193
 /// fastest or close to it, for matrices with many rows and with few.
 pub const FAST_SHAPE: [u32; 2] = [128, 4]
 
-priv fn fast_shaders(mut dev: Device) -> u64 needs { Native } fails { GpuFailure } {
+priv fn fast_shaders(mut dev: Device) -> u64 needs { Native } fails { ichor.GpuFailure } {
     if dev.adds { dev.pipeline(FAST_SPV, FAST_SHAPE)? } else { 0 }
 }
 
@@ -414,7 +410,7 @@ pub fn byte_settings(t: TileShape, subs: u32, down: u32, how: u32) -> [u32; 6] {
 
 /// Whether every block of `t` has one scale and one offset, as in Meta's own Glimmer files. Only for
 /// Q4_K; other formats answer false.
-pub fn flat(d: [u8], t: Tensor) -> bool {
+pub fn flat(d: [u8], t: ichor.Tensor) -> bool {
     if t.kind != .Q4_K { return false }
     let at = t.at + 4
     let end = t.at + t.size()
@@ -432,15 +428,15 @@ pub fn flat(d: [u8], t: Tensor) -> bool {
 
 /// tensor.comp's settings: 64 rows by 64 vectors a workgroup, in square shares. That was the fastest
 /// shape for a hundred vectors on an RTX 4090, and close to it for more.
-pub fn tile_settings(kind: Kind, t: TileShape) -> [u32; 8] {
+pub fn tile_settings(kind: ichor.Kind, t: TileShape) -> [u32; 8] {
     tile_shape(kind, t, 128, 64, 64, 2)
 }
 
 /// The same for `tall` rows by `wide` vectors, made by `group` invocations.
-pub fn tile_shape(kind: Kind, t: TileShape, group: u32, tall: u32, wide: u32, pad: u32) -> [u32; 8] { tile_runs(kind, t, group, tall, wide, pad, 1).0 }
+pub fn tile_shape(kind: ichor.Kind, t: TileShape, group: u32, tall: u32, wide: u32, pad: u32) -> [u32; 8] { tile_runs(kind, t, group, tall, wide, pad, 1).0 }
 
 /// The same, with `32 * runs` columns unpacked at a time, and its last setting apart.
-pub fn tile_runs(kind: Kind, t: TileShape, group: u32, tall: u32, wide: u32, pad: u32, runs: u32) -> ([u32; 8], u32) {
+pub fn tile_runs(kind: ichor.Kind, t: TileShape, group: u32, tall: u32, wide: u32, pad: u32, runs: u32) -> ([u32; 8], u32) {
     let share = (tall / t.edge) * (wide / t.edge) / (group / t.sub)
     // As square as it gets, but no wider or taller than the workgroup's part.
     let down = std.num.max(share / (wide / t.edge), 1)
@@ -456,7 +452,7 @@ pub fn tuck(mut all: Vec<f32>, part: Vec<f32>) -> u64 {
 }
 
 /// Copies a weight matrix from the model file to the GPU as it is.
-priv fn place(mut dev: Device, stage: Buffer, d: [u8], t: Tensor) -> u64 needs { Native } fails { GpuFailure } {
+priv fn place(mut dev: Device, stage: Buffer, d: [u8], t: ichor.Tensor) -> u64 needs { Native } fails { ichor.GpuFailure } {
     let size = t.size()
     let b = dev.buffer(padded(size), false)?
     let done: u64 = 0
@@ -471,7 +467,7 @@ priv fn place(mut dev: Device, stage: Buffer, d: [u8], t: Tensor) -> u64 needs {
 }
 
 /// Makes room for `need` remembered tokens.
-priv fn Gpu.grow(mut g: Gpu, m: Model, need: u64) needs { Native } fails { GpuFailure } {
+priv fn Gpu.grow(mut g: Gpu, m: Model, need: u64) needs { Native } fails { ichor.GpuFailure } {
     let s = m.shape
     if need <= g.room { return }
     let room = g.room
@@ -507,7 +503,7 @@ priv fn Gpu.grow(mut g: Gpu, m: Model, need: u64) needs { Native } fails { GpuFa
     g.room = room
 }
 
-pub fn Gpu.mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { Native } {
+pub fn Gpu.mul(mut g: Gpu, t: ichor.Tensor, set: u64, x: u64, y: u64, n: u64) needs { Native } {
     if n > FEW && g.mul_bulk(t, set, x, y, n) { return }
     let k: u64 = 0
     for i in 0..KINDS.len() { if KINDS[i] == t.kind { k = i } }
@@ -634,7 +630,7 @@ pub fn Gpu.step(mut g: Gpu, what: str) needs { Native } {
 }
 
 /// Times every step from now on.
-pub fn Gpu.watch(mut g: Gpu) needs { Native } fails { GpuFailure } { g.d.time_steps()? }
+pub fn Gpu.watch(mut g: Gpu) needs { Native } fails { ichor.GpuFailure } { g.d.time_steps()? }
 /// Nanoseconds spent on each kind of step since the last time this was asked.
 pub fn Gpu.spent(mut g: Gpu) -> Vec<(str, u64)> {
     let spent = g.d.spent.clone()
@@ -647,7 +643,7 @@ pub fn Gpu.spent(mut g: Gpu) -> Vec<(str, u64)> {
 /// likeliest tokens for each instead: their numbers, as bits, and then their scores, highest first.
 /// If `prompt.coming` has more tokens to read, nobody needs scores for these. Then it answers none, may leave
 /// the card at work, and prepares those next tokens from `d`, the model's file.
-pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool, d: [u8]) -> Vec<f32> needs { Native } fails { GpuFailure } {
+pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool, d: [u8]) -> Vec<f32> needs { Native } fails { ichor.GpuFailure } {
     let s = m.shape
     let glimmer = s.family == .MuseGlimmer
     assert n > 0 && n <= BATCH
@@ -655,7 +651,7 @@ pub fn Gpu.read(mut g: Gpu, m: Model, x: Vec<f32>, start: u64, n: u64, all: bool
     g.grow(m, start + n)?
     let p = g.at
     let before = g.before.clone()
-    let deep = depths_of(before, n)
+    let deep = ichor.depths_of(before, n)
     let kv = s.kv_heads * s.head
     let more = g.prompt.coming.len() > 0
     let rolling = g.make_way(m, start, n)?
@@ -788,7 +784,7 @@ priv fn Gpu.score(mut g: Gpu, m: Model, from: u64, count: u64) needs { Native } 
 }
 
 /// The scores for `count` tokens, from the `from`th on, of the batch that `read` read last with `all`.
-pub fn Gpu.scores_of(mut g: Gpu, m: Model, from: u64, count: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
+pub fn Gpu.scores_of(mut g: Gpu, m: Model, from: u64, count: u64) -> Vec<f32> needs { Native } fails { ichor.GpuFailure } {
     g.score(m, from, count)
     g.fetch(g.at.scores, count * m.shape.words)?
 }
@@ -803,7 +799,7 @@ pub fn Gpu.best(mut g: Gpu, pipes: (u64, u64), n: u64, width: u64, src: u64, lis
 }
 
 /// Runs what was recorded and answers `n` numbers of the working buffer.
-pub fn Gpu.fetch(mut g: Gpu, at: u64, n: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
+pub fn Gpu.fetch(mut g: Gpu, at: u64, n: u64) -> Vec<f32> needs { Native } fails { ichor.GpuFailure } {
     g.d.hand_over()
     g.d.carry(g.work, at * 4, g.stage, 0, n * 4)
     g.d.finish()?
@@ -813,7 +809,7 @@ pub fn Gpu.fetch(mut g: Gpu, at: u64, n: u64) -> Vec<f32> needs { Native } fails
 }
 
 /// Every score after the `i`th token the last `read` answered for. They stay on the card until the next.
-pub fn Gpu.row(mut g: Gpu, m: Model, i: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
+pub fn Gpu.row(mut g: Gpu, m: Model, i: u64) -> Vec<f32> needs { Native } fails { ichor.GpuFailure } {
     assert i < SCORED
     g.fetch(g.at.scores + i * m.shape.words, m.shape.words)?
 }

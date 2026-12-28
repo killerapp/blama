@@ -1,0 +1,43 @@
+namespace ichor
+
+// What any engine needs of the computer: the C library, a place for the arguments of driver calls, and the error.
+// blama's Vulkan code uses these too.
+
+/// The GPU, or its driver, refused something.
+@derive(Show)
+pub struct GpuFailure { pub what: str }
+
+pub shareable extern service Sys {
+    @target(os: "linux") fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    @target(os: "linux") fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "windows") fn load_library(path: std.ffi.CStr, reserved: u64, flags: u32) -> u64 = "LoadLibraryExA";
+    @target(os: "windows") fn get_address(lib: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    fn calloc(n: std.ffi.CSize, each: std.ffi.CSize) -> u64 = "calloc";
+    fn free(at: u64) = "free";
+    fn give(to: u64, @ptr bytes: [u8], n: std.ffi.CSize) -> u64 = "memcpy";
+    fn shift(to: u64, from: u64, n: std.ffi.CSize) -> u64 = "memmove";
+    fn give_f32(to: u64, @ptr numbers: [f32], n: std.ffi.CSize) -> u64 = "memmove";
+    fn take_f32(@ptr mut numbers: [f32], at: u64, n: std.ffi.CSize) -> u64 = "memcpy";
+}
+
+
+/// A ring of C memory for the arguments of Vulkan calls.
+@derive(Copy)
+pub struct Nest { pub base: u64, pub used: u64 }
+pub const NEST: u64 = 262144
+
+/// Puts `v` where C can read it and answers its address.
+pub fn Nest.put<T: std.Copy>(mut n: Nest, move v: T) -> u64 needs { std.Unsafe } {
+    let at = n.room(std.mem.size_of<T>())
+    std.ffi.MutPtr.from_raw<T>(at).write(move v)
+    at
+}
+/// Space for `size` bytes.
+pub fn Nest.room(mut n: Nest, size: u64) -> u64 {
+    // Long before the start is reached again, the calls that used it are over.
+    if n.used + size > NEST { n.used = 0 }
+    let at = n.base + n.used
+    n.used += (size + 15) / 16 * 16
+    at
+}
+pub fn peek<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }

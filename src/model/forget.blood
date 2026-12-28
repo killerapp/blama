@@ -129,7 +129,7 @@ pub fn Gpu.room_of(g: Gpu, sliding: bool, room: u64) -> u64 { if sliding { std.n
 
 /// Gets the memory of the layers with a window ready for `n` tokens from `start` on, and answers where they go.
 /// Nothing on the card uses that memory at this point, and what comes next waits for these copies.
-pub fn Gpu.make_way(mut g: Gpu, m: Model, start: u64, n: u64) -> u64 needs { Native } fails { GpuFailure } {
+pub fn Gpu.make_way(mut g: Gpu, m: Model, start: u64, n: u64) -> u64 needs { Native } fails { ichor.GpuFailure } {
     let kv = m.shape.kv_heads * m.shape.head * 4
     let span = g.forget.span() * kv
     let sliding: Vec<u64> = []

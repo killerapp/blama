@@ -1,11 +1,11 @@
 namespace blama
 
 /// `t` moved to `end`, and what comes next 64 bytes after it.
-priv fn placed_next(t: Tensor, mut end: u64, mut spots: Vec<(u64, u64)>) -> Tensor {
+priv fn placed_next(t: ichor.Tensor, mut end: u64, mut spots: Vec<(u64, u64)>) -> ichor.Tensor {
     let at = end
     end += t.size() + 64
     spots.push((at, t.size()))
-    Tensor { kind: t.kind, at, cols: t.cols, rows: t.rows }
+    ichor.Tensor { kind: t.kind, at, cols: t.cols, rows: t.rows }
 }
 
 test "a file's mark covers every matrix, in its order, and nothing else" {

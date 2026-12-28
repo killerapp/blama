@@ -83,7 +83,7 @@ See [Contributing](CONTRIBUTING.md). Most of blama was written by coding agents;
 
 blama is under the MIT License, in [`LICENSE`](LICENSE), with these exceptions:
 
-- `cuda_read.blood` and `cuda_few.blood` follow ninfer's `fq4_gemm.cu`, rewritten as PTX and changed. What comes from ninfer stays under the Apache License 2.0, in `LICENSE-ninfer`. Both files say so at the top, and that notice has to stay there.
+- `ichor/read.blood` and `ichor/few.blood` follow ninfer's `fq4_gemm.cu`, rewritten as PTX and changed. What comes from ninfer stays under the Apache License 2.0, in `LICENSE-ninfer`. Both files say so at the top, and that notice has to stay there.
 - The skill in `.claude/skills/blood-anything` has a license of its own next to it.
 
 llama.cpp is MIT licensed. The number formats and Glimmer's structure were worked out from its source.

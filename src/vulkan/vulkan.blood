@@ -1,24 +1,7 @@
 namespace blama
 
-/// The GPU, or its driver, refused something.
-@derive(Show)
-pub struct GpuFailure { pub what: str }
-
 /// What GPU code needs: the C library, calls through addresses Vulkan hands out, and raw memory.
-pub bundle Native = { Sys, Call, std.Unsafe }
-
-pub shareable extern service Sys {
-    @target(os: "linux") priv fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
-    @target(os: "linux") priv fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
-    @target(os: "windows") priv fn load_library(path: std.ffi.CStr, reserved: u64, flags: u32) -> u64 = "LoadLibraryExA";
-    @target(os: "windows") priv fn get_address(lib: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
-    priv fn calloc(n: std.ffi.CSize, each: std.ffi.CSize) -> u64 = "calloc";
-    priv fn free(at: u64) = "free";
-    priv fn give(to: u64, @ptr bytes: [u8], n: std.ffi.CSize) -> u64 = "memcpy";
-    priv fn shift(to: u64, from: u64, n: std.ffi.CSize) -> u64 = "memmove";
-    priv fn give_f32(to: u64, @ptr numbers: [f32], n: std.ffi.CSize) -> u64 = "memmove";
-    priv fn take_f32(@ptr mut numbers: [f32], at: u64, n: std.ffi.CSize) -> u64 = "memcpy";
-}
+pub bundle Native = { ichor.Sys, Call, std.Unsafe }
 
 /// Vulkan's functions by the shape of their arguments. `fp` is the function's address.
 pub shareable extern service Call {
@@ -85,33 +68,12 @@ pub shareable extern service Call {
 @repr(C) @derive(Copy) priv struct Barrier { kind: u32, next: u64, before: u32, after: u32 }
 @repr(C) @derive(Copy) priv struct Span { src: u64, dst: u64, size: u64 }
 
-/// A ring of C memory for the arguments of Vulkan calls.
-@derive(Copy)
-pub struct Nest { base: u64, used: u64 }
-pub const NEST: u64 = 262144
-
-/// Puts `v` where C can read it and answers its address.
-pub fn Nest.put<T: std.Copy>(mut n: Nest, move v: T) -> u64 needs { std.Unsafe } {
-    let at = n.room(std.mem.size_of<T>())
-    std.ffi.MutPtr.from_raw<T>(at).write(move v)
-    at
-}
-/// Space for `size` bytes.
-pub fn Nest.room(mut n: Nest, size: u64) -> u64 {
-    // Long before the start is reached again, the calls that used it are over.
-    if n.used + size > NEST { n.used = 0 }
-    let at = n.base + n.used
-    n.used += (size + 15) / 16 * 16
-    at
-}
-pub fn peek<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
-
-priv fn check(code: i32, what: str) fails { GpuFailure } {
+priv fn check(code: i32, what: str) fails { ichor.GpuFailure } {
     if code == 0 { return }
     let why = match code {
         -1 | -2 => "out of memory", -4 => "the GPU stopped responding", -9 => "no usable driver", _ => "Vulkan error $code",
     }
-    fail GpuFailure { what: "$what: $why" }
+    fail ichor.GpuFailure { what: "$what: $why" }
 }
 
 @derive(Copy)
@@ -154,11 +116,11 @@ pub fn Graphics.what(c: Graphics) -> str {
     match c.kind { 1 => "built-in graphics", 2 => "graphics card", 3 => "virtual GPU", 4 => "software, runs on the CPU", _ => "other" }
 }
 
-pub struct Vulkan { priv instance: u64, priv find: u64, priv nest: Nest }
+pub struct Vulkan { priv instance: u64, priv find: u64, priv nest: ichor.Nest }
 
-priv fn Vulkan.fun(v: Vulkan, name: std.ffi.CStr) -> u64 needs { Native } fails { GpuFailure } {
+priv fn Vulkan.fun(v: Vulkan, name: std.ffi.CStr) -> u64 needs { Native } fails { ichor.GpuFailure } {
     let fp = Call.look(v.find, v.instance, name)
-    if fp == 0 { fail GpuFailure { what: "the Vulkan driver is too old" } }
+    if fp == 0 { fail ichor.GpuFailure { what: "the Vulkan driver is too old" } }
     fp
 }
 
@@ -166,21 +128,21 @@ priv fn Vulkan.fun(v: Vulkan, name: std.ffi.CStr) -> u64 needs { Native } fails 
 priv fn entry() -> u64 needs { Native } {
     if std.os.target() is .Windows {
         // 0x800 looks in Windows' own folder only, where graphics drivers put it.
-        let lib = Sys.load_library(c"vulkan-1.dll", 0, 0x800)
-        return if lib == 0 { 0 } else { Sys.get_address(lib, c"vkGetInstanceProcAddr") }
+        let lib = ichor.Sys.load_library(c"vulkan-1.dll", 0, 0x800)
+        return if lib == 0 { 0 } else { ichor.Sys.get_address(lib, c"vkGetInstanceProcAddr") }
     }
     if std.os.target() is .Linux {
-        let lib = Sys.dlopen(c"libvulkan.so.1", 2)
-        return if lib == 0 { 0 } else { Sys.dlsym(lib, c"vkGetInstanceProcAddr") }
+        let lib = ichor.Sys.dlopen(c"libvulkan.so.1", 2)
+        return if lib == 0 { 0 } else { ichor.Sys.dlsym(lib, c"vkGetInstanceProcAddr") }
     }
     0
 }
 
-pub fn Vulkan.open() -> Vulkan needs { Native } fails { GpuFailure } {
+pub fn Vulkan.open() -> Vulkan needs { Native } fails { ichor.GpuFailure } {
     let find = entry()
-    if find == 0 { fail GpuFailure { what: "Vulkan isn't installed. It comes with the graphics driver." } }
-    let v = Vulkan { instance: 0, find, nest: Nest { base: Sys.calloc(std.ffi.CSize.from_u64(NEST), std.ffi.CSize.from_u64(1)), used: 0 } }
-    if v.nest.base == 0 { fail GpuFailure { what: "out of memory" } }
+    if find == 0 { fail ichor.GpuFailure { what: "Vulkan isn't installed. It comes with the graphics driver." } }
+    let v = Vulkan { instance: 0, find, nest: ichor.Nest { base: ichor.Sys.calloc(std.ffi.CSize.from_u64(ichor.NEST), std.ffi.CSize.from_u64(1)), used: 0 } }
+    if v.nest.base == 0 { fail ichor.GpuFailure { what: "out of memory" } }
     let make = v.fun(c"vkCreateInstance")?
     let name = c"blama".as_ptr()
     // Vulkan 1.1 is the first version where shaders can read 16-bit numbers.
@@ -188,7 +150,7 @@ pub fn Vulkan.open() -> Vulkan needs { Native } fails { GpuFailure } {
     let info = v.nest.put(InstanceInfo { kind: 1, next: 0, flags: 0, app, layers: 0, layer_names: 0, exts: 0, ext_names: 0 })
     let out = v.nest.put<u64>(0)
     check(Call.r3(make, info, 0, out), "starting Vulkan")?
-    v.instance = peek<u64>(out)
+    v.instance = ichor.peek<u64>(out)
     v
 }
 
@@ -196,22 +158,22 @@ pub fn Vulkan.open() -> Vulkan needs { Native } fails { GpuFailure } {
 priv const TILE_EXTENSIONS: [std.ffi.CStr; 3] = [c"VK_KHR_cooperative_matrix", c"VK_KHR_vulkan_memory_model", c"VK_KHR_shader_float16_int8"]
 
 /// Whether the driver has every one of `TILE_EXTENSIONS`.
-priv fn Vulkan.extended(mut v: Vulkan, phys: u64) -> bool needs { Native } fails { GpuFailure } {
+priv fn Vulkan.extended(mut v: Vulkan, phys: u64) -> bool needs { Native } fails { ichor.GpuFailure } {
     let list = v.fun(c"vkEnumerateDeviceExtensionProperties")?
     let n = v.nest.put<u32>(0)
     if Call.r4(list, phys, 0, n, 0) != 0 { return false }
     // Each is a name of up to 256 bytes and a version.
-    let size = peek<u32>(n).to_u64() * 260
-    if size > NEST / 2 { return false }
+    let size = ichor.peek<u32>(n).to_u64() * 260
+    if size > ichor.NEST / 2 { return false }
     let at = v.nest.room(size)
     if Call.r4(list, phys, 0, n, at) != 0 { return false }
     let found: u64 = 0
-    for i in 0..peek<u32>(n).to_u64() {
+    for i in 0..ichor.peek<u32>(n).to_u64() {
         for want in TILE_EXTENSIONS {
             let name = want.as_ptr()
             let j: u64 = 0
-            while j < 256 && peek<u8>(at + i * 260 + j) == peek<u8>(name + j) && peek<u8>(name + j) != 0 { j += 1 }
-            if peek<u8>(at + i * 260 + j) == 0 && peek<u8>(name + j) == 0 { found += 1 }
+            while j < 256 && ichor.peek<u8>(at + i * 260 + j) == ichor.peek<u8>(name + j) && ichor.peek<u8>(name + j) != 0 { j += 1 }
+            if ichor.peek<u8>(at + i * 260 + j) == 0 && ichor.peek<u8>(name + j) == 0 { found += 1 }
         }
     }
     found == TILE_EXTENSIONS.len()
@@ -219,7 +181,7 @@ priv fn Vulkan.extended(mut v: Vulkan, phys: u64) -> bool needs { Native } fails
 
 /// The matrix hardware of a card, if tensor.comp can use it: square tiles of 16-bit floats, added up
 /// in 32 bits. `kind` and `maker` come from the card's description. All it offers is added to `offers`.
-priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32, mut offers: Vec<str>) -> Option<TileShape> needs { Native } fails { GpuFailure } {
+priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32, mut offers: Vec<str>) -> Option<TileShape> needs { Native } fails { ichor.GpuFailure } {
     // Only tried on NVIDIA cards and in software. Other makers' cards may change their subgroup size
     // from one shader to the next, which tensor.comp doesn't expect.
     if maker != 0x10de && kind != 4 { return .None }
@@ -231,8 +193,8 @@ priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32, mut offers
     std.ffi.MutPtr.from_raw<u32>(ask).write(1000059000)
     std.ffi.MutPtr.from_raw<u64>(ask + 8).write(tiles)
     Call.v2(v.fun(c"vkGetPhysicalDeviceFeatures2")?, phys, ask)
-    if peek<Small>(small).half == 0 || peek<Order>(order).on == 0 || peek<Tiles>(tiles).on == 0 { return .None }
-    let small_too = peek<Small>(small).byte != 0
+    if ichor.peek<Small>(small).half == 0 || ichor.peek<Order>(order).on == 0 || ichor.peek<Tiles>(tiles).on == 0 { return .None }
+    let small_too = ichor.peek<Small>(small).byte != 0
 
     // Only NVIDIA says how many cores a card has. Others leave this at 0.
     let cores = v.nest.put(Cores { kind: 1000154001, next: 0, count: 0, warps: 0 })
@@ -241,39 +203,39 @@ priv fn Vulkan.tiles(mut v: Vulkan, phys: u64, kind: u32, maker: u32, mut offers
     std.ffi.MutPtr.from_raw<u32>(about).write(1000059001)
     std.ffi.MutPtr.from_raw<u64>(about + 8).write(subgroup)
     Call.v2(v.fun(c"vkGetPhysicalDeviceProperties2")?, phys, about)
-    let sub = peek<Subgroup>(subgroup).size
-    let shared = peek<u32>(about + 16 + 512)
+    let sub = ichor.peek<Subgroup>(subgroup).size
+    let shared = ichor.peek<u32>(about + 16 + 512)
     // What `tile_settings` asks for.
     if shared < 24576 { return .None }
 
     let list = v.fun(c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR")?
     let n = v.nest.put<u32>(0)
     if Call.r3(list, phys, n, 0) != 0 { return .None }
-    let count = peek<u32>(n).to_u64()
+    let count = ichor.peek<u32>(n).to_u64()
     if count > 256 { return .None }
     let size = std.mem.size_of<Tile>()
     let at = v.nest.room(count * size)
     for i in 0..count { std.ffi.MutPtr.from_raw<Tile>(at + i * size).write(Tile { kind: 1000506001, next: 0, m: 0, n: 0, k: 0, a: 0, b: 0, c: 0, out: 0, capped: 0, scope: 0 }) }
     if Call.r3(list, phys, n, at) != 0 { return .None }
     for i in 0..count {
-        let t = peek<Tile>(at + i * size)
+        let t = ichor.peek<Tile>(at + i * size)
         offers.push("${t.m}x${t.k} ${number(t.a)} by ${t.k}x${t.n} ${number(t.b)}, plus ${number(t.c)}, to ${number(t.out)}${if t.capped != 0 { ", capped" } else { "" }}, per ${if t.scope == 3 { "subgroup" } else if t.scope == 2 { "workgroup" } else { "scope ${t.scope}" }}")
     }
     for i in 0..count {
-        let t = peek<Tile>(at + i * size)
+        let t = ichor.peek<Tile>(at + i * size)
         // Types: 0 is a 16-bit float, 1 a 32-bit one. Scope 3 is a subgroup.
         let fits = t.a == 0 && t.b == 0 && t.c == 1 && t.out == 1 && t.capped == 0 && t.scope == 3
         if fits && t.m == t.n && t.m == t.k && (t.m == 16 || t.m == 8) && (sub == 8 || sub == 16 || sub == 32) {
             let deep: u32 = 0
             let unsigned = false
             for j in 0..count {
-                let u = peek<Tile>(at + j * size)
+                let u = ichor.peek<Tile>(at + j * size)
                 if u.scope != 3 || u.capped != 0 { continue }
                 // Types: 3 is an 8-bit whole number, 5 a 32-bit one and 7 an 8-bit one without a sign.
                 if u.a == 3 && u.b == 3 && u.c == 5 && u.out == 5 && u.m == t.m && u.n == t.m && (u.k == 8 || u.k == 16 || u.k == 32) { deep = std.num.max(deep, u.k) }
                 if u.a == 7 { unsigned = true }
             }
-            return .Some(TileShape { edge: t.m, sub, shared, deep: if small_too && unsigned { deep } else { 0 }, cores: peek<Cores>(cores).count })
+            return .Some(TileShape { edge: t.m, sub, shared, deep: if small_too && unsigned { deep } else { 0 }, cores: ichor.peek<Cores>(cores).count })
         }
     }
     .None
@@ -286,7 +248,7 @@ priv fn number(t: u32) -> str {
 }
 
 /// Every graphics card, in the driver's order.
-pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { GpuFailure } {
+pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { ichor.GpuFailure } {
     let list = v.fun(c"vkEnumeratePhysicalDevices")?
     let describe = v.fun(c"vkGetPhysicalDeviceProperties")?
     let memories = v.fun(c"vkGetPhysicalDeviceMemoryProperties")?
@@ -295,14 +257,14 @@ pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { Gpu
     let got = Call.r3(list, v.instance, n, some)
     if got != 5 { check(got, "looking for graphics cards")? }
     let cards: Vec<Graphics> = []
-    for i in 0..peek<u32>(n).to_u64() {
-        let phys = peek<u64>(some + i * 8)
+    for i in 0..ichor.peek<u32>(n).to_u64() {
+        let phys = ichor.peek<u64>(some + i * 8)
         let at = v.nest.room(1024)
         Call.v2(describe, phys, at)
-        if peek<u32>(at) < 0x401000 { continue }
+        if ichor.peek<u32>(at) < 0x401000 { continue }
         let name: Vec<u8> = []
         for j: u64 in 0..256 {
-            let b = peek<u8>(at + 20 + j)
+            let b = ichor.peek<u8>(at + 20 + j)
             if b == 0 { break }
             name.push(b)
         }
@@ -310,27 +272,27 @@ pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { Gpu
         Call.v2(memories, phys, mem)
         // The biggest pool of the card's own memory.
         let memory: u64 = 0
-        for h in 0..peek<u32>(mem + 260).to_u64() {
-            let size = peek<u64>(mem + 264 + h * 16)
-            if peek<u32>(mem + 272 + h * 16) & 1 != 0 && size > memory { memory = size }
+        for h in 0..ichor.peek<u32>(mem + 260).to_u64() {
+            let size = ichor.peek<u64>(mem + 264 + h * 16)
+            if ichor.peek<u32>(mem + 272 + h * 16) & 1 != 0 && size > memory { memory = size }
         }
         let offers: Vec<str> = []
-        let tiles = v.tiles(phys, peek<u32>(at + 16), peek<u32>(at + 8), mut offers)?
+        let tiles = v.tiles(phys, ichor.peek<u32>(at + 16), ichor.peek<u32>(at + 8), mut offers)?
         let subgroup = v.nest.put(Subgroup { kind: 1000094000, next: 0, size: 0, stages: 0, can: 0, quads: 0 })
         let about = v.nest.room(1024)
         std.ffi.MutPtr.from_raw<u32>(about).write(1000059001)
         std.ffi.MutPtr.from_raw<u64>(about + 8).write(subgroup)
         Call.v2(v.fun(c"vkGetPhysicalDeviceProperties2")?, phys, about)
-        let sub = peek<Subgroup>(subgroup)
-        let mark = "${std.text.from_utf8_lossy(name.clone())}, vendor ${peek<u32>(at + 8)}, device ${peek<u32>(at + 12)}, driver ${peek<u32>(at + 4)}, Vulkan ${peek<u32>(at)}, build"
+        let sub = ichor.peek<Subgroup>(subgroup)
+        let mark = "${std.text.from_utf8_lossy(name.clone())}, vendor ${ichor.peek<u32>(at + 8)}, device ${ichor.peek<u32>(at + 12)}, driver ${ichor.peek<u32>(at + 4)}, Vulkan ${ichor.peek<u32>(at)}, build"
         // Drivers change these 16 bytes with every build.
-        for j: u64 in 0..4 { mark.push(" ${peek<u32>(at + 276 + j * 4)}") }
+        for j: u64 in 0..4 { mark.push(" ${ichor.peek<u32>(at + 276 + j * 4)}") }
         cards.push(Graphics {
             // fast.comp makes room for subgroups of 4 or more. 4 is also the bit for adding.
             adds: sub.size >= 4 && sub.stages & COMPUTE != 0 && sub.can & 4 != 0,
-            mark, tiles, offers, phys, name: std.text.from_utf8_lossy(name), kind: peek<u32>(at + 16), memory,
-            largest: peek<u32>(at + 324).to_u64(), tick: peek<f32>(at + 720),
-            group: std.num.min(peek<u32>(at + 528), peek<u32>(at + 532)),
+            mark, tiles, offers, phys, name: std.text.from_utf8_lossy(name), kind: ichor.peek<u32>(at + 16), memory,
+            largest: ichor.peek<u32>(at + 324).to_u64(), tick: ichor.peek<f32>(at + 720),
+            group: std.num.min(ichor.peek<u32>(at + 528), ichor.peek<u32>(at + 532)),
         })
     }
     cards
@@ -338,7 +300,7 @@ pub fn Vulkan.cards(mut v: Vulkan) -> Vec<Graphics> needs { Native } fails { Gpu
 
 /// A graphics card opened for work, recording one list of commands at a time.
 pub struct Device {
-    priv nest: Nest, priv call: Calls, priv dev: u64, priv queue: u64
+    priv nest: ichor.Nest, priv call: Calls, priv dev: u64, priv queue: u64
     /// Two lists of commands, so that one can be recorded while the card works on the other.
     priv cmds: [u64; 2], priv fences: [u64; 2], priv sent: [bool; 2], priv now: u64, priv cmd: u64
     priv shape: u64, priv layout: u64, priv pool: u64
@@ -372,7 +334,7 @@ pub fn Device.dry() -> Device needs { Native } {
         submit: 0, wait: 0, reset: 0, stamp_pool: 0, stamps: 0, stamp: 0, stamped: 0,
     }
     Device {
-        nest: Nest { base: 0, used: 0 }, call: none, dev: 0, queue: 0, cmds: [0, 0], fences: [0, 0], sent: [false, false], now: 0, cmd: 0,
+        nest: ichor.Nest { base: 0, used: 0 }, call: none, dev: 0, queue: 0, cmds: [0, 0], fences: [0, 0], sent: [false, false], now: 0, cmd: 0,
         shape: 0, layout: 0, pool: 0, types: [], largest: std.u64.MAX, group: 1024, real: true, tiles: .None, adds: true, mark: "", tick: 0.0, bits: 0, stamps: 0, names: [[], []], spent: [],
         dry: true, acts: [], made: 0, pairs: Map.new(), left: std.u32.MAX,
     }
@@ -400,7 +362,7 @@ priv const COMPUTE: u32 = 0x20
 priv const PUSH_BYTES: u32 = 96
 
 /// Opens `card` with room for `sets` pairs of buffers.
-pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs { Native } fails { GpuFailure } {
+pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs { Native } fails { ichor.GpuFailure } {
     let families = v.fun(c"vkGetPhysicalDeviceQueueFamilyProperties")?
     let features = v.fun(c"vkGetPhysicalDeviceFeatures2")?
     let memories = v.fun(c"vkGetPhysicalDeviceMemoryProperties")?
@@ -408,16 +370,16 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
     let list = v.nest.room(64 * 24)
     Call.v3(families, card.phys, n, list)
     let family: Option<u32> = .None
-    for i in 0..peek<u32>(n) {
-        if family is .None && peek<u32>(list + i.to_u64() * 24) & 2 != 0 { family = .Some(i) }
+    for i in 0..ichor.peek<u32>(n) {
+        if family is .None && ichor.peek<u32>(list + i.to_u64() * 24) & 2 != 0 { family = .Some(i) }
     }
-    let .Some(family) = family else { fail GpuFailure { what: "${card.name} can't run compute work" } }
+    let .Some(family) = family else { fail ichor.GpuFailure { what: "${card.name} can't run compute work" } }
     let has = v.nest.put(Half16 { kind: 1000083000, next: 0, storage: 0, uniform: 0, push: 0, inout: 0 })
     let ask = v.nest.room(240)
     std.ffi.MutPtr.from_raw<u32>(ask).write(1000059000)
     std.ffi.MutPtr.from_raw<u64>(ask + 8).write(has)
     Call.v2(features, card.phys, ask)
-    if peek<Half16>(has).storage == 0 { fail GpuFailure { what: "${card.name} can't read 16-bit numbers" } }
+    if ichor.peek<Half16>(has).storage == 0 { fail ichor.GpuFailure { what: "${card.name} can't read 16-bit numbers" } }
 
     let rank = v.nest.put<f32>(1.0)
     let queue_info = v.nest.put(QueueInfo { kind: 2, next: 0, flags: 0, family, n: 1, rank })
@@ -436,14 +398,14 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
     let info = v.nest.put(DeviceInfo { kind: 3, next: half, flags: 0, queues: 1, queue_info, layers: 0, layer_names: 0, exts, ext_names, features: 0 })
     let out = v.nest.put<u64>(0)
     check(Call.r4(v.fun(c"vkCreateDevice")?, card.phys, info, 0, out), "opening ${card.name}")?
-    let dev = peek<u64>(out)
+    let dev = ichor.peek<u64>(out)
     Call.queue(v.fun(c"vkGetDeviceQueue")?, dev, family, 0, out)
-    let queue = peek<u64>(out)
+    let queue = ichor.peek<u64>(out)
 
     let mem = v.nest.room(520)
     Call.v2(memories, card.phys, mem)
     let types: Vec<u32> = []
-    for i in 0..peek<u32>(mem).to_u64() { types.push(peek<u32>(mem + 4 + i * 8)) }
+    for i in 0..ichor.peek<u32>(mem).to_u64() { types.push(ichor.peek<u32>(mem + 4 + i * 8)) }
 
     let call = Calls {
         alloc: v.fun(c"vkAllocateMemory")?, free: v.fun(c"vkFreeMemory")?,
@@ -461,15 +423,15 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
     let what = "setting up ${card.name}"
     let pool_info = v.nest.put(CmdPool { kind: 39, next: 0, flags: 2, family })
     check(Call.r4(v.fun(c"vkCreateCommandPool")?, dev, pool_info, 0, out), what)?
-    let cmd_info = v.nest.put(CmdInfo { kind: 40, next: 0, pool: peek<u64>(out), level: 0, n: 2 })
+    let cmd_info = v.nest.put(CmdInfo { kind: 40, next: 0, pool: ichor.peek<u64>(out), level: 0, n: 2 })
     let two = v.nest.room(16)
     check(Call.r3(v.fun(c"vkAllocateCommandBuffers")?, dev, cmd_info, two), what)?
-    let cmds: [u64; 2] = [peek<u64>(two), peek<u64>(two + 8)]
+    let cmds: [u64; 2] = [ichor.peek<u64>(two), ichor.peek<u64>(two + 8)]
     let fence_info = v.nest.put(Plain { kind: 8, next: 0, flags: 0 })
     check(Call.r4(v.fun(c"vkCreateFence")?, dev, fence_info, 0, out), what)?
-    let one = peek<u64>(out)
+    let one = ichor.peek<u64>(out)
     check(Call.r4(v.fun(c"vkCreateFence")?, dev, fence_info, 0, out), what)?
-    let fences: [u64; 2] = [one, peek<u64>(out)]
+    let fences: [u64; 2] = [one, ichor.peek<u64>(out)]
 
     // Every set is a pair of storage buffers, and every shader takes the same two sets.
     let pair: [Slot; 2] = [
@@ -479,17 +441,17 @@ pub fn Vulkan.device(mut v: Vulkan, card: Graphics, sets: u32) -> Device needs {
     let slots = v.nest.put(pair)
     let set_info = v.nest.put(SetShape { kind: 32, next: 0, flags: 0, n: 2, slots })
     check(Call.r4(call.set_shape, dev, set_info, 0, out), what)?
-    let shape = peek<u64>(out)
+    let shape = ichor.peek<u64>(out)
     let shapes: [u64; 2] = [shape, shape]
     let set = v.nest.put(shapes)
     let push = v.nest.put(PushRange { stages: COMPUTE, at: 0, size: PUSH_BYTES })
     let pipe_info = v.nest.put(PipeShape { kind: 30, next: 0, flags: 0, sets: 2, set, pushes: 1, push })
     check(Call.r4(call.pipe_shape, dev, pipe_info, 0, out), what)?
-    let layout = peek<u64>(out)
+    let layout = ichor.peek<u64>(out)
     let size = v.nest.put(PoolSize { kind: 7, n: sets * 2 })
     let sets_info = v.nest.put(SetPool { kind: 33, next: 0, flags: 0, sets, sizes: 1, size })
     check(Call.r4(call.set_pool, dev, sets_info, 0, out), what)?
-    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: peek<u64>(out), types, largest: card.largest, group: card.group, real: card.kind != 4, tiles: card.tiles, adds: card.adds, mark: card.mark.clone(), tick: card.tick, bits: peek<u32>(list + family.to_u64() * 24 + 8), stamps: 0, names: [[], []], spent: [], dry: false, acts: [], made: 0, pairs: Map.new(), left: sets }
+    let d = Device { nest: v.nest, call, dev, queue, cmds, fences, sent: [false, false], now: 0, cmd: cmds[0], shape, layout, pool: ichor.peek<u64>(out), types, largest: card.largest, group: card.group, real: card.kind != 4, tiles: card.tiles, adds: card.adds, mark: card.mark.clone(), tick: card.tick, bits: ichor.peek<u32>(list + family.to_u64() * 24 + 8), stamps: 0, names: [[], []], spent: [], dry: false, acts: [], made: 0, pairs: Map.new(), left: sets }
     d.start()?
     d
 }
@@ -503,35 +465,35 @@ priv fn Device.memory_type(d: Device, allowed: u32, want: u32) -> Option<u32> {
 }
 
 /// `shared` memory can be reached by the CPU; the rest is the card's own.
-pub fn Device.buffer(mut d: Device, size: u64, shared: bool) -> Buffer needs { Native } fails { GpuFailure } {
+pub fn Device.buffer(mut d: Device, size: u64, shared: bool) -> Buffer needs { Native } fails { ichor.GpuFailure } {
     if d.dry {
         d.made += 1
-        return Buffer { buf: d.made, mem: 0, size, at: if shared { Sys.calloc(std.ffi.CSize.from_u64(size), std.ffi.CSize.from_u64(1)) } else { 0 } }
+        return Buffer { buf: d.made, mem: 0, size, at: if shared { ichor.Sys.calloc(std.ffi.CSize.from_u64(size), std.ffi.CSize.from_u64(1)) } else { 0 } }
     }
-    if size > d.largest { fail GpuFailure { what: "this GPU can't hold ${size / 1048576} MB in one piece" } }
+    if size > d.largest { fail ichor.GpuFailure { what: "this GPU can't hold ${size / 1048576} MB in one piece" } }
     let what = "reserving ${size / 1048576} MB on the GPU"
     let out = d.nest.put<u64>(0)
     let info = d.nest.put(BufferInfo { kind: 12, next: 0, flags: 0, size, usage: USES, sharing: 0, families: 0, family: 0 })
     check(Call.r4(d.call.new_buf, d.dev, info, 0, out), what)?
-    let buf = peek<u64>(out)
+    let buf = ichor.peek<u64>(out)
     let need_at = d.nest.room(24)
     Call.v3(d.call.buf_needs, d.dev, buf, need_at)
-    let need = peek<Needs>(need_at)
+    let need = ichor.peek<Needs>(need_at)
     // Properties: 1 the card's own, 2 reachable, 4 always in step, 8 quick for the CPU to read.
     let wants: [u32; 2] = if shared { [14, 6] } else { [1, 0] }
     let pick = d.memory_type(need.types, wants[0])
     if pick is .None { pick = d.memory_type(need.types, wants[1]) }
-    let .Some(pick) = pick else { fail GpuFailure { what: "this GPU has no suitable memory" } }
+    let .Some(pick) = pick else { fail ichor.GpuFailure { what: "this GPU has no suitable memory" } }
     let ask = d.nest.put(AllocInfo { kind: 5, next: 0, size: need.size, pick })
     let got = Call.r4(d.call.alloc, d.dev, ask, 0, out)
     if got != 0 { Call.v3(d.call.end_buf, d.dev, buf, 0) }
     check(got, what)?
-    let mem = peek<u64>(out)
+    let mem = ichor.peek<u64>(out)
     check(Call.r4(d.call.bind_mem, d.dev, buf, mem, 0), what)?
     let at: u64 = 0
     if shared {
         check(Call.map(d.call.map, d.dev, mem, 0, std.u64.MAX, 0, out), what)?
-        at = peek<u64>(out)
+        at = ichor.peek<u64>(out)
     }
     Buffer { buf, mem, size, at }
 }
@@ -545,26 +507,26 @@ pub fn Device.drop_buffer(d: Device, b: Buffer) needs { Native } {
 /// Copies into a shared buffer, `at` bytes in.
 pub fn Buffer.write(b: Buffer, at: u64, bytes: [u8]) needs { Native } {
     assert b.at != 0 && at + bytes.len() <= b.size
-    let _ = Sys.give(b.at + at, bytes, std.ffi.CSize.from_u64(bytes.len()))
+    let _ = ichor.Sys.give(b.at + at, bytes, std.ffi.CSize.from_u64(bytes.len()))
 }
 pub fn Buffer.write_f32(b: Buffer, at: u64, numbers: [f32]) needs { Native } {
     assert b.at != 0 && at + numbers.len() * 4 <= b.size
-    let _ = Sys.give_f32(b.at + at, numbers, std.ffi.CSize.from_u64(numbers.len() * 4))
+    let _ = ichor.Sys.give_f32(b.at + at, numbers, std.ffi.CSize.from_u64(numbers.len() * 4))
 }
 pub fn Buffer.read_f32(b: Buffer, at: u64, mut numbers: [f32]) needs { Native } {
     let size = numbers.len() * 4
     assert b.at != 0 && at + size <= b.size
-    let _ = Sys.take_f32(mut numbers, b.at + at, std.ffi.CSize.from_u64(size))
+    let _ = ichor.Sys.take_f32(mut numbers, b.at + at, std.ffi.CSize.from_u64(size))
 }
 
 /// Builds a shader, with `settings` as its build-time constants, in order.
-pub fn Device.pipeline(mut d: Device, code: [u32], settings: [u32]) -> u64 needs { Native } fails { GpuFailure } {
+pub fn Device.pipeline(mut d: Device, code: [u32], settings: [u32]) -> u64 needs { Native } fails { ichor.GpuFailure } {
     let at = d.nest.room(code.len() * 4)
     for i in 0..code.len() { std.ffi.MutPtr.from_raw<u32>(at + i * 4).write(code[i]) }
     let out = d.nest.put<u64>(0)
     let info = d.nest.put(ShaderInfo { kind: 16, next: 0, flags: 0, size: code.len() * 4, code: at })
     check(Call.r4(d.call.module, d.dev, info, 0, out), "loading a shader")?
-    let module = peek<u64>(out)
+    let module = ichor.peek<u64>(out)
     let data = d.nest.room(settings.len() * 4)
     let map = d.nest.room(settings.len() * 16)
     for i in 0..settings.len() {
@@ -575,29 +537,29 @@ pub fn Device.pipeline(mut d: Device, code: [u32], settings: [u32]) -> u64 needs
     let stage = Stage { kind: 18, next: 0, flags: 0, stage: COMPUTE, module, name: c"main".as_ptr(), constants }
     let pipe = d.nest.put(PipeInfo { kind: 29, next: 0, flags: 0, stage, layout: d.layout, base: 0, base_index: -1 })
     check(Call.pipelines(d.call.pipes, d.dev, 0, 1, pipe, 0, out), "building a shader")?
-    peek<u64>(out)
+    ichor.peek<u64>(out)
 }
 
 /// A pair of buffers for shaders to use. Pass the same one twice when only one is needed.
-pub fn Device.pair(mut d: Device, a: Buffer, b: Buffer) -> u64 needs { Native } fails { GpuFailure } {
+pub fn Device.pair(mut d: Device, a: Buffer, b: Buffer) -> u64 needs { Native } fails { ichor.GpuFailure } {
     if d.dry {
         d.made += 1
         d.repair(d.made, a, b)
         return d.made
     }
-    if d.left == 0 { fail GpuFailure { what: "more pairs of buffers than were asked for" } }
+    if d.left == 0 { fail ichor.GpuFailure { what: "more pairs of buffers than were asked for" } }
     d.left -= 1
     let shapes = d.nest.put(d.shape)
     let info = d.nest.put(SetInfo { kind: 34, next: 0, pool: d.pool, n: 1, shapes })
     let out = d.nest.put<u64>(0)
     check(Call.r3(d.call.sets, d.dev, info, out), "preparing GPU buffers")?
-    let set = peek<u64>(out)
+    let set = ichor.peek<u64>(out)
     d.repair(set, a, b)
     set
 }
 
 /// A pair of the same piece of a buffer twice: bytes `from` to `to`. `from` is a multiple of 256.
-pub fn Device.pair_from(mut d: Device, a: Buffer, from: u64, to: u64) -> u64 needs { Native } fails { GpuFailure } {
+pub fn Device.pair_from(mut d: Device, a: Buffer, from: u64, to: u64) -> u64 needs { Native } fails { ichor.GpuFailure } {
     let set = d.pair(a, a)?
     if !d.dry { d.point(set, 0, a, from, to - from); d.point(set, 1, a, from, to - from) }
     set
@@ -615,19 +577,19 @@ priv fn Device.point(mut d: Device, set: u64, binding: u32, b: Buffer, at: u64, 
     Call.update_sets(d.call.update, d.dev, 1, write, 0, 0)
 }
 
-priv fn Device.start(mut d: Device) needs { Native } fails { GpuFailure } {
+priv fn Device.start(mut d: Device) needs { Native } fails { ichor.GpuFailure } {
     let info = d.nest.put(Begin { kind: 42, next: 0, flags: 1, parent: 0 })
     check(Call.r2(d.call.begin, d.cmd, info), "recording GPU work")?
     d.stamp_first()
 }
 
 /// Turns on timing. From now on every `mark` counts.
-pub fn Device.time_steps(mut d: Device) needs { Native } fails { GpuFailure } {
-    if d.bits == 0 { fail GpuFailure { what: "this GPU can't time its work" } }
+pub fn Device.time_steps(mut d: Device) needs { Native } fails { ichor.GpuFailure } {
+    if d.bits == 0 { fail ichor.GpuFailure { what: "this GPU can't time its work" } }
     let info = d.nest.put(StampPool { kind: 11, next: 0, flags: 0, what: 2, n: STAMPS * 2, more: 0 })
     let out = d.nest.put<u64>(0)
     check(Call.r4(d.call.stamp_pool, d.dev, info, 0, out), "timing GPU work")?
-    d.stamps = peek<u64>(out)
+    d.stamps = ichor.peek<u64>(out)
     d.stamp_first()
 }
 
@@ -649,14 +611,14 @@ pub fn Device.mark(mut d: Device, what: str) needs { Native } {
 }
 
 /// Adds up the times of list `i`, which has finished.
-priv fn Device.add_up(mut d: Device, i: u64) needs { Native } fails { GpuFailure } {
+priv fn Device.add_up(mut d: Device, i: u64) needs { Native } fails { ichor.GpuFailure } {
     let n = d.names[i].len()
     if d.stamps == 0 || n == 0 { return }
     let out = d.nest.room((n + 1) * 8)
     check(Call.stamped(d.call.stamped, d.dev, d.stamps, i.to_u32() * STAMPS, n.to_u32() + 1, std.ffi.CSize.from_u64((n + 1) * 8), out, 8, 3), "timing GPU work")?
     let mask = if d.bits >= 64 { std.u64.MAX } else { (1u64 << d.bits) - 1 }
     for j in 0..n {
-        let ticks = peek<u64>(out + j * 8 + 8).wrapping_sub(peek<u64>(out + j * 8)) & mask
+        let ticks = ichor.peek<u64>(out + j * 8 + 8).wrapping_sub(ichor.peek<u64>(out + j * 8)) & mask
         let took = (ticks.to_f64() * d.tick.to_f64()).to_u64()
         let what = d.names[i][j].clone()
         let k: u64 = 0
@@ -706,7 +668,7 @@ pub fn Device.carry(mut d: Device, a: Buffer, at: u64, b: Buffer, to: u64, size:
 
 /// Starts on what was recorded, and records on in the other list. What comes next still needs a
 /// `settle` before it.
-pub fn Device.send(mut d: Device) needs { Native } fails { GpuFailure } {
+pub fn Device.send(mut d: Device) needs { Native } fails { ichor.GpuFailure } {
     if d.dry { d.acts.push(.Send); return }
     let what = "running GPU work"
     check(Call.r1(d.call.end, d.cmd), what)?
@@ -720,7 +682,7 @@ pub fn Device.send(mut d: Device) needs { Native } fails { GpuFailure } {
     d.start()?
 }
 
-priv fn Device.wait(mut d: Device, i: u64) needs { Native } fails { GpuFailure } {
+priv fn Device.wait(mut d: Device, i: u64) needs { Native } fails { ichor.GpuFailure } {
     if !d.sent[i] { return }
     let fence = d.nest.put(d.fences[i])
     check(Call.wait(d.call.wait, d.dev, 1, fence, 1, std.u64.MAX), "running GPU work")?
@@ -730,7 +692,7 @@ priv fn Device.wait(mut d: Device, i: u64) needs { Native } fails { GpuFailure }
 }
 
 /// Runs everything recorded, and waits for it.
-pub fn Device.finish(mut d: Device) needs { Native } fails { GpuFailure } {
+pub fn Device.finish(mut d: Device) needs { Native } fails { ichor.GpuFailure } {
     d.mark("copies and scores")
     d.hand_over()
     if d.dry { d.acts.push(.Look); return }

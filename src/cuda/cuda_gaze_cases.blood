@@ -47,7 +47,7 @@ pub fn gain_case(width: u64, n: u64) -> CudaCase {
     let seed: u64 = 32
     let (x, made, more) = (mixed_up(mut seed, width * n, 3.0), mixed_up(mut seed, width * n, 2.0), mixed_up(mut seed, width, 1.0))
     let want = [x[i] + (made[i] + more[i % width]) for i in 0..x.len()]
-    CudaCase { program: gain_program(width), given: [.Words(bits_of(x)), .Words(bits_of(made)), .Words(bits_of(more))], counts: [], x: parts_of(width), y: n, out: 0, want: some_of(want, 300), slack: 1e-6 }
+    CudaCase { program: gain_program(width), given: [.Words(bits_of(x)), .Words(bits_of(made)), .Words(bits_of(more))], counts: [], x: ichor.parts_of(width), y: n, out: 0, want: some_of(want, 300), slack: 1e-6 }
 }
 
 pub fn gelu_case(width: u64, n: u64) -> CudaCase {
@@ -55,7 +55,7 @@ pub fn gelu_case(width: u64, n: u64) -> CudaCase {
     let (x, more) = (mixed_up(mut seed, width * n, 6.0), mixed_up(mut seed, width, 1.0))
     let want = [gelu(x[i] + more[i % width]) for i in 0..x.len()]
     CudaCase {
-        program: gelu_program(width), given: [.Words(bits_of(x)), .Words(bits_of(more)), .Room(small_room(width, n))], counts: [], x: parts_of(width), y: n, out: 2,
+        program: gelu_program(width), given: [.Words(bits_of(x)), .Words(bits_of(more)), .Room(small_room(width, n))], counts: [], x: ichor.parts_of(width), y: n, out: 2,
         want: some_places(spread_out(want, width), 600), slack: ROUNDED, halves: true,
     }
 }
@@ -73,7 +73,7 @@ pub fn turn_case(width: u64, head: u64, n: u64, turned: bool, scale: f32) -> Cud
     } }
     CudaCase {
         program: turn_program(width, head, turned, scale), given: [.Words(bits_of(x)), .Words(bits_of(more)), .Words(bits_of(angles)), .Room(width * n / 2)], counts: [(width * 3).to_u32()],
-        x: parts_of(width), y: n, out: 3, want: some_of(want, 600), slack: ROUNDED, halves: true,
+        x: ichor.parts_of(width), y: n, out: 3, want: some_of(want, 600), slack: ROUNDED, halves: true,
     }
 }
 
@@ -88,7 +88,7 @@ pub fn fours_case(width: u64, n: u64, join: bool) -> CudaCase {
     } }
     CudaCase {
         program: fours_program(width, join), given: [.Words(bits_of(x)), .Words(bits_of([f.to_f32() for f in fours])), .Room(if join { small_room(width * 4, n) } else { width * n })], counts: [],
-        x: if join { width / even_threads(width) } else { parts_of(width) }, y: n, out: 2, want: if join { some_places(spread_out(want, width * 4), 600) } else { some_of(want, 600) }, slack: ROUNDED, halves: join,
+        x: if join { width / ichor.even_threads(width) } else { ichor.parts_of(width) }, y: n, out: 2, want: if join { some_places(spread_out(want, width * 4), 600) } else { some_of(want, 600) }, slack: ROUNDED, halves: join,
     }
 }
 
@@ -138,8 +138,8 @@ pub fn gaze_cases() -> Vec<CudaCase> {
 pub fn long_gaze_cases() -> Vec<CudaCase> {
     let all: Vec<CudaCase> = [gaze_case(1536, 96, 0, 4096, 40), gaze_case(1536, 96, 0, 1024, 40)]
     for tall: u64 in [64u64, 16] {
-        all.push(half_case(Halving { kind: .Q4_1, cols: 1536, tall, wide: 32 }, 8960, 1024, 60))
-        all.push(half_case(Halving { kind: .Q8_0, cols: 8960, tall, wide: 32 }, 1536, 1024, 60))
+        all.push(half_case(ichor.Halving { kind: .Q4_1, cols: 1536, tall, wide: 32 }, 8960, 1024, 60))
+        all.push(half_case(ichor.Halving { kind: .Q8_0, cols: 8960, tall, wide: 32 }, 1536, 1024, 60))
     }
     all
 }

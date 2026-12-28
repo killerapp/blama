@@ -23,8 +23,8 @@ test "every workgroup shape shares its tiles out fully" {
 /// without matrix hardware.
 test "attention for many tokens at once agrees with plain arithmetic" {
     let seed: u64 = 21
-    provide { std.Unsafe } { provide { Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
+        let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
         if cards.len() == 0 { return }
         let .Some(tiles) = cards[0].tiles else { return }
         // New tokens, remembered ones, window, numbers in a head, and whether there's a gate.
@@ -46,7 +46,7 @@ pub fn spread(mut seed: u64, count: u64, size: f32) -> Vec<f32> {
 }
 
 /// `heads` is 4, with 2 for keys and values.
-priv fn look_back(settings: [u32], n: u64, start: u64, window: u64, head: u64, mut seed: u64) needs { Native } fails { GpuFailure } {
+priv fn look_back(settings: [u32], n: u64, start: u64, window: u64, head: u64, mut seed: u64) needs { Native } fails { ichor.GpuFailure } {
     let v = Vulkan.open()?
     let cards = v.cards()?
     let card = cards.get_view(0)

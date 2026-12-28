@@ -3,11 +3,11 @@ namespace blama
 /// Part of `--bench CARD`: times attention for one new token and for a round of 16, with Glimmer's heads:
 /// focus.comp, and recall.blood's two steps in several shapes, on matrix hardware too. Every answer is compared with
 /// focus.comp's. `slow` is for software, which gets less to do.
-pub fn bench_recall(card: u64, slow: bool) needs { std.sys.Host, Native } fails { GpuFailure } {
+pub fn bench_recall(card: u64, slow: bool) needs { std.sys.Host, Native } fails { ichor.GpuFailure } {
     let v = Vulkan.open()?
     let cards = v.cards()?
     let c = cards.get_view(card)
-    let .Some(c) = c else { fail GpuFailure { what: "there is no GPU $card" } }
+    let .Some(c) = c else { fail ichor.GpuFailure { what: "there is no GPU $card" } }
     let (heads, kv_heads, head): (u64, u64, u64) = (32, 2, 128)
     let (all, kw, seed) = (heads * head, kv_heads * head, 7u64)
     // Between two layers a card reads more weights than its own quick memory holds, so each run gets keys
@@ -55,7 +55,7 @@ pub fn bench_recall(card: u64, slow: bool) needs { std.sys.Host, Native } fails 
         std.sys.Stdio.eprintln("attention for $n tokens after $start, focus.comp: ${tenth(plain / 1e3)} us")
         for (fetched, crowd, how) in shapes {
             // With this many queries, the number of pieces no longer depends on it.
-            if n > 1 && crowd != CROWD { continue }
+            if n > 1 && crowd != ichor.CROWD { continue }
             let (groups, push) = how.steps(Glance { heads, kv_heads, head, start, window: 0, n, block: false, q: 0, open: one, dst: one * 3, parts: one * 4, room })
             let took = dev.rounds([
                 Shader { pipe: how.glance, base, both: true, push: push.to_vec(), x: groups.0, y: groups.1 },
@@ -79,13 +79,13 @@ pub fn bench_recall(card: u64, slow: bool) needs { std.sys.Host, Native } fails 
 
 /// Part of `--bench CARD`: times a matrix like those that steer the blends of Glimmer's drafter, with few rows
 /// and 16-bit weights, for 16 vectors: slim.comp, and the shaders used before it.
-pub fn bench_slim(card: u64) needs { std.sys.Host, Native } fails { GpuFailure } {
+pub fn bench_slim(card: u64) needs { std.sys.Host, Native } fails { ichor.GpuFailure } {
     let v = Vulkan.open()?
     let cards = v.cards()?
     let c = cards.get_view(card)
-    let .Some(c) = c else { fail GpuFailure { what: "there is no GPU $card" } }
+    let .Some(c) = c else { fail ichor.GpuFailure { what: "there is no GPU $card" } }
     let dev = v.device(c, 8)?
-    let t = Tensor { kind: .BF16, at: 0, cols: 6656, rows: 1664 }
+    let t = ichor.Tensor { kind: .BF16, at: 0, cols: 6656, rows: 1664 }
     let (n, seed): (u64, u64) = (16, 7)
     let (work, stage) = (dev.buffer(n * (t.cols + t.rows) * 4, false)?, dev.buffer(t.size(), true)?)
     // Six of them, more than the card's own quick memory holds.
@@ -128,7 +128,7 @@ priv struct Shader { pipe: u64, base: u64, both: bool, push: Vec<u32>, x: u64, y
 
 /// How many nanoseconds `steps` take one after the other, going through the pairs in
 /// `past` again and again until that is long enough to time.
-priv fn Device.rounds(mut d: Device, steps: Vec<Shader>, past: Vec<u64>) -> f64 needs { std.sys.Host, Native } fails { GpuFailure } {
+priv fn Device.rounds(mut d: Device, steps: Vec<Shader>, past: Vec<u64>) -> f64 needs { std.sys.Host, Native } fails { ichor.GpuFailure } {
     let times = past.len()
     // Some drivers only compile a shader fully when it first runs, so the first round doesn't count.
     let first = true

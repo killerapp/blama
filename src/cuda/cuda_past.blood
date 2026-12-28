@@ -5,7 +5,7 @@ namespace blama
 
 /// `layers` are the keys and values of the layers with a window, and `each` how many bytes a token's keys take, as many as its
 /// values.
-pub struct CudaPast { pub forget: Forget, pub layers: Vec<(Span_, Span_)>, each: u64, window: u64, slots: Vec<Near_> }
+pub struct CudaPast { pub forget: Forget, pub layers: Vec<(ichor.Span_, ichor.Span_)>, each: u64, window: u64, slots: Vec<ichor.Near_> }
 
 /// For batches of up to `batch` tokens. `forget.most` says how many tokens the layers' memory needs room for at most.
 pub fn CudaPast.new(window: u64, each: u64, batch: u64, whole: bool) -> CudaPast {
@@ -16,7 +16,7 @@ pub fn CudaPast.new(window: u64, each: u64, batch: u64, whole: bool) -> CudaPast
 }
 
 /// Copies what a step back needs of a slot to where the next tokens look for it.
-pub fn Cuda.put_back(mut c: Cuda, mut p: CudaPast) needs { Cudas } fails { GpuFailure } {
+pub fn put_back(mut c: ichor.Cuda, mut p: CudaPast) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let .Some((slot, count)) = p.forget.back else { return }
     let span = p.forget.span() * p.each
     for j in 0..p.layers.len() {
@@ -29,12 +29,12 @@ pub fn Cuda.put_back(mut c: Cuda, mut p: CudaPast) needs { Cudas } fails { GpuFa
 
 /// Gets these layers ready for `n` tokens from the conversation's token `start` on, and answers where in their memory those
 /// go. Everything on the card happens in order, so nothing waits here.
-pub fn Cuda.make_way(mut c: Cuda, mut p: CudaPast, start: u64, n: u64) -> u64 needs { Cudas } fails { GpuFailure } {
+pub fn make_way(mut c: ichor.Cuda, mut p: CudaPast, start: u64, n: u64) -> u64 needs { ichor.Cudas } fails { ichor.GpuFailure } {
     if p.layers.len() == 0 {
         p.forget.kept = Kept { from: 0, held: start + n }
         return start
     }
-    c.put_back(mut p)?
+    put_back(mut c, mut p)?
     let span = p.forget.span() * p.each
     let room = p.layers[0].0.size / p.each
     let (berth, saves) = p.forget.take(start, n, room)
@@ -47,25 +47,25 @@ pub fn Cuda.make_way(mut c: Cuda, mut p: CudaPast, start: u64, n: u64) -> u64 ne
         }
     }
     if berth.moved is .Some(from) {
-        for (keys, values) in p.layers { c.slide(keys, values, from, p.window, p.each)? }
+        for (keys, values) in p.layers { slide(mut c, keys, values, from, p.window, p.each)? }
     }
     berth.at
 }
 
 /// Gives back the computer's memory that `p` saved something in.
-pub fn Cuda.drop_slots(mut c: Cuda, move p: CudaPast) needs { Cudas } fails { GpuFailure } {
+pub fn drop_slots(mut c: ichor.Cuda, move p: CudaPast) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     for s in move p.slots { c.drop_near(move s)? }
 }
 
 /// Moves `count` tokens of `each` bytes from place `from` to the front.
-pub fn Cuda.slide(mut c: Cuda, keys: Span_, values: Span_, from: u64, count: u64, each: u64) needs { Cudas } fails { GpuFailure } {
+pub fn slide(mut c: ichor.Cuda, keys: ichor.Span_, values: ichor.Span_, from: u64, count: u64, each: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     assert from >= count
     c.carry(keys, from * each, keys, 0, count * each)?
     c.carry(values, from * each, values, 0, count * each)?
 }
 
 /// Room for `size` bytes that begins with all of `old`, which is given back.
-pub fn Cuda.widen(mut c: Cuda, old: Span_, size: u64) -> Span_ needs { Cudas } fails { GpuFailure } {
+pub fn widen(mut c: ichor.Cuda, old: ichor.Span_, size: u64) -> ichor.Span_ needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let new = c.span(size)?
     c.carry(old, 0, new, 0, old.size)?
     c.drop_span(old)?
@@ -79,14 +79,14 @@ priv const MOVED: u64 = 15
 /// thread for every 8 bytes of a token's keys, which are `each` bytes. Takes the places of the first guess that came true in
 /// keys and in values, where it will be. Then how many there are, and where each comes from: how many places after that,
 /// a byte for each, in four words.
-pub fn tidy_program(each: u64) -> Program {
+pub fn tidy_program(each: u64) -> ichor.Program {
     assert each % 8 == 0 && each / 8 <= 1024
-    let k = Ptx.new()
+    let k = ichor.Ptx.new()
     let (keys, values) = (k.address(0), k.address(1))
     let (count, places) = (k.count(2), [k.count(3), k.count(4), k.count(5), k.count(6)])
     let me = k.given("%tid.x")
     // A thread reads all of its part before it writes any, and nobody else touches that.
-    let found: Vec<(Val, Val, Val)> = []
+    let found: Vec<(ichor.Val, ichor.Val, ichor.Val)> = []
     for base in [keys, values] {
         let at = k.reach(base, me, 8)
         for t in 0..MOVED {
@@ -94,16 +94,16 @@ pub fn tidy_program(each: u64) -> Program {
             let there = k.asks("setp.gt.s32", [count, .Num(t.to_i64())])
             let x = k.long()
             let place = k.reach(at, from, each.to_i64())
-            k.only(there, "ld.global.b64 ${x.text()}, ${spot_text(place, 0)}")
+            k.only(there, "ld.global.b64 ${x.text()}, ${ichor.spot_text(place, 0)}")
             found.push((x, k.longs("add.s64", [at, .Num((t * each).to_i64())]), there))
         }
     }
-    for (x, to, there) in found { k.only(there, "st.global.b64 ${spot_text(to, 0)}, ${x.text()}") }
+    for (x, to, there) in found { k.only(there, "st.global.b64 ${ichor.spot_text(to, 0)}, ${x.text()}") }
     k.done("tidying up", each / 8, 0, 2, 5)
 }
 
 /// Runs it for memories where the batch with those guesses begins at place `at`. `taken` has their places in the batch.
-pub fn Cuda.tidy(mut c: Cuda, tidy: Kernel, layers: Vec<(Span_, Span_)>, each: u64, at: u64, taken: Vec<u64>) needs { Cudas } fails { GpuFailure } {
+pub fn tidy(mut c: ichor.Cuda, tidy: ichor.Kernel, layers: Vec<(ichor.Span_, ichor.Span_)>, each: u64, at: u64, taken: Vec<u64>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     assert taken.len() <= MOVED
     let from: [u32; 4] = [0, 0, 0, 0]
     for i in 0..taken.len() { from[i / 4] |= (taken[i] - 1).to_u32() << (i % 4 * 8).to_u32() }

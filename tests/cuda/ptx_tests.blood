@@ -1,7 +1,7 @@
 namespace blama
 
 test "a program's text" {
-    let p = sum_program()
+    let p = ichor.sum_program()
     assert p.takes.len() == 3 && p.threads == 64
     assert p.text.contains(".param .b64 go_0, .param .b64 go_1, .param .b32 go_2")
     // Where `BLAMA_PTX` names a folder, for NVIDIA's own assembler to look at.
@@ -9,17 +9,17 @@ test "a program's text" {
 }
 
 test "floats and folded numbers" {
-    assert Val.Float(1.0).text() == "0f3F800000" && Val.Float(-0.5).text() == "0fBF000000"
-    let k = Ptx.new()
+    assert ichor.Val.Float(1.0).text() == "0f3F800000" && ichor.Val.Float(-0.5).text() == "0fBF000000"
+    let k = ichor.Ptx.new()
     assert k.add(.Num(3), .Num(4)).text() == "7"
     let r = k.word()
     assert k.add(r, .Num(0)).text() == r.text() && k.times(.Num(5), 3, .Num(2)).text() == "17"
 }
 
 test "a card without NVIDIA's driver says so, and a real one adds up right" {
-    provide { std.Unsafe } { provide { Sys, CudaCall } {
-        let c = Cuda.open(0) catch { GpuFailure { .. } => return }
-        let kernel = c.load(sum_program())?
+    provide { std.Unsafe } { provide { ichor.Sys, ichor.CudaCall } {
+        let c = ichor.Cuda.open(0) catch { ichor.GpuFailure { .. } => return }
+        let kernel = c.load(ichor.sum_program())?
         let x: Vec<f32> = []
         for i in 0..640 { x.push(i.to_f32()) }
         let (from, to) = (c.span(2560)?, c.span(20)?)
@@ -40,8 +40,8 @@ test "a card without NVIDIA's driver says so, and a real one adds up right" {
         for _i in 0..2 { c.run(kernel, [from.at, to.at], [128], 5, 1)?; c.mark("adding up")? }
         c.add_up()?
         assert c.spent.len() == 1 && c.spent[0].0 == "adding up" && c.spent[0].1 > 0
-        let bad = Program { text: "BAD", ..sum_program() }
-        let why = try { let _ = c.load(bad)?; "" } catch { GpuFailure { what } => what }
+        let bad = ichor.Program { text: "BAD", ..ichor.sum_program() }
+        let why = try { let _ = c.load(bad)?; "" } catch { ichor.GpuFailure { what } => what }
         assert why.contains("compiling adding up")
         c.drop_near(move near)?
         c.drop_span(from)?

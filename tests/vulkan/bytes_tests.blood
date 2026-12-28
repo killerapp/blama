@@ -293,7 +293,7 @@ test "the rules for parts of words hold" {
 
 test "weights are where the rest of blama finds them" {
     // One weight at a time, in the second of two blocks with scale 1 and no offset.
-    let t = Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 1 }
+    let t = ichor.Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 1 }
     let found: Vec<bool> = Vec.filled(256, false)
     for word: u64 in 40..72 {
         for half: u64 in 0..8 {
@@ -328,7 +328,7 @@ priv fn by_inverse(x: f32, y: f32) -> f32 { x * (1.0 / y) }
 /// is right in everything but divides in pack.comp `by_inverse`; and how many numbers round differently.
 priv fn unfair() -> (u64, u64) {
     let seed: u64 = 9
-    let t = Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 48 }
+    let t = ichor.Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 48 }
     let n: u64 = 22
     let w: Vec<u8> = []
     for _i in 0..t.size() { w.push(pick(mut seed, 256).to_u8()) }

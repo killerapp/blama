@@ -13,18 +13,18 @@ pub struct Drafter {
     mask: u32
     width: u64, hidden: u64, heads: u64, kv_heads: u64, head: u64, window: u64, eps: f32
     turn: Vec<f32>
-    fuse: Tensor, fuse_norm: Vec<f32>, out_norm: Vec<f32>
+    fuse: ichor.Tensor, fuse_norm: Vec<f32>, out_norm: Vec<f32>
     layers: Vec<DraftLayer>
     /// Which token goes well after which, in `rank` numbers each: `gate` works out from a place what
     /// matters there. `before` and `after` stay with the CPU, in `pairs`.
-    gate: Tensor, before: Tensor, after: Tensor, pairs: Vec<u8>
+    gate: ichor.Tensor, before: ichor.Tensor, after: ichor.Tensor, pairs: Vec<u8>
 }
 
 priv struct DraftLayer {
-    q: Tensor, k: Tensor, v: Tensor, o: Tensor, up: Tensor, gate: Tensor, down: Tensor
+    q: ichor.Tensor, k: ichor.Tensor, v: ichor.Tensor, o: ichor.Tensor, up: ichor.Tensor, gate: ichor.Tensor, down: ichor.Tensor
     /// The per-token parts of the blends around attention and around the feed-forward part, and their
     /// fixed parts.
-    attn_blend: Tensor, ffn_blend: Tensor, attn_base: Vec<f32>, ffn_base: Vec<f32>
+    attn_blend: ichor.Tensor, ffn_blend: ichor.Tensor, attn_base: Vec<f32>, ffn_base: Vec<f32>
     attn_norm: Vec<f32>, ffn_norm: Vec<f32>, q_norm: Vec<f32>, k_norm: Vec<f32>
 }
 
@@ -106,7 +106,7 @@ priv fn setting(d: [u8], name: str) -> u64 { (gguf.get_u32(d, name) ?? 0).to_u64
 priv fn Reader.bases(f: Reader, d: [u8], name: str) -> Vec<f32> fails { Unsupported } {
     let t = f.need(d, name)?
     let out: Vec<f32> = []
-    for r in 0..2 * TAPS { read_row(d, Tensor { kind: t.kind, at: t.at, cols: t.cols, rows: 2 * TAPS }, r, mut out) }
+    for r in 0..2 * TAPS { read_row(d, ichor.Tensor { kind: t.kind, at: t.at, cols: t.cols, rows: 2 * TAPS }, r, mut out) }
     out
 }
 
@@ -236,8 +236,8 @@ pub fn Gpu.tidy_up(mut g: Gpu, m: Model) needs { Native } {
 }
 
 /// Puts a drafter on the card. `d` is its file.
-pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails { GpuFailure } {
-    if g.first > 0 { fail GpuFailure { what: "a drafter needs the whole model on the card" } }
+pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails { ichor.GpuFailure } {
+    if g.first > 0 { fail ichor.GpuFailure { what: "a drafter needs the whole model on the card" } }
     let kv = r.kv_heads * r.head
     let (at, floats) = r.room()
     let work = g.d.buffer(floats * 4, false)?
@@ -276,13 +276,13 @@ pub fn Gpu.attach(mut g: Gpu, move r: Drafter, d: [u8]) needs { Native } fails {
         base: g.d.pair(work, fixed)?, alone: g.d.pair(work, work)?,
         lay: g.d.pipeline(LAY_SPV, [0])?, asks: g.d.pipeline(HEADS_SPV, [r.head.to_u32(), 0, 1])?, answers: g.d.pipeline(HEADS_SPV, [r.head.to_u32(), 1, 1])?, look: g.d.pipeline(FOCUS_SPV, [sides])?,
         conv: g.d.pipeline(CONV_SPV, [GROUP.to_u32()])?, best: g.d.best_of(r.top)?,
-        recall: g.d.recall(r.head, r.heads / r.kv_heads, false, FETCHED, CROWD, 16)?,
+        recall: g.d.recall(r.head, r.heads / r.kv_heads, false, FETCHED, ichor.CROWD, 16)?,
         r: move r,
     }]
 }
 
 /// The weights of the drafter that `Gpu.mul` multiplies, and where they are on the card.
-pub fn Draft.weights(a: Draft) -> Vec<(Tensor, u64)> {
+pub fn Draft.weights(a: Draft) -> Vec<(ichor.Tensor, u64)> {
     let all = [(a.r.fuse, a.fuse), (a.r.gate, a.gate)]
     for i in 0..a.layers.len() {
         let y = a.r.layers.get_view(i)
@@ -294,7 +294,7 @@ pub fn Draft.weights(a: Draft) -> Vec<(Tensor, u64)> {
 }
 
 /// Builds the shaders for one more number format.
-priv fn Gpu.ready(mut g: Gpu, kind: Kind) needs { Native } fails { GpuFailure } {
+priv fn Gpu.ready(mut g: Gpu, kind: ichor.Kind) needs { Native } fails { ichor.GpuFailure } {
     for i in 0..KINDS.len() {
         if KINDS[i] != kind || g.muls[i] != 0 { continue }
         let (a, b, c, d) = mul_shaders(mut g.d, kind)?
@@ -333,7 +333,7 @@ priv fn angles_of(turn: Vec<f32>, start: u64, deep: Vec<u64>) -> Vec<f32> {
 
 /// Lets the drafter remember the `n` tokens from `start` on that the model has just read. Doesn't wait
 /// after its last step.
-pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native } fails { GpuFailure } {
+pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native } fails { ichor.GpuFailure } {
     if g.draft.len() == 0 { return }
     let p = g.draft[0].at
     let kv_heads = g.draft[0].r.kv_heads
@@ -354,7 +354,7 @@ pub fn Gpu.inform(mut g: Gpu, m: Model, start: u64, n: u64) needs { Native } fai
     }
 
     // `Gpu.read` has used the start of the stage already, and the card is done with it only later.
-    let angles = angles_of(g.draft[0].r.turn, start, depths_of(g.before, n))
+    let angles = angles_of(g.draft[0].r.turn, start, ichor.depths_of(g.before, n))
     let to = g.stage.size - angles.len() * 4
     assert to >= n * (m.shape.width + m.shape.head) * 4
     g.stage.write_f32(to, angles)
@@ -416,7 +416,7 @@ priv fn Gpu.blend(mut g: Gpu, src: u64, dst: u64, base: u64, side: u64, n: u64) 
 
 /// Guesses the `count` tokens after `last`, which is the conversation's token `start`. The model must
 /// have read everything before it.
-pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Native } fails { GpuFailure } {
+pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Native } fails { ichor.GpuFailure } {
     let (found, many) = g.consider(m, d, last, start, count)?
     if many == 0 { return [] }
     let chosen = g.draft[0].r.choose(found, last, many)
@@ -429,14 +429,14 @@ pub fn Gpu.guess(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u6
 
 /// The same, but where the drafter isn't sure, some of the `count` guesses are other choices for the same place.
 /// Answers the guesses, and for each token of the batch, `last` and then these, which one it follows.
-pub fn Gpu.branch(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Native } fails { GpuFailure } {
+pub fn Gpu.branch(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Native } fails { ichor.GpuFailure } {
     let (found, many) = g.consider(m, d, last, start, count)?
     if many == 0 { return ([], []) }
     g.draft[0].r.choose_branches(found, last, many, many)
 }
 
 /// What the drafter makes of the `count` places after `last`, as `choose` takes it, and how many places it did.
-pub fn Gpu.consider(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> (Vec<f32>, u64) needs { Native } fails { GpuFailure } {
+pub fn Gpu.consider(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count: u64) -> (Vec<f32>, u64) needs { Native } fails { ichor.GpuFailure } {
     g.tidy_up(m)
     let r = g.draft[0].r.view_shape()
     let .Some(at) = g.draft[0].kept.place(start) else { return ([], 0) }
@@ -450,7 +450,7 @@ pub fn Gpu.consider(mut g: Gpu, m: Model, d: [u8], last: u32, start: u64, count:
     let blank: Vec<f32> = Vec.with_capacity(r.width)
     read_row(d, m.embed, r.mask.to_u64(), mut blank)
     for _i in 1..n { x.append_copy(blank) }
-    let angles = angles_of(g.draft[0].r.turn, start, depths_of([], n))
+    let angles = angles_of(g.draft[0].r.turn, start, ichor.depths_of([], n))
     g.stage.write_f32(0, x)
     g.stage.write_f32(x.len() * 4, angles)
     g.d.carry(g.stage, 0, g.draft[0].work, p.x * 4, x.len() * 4)

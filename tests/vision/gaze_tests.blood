@@ -68,8 +68,8 @@ test "matrix hardware looks at Glimmer's pictures 64 patches at a time, where it
 /// The layers of pictures in 8 bits, on the first card Vulkan offers: glaze.comp, pack.comp, pane.comp and mend.comp
 /// against plain arithmetic. Does nothing on a card without 8-bit matrix hardware.
 test "pane.comp agrees with plain arithmetic on a card" {
-    provide { std.Unsafe } { provide { Sys, Call } {
-        let v = Vulkan.open() catch { GpuFailure { .. } => return }
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
+        let v = Vulkan.open() catch { ichor.GpuFailure { .. } => return }
         let cards = v.cards()?
         let card = cards.get_view(0)
         let .Some(card) = card else { return }
@@ -83,8 +83,8 @@ test "pane.comp agrees with plain arithmetic on a card" {
         let carry = out + rows * n
         let floats = carry + 30 * 64 * 64
         let seed: u64 = 9
-        for kind in [Kind.Q4_1, .Q8_0] {
-            let t = Tensor { kind, at: 0, cols, rows }
+        for kind in [ichor.Kind.Q4_1, .Q8_0] {
+            let t = ichor.Tensor { kind, at: 0, cols, rows }
             // The weights start somewhere in the middle, and so do the bytes made of them.
             let made = (rows + 2) * 3 * 272
             let (work, weights, bytes, stage) = (d.buffer(floats * 4, false)?, d.buffer(t.size() + 256, false)?, d.buffer(made, false)?, d.buffer(floats * 4, true)?)

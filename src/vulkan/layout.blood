@@ -144,7 +144,7 @@ pub fn Layout.parts(l: Layout, tiles: Option<TileShape>) -> (Vec<u32>, Vec<u32>)
 }
 
 priv fn Layout.usual(l: Layout, tiles: Option<TileShape>) -> (Vec<u32>, Vec<u32>) {
-    let q = Kind.Q4_K.ggml()
+    let q = ichor.Kind.Q4_K.ggml()
     match l.how {
         .One { group, tall } => (std.slice.to_vec(FAST_SPV), [group, tall]),
         .Bytes { how, subs, down } => {
@@ -175,7 +175,7 @@ priv fn Layout.usual(l: Layout, tiles: Option<TileShape>) -> (Vec<u32>, Vec<u32>
     }
 }
 
-pub fn Layout.build(l: Layout, mut d: Device) -> Placing needs { Native } fails { GpuFailure } {
+pub fn Layout.build(l: Layout, mut d: Device) -> Placing needs { Native } fails { ichor.GpuFailure } {
     let (code, settings) = l.parts(d.tiles)
     Placing { pipe: d.pipeline(code, settings)?, rows: l.rows, vectors: l.vectors, whole: l.on_tiles() }
 }

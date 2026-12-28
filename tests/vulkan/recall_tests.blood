@@ -7,7 +7,7 @@ test "pieces cover what is remembered once" {
     for rows: u64 in [1u64, 2, 3, 8, 32, 128, 512] {
         for room: u64 in [1u64, 5, 100000] {
             for seen: u64 in 1..5000 {
-                let (size, count) = cut_up(seen, rows, room)
+                let (size, count) = ichor.cut_up(seen, rows, room)
                 // glance.comp starts piece i at i * size, and ends the last one with the last token.
                 assert count > 0 && (count - 1) * size < seen && count * size >= seen
                 assert count <= room
@@ -54,16 +54,16 @@ pub fn Case.sees(c: Case, t: u64) -> Vec<u64> {
 }
 
 /// How far the card's answers are from plain sums at most, or none without a card.
-priv fn off_by(c: Case) -> Option<f64> needs { Native } fails { GpuFailure } {
+priv fn off_by(c: Case) -> Option<f64> needs { Native } fails { ichor.GpuFailure } {
     // Without a graphics driver there is nothing to try, as on the machine that builds blama for Windows.
-    let v = Vulkan.open() catch { GpuFailure { .. } => return .None }
+    let v = Vulkan.open() catch { ichor.GpuFailure { .. } => return .None }
     let cards = v.cards()?
     let card = cards.get_view(0)
     let .Some(card) = card else { return .None }
     let d = v.device(card, 2)?
     let how = match c.way {
         .Plain => d.recall(c.head, c.heads / c.kv_heads, c.gated)?,
-        .Mixed => d.recall(c.head, c.heads / c.kv_heads, c.gated, FETCHED, CROWD, 16)?,
+        .Mixed => d.recall(c.head, c.heads / c.kv_heads, c.gated, FETCHED, ichor.CROWD, 16)?,
         .Tiles => d.glimpse(c.head, c.gated)?,
     }
     if how.asks == 0 { return .None }
@@ -130,7 +130,7 @@ pub fn plain_glance(c: Case, q: Vec<f32>, open: Vec<f32>, keys: Vec<f32>, values
 }
 
 test "attention in pieces gives the plain sums" {
-    provide { std.Unsafe } { provide { Sys, Call } {
+    provide { std.Unsafe } { provide { ichor.Sys, Call } {
         let base = Case { heads: 32, kv_heads: 2, head: 32, start: 0, window: 0, n: 1, block: false, gated: true, room: 1 << 20, way: .Plain }
         let cases: Vec<Case> = []
         // One token: the first of all, short of a piece, and around the edges of pieces.
@@ -267,7 +267,7 @@ test "glimpse.comp is right on paper for guesses that branch" {
 test "tokens see what they follow" {
     // 1 and 2 follow 0, 3 follows 1, and 4 follows 3.
     let s = sight_of([0, 0, 0, 1, 3], 5, false, 0)
-    assert depths_of([0, 0, 0, 1, 3], 5) == [0, 1, 1, 2, 3]
+    assert ichor.depths_of([0, 0, 0, 1, 3], 5) == [0, 1, 1, 2, 3]
     assert s.sees[0] == 0b00011 << 16 | 0b00001 && s.sees[1] == 0b01011 << 16 | 0b00101 && s.sees[2] == 0b11011
     // A window of 2 leaves only the token itself and the one before.
     assert sight_of([0, 0, 0, 1, 3], 5, false, 2).sees[2] == 0b11000

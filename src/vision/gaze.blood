@@ -50,13 +50,13 @@ pub struct Gaze {
     /// Where the numbers of each layer are in `fixed`, and those of the first and last norm.
     priv norms: Vec<EyeNorms>, priv first: u64, priv last: u64
     /// The shaders for the formats of the weights, and whether they are for matrix hardware.
-    priv muls: Vec<(Kind, u64)>, priv many: u64
+    priv muls: Vec<(ichor.Kind, u64)>, priv many: u64
     priv level: u64, priv add: u64, priv gelu: u64, priv more: u64, priv turn: u64, priv join: u64, priv pool: u64
     /// Attention, and how many patches a workgroup answers for.
     priv look: u64, priv asks: u64
     /// The layers in 8 bits, with pane.comp in every shape there is to choose from, or none. For each format
     /// glaze.comp, which makes bytes of the weights, and where they go. `melt` has the weights and that.
-    priv panes: Vec<Shaped>, priv glazes: Vec<(Kind, u64)>, priv melt: u64, priv made: u64
+    priv panes: Vec<Shaped>, priv glazes: Vec<(ichor.Kind, u64)>, priv melt: u64, priv made: u64
     /// Rounding with the largest number of each vector kept apart, and with the same column of all.
     priv pack: u64, priv pack_joint: u64, priv vote: u64, priv cores: u64
 }
@@ -105,7 +105,7 @@ priv fn Eyes.desk(e: Eyes) -> u64 {
 /// Whether these pictures can be looked at in one go.
 pub fn Eyes.holds(e: Eyes, s: Sheaf) -> bool { s.one <= std.num.max(e.patches(), 256) && e.sights(s).1 <= e.desk() }
 
-pub fn EyeLayer.parts(y: EyeLayer) -> [Tensor; 6] { [y.q, y.k, y.v, y.o, y.up, y.down] }
+pub fn EyeLayer.parts(y: EyeLayer) -> [ichor.Tensor; 6] { [y.q, y.k, y.v, y.o, y.up, y.down] }
 
 /// Where the parts of a layer go, with room for the largest of each, and how many bytes one step's weights take.
 priv fn Eyes.slots(e: Eyes) -> ([u64; 6], u64) {
@@ -141,7 +141,7 @@ pub fn gaze_settings(t: TileShape, head: u64) -> Option<[u32; 5]> {
 
 /// Gets the card ready to look at pictures. `Gpu.open` must have been told how much room that takes. `d` is the
 /// picture file.
-pub fn Gpu.watch_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.Stdio } fails { GpuFailure } {
+pub fn Gpu.watch_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.Stdio } fails { ichor.GpuFailure } {
     let (places, size) = e.slots()
     assert e.even() && g.work.size >= e.desk() * 4
     let n = std.num.max(e.patches(), 256)
@@ -169,8 +169,8 @@ pub fn Gpu.watch_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.
     }
     g.d.finish()?
 
-    let muls: Vec<(Kind, u64)> = []
-    let kinds: Vec<Kind> = [e.joins[0].kind, e.joins[1].kind, e.joins[2].kind]
+    let muls: Vec<(ichor.Kind, u64)> = []
+    let kinds: Vec<ichor.Kind> = [e.joins[0].kind, e.joins[1].kind, e.joins[2].kind]
     for y in e.layers { for t in y.parts() { kinds.push(t.kind) } }
     for k in kinds {
         let known = false
@@ -186,7 +186,7 @@ pub fn Gpu.watch_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.
     let wide: u32 = if g.d.group >= 256 { 256 } else { 64 }
     g.gaze = [Gaze {
         base: g.d.pair(g.work, fixed)?, cells: g.d.pair(cells, cells)?, parts, whole: g.d.pair(slot, slot)?, fixed, slot, stage, places, lot: size, norms, first, last,
-        muls, many: g.d.pipeline(MANY_SPV, [Kind.F32.ggml(), 8, 2, 8])?, level: g.d.pipeline(LEVEL_SPV, [wide])?,
+        muls, many: g.d.pipeline(MANY_SPV, [ichor.Kind.F32.ggml(), 8, 2, 8])?, level: g.d.pipeline(LEVEL_SPV, [wide])?,
         add: g.d.pipeline(NUDGE_SPV, [0])?, gelu: g.d.pipeline(NUDGE_SPV, [1])?, more: g.d.pipeline(NUDGE_SPV, [2])?, turn: g.d.pipeline(NUDGE_SPV, [3])?, join: g.d.pipeline(NUDGE_SPV, [4])?, pool: g.d.pipeline(NUDGE_SPV, [5])?,
         look, asks,
         panes: [], glazes: [], melt: 0, made: 0, pack: 0, pack_joint: 0, vote: 0, cores: CORES,
@@ -197,13 +197,13 @@ pub fn Gpu.watch_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.
 
 /// A shader can keep to every rule and still come out wrong on some driver. So what runs on matrix hardware has to
 /// agree with an ordinary shader on random numbers and the file's own weights, or that one takes its place.
-priv fn Gpu.ask_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.Stdio } fails { GpuFailure } {
+priv fn Gpu.ask_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.Stdio } fails { ichor.GpuFailure } {
     let (s, _) = e.sights(e.alone())
     let n: u64 = 64
     let stage = g.gaze[0].stage
     let y = e.layers.get_view(0)
     let .Some(y) = y else { return }
-    let asked: Vec<Kind> = []
+    let asked: Vec<ichor.Kind> = []
     for t in [y.q, y.k, y.v, y.o, y.up, y.down, e.joins[0], e.joins[1], e.joins[2]] {
         if asked.contains(t.kind) { continue }
         asked.push(t.kind)
@@ -237,7 +237,7 @@ priv fn Gpu.ask_pictures(mut g: Gpu, e: Eyes, d: [u8]) needs { Native, std.sys.S
 }
 
 /// Gets the card ready to do the layers in 8 bits, in the shapes that it gets right.
-priv fn Gpu.add_panes(mut g: Gpu, e: Eyes, d: [u8], t: TileShape) needs { Native, std.sys.Stdio } fails { GpuFailure } {
+priv fn Gpu.add_panes(mut g: Gpu, e: Eyes, d: [u8], t: TileShape) needs { Native, std.sys.Stdio } fails { ichor.GpuFailure } {
     let made = g.d.buffer(e.made_size(), false)?
     g.gaze[0].melt = g.d.pair(g.gaze[0].slot, made)?
     g.gaze[0].made = g.d.pair(made, made)?
@@ -410,7 +410,7 @@ priv fn Gpu.pour(mut g: Gpu, at: u64, n: u64) needs { Native } {
 }
 
 /// The `n` numbers at `at` in the working buffer.
-priv fn Gpu.handed(mut g: Gpu, at: u64, n: u64) -> Vec<f32> needs { Native } fails { GpuFailure } {
+priv fn Gpu.handed(mut g: Gpu, at: u64, n: u64) -> Vec<f32> needs { Native } fails { ichor.GpuFailure } {
     g.d.hand_over()
     g.d.carry(g.work, at * 4, g.gaze[0].stage, 0, n * 4)
     g.d.finish()?
@@ -420,7 +420,7 @@ priv fn Gpu.handed(mut g: Gpu, at: u64, n: u64) -> Vec<f32> needs { Native } fai
 }
 
 /// Whether `n` numbers at `a` are those at `b`, but for what rounding does: no more than a twentieth of their usual size.
-priv fn Gpu.alike(mut g: Gpu, a: u64, b: u64, n: u64) -> bool needs { Native } fails { GpuFailure } {
+priv fn Gpu.alike(mut g: Gpu, a: u64, b: u64, n: u64) -> bool needs { Native } fails { ichor.GpuFailure } {
     let got = g.handed(a, n)?
     let want = g.handed(b, n)?
     apart_most(got, want, 1) <= 0.05
@@ -477,7 +477,7 @@ priv fn first_off(got: Vec<f32>, want: Vec<f32>, rows: u64) -> str {
 
 pub fn tuck_level(mut all: Vec<f32>, l: Level) -> u64 { let at = tuck(mut all, l.by); let _ = tuck(mut all, l.more); at }
 
-priv fn Gpu.gaze_mul(mut g: Gpu, t: Tensor, set: u64, x: u64, y: u64, n: u64) needs { Native } {
+priv fn Gpu.gaze_mul(mut g: Gpu, t: ichor.Tensor, set: u64, x: u64, y: u64, n: u64) needs { Native } {
     let pipe: u64 = 0
     for m in g.gaze[0].muls { if m.0 == t.kind { pipe = m.1 } }
     // Pixels are few, so those get full numbers.
@@ -499,7 +499,7 @@ priv fn Gpu.level(mut g: Gpu, e: Eyes, src: u64, dst: u64, by: u64, n: u64) need
 
 /// Brings weights over for the `turn`th step, whose commands are the next to be sent. By the time a list is
 /// recorded, the one before the last has finished, so two halves of the stage are enough.
-priv fn Gpu.bring(mut g: Gpu, d: [u8], turn: u64, weights: [(Tensor, u64)]) needs { Native } {
+priv fn Gpu.bring(mut g: Gpu, d: [u8], turn: u64, weights: [(ichor.Tensor, u64)]) needs { Native } {
     let from = turn % 2 * g.gaze[0].lot
     g.d.hand_over()
     for (t, at) in weights {
@@ -524,7 +524,7 @@ pub fn Eyes.together(e: Eyes, many: Vec<Shown>) -> u64 {
 }
 
 /// What the language model sees of a few pictures, as `Eyes.see` answers it for each. `d` is the picture file.
-pub fn Gpu.see(mut g: Gpu, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Native } fails { GpuFailure } {
+pub fn Gpu.see(mut g: Gpu, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Native } fails { ichor.GpuFailure } {
     let out: Vec<Vec<f32>> = []
     while out.len() < many.len() {
         let rest = many.slice(out.len(), many.len())
@@ -555,7 +555,7 @@ pub fn Eyes.ground(e: Eyes, p: Shown, o: Walk) -> Ground needs { std.tasks.Tasks
     Ground { wide: p.wide, high: p.high, pooled: p.pooled, places, angles, fours }
 }
 
-priv fn Gpu.see_some(mut g: Gpu, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Native } fails { GpuFailure } {
+priv fn Gpu.see_some(mut g: Gpu, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Native } fails { ichor.GpuFailure } {
     let w = e.width
     let looks: Vec<Gazed> = []
     let sheaf = Sheaf {}
@@ -594,7 +594,7 @@ priv fn Gpu.see_some(mut g: Gpu, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<
         }
         g.d.mark("picture pixels")
         g.d.hand_over()
-        g.gaze_mul(Tensor { kind: .F32, at: 0, cols: e.cell, rows: w }, g.gaze[0].cells, s.q, s.a, l.n)
+        g.gaze_mul(ichor.Tensor { kind: .F32, at: 0, cols: e.cell, rows: w }, g.gaze[0].cells, s.q, s.a, l.n)
         g.d.settle()
         g.nudge(g.gaze[0].add, l.n * w, w, s.x + l.from * w, s.a, .None)
         g.d.settle()

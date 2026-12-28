@@ -1,6 +1,6 @@
 namespace blama
 
-// The programs of cuda_steps.blood with numbers to work on and the answers plain sums give, for `cuda_cases`.
+// The programs of ichor/steps.blood with numbers to work on and the answers plain sums give, for `cuda_cases`.
 
 /// `n` numbers between -`size` and `size` that look random, and are the same every time.
 pub fn mixed_up(mut seed: u64, n: u64, size: f32) -> Vec<f32> {
@@ -36,7 +36,7 @@ pub fn norm_case(width: u64, n: u64) -> CudaCase {
         let k = unit_of(x[t * width..(t + 1) * width], 1e-5)
         for i in 0..width { want.push((x[t * width + i].to_f64() * k * by[i].to_f64()).to_f32()) }
     }
-    CudaCase { program: norm_program(width, 1e-5), given: [.Words(bits_of(x)), .Room(width * n), .Words(bits_of(by))], counts: [], x: n, y: 1, out: 1, want: some_of(want, 200), slack: 2e-6 }
+    CudaCase { program: ichor.norm_program(width, 1e-5), given: [.Words(bits_of(x)), .Room(width * n), .Words(bits_of(by))], counts: [], x: n, y: 1, out: 1, want: some_of(want, 200), slack: 2e-6 }
 }
 
 /// Rows whose blocks have eight parts that all differ in scale.
@@ -50,11 +50,11 @@ pub fn rows_case(width: u64, n: u64) -> CudaCase {
     let want: Vec<f32> = []
     for t in 0..n {
         let x: Vec<f32> = []
-        read_row(d, Tensor { kind: .Q4_K, at: 0, cols: width, rows: n }, t, mut x)
+        read_row(d, ichor.Tensor { kind: .Q4_K, at: 0, cols: width, rows: n }, t, mut x)
         let k = unit_of(x, 1e-5)
         for v in x { want.push((v.to_f64() * k).to_f32()) }
     }
-    CudaCase { program: rows_program(width, 1e-5), given: [.Words([word(d, i * 4) for i in 0..d.len() / 4]), .Room(width * n)], counts: [], x: n, y: 1, out: 1, want: some_of(want, if n < 8 { want.len() } else { 2000 }), slack: 3e-6 }
+    CudaCase { program: ichor.rows_program(width, 1e-5), given: [.Words([word(d, i * 4) for i in 0..d.len() / 4]), .Room(width * n)], counts: [], x: n, y: 1, out: 1, want: some_of(want, if n < 8 { want.len() } else { 2000 }), slack: 3e-6 }
 }
 
 /// `next` checks what goes on to the next step, and otherwise the running vectors.
@@ -74,13 +74,13 @@ pub fn join_case(width: u64, n: u64, scaled: bool, next: bool) -> CudaCase {
         for i in 0..width { scaled_.push((sums[t * width + i].to_f64() * k * before[i].to_f64()).to_f32()) }
     }
     CudaCase {
-        program: join_program(width, scaled, 1e-8, 1e-5), given: [.Words(bits_of(made)), .Words(bits_of(x)), .Room(width * n), .Words(bits_of(after)), .Words(bits_of(before))],
+        program: ichor.join_program(width, scaled, 1e-8, 1e-5), given: [.Words(bits_of(made)), .Words(bits_of(x)), .Room(width * n), .Words(bits_of(after)), .Words(bits_of(before))],
         counts: [], x: n, y: 1, out: if next { 2 } else { 1 }, want: some_of(if next { scaled_ } else { sums }, 200), slack: 3e-6,
     }
 }
 
 /// What heads.comp makes of one token's heads at `x`, in `turn` and by fixed numbers `by`.
-pub fn plain_heads(s: Heading, x: [f32], by: Vec<f32>, turn: [f32]) -> Vec<f32> {
+pub fn plain_heads(s: ichor.Heading, x: [f32], by: Vec<f32>, turn: [f32]) -> Vec<f32> {
     let out: Vec<f32> = []
     for h in 0..x.len() / s.head {
         let v: Vec<f64> = []
@@ -102,7 +102,7 @@ pub fn some_turns(head: u64, n: u64) -> Vec<f32> {
     out
 }
 /// Queries, whose tokens lie `heads * head + 64` floats apart.
-pub fn heads_case(s: Heading, heads: u64, n: u64) -> CudaCase {
+pub fn heads_case(s: ichor.Heading, heads: u64, n: u64) -> CudaCase {
     let seed: u64 = 7
     let stride = heads * s.head + 64
     let (x, by, turn) = (mixed_up(mut seed, stride * n, 3.0), mixed_up(mut seed, s.head, 2.0), some_turns(s.head, n))
@@ -112,11 +112,11 @@ pub fn heads_case(s: Heading, heads: u64, n: u64) -> CudaCase {
         for i in 0..64 { want.push((t * stride + heads * s.head + i, x[t * stride + heads * s.head + i])) }
         for i in 0..made.len() { want.push((t * stride + i, made[i])) }
     }
-    CudaCase { program: heads_program(s), given: [.Words(bits_of(x)), .Words(bits_of(by)), .Words(bits_of(turn))], counts: [stride.to_u32()], x: heads, y: n, out: 0, want, slack: 3e-6 }
+    CudaCase { program: ichor.heads_program(s), given: [.Words(bits_of(x)), .Words(bits_of(by)), .Words(bits_of(turn))], counts: [stride.to_u32()], x: heads, y: n, out: 0, want, slack: 3e-6 }
 }
 
 /// Keys, or with `second` their values, on the way to what a layer remembers, in 16 bits.
-pub fn keep_case(s: Heading, heads: u64, n: u64, second: bool) -> CudaCase {
+pub fn keep_case(s: ichor.Heading, heads: u64, n: u64, second: bool) -> CudaCase {
     let seed: u64 = 14
     let (own, stride) = (heads * s.head, heads * s.head + 64)
     let (x, v, by, turn) = (mixed_up(mut seed, stride * n, 3.0), mixed_up(mut seed, stride * n, 3.0), mixed_up(mut seed, s.head, 2.0), some_turns(s.head, n))
@@ -126,7 +126,7 @@ pub fn keep_case(s: Heading, heads: u64, n: u64, second: bool) -> CudaCase {
         for i in 0..own { want.push((t * own + i, made[i])) }
     }
     // 16 bits keep 11 digits, so a number is off by at most a 2,048th of itself.
-    CudaCase { program: heads_program(s), given: [.Words(bits_of(x)), .Words(bits_of(by)), .Words(bits_of(turn)), .Words(bits_of(v)), .Room(own * n / 2), .Room(own * n / 2)], counts: [stride.to_u32()], x: heads, y: n, out: if second { 5 } else { 4 }, want, slack: 5e-4, halves: true }
+    CudaCase { program: ichor.heads_program(s), given: [.Words(bits_of(x)), .Words(bits_of(by)), .Words(bits_of(turn)), .Words(bits_of(v)), .Room(own * n / 2), .Room(own * n / 2)], counts: [stride.to_u32()], x: heads, y: n, out: if second { 5 } else { 4 }, want, slack: 5e-4, halves: true }
 }
 
 pub fn swish_case(width: u64, n: u64) -> CudaCase {
@@ -139,14 +139,14 @@ pub fn swish_case(width: u64, n: u64) -> CudaCase {
         let z = gate[i].to_f64()
         want[i] = (up[i].to_f64() * z / (1.0 + std.f64.exp(-z))).to_f32()
     } }
-    CudaCase { program: swish_program(width), given: [.Words(bits_of(up)), .Words(bits_of(gate))], counts: [stride.to_u32()], x: parts_of(width), y: n, out: 0, want: some_of(want, 300), slack: 3e-6 }
+    CudaCase { program: ichor.swish_program(width), given: [.Words(bits_of(up)), .Words(bits_of(gate))], counts: [stride.to_u32()], x: ichor.parts_of(width), y: n, out: 0, want: some_of(want, 300), slack: 3e-6 }
 }
 
 pub fn finals_case(width: u64, n: u64) -> CudaCase {
     let seed: u64 = 9
     let x = mixed_up(mut seed, width * n, 250.0)
     let want: Vec<f32> = [(std.f64.tanh(v.to_f64() * 0.196 / 20.0) * 20.0).to_f32() for v in x]
-    CudaCase { program: finals_program(width, 0.196, 20.0), given: [.Words(bits_of(x))], counts: [], x: parts_of(width), y: n, out: 0, want: some_of(want, 300), slack: 5e-6 }
+    CudaCase { program: ichor.finals_program(width, 0.196, 20.0), given: [.Words(bits_of(x))], counts: [], x: ichor.parts_of(width), y: n, out: 0, want: some_of(want, 300), slack: 5e-6 }
 }
 
 /// The highest `best` of `x[from..to]`, by place. Equals go by place too.
@@ -169,27 +169,27 @@ priv fn scores_for(width: u64) -> Vec<f32> {
 /// The first step of choosing, and the second, which begins with what the first should give.
 pub fn lists_case(width: u64, best: u64) -> CudaCase {
     let x = scores_for(width)
-    let parts = (width + BEST_PART - 1) / BEST_PART
-    CudaCase { program: best_program(width, best, false), given: [.Words(bits_of(x)), .Room(parts * 2 * best * 2)], counts: [], x: parts, y: 2, out: 1, want: lists_of(x, width, best), slack: 0.0 }
+    let parts = (width + ichor.BEST_PART - 1) / ichor.BEST_PART
+    CudaCase { program: ichor.best_program(width, best, false), given: [.Words(bits_of(x)), .Room(parts * 2 * best * 2)], counts: [], x: parts, y: 2, out: 1, want: lists_of(x, width, best), slack: 0.0 }
 }
 /// Places are answers too. Read as floats they are tiny, so they are compared by `chosen_right`, and here only their scores.
 priv fn lists_of(x: Vec<f32>, width: u64, best: u64) -> Vec<(u64, f32)> {
-    let parts = (width + BEST_PART - 1) / BEST_PART
+    let parts = (width + ichor.BEST_PART - 1) / ichor.BEST_PART
     let want: Vec<(u64, f32)> = []
     for v: u64 in 0..2 { for p in 0..parts {
-        let these = plain_best(x, v * width + p * BEST_PART, v * width + std.num.min((p + 1) * BEST_PART, width), best)
+        let these = plain_best(x, v * width + p * ichor.BEST_PART, v * width + std.num.min((p + 1) * ichor.BEST_PART, width), best)
         for i in 0..these.len() { want.push(((v * parts + p) * best * 2 + best + i, x[these[i]])) }
     } }
     want
 }
 pub fn choose_case(width: u64, best: u64) -> CudaCase {
     let x = scores_for(width)
-    let parts = (width + BEST_PART - 1) / BEST_PART
+    let parts = (width + ichor.BEST_PART - 1) / ichor.BEST_PART
     let lists: Vec<u32> = Vec.filled(parts * 2 * best * 2, 0xffffffff)
     let want: Vec<(u64, f32)> = []
     for v: u64 in 0..2 {
         for p in 0..parts {
-            let these = plain_best(x, v * width + p * BEST_PART, v * width + std.num.min((p + 1) * BEST_PART, width), best)
+            let these = plain_best(x, v * width + p * ichor.BEST_PART, v * width + std.num.min((p + 1) * ichor.BEST_PART, width), best)
             for i in 0..these.len() {
                 let at = (v * parts + p) * best * 2 + i
                 lists[at] = (these[i] - v * width).to_u32()
@@ -199,14 +199,14 @@ pub fn choose_case(width: u64, best: u64) -> CudaCase {
         let all = plain_best(x, v * width, (v + 1) * width, best)
         for i in 0..all.len() { want.push((v * best * 2 + best + i, x[all[i]])) }
     }
-    CudaCase { program: best_program(width, best, true), given: [.Words(lists), .Room(best * 4)], counts: [], x: 1, y: 2, out: 1, want, slack: 0.0 }
+    CudaCase { program: ichor.best_program(width, best, true), given: [.Words(lists), .Room(best * 4)], counts: [], x: 1, y: 2, out: 1, want, slack: 0.0 }
 }
 /// Whether the places in `got`, from `lists_case` or `choose_case`, are the right ones, in vectors of `width`.
 pub fn chosen_right(got: Vec<u32>, width: u64, best: u64, lists: bool) -> bool {
     let x = scores_for(width)
-    let parts = if lists { (width + BEST_PART - 1) / BEST_PART } else { 1 }
+    let parts = if lists { (width + ichor.BEST_PART - 1) / ichor.BEST_PART } else { 1 }
     for v: u64 in 0..2 { for p in 0..parts {
-        let (from, to) = if lists { (v * width + p * BEST_PART, v * width + std.num.min((p + 1) * BEST_PART, width)) } else { (v * width, (v + 1) * width) }
+        let (from, to) = if lists { (v * width + p * ichor.BEST_PART, v * width + std.num.min((p + 1) * ichor.BEST_PART, width)) } else { (v * width, (v + 1) * width) }
         let these = plain_best(x, from, to, best)
         for i in 0..these.len() { if got[(v * parts + p) * best * 2 + i].to_u64() != these[i] - v * width { return false } }
     } }
@@ -224,7 +224,7 @@ pub fn lower_case(cols: u64, rows: u64, n: u64, parts: u64) -> CudaCase {
         want.push(sum.to_f32())
     } } }
     let wants: Vec<(u64, f32)> = [(i, want[i]) for i in 0..want.len()]
-    CudaCase { program: lower_program(cols, rows), given: [.Words(bits_of(a)), .Words(bits_of(x)), .Room(parts * n * rows)], counts: [n.to_u32(), parts.to_u32(), stride.to_u32()], x: std.num.max(rows / 16, 1) * parts, y: (n + 3) / 4, out: 2, want: wants, slack: 1e-4 }
+    CudaCase { program: ichor.lower_program(cols, rows), given: [.Words(bits_of(a)), .Words(bits_of(x)), .Room(parts * n * rows)], counts: [n.to_u32(), parts.to_u32(), stride.to_u32()], x: std.num.max(rows / 16, 1) * parts, y: (n + 3) / 4, out: 2, want: wants, slack: 1e-4 }
 }
 pub fn raise_case(cols: u64, rows: u64, n: u64, parts: u64) -> CudaCase {
     let seed: u64 = 13
@@ -236,18 +236,18 @@ pub fn raise_case(cols: u64, rows: u64, n: u64, parts: u64) -> CudaCase {
         for p in 0..parts { for i in 0..cols { sum += a[r * cols + i].to_f64() * x[(p * n + v) * cols + i].to_f64() } }
         want[v * stride + r] = sum.to_f32()
     } }
-    CudaCase { program: raise_program(cols, rows), given: [.Words(bits_of(a)), .Words(bits_of(x)), .Words(bits_of(y))], counts: [n.to_u32(), parts.to_u32(), stride.to_u32()], x: (rows + 63) / 64, y: (n + 15) / 16, out: 2, want: some_of(want, 400), slack: 1e-5 }
+    CudaCase { program: ichor.raise_program(cols, rows), given: [.Words(bits_of(a)), .Words(bits_of(x)), .Words(bits_of(y))], counts: [n.to_u32(), parts.to_u32(), stride.to_u32()], x: (rows + 63) / 64, y: (n + 15) / 16, out: 2, want: some_of(want, 400), slack: 1e-5 }
 }
 
-pub fn a_heading() -> Heading { Heading { head: 128, keep: false, scaled: true, turned: true, apart: false, eps: 1e-5 } }
+pub fn a_heading() -> ichor.Heading { ichor.Heading { head: 128, keep: false, scaled: true, turned: true, apart: false, eps: 1e-5 } }
 
 /// Every step with small numbers, for the paper card and for a real one.
 pub fn step_cases() -> Vec<CudaCase> {
     let h = a_heading()
     [
         norm_case(6656, 2), norm_case(96, 3), rows_case(6656, 2), rows_case(512, 3), join_case(6656, 1, true, true), join_case(6656, 1, true, false), join_case(128, 3, false, true),
-        heads_case(h, 3, 2), heads_case(Heading { apart: true, ..h }, 2, 2), heads_case(Heading { turned: false, ..h }, 2, 1), heads_case(Heading { head: 32, scaled: false, ..h }, 2, 2),
-        keep_case(Heading { keep: true, ..h }, 2, 3, false), keep_case(Heading { keep: true, ..h }, 2, 3, true),
+        heads_case(h, 3, 2), heads_case(ichor.Heading { apart: true, ..h }, 2, 2), heads_case(ichor.Heading { turned: false, ..h }, 2, 1), heads_case(ichor.Heading { head: 32, scaled: false, ..h }, 2, 2),
+        keep_case(ichor.Heading { keep: true, ..h }, 2, 3, false), keep_case(ichor.Heading { keep: true, ..h }, 2, 3, true),
         swish_case(1248, 2), finals_case(1184, 2),
         lists_case(9000, 1), lists_case(5000, TOPS), choose_case(9000, 1), choose_case(9000, TOPS),
         lower_case(1664, 16, 5, 2), lower_case(1664, 4, 3, 3), lower_case(256, 32, 1, 1), raise_case(16, 128, 5, 2), raise_case(4, 96, 18, 1), raise_case(32, 64, 1, 1),

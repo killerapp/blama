@@ -43,18 +43,18 @@ priv fn moving_talk() -> Vec<DraftTurn> {
 }
 
 /// What the drafter makes of each turn on the paper NVIDIA card.
-priv fn paper_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Cudas, std.sys.Stdio } fails { GpuFailure, Fault } {
+priv fn paper_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { ichor.Cudas, std.sys.Stdio } fails { ichor.GpuFailure, Fault } {
     let (m, r, d) = draft_pair()
-    let c = Cuda.on_paper()
-    let by = c.splitter()?
-    let out = c.join(by, d, [m.out])?
+    let c = ichor.Cuda.on_paper()
+    let by = splitter(mut c)?
+    let out = join(mut c, by, d, [m.out])?
     let weighers = c.weighers([(512, 300)], 0, .Blocks(1))?
     let packed = c.span(1 << 18)?
     // The model's weight step may read past the last vector, and mustn't care what is there.
     c.fill(packed, 0, 0x5a5a5a5a, packed.size / 4)?
-    let a = c.attach(move r, d, m, d, 12)?
-    let talks: Vec<CudaTalk> = [c.new_talk(m.shape, [], 128, 64, false)?]
-    talks[0].draft = [c.draft_past(a)?]
+    let a = attach(mut c, move r, d, m, d, 12)?
+    let talks: Vec<CudaTalk> = [new_talk(mut c, m.shape, [], 128, 64, false)?]
+    talks[0].draft = [draft_past(mut c, a)?]
     let x = c.span(12 * 512 * 4)?
     let card = Follower.new()?
     let found: Vec<Vec<f32>> = []
@@ -65,13 +65,13 @@ priv fn paper_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Cudas, std.
             let these: Vec<f32> = []
             for v in 0..t.n { these.append_copy(std.slice.to_vec(taps[(v * 3 + l) * 512..(v * 3 + l + 1) * 512])) }
             c.write_f32(x, 0, these)?
-            c.tap(a, l, x.at, t.n)?
+            tap(mut c, a, l, x.at, t.n)?
         }
-        c.inform(mut a, mut talks, [Bunch { who: 0, start: t.start, n: t.n, before: t.before.clone() }])?
+        inform(mut c, mut a, mut talks, [Bunch { who: 0, start: t.start, n: t.n, before: t.before.clone() }])?
         let next = t.start + if t.taken.len() > 0 { 1 + t.taken.len() } else { t.n }
-        if t.taken.len() > 0 { c.settle(a, talks[0].draft[0], t.start, t.taken)? }
+        if t.taken.len() > 0 { settle(mut c, a, talks[0].draft[0], t.start, t.taken)? }
         if t.count == 0 { continue }
-        assert c.consider(mut a, talks[0].draft[0], m, d, weighers, out, packed.at, t.last, next, t.count)? == t.count
+        assert consider(mut c, mut a, talks[0].draft[0], m, d, weighers, out, packed.at, t.last, next, t.count)? == t.count
         card.follow(mut c)?
         let (at, _) = a.found_at()
         let one = card.memory.floats(at, t.count * 32)?
@@ -82,7 +82,7 @@ priv fn paper_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Cudas, std.
 }
 
 /// The same through Vulkan.
-priv fn vulkan_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Native, std.sys.Stdio } fails { GpuFailure } {
+priv fn vulkan_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Native, std.sys.Stdio } fails { ichor.GpuFailure } {
     let (m, r, d) = draft_pair()
     let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [])?
     g.attach(move r, d)?
@@ -111,7 +111,7 @@ priv fn vulkan_drafts(turns: Vec<DraftTurn>) -> Vec<Vec<f32>> needs { Native, st
 }
 
 /// Whether both find the same, but for rounding.
-priv fn drafts_agree(turns: Vec<DraftTurn>) -> bool needs { Native, CudaCall, std.sys.Stdio } fails { GpuFailure, Fault } {
+priv fn drafts_agree(turns: Vec<DraftTurn>) -> bool needs { Native, ichor.CudaCall, std.sys.Stdio } fails { ichor.GpuFailure, Fault } {
     let (mine, good) = (paper_drafts(turns)?, vulkan_drafts(turns)?)
     let right = mine.len() == good.len() && good.len() > 0
     for i in 0..good.len() {
@@ -133,22 +133,22 @@ priv fn drafts_agree(turns: Vec<DraftTurn>) -> bool needs { Native, CudaCall, st
 }
 
 test "the drafter finds the same through CUDA as through Vulkan after guesses that branch" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call, CudaCall } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, Call, ichor.CudaCall } {
+        let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
         if cards.len() > 0 { assert drafts_agree(branching_talk())? }
     } }
 }
 
 test "the drafter finds the same through CUDA as through Vulkan once its memory has moved" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call, CudaCall } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, Call, ichor.CudaCall } {
+        let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
         if cards.len() > 0 { assert drafts_agree(moving_talk())? }
     } }
 }
 
 /// Reads two prompts and guesses after each, on the paper NVIDIA card or through Vulkan. Answers the drafter's scores
 /// for the likeliest token of each place, and those guesses.
-priv fn whole_rounds(cuda: bool) -> (Vec<f32>, Vec<u32>) needs { Native, CudaCall, std.sys.Stdio, std.test.Asserts } fails { GpuFailure, Fault } {
+priv fn whole_rounds(cuda: bool) -> (Vec<f32>, Vec<u32>) needs { Native, ichor.CudaCall, std.sys.Stdio, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
     let (m, r, d) = draft_pair()
     let (scores, ids): (Vec<f32>, Vec<u32>) = ([], [])
     let start: u64 = 0
@@ -156,7 +156,7 @@ priv fn whole_rounds(cuda: bool) -> (Vec<f32>, Vec<u32>) needs { Native, CudaCal
     let others: Vec<Gpu> = []
     let f = Follower.new()?
     if cuda {
-        let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, .Blocks(1))?
+        let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 64, false, .Blocks(1))?
         g.attach(move r, d, m, d)?
         g.c.fill(g.work, g.spots.packed * 4, 0x5a5a5a5a, g.spots.tops - g.spots.packed)?
         on_card.push(move g)
@@ -200,8 +200,8 @@ priv fn whole_rounds(cuda: bool) -> (Vec<f32>, Vec<u32>) needs { Native, CudaCal
 }
 
 test "the drafter gets the same from a whole pass through CUDA as through Vulkan" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call, CudaCall } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
+    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, Call, ichor.CudaCall } {
+        let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
         if cards.len() == 0 { return }
         let ((mine, ids), (good, right)) = (whole_rounds(true)?, whole_rounds(false)?)
         // This pass rounds the model's vectors to 8 bits, and Vulkan's here to 16, which makes up to 7 percent. Mistakes in
@@ -228,9 +228,9 @@ test "the texts of the drafter's small steps" {
 }
 
 /// What the drafter finds after a prompt and a round in each of two conversations. With `together`, both rounds are one batch.
-priv fn two_with_drafter(together: bool) -> Vec<Vec<f32>> needs { Cudas, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { GpuFailure, Fault } {
+priv fn two_with_drafter(together: bool) -> Vec<Vec<f32>> needs { ichor.Cudas, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
     let (m, r, d) = draft_pair()
-    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, .Token)?
+    let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 64, false, .Token)?
     g.attach(move r, d, m, d)?
     assert g.open_talk(64)? == 1
     g.c.fill(g.work, g.spots.packed * 4, 0x5a5a5a5a, g.spots.tops - g.spots.packed)?
@@ -269,9 +269,9 @@ priv fn two_with_drafter(together: bool) -> Vec<Vec<f32>> needs { Cudas, std.sys
 
 /// What conversation 0 and its drafter remember after a round in which guesses that branch came true. With `between`, another conversation
 /// reads before those are moved side by side, is put away in the attic, reads something else and is brought back.
-priv fn left_untidy(between: bool) -> Vec<Vec<u32>> needs { Cudas, std.test.Asserts } fails { GpuFailure, Fault } {
+priv fn left_untidy(between: bool) -> Vec<Vec<u32>> needs { ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
     let (m, r, d) = draft_pair()
-    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, .Token)?
+    let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 64, false, .Token)?
     g.attach(move r, d, m, d)?
     g.attic = Attic.new(1 << 26, 8)
     assert g.open_talk(64)? == 1
@@ -292,7 +292,7 @@ priv fn left_untidy(between: bool) -> Vec<Vec<u32>> needs { Cudas, std.test.Asse
         let _ = g.read_tokens(m, d, others, 0, false, true)?
         let prompt = theirs.clone()
         prompt.push(299)
-        let .Some((id, n)) = g.attic.best(prompt, m.shape.window) else { fail GpuFailure { what: "not in the attic" } }
+        let .Some((id, n)) = g.attic.best(prompt, m.shape.window) else { fail ichor.GpuFailure { what: "not in the attic" } }
         g.recall_talk(id, n)?
         assert g.talks[0].untidy is .Some(_) && g.talks[1].untidy is .None
         g.now = 0
@@ -307,13 +307,13 @@ priv fn left_untidy(between: bool) -> Vec<Vec<u32>> needs { Cudas, std.test.Asse
 priv fn some_ids(from: u64, n: u64) -> Vec<u32> { [((from + i * 37) % 300).to_u32() for i in 0..n] }
 
 test "guesses that came true wait for their conversation while another one runs, is put away and comes back" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, Call, ichor.CudaCall } {
         assert left_untidy(true)? == left_untidy(false)?
     } }
 }
 
 test "the drafter remembers two conversations read together as it does each alone" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, Call, ichor.CudaCall } {
         let (both, alone) = (two_with_drafter(true)?, two_with_drafter(false)?)
         for who: u64 in 0..2 {
             let far = apart(both[who], alone[who])
