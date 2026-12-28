@@ -35,6 +35,9 @@ jobs:
       - name: Run it
         run: |
           pip install gguf numpy pillow
+          # tools/pictures.py makes its test films with ffmpeg, which the build machine does not come with.
+          choco install ffmpeg --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           python tools/compare.py .\blama.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python tools/calls.py .\blama.exe
