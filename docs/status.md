@@ -80,6 +80,16 @@ One person got 162 tokens a second here (llama.cpp 124), two asking at once got 
 
 Read these with care. At Glimmer's own temperature of 1.0, which both servers use when an app names none, the lead in writing is smaller: 1.2 to 1.3 times instead of 1.2 to 1.5, from ten tries of each task. For code and tables single tries overlapped there. llama.cpp kept 8 to 16 processor cores busy while reading, though its log shows all layers on the card. Other builds or settings may be faster. The two word their replies differently, and some words are easier to guess, so writing speed is partly luck. These replies were written at the thinking effort `low`; a server starts at `xhigh`, which means more to write for each reply. The later build `a947221`, made with Blood 0.0.25, was as fast as `72bc69a` the same day. Nobody else has repeated this.
 
+## Where blama isn't ahead
+
+From the same comparison on the RTX 4090 on 27 December 2026.
+
+- Pictures are hardly faster than with llama.cpp. The first token for a new picture of 224, 448 and 896 pixels square came after 0.18, 0.26 and 0.64 s, against 0.22, 0.28 and 0.69. The middle one is too close to call.
+- Small print shows no lead either way. blama answered 24 of 24 questions about a page of it and llama.cpp 22, but that was the same question missed twice.
+- At Glimmer's own temperature of 1.0, single tries of writing code and tables overlapped.
+- With four people asking at once, the wait for a first token was no shorter.
+- blama runs far fewer models than llama.cpp, and Ichor only Glimmer in Q4_K.
+
 ## What doesn't work
 
 - Sound. Glimmer has no part that hears.
