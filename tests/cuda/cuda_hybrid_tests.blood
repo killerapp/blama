@@ -126,7 +126,7 @@ test "Q6_K crosses to the card in another order" {
 }
 
 test "a hybrid Nemotron on the paper NVIDIA card gives the processor's scores" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let (m, d) = small_hybrid()
         let s = m.shape
         let g = CudaHybrid.open(Cuda.on_paper(), m, d.view_of(), 64)?
@@ -231,14 +231,14 @@ test "the reading step with 64 vectors to a group" {
     let y = card.room(vectors * rows * 4)
     card.launch((2, 2, 1), (p.threads, 1, 1), p.shared, [weights, card.give(halves.view_of()), y, rows, vectors, rows])?
     let got = card.floats(y, vectors * rows)?
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let want = mul(d.view_of(), t, x, vectors)
         assert off_on_average(got, want) < 0.01
     } }
 }
 
 test "the hybrid steps' timing runs through on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let c = Cuda.on_paper()
         c.time_hybrid()?
         c.close()?

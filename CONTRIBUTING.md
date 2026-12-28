@@ -13,7 +13,7 @@ There is no Mac build yet, and nobody has tried one. These are the steps, and th
 
 ## What we don't take on
 
-blama is for CUDA and, later, Macs. AMD, Intel and older NVIDIA cards, and other model families, are what llama.cpp is for. The Vulkan engine stays in the program for now, but isn't supported, so please ask before you work on it.
+blama is for CUDA and, later, Macs. AMD, Intel and older NVIDIA cards, and other model families, are what llama.cpp is for.
 
 ## Sponsor it
 
@@ -21,7 +21,7 @@ No time to write code? [Sponsor blama on GitHub](https://github.com/sponsors/kil
 
 ## Try another card
 
-Ichor has only run on an RTX 4090. If you have an RTX 30, 40 or 50, or a workstation card of those generations, this checks every program on it and needs no model:
+Ichor has only run on an RTX 4090 and an RTX A6000. If you have an RTX 30, 40 or 50, or a workstation card of those generations, this checks every program on it and needs no model:
 
 ```sh
 ./blama --bench-cuda 0
@@ -41,7 +41,6 @@ python tools/works.py ./blama
 - Say what you ran, and on which system and card. "Not tried on a card" is a fine answer, a guess isn't.
 - When you give a speed, give the card, the model, the options, the length of the prompt and the number of runs.
 - After changing an option or a route, change the documentation too. `python tools/docs.py` finds what no longer matches.
-- After changing a shader, run `shaders/build.sh`.
 - blama is under the MIT License, and so is what you add to it. What follows ninfer in `cuda_read.blood` and `cuda_few.blood` stays under the Apache License 2.0 ([LICENSE-ninfer](LICENSE-ninfer)).
 
 ## With a coding agent

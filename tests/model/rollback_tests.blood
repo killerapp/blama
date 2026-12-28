@@ -5,14 +5,18 @@
 /// (`Kept.take` and `Kept.place`); the rest follows `Ahead.read`, `Memory.rewind` and `Gpu.guess`.
 ///
 /// It is a proof for these small sizes, not for all: the code compares positions and never looks at how
-/// large they are, but that step isn't proved here. "guesses leave no trace on the card" runs the shaders.
+/// large they are, but that step isn't proved here.
 namespace blama
 
 /// A memory for few enough tokens that a short conversation overflows it.
 priv const SMALL_WINDOW: u64 = 2
+
 priv const SMALL_ROOM: u64 = 7
+
 priv const MOST_GUESSES: u64 = 2
+
 priv const LONG_TALK: u64 = 10
+
 /// Stands for what must not be looked at. No token is remembered as this.
 priv const JUNK: u32 = 1
 
@@ -132,95 +136,6 @@ test "the walk notices when a step is left out" {
         verify.breaks("still counting from the old start", converse(.NoRestart), op: .Some("drafter"), kind: .Some(.Custom("sees a wrong guess"))),
         verify.breaks("moved after writing", converse(.DrafterFirst), op: .Some("drafter"), kind: .Some(.Custom("sees a wrong guess"))),
     ])
-}
-
-/// The shaders themselves, on the first card Vulkan offers: rounds that go wrong in different ways, or
-/// none at all, must not change a bit of what comes next. The conversation is long enough for the
-/// model's window and the drafter's to hide its start. Passes without checking when there is no card.
-test "guesses leave no trace on the card" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
-        if cards.len() == 0 { return }
-        let none: Vec<Vec<u32>> = []
-        let clean = rest_of_talk(none)?
-        assert clean.len() > 0
-        assert rest_of_talk([[250, 17, 3, 99, 250, 41, 8, 299, 2]])? == clean
-        assert rest_of_talk([[12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12], [77], [5, 6, 7, 8]])? == clean
-    } }
-}
-
-/// Reads 40 tokens, then guesses that are all wrong, a round for each of `wrong`, and answers the bits of
-/// everything after: the drafter's guesses, the scores of a round that keeps them, and the next guesses.
-priv fn rest_of_talk(wrong: Vec<Vec<u32>>) -> Vec<u32> needs { Native, std.sys.Stdio } fails { GpuFailure } {
-    let (m, r, d) = small_pair()
-    let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [])?
-    g.attach(move r, d)?
-    let text: Vec<u32> = []
-    for i: u32 in 0..41 { text.push((i * 37 + 11) % 300) }
-    let _ = g.read(m, rows_of(m, d, text[0..40]), 0, 40, false, [])?
-    // The last token is sure, but not read yet. Every round reads it again.
-    let sure = text[40]
-    for bad in wrong {
-        let _ = g.guess(m, d, sure, 40, bad.len())?
-        let batch: Vec<u32> = [sure]
-        for t in bad { batch.push(t) }
-        let _ = g.read(m, rows_of(m, d, batch[0..batch.len()]), 40, batch.len(), true, [])?
-    }
-    let out: Vec<u32> = []
-    let batch: Vec<u32> = [sure]
-    for t in g.guess(m, d, sure, 40, 9)? { out.push(t); batch.push(t) }
-    for v in g.read(m, rows_of(m, d, batch[0..batch.len()]), 40, batch.len(), true, [])? { out.push(v.to_bits()) }
-    for t in g.guess(m, d, 5, 40 + batch.len(), 9)? { out.push(t) }
-    out
-}
-
-/// Guesses that branch must come out as if the right ones had been the only ones: in what follows each of them,
-/// and in everything after the round. The window of the model ends among the new tokens here.
-test "a branch that comes true leaves no trace of the others" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
-        if cards.len() == 0 { return }
-        let (scores, guesses) = after_branches([12, 250, 77, 8, 141], [0, 0, 1, 2, 3, 4], [1, 2, 3, 4, 5])?
-        let ways: Vec<(Vec<u32>, Vec<u64>, Vec<u64>)> = [
-            // The right ones last, first but for one, and mixed with others that follow them.
-            ([99, 5, 12, 250, 77, 8, 141], [0, 0, 1, 0, 3, 4, 5, 6], [3, 4, 5, 6, 7]),
-            ([12, 99, 250, 77, 8, 141, 3], [0, 0, 0, 1, 3, 4, 5, 6], [1, 3, 4, 5, 6]),
-            ([12, 7, 250, 9, 9, 77, 10, 8, 11, 41, 141], [0, 0, 0, 1, 1, 3, 3, 2, 6, 6, 8, 8], [1, 3, 6, 8, 11]),
-        ]
-        for (batch, before, taken) in ways {
-            let (these, next) = after_branches(batch, before, taken)?
-            assert these.len() == scores.len()
-            // Sums are made in another order, so the last digits may differ. With 16-bit floats that is up to 0.2%.
-            // Without tidying up, they are off by more than their usual size.
-            assert apart(these, scores) < 0.005
-            assert next == guesses
-        }
-    } }
-}
-
-/// Reads 40 tokens, then a sure one with `batch` after it, of which those at `taken` come true. Answers the
-/// scores after the sure one and after each of these, those of another round, and what the drafter guesses then.
-priv fn after_branches(batch: Vec<u32>, before: Vec<u64>, taken: Vec<u64>) -> (Vec<f32>, Vec<u32>) needs { Native, std.sys.Stdio } fails { GpuFailure } {
-    let (m, r, d) = small_pair()
-    let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [])?
-    g.attach(move r, d)?
-    let text: Vec<u32> = []
-    for i: u32 in 0..41 { text.push((i * 37 + 11) % 300) }
-    let _ = g.read(m, rows_of(m, d, text[0..40]), 0, 40, false, [])?
-    let all: Vec<u32> = [text[40]]
-    all.append_copy(batch)
-    g.before = before.clone()
-    let rows = g.read(m, rows_of(m, d, all[0..all.len()]), 40, all.len(), true, [])?
-    g.before = []
-    g.keep(40, taken)
-    let out = std.slice.to_vec(rows[0..300])
-    for t in taken { out.append_copy(std.slice.to_vec(rows[t * 300..(t + 1) * 300])) }
-    let next = 41 + taken.len()
-    let guesses = g.guess(m, d, 55, next, 9)?
-    let more: Vec<u32> = [55, 201, 14]
-    out.append_copy(g.read(m, rows_of(m, d, more[0..3]), next, 3, true, [])?)
-    guesses.append_copy(g.guess(m, d, 5, next + 3, 9)?)
-    (out, guesses)
 }
 
 test "more guesses than places are taken only where they are worth it" {

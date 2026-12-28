@@ -59,7 +59,7 @@ priv fn small_eyes(width: u64, hidden: u64, head: u64, layers: u64, side: u64, k
     let joins = [some_matrix(mut seed, mut d, last, 320, width * 4), some_matrix(mut seed, mut d, last, 320, 320), some_matrix(mut seed, mut d, last, 256, 320)]
     let e = Eyes {
         layers: move all, width, hidden, heads: width / head, head, eps: 1e-5, patch: 4, side, cells: mixed_up(mut seed, width * 96, 0.2), cell: 96, spots: mixed_up(mut seed, side * side * width, 1.0), turned: false,
-        first: some_level(mut seed, width), last: some_level(mut seed, width), joins, most: 20, film: FilmRules { tokens: 4, frames: 8, pooled }, scratch: "", exact: std.u64.MAX,
+        first: some_level(mut seed, width), last: some_level(mut seed, width), joins, most: 20, film: FilmRules { tokens: 4, frames: 8, pooled }, scratch: "",
     }
     (move e, move d)
 }
@@ -87,7 +87,7 @@ priv fn in_full(e: Eyes, d: Vec<u8>) -> (Eyes, Vec<u8>) {
 
 /// Looks at `many` on the paper card and on the processor, and answers the largest difference next to how far the
 /// processor's numbers spread.
-priv fn gazed_apart(e: Eyes, d: Vec<u8>, many: Vec<Shown>) -> f64 needs { Cudas, Call, std.tasks.Tasks, std.test.Asserts } fails { Fault, GpuFailure } {
+priv fn gazed_apart(e: Eyes, d: Vec<u8>, many: Vec<Shown>) -> f64 needs { Cudas, std.tasks.Tasks, std.test.Asserts } fails { Fault, GpuFailure } {
     assert e.not_for_cuda() is .None
     let c = Cuda.on_paper()
     let v = c.watch_pictures(e)?
@@ -117,20 +117,20 @@ priv fn gazed_apart(e: Eyes, d: Vec<u8>, many: Vec<Shown>) -> f64 needs { Cudas,
 }
 
 test "a picture on the paper NVIDIA card gives what the processor sees" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         // The limit of tools/pictures.py, which holds Vulkan against the processor.
         let (e, d) = small_eyes(256, 512, 64, 2, 4, .Q4_1, false)
         assert gazed_apart(e, d, [small_picture(6, 4, 5)])? < 0.005
     } }
 }
 test "pictures of other formats and sizes together on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let (e, d) = small_eyes(384, 768, 96, 1, 3, .Q8_0, false)
         assert gazed_apart(e, d, [small_picture(4, 4, 6), small_picture(2, 6, 7)])? < 0.005
     } }
 }
 test "two pairs of a video's frames on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let (e, d) = small_eyes(256, 512, 32, 2, 4, .F32, true)
         let many: Vec<Shown> = []
         for seed: u64 in [8u64, 9] {
