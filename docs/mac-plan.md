@@ -11,7 +11,6 @@ Written 27 December 2026. The goal is an engine for Apple silicon, written in Bl
 Not chosen:
 
 - **Calling MLX through [mlx-c](https://github.com/ml-explore/mlx-c).** It would be quicker to start. But users would need a C++ library, it isn't written in Blood, and MLX has its own way of packing weights, so GGUF files would have to be converted.
-- **The Vulkan engine on [MoltenVK](https://github.com/KhronosGroup/MoltenVK).** Nobody has tried it, and the Vulkan engine [isn't supported](../CONTRIBUTING.md#what-we-dont-take-on), so this would lean on code that is not kept up.
 
 ## What is known
 
@@ -56,7 +55,7 @@ One project that writes its own Metal kernels, [BaseRT](https://arxiv.org/html/2
 
 ## How it plugs in
 
-Today `Memory` holds a Vulkan engine or a CUDA engine, and `guess.blood`, `judge.blood`, `eyes.blood` and others ask `if mem.cuda.len() > 0`. A third engine should not add a third branch in each place. First give the engines one shared shape (read tokens, guess, branch, keep, score, hold several conversations), and put Ichor behind it. The existing tests cover this without a card.
+Today `Memory` holds the CUDA engine or none, and `guess.blood`, `judge.blood`, `eyes.blood` and others ask `if mem.cuda.len() > 0`. A second engine should not add a second branch in each place. First give the engines one shared shape (read tokens, guess, branch, keep, score, hold several conversations), and put Ichor behind it. The existing tests cover this without a card.
 
 New files would start with `metal`: the driver calls, the program writer, the weight step, attention, the pass, the drafter. As with Ichor, the engine asks the chip questions with known answers at every start, and says why if it can't use it.
 

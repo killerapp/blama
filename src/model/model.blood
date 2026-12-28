@@ -249,22 +249,20 @@ priv fn Model.times(m: Model, d: [u8], y: Layer, part: Spot, t: Tensor, x: [f32]
 
 /// Everything the model remembers of the conversation so far.
 ///
-/// Layers that run on a GPU keep their part there. Room on a GPU is for one conversation, so a
-/// `Memory` that has a GPU is rewound and used again, not replaced. `gpu` holds one GPU or none, and so does `cuda`, which has all
-/// layers on an NVIDIA card. Only one of them is ever there. Next to `cuda` there may be `looker`, a GPU that only looks
-/// at pictures.
-pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>>, pub gpu: Vec<Gpu>, pub cuda: Vec<CudaModel>, pub looker: Vec<Gpu>, pub recurrent: Vec<Trace> }
+/// A card keeps its own part, and room on it is for the conversations it holds, so a `Memory` with a card is rewound and used again,
+/// not replaced. `cuda` holds one NVIDIA card with all layers, or none.
+pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>>, pub cuda: Vec<CudaModel>, pub recurrent: Vec<Trace> }
 
-pub fn Memory.new(m: Model, move gpu: Vec<Gpu>) -> Memory {
+pub fn Memory.new(m: Model) -> Memory {
     let keys: Vec<Vec<f32>> = []
     let values: Vec<Vec<f32>> = []
     for _i in 0..m.shape.layers { keys.push([]); values.push([]) }
     let recurrent = if m.hybrid.len() > 0 { m.hybrid[0].fresh() } else { [] }
-    Memory { len: 0, keys, values, gpu: move gpu, cuda: [], looker: [], recurrent }
+    Memory { len: 0, keys, values, cuda: [], recurrent }
 }
 
 /// Whether a card does the last layers, and so answers with the likeliest tokens.
-pub fn Memory.on_card(mem: Memory) -> bool { mem.gpu.len() + mem.cuda.len() > 0 }
+pub fn Memory.on_card(mem: Memory) -> bool { mem.cuda.len() > 0 }
 
 /// Which conversation it is at. Only `CudaModel` can hold several.
 pub fn Memory.who(mem: Memory) -> u64 { if mem.cuda.len() > 0 { mem.cuda[0].now } else { 0 } }
@@ -276,19 +274,17 @@ pub fn Memory.turn_to(mut mem: Memory, who: u64) {
     mem.len = mem.cuda[0].talks[who].len
 }
 
-/// See `Gpu.keep`.
+/// See `CudaModel.keep`.
 pub fn Memory.keep(mut mem: Memory, start: u64, taken: Vec<u64>) {
-    if mem.gpu.len() > 0 { mem.gpu[0].keep(start, taken) }
     if mem.cuda.len() > 0 { mem.cuda[0].keep(start, taken) }
 }
-/// How the next `read` answers: see `brief` and `before` in `Gpu`.
+/// How the next `read` answers: see `brief` and `before` in `CudaModel`.
 pub fn Memory.ask(mut mem: Memory, brief: u64, before: Vec<u64>) {
-    if mem.gpu.len() > 0 { mem.gpu[0].brief = brief; mem.gpu[0].before = before.clone() }
     if mem.cuda.len() > 0 { mem.cuda[0].brief = brief; mem.cuda[0].before = before.clone() }
 }
 /// Every score after the `i`th token the last `read` answered for.
 pub fn Memory.row(mut mem: Memory, m: Model, i: u64) -> Vec<f32> needs { Native, CudaCall } fails { GpuFailure } {
-    if mem.cuda.len() > 0 { mem.cuda[0].row(i)? } else { mem.gpu[0].row(m, i)? }
+    mem.cuda[0].row(i)?
 }
 
 /// Forgets everything after the first `n` tokens. A GPU just writes over what it forgot. If it no longer has what
@@ -301,7 +297,7 @@ pub fn Memory.rewind(mut mem: Memory, m: Model, n: u64) -> u64 {
         mem.len = 0
         return 0
     }
-    let n = if mem.gpu.len() > 0 { mem.gpu[0].forget.rewind(n) } else if mem.cuda.len() > 0 { mem.cuda[0].talks[mem.cuda[0].now].past.forget.rewind(n) } else { n }
+    let n = if mem.cuda.len() > 0 { mem.cuda[0].talks[mem.cuda[0].now].past.forget.rewind(n) } else { n }
     let w = m.shape.kv_heads * m.shape.head
     for l in 0..mem.keys.len() { mem.keys[l].truncate(n * w); mem.values[l].truncate(n * w) }
     mem.len = n
@@ -310,7 +306,6 @@ pub fn Memory.rewind(mut mem: Memory, m: Model, n: u64) -> u64 {
 
 /// Marks this point of the conversation as one to go back to, such as the end of a prompt.
 pub fn Memory.mark(mut mem: Memory) {
-    if mem.gpu.len() > 0 { mem.gpu[0].forget.mark(mem.len) }
     if mem.cuda.len() > 0 { mem.cuda[0].talks[mem.cuda[0].now].past.forget.mark(mem.len) }
 }
 
@@ -396,15 +391,10 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, 
     let kw = s.kv_heads * s.head
     let start = mem.len
     let x: Vec<f32> = []
-    if mem.gpu.len() > 0 {
-        if n > 0 && std.slice.to_vec(tokens) == mem.gpu[0].prompt.coming && mem.gpu[0].prompt.ready.len() == n * s.width { std.mem.swap(mut x, mut mem.gpu[0].prompt.ready) }
-        mem.gpu[0].prompt.ready = []
-        mem.gpu[0].prompt.coming = coming.clone()
-    }
     // An NVIDIA card makes the vectors itself, unless there are pictures among them.
     let there = mem.cuda.len() > 0 && mem.cuda[0].knows(m, tokens)
     if x.len() == 0 && !there { m.embed_all(d, tokens, mut x) }
-    let here: u64 = if mem.gpu.len() > 0 { mem.gpu[0].first } else if mem.cuda.len() > 0 { 0 } else { s.layers }
+    let here: u64 = if mem.cuda.len() > 0 { 0 } else { s.layers }
     if m.hybrid.len() > 0 { m.hybrid[0].pass(d, s, mut x, n, start, mut mem.recurrent) }
     for l in 0..here {
         let y = m.layers.get_view(l)
@@ -456,9 +446,7 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, 
         axpy(mut x.items.slice_mut(0, n * s.width), 1.0, down)
     }
     mem.len = start + n
-    let scores: Vec<f32> = if mem.gpu.len() > 0 {
-        mem.gpu[0].read(m, x, start, n, all, d)?
-    } else if mem.cuda.len() > 0 {
+    let scores: Vec<f32> = if mem.cuda.len() > 0 {
         if there { mem.cuda[0].read_tokens(m, d, tokens, start, all, coming.len() > 0)? } else { mem.cuda[0].read(m, x, start, n, all, coming.len() > 0)? }
     } else {
         let from: u64 = if all { 0 } else { n - 1 }
@@ -623,19 +611,15 @@ pub fn random_step(seed: u64) -> u64 {
 
 /// Times every step on the card from now on.
 pub fn Memory.watch(mut mem: Memory) needs { Native, CudaCall } fails { GpuFailure } {
-    if mem.gpu.len() > 0 { mem.gpu[0].watch()? }
     if mem.cuda.len() > 0 { mem.cuda[0].c.time_steps()? }
-    if mem.looker.len() > 0 { mem.looker[0].watch()? }
 }
 /// The same as `spent`, for looking at pictures.
 pub fn Memory.spent_looking(mut mem: Memory) -> Vec<(str, u64)> needs { Native, CudaCall } fails { GpuFailure } {
     if mem.cuda.len() > 0 && mem.cuda[0].gaze.len() > 0 { return mem.spent()? }
-    if mem.looker.len() > 0 { return mem.looker[0].spent() }
-    if mem.gpu.len() > 0 { mem.gpu[0].spent() } else { [] }
+    []
 }
 /// Nanoseconds spent on each kind of step since the last time this was asked.
 pub fn Memory.spent(mut mem: Memory) -> Vec<(str, u64)> needs { Native, CudaCall } fails { GpuFailure } {
-    if mem.gpu.len() > 0 { return mem.gpu[0].spent() }
     let spent: Vec<(str, u64)> = []
     if mem.cuda.len() > 0 { mem.cuda[0].c.add_up()?; std.mem.swap(mut spent, mut mem.cuda[0].c.spent) }
     spent

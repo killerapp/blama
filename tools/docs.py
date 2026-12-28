@@ -63,11 +63,18 @@ def main():
     listed = {(m, r) for m, r in re.findall(r'^\| (GET|POST) \| `([^`]+)` \|', read('docs/api.md'), re.M)}
     if not routes: bad.append('serve.blood no longer lists its routes the way this looks for them')
     bad += [f'docs/api.md: {m} {r} is missing' for m, r in sorted(routes - listed)] + [f'docs/api.md: {m} {r} is not in the program' for m, r in sorted(listed - routes)]
+    built = re.search(r'^\s*version: "([^"]+)"', read('package.blood'), re.M)[1]
+    said = re.search(r'VERSION: str = "([^"]+)"', read('src/main.blood'))[1]
+    if said != built: bad.append(f'src/main.blood says version {said}, package.blood {built}')
     # The speeds on the website are those of the documentation.
     pairs = lambda pattern, text: [(name.lower(), int(a.replace(',', '')), int(b.replace(',', ''))) for name, a, b in re.findall(pattern, text, re.M)]
     table = pairs(r'^\| ([^|]+) \| ([\d,]+) \| ([\d,]+) \|$', read('docs/status.md'))
     shown = pairs(r"\['([^']+)', (\d+), (\d+)\]", read('site/index.html'))
     if not table or shown != table: bad.append(f'site/index.html: the speeds are {shown}, but docs/status.md has {table}')
+    # So are the testers' tables.
+    told = [r for r in re.findall(r'^\| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$', read('docs/status.md').replace('**', ''), re.M) if r[0] != 'Scene' and '---' not in r[0]]
+    tested = re.findall(r'<tr><td>(.+?)</td><td>(.+?)</td><td>(.+?)</td><td>(.+?)</td></tr>', re.sub('</?b>', '', read('site/index.html')))
+    if not told or told != tested: bad.append(f"site/index.html: the testers' tables differ from docs/status.md: {sorted({*told} ^ {*tested})}")
     drawn = pairs(r'^data-speed="([^"]+?),(\d+),(\d+)"', read('docs/images/speed.svg').replace('<g ', '\n'))
     if drawn != table: bad.append(f'docs/images/speed.svg: the speeds are {drawn}, but docs/status.md has {table}')
     print('\n'.join(bad) if bad else f'{len(pages)} pages match the program: {len(known)} options, {len(routes)} routes')

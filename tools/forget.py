@@ -1,9 +1,8 @@
 """Tests long conversations through the server, with a small random Glimmer-style model whose window is short.
 Requests go on, drop part of a reply, change earlier text and start anew. Each must be answered as by a server
-that has just started and forgets nothing. The same goes for a Llama-style model, which has no window, and on a card
-for Glimmer with only its last layer there, which has none either. Those must remember all that two requests share.
+that has just started and forgets nothing. The same goes for a Llama-style model, which has no window and must remember all that two requests share.
 
-usage: python tools/forget.py BLAMA [blama options, such as --card 0]
+usage: python tools/forget.py BLAMA [blama options, such as --cuda]
 """
 import json, random, sys, tempfile, os
 from gguf import GGMLQuantizationType as T
@@ -51,7 +50,6 @@ if __name__ == '__main__':
     # Something to guess from.
     asks.append(('text that repeats', 'abc' * 100, 0, 0))
     ways = [('muse-glimmer', options, not {'--remember-all'} & {*options}), ('llama', options, False)]
-    if options: ways.append(('muse-glimmer', [*options, '--gpu-layers', '1'], False))
     with tempfile.TemporaryDirectory() as folder:
         for family, with_, forgets in ways:
             print(' '.join([family, *with_]))

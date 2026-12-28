@@ -1,12 +1,15 @@
-/// Forgetting leaves no trace. Two things are shown about forget.blood. The first is a proof for a small
+/// Forgetting leaves no trace. This shows about forget.blood, by a proof for a small
 /// conversation: `verify` walks through every order of batches, wrong guesses, ends of prompts and steps back,
 /// with the program's own bookkeeping (`Forget`), and checks that the layers with a window always see the right
-/// tokens. The second runs the shaders, with and without forgetting, and wants the same bits.
+/// tokens.
 namespace blama
 
 priv const VIEW: u64 = 2
+
 priv const SPACE: u64 = 7
+
 priv const LENGTH: u64 = 11
+
 /// Stands for what must not be looked at.
 priv const NOBODY: u64 = 99
 
@@ -140,145 +143,4 @@ test "a short conversation goes back to any point, and a long one to the end of 
     // Before the first mark nothing is left. The point where the texts part is marked for the next time.
     assert f.rewind(2000) == 0
     assert f.marks == [Haven { at: 2000, from: 0, slot: std.u64.MAX }]
-}
-
-/// The shaders, on the first card Vulkan offers. Passes without checking when there is none.
-test "forgetting changes no bit on the card" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
-        if cards.len() == 0 { return }
-        for together in [false, true] {
-            let all = long_talk(true, together)?
-            let some = long_talk(false, together)?
-            assert all.len() > 0 && some == all
-        }
-    } }
-}
-
-/// Batches of many sizes around the points where the memory runs full, which are 1,034 tokens apart at most, and
-/// then steps back. Answers the bits of every score. Steps back may read more again without `whole`, which mustn't
-/// show.
-priv fn long_talk(whole: bool, together: bool) -> Vec<u32> needs { Native, std.sys.Stdio } fails { GpuFailure } {
-    let (m, _r, d) = small_pair()
-    let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [], whole)?
-    if together { g.hurry(m, d, [], true)? }
-    let text: Vec<u32> = []
-    let seed: u64 = 5
-    for _i in 0..5000 { seed = random_step(seed); text.push((seed % 300).to_u32()) }
-    let out: Vec<u32> = []
-    let at: u64 = 0
-    // The third begins just before the memory is full.
-    for n in [512u64, 510, 512, 1, 16, 5, 300, 200, 7, 512, 1, 1, 16, 16, 3, 512, 20] {
-        for v in g.read(m, rows_of(m, d, text[at..at + n]), at, n, false, [])? { out.push(v.to_bits()) }
-        at += n
-        if n == 300 || n == 7 { g.forget.mark(at) }
-    }
-    assert whole || g.forget.kept.from > 0
-    let end = at
-    // Wrong guesses, then dropping a reply, then a change in the middle and at the start.
-    for (left, n) in [(end - 15, 16u64), (2063, 40), (1900, 9), (700, 30), (30, 16)] {
-        let kept = g.forget.rewind(left)
-        assert !whole || kept == left
-        for i in left..left + n { text[i] = (text[i] + 1) % 300 }
-        let from = kept
-        while from < left { let k = std.num.min(left - from, BATCH); let _ = g.read(m, rows_of(m, d, text[from..from + k]), from, k, false, [])?; from += k }
-        for v in g.read(m, rows_of(m, d, text[left..left + n]), left, n, n <= SCORED, [])? { out.push(v.to_bits()) }
-        // And on for long enough to move again.
-        from = left + n
-        for k in [512u64, 512, 77] { for v in g.read(m, rows_of(m, d, text[from..from + k]), from, k, false, [])? { out.push(v.to_bits()) }; from += k }
-    }
-    out
-}
-
-/// The same with stream.comp, one shape at a time. Cutting the work inside tiles adds up a row's blocks in another
-/// order, so one shape rounds differently from the next, with or without forgetting: on a card that picks its shape
-/// by the clock, two starts may differ in the last bits. With the same shape, forgetting must change nothing.
-test "with the same shape for prompts, forgetting changes no bit" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
-        if cards.len() == 0 { return }
-        let seen: Vec<Vec<u32>> = []
-        for shape in 0..SHAPES.len() {
-            let some = streamed(shape, false)?
-            // The card can't do more of them.
-            if some.len() == 0 { break }
-            assert some == streamed(shape, true)?
-            if !seen.contains(some) { seen.push(some) }
-        }
-        std.sys.Stdio.eprintln("shapes that round differently: ${seen.len()}")
-    } }
-}
-
-/// The bits of the scores after each batch of 1,324 tokens, or nothing if the card can't do that shape.
-priv fn streamed(shape: u64, whole: bool) -> Vec<u32> needs { Native, std.sys.Stdio } fails { GpuFailure } {
-    let (m, _r, d) = small_pair(1536)
-    let g = Gpu.open(m, d, .None, .Some(0), 256, 0, [], whole)?
-    g.hurry(m, d, std.slice.to_vec(BULK_FINE), true)?
-    if shape >= g.prompt.shapes.len() { return [] }
-    g.prompt.shapes = [g.prompt.shapes[shape]]
-    // Few enough that sharing the work out evenly cuts it inside tiles.
-    g.prompt.cores = 7
-    assert g.prompt.flat.len() > 0
-    let out: Vec<u32> = []
-    let at: u64 = 0
-    for n in [512u64, 512, 300] {
-        let text: Vec<u32> = []
-        for i in at..at + n { text.push(((i * 37 + i / 7) % 300).to_u32()) }
-        for v in g.read(m, rows_of(m, d, text[0..n]), at, n, false, [])? { out.push(v.to_bits()) }
-        at += n
-    }
-    assert whole || g.forget.kept.from > 0
-    out
-}
-
-/// Guesses that came true are moved side by side only when more is read. By then the conversation may have gone
-/// back to a saved prompt, and that read may itself move the memory.
-test "guesses that branch, moves and steps back don't get in each other's way" {
-    provide { std.Unsafe } { provide { std.sys.Host, Sys, Call } {
-        let cards = gpu_list() catch { GpuFailure { .. } => [] }
-        if cards.len() == 0 { return }
-        let (plain, moved) = branched_talk(false)?
-        let (scores, moved_too) = branched_talk(true)?
-        assert moved && moved_too && scores.len() == plain.len()
-        assert apart(scores, plain) < 0.005
-    } }
-}
-
-/// Five guesses that come true, with wrong ones between them if `branched`, before each of: a read that moves the
-/// memory, a step back to the end of a prompt that is only saved by then, and a step back to one of the guesses.
-/// Answers the scores of these reads, and whether the memory moved and the prompt was put back.
-priv fn branched_talk(branched: bool) -> (Vec<f32>, bool) needs { Native, std.sys.Stdio } fails { GpuFailure } {
-    let (m, _r, d) = small_pair()
-    let g = Gpu.open(m, d, .None, .Some(0), 4096, 0, [])?
-    let text: Vec<u32> = []
-    let seed: u64 = 5
-    for _i in 0..4000 { seed = random_step(seed); text.push((seed % 300).to_u32()) }
-    let _ = g.read(m, rows_of(m, d, text[0..512]), 0, 512, false, [])?
-    let _ = g.read(m, rows_of(m, d, text[512..1017]), 512, 505, false, [])?
-    g.forget.mark(1017)
-    g.five_right(m, d, text, 1017, branched)?
-    let out: Vec<f32> = []
-    // There is room for 1,034 tokens.
-    out.append_copy(g.read(m, rows_of(m, d, text[1023..1039]), 1023, 16, true, [])?)
-    let moved = g.forget.kept.from > 0
-    g.five_right(m, d, text, 1039, branched)?
-    assert g.forget.rewind(1017) == 1017
-    moved = moved && g.forget.back is .Some(_)
-    out.append_copy(g.read(m, rows_of(m, d, text[2000..2009]), 1017, 9, true, [])?)
-    g.five_right(m, d, text, 1026, branched)?
-    assert g.forget.rewind(1029) == 1029
-    out.append_copy(g.read(m, rows_of(m, d, text[3000..3004]), 1029, 4, true, [])?)
-    (out, moved)
-}
-
-/// Reads the token at `at` and the five after it, which come true.
-priv fn Gpu.five_right(mut g: Gpu, m: Model, d: [u8], text: Vec<u32>, at: u64, branched: bool) needs { Native } fails { GpuFailure } {
-    let batch: Vec<u32> = std.slice.to_vec(text[at..at + 6])
-    if branched {
-        batch = [text[at], 7, 9, text[at + 1], 11, text[at + 2], text[at + 3], 13, text[at + 4], text[at + 5]]
-        g.before = [0, 0, 1, 0, 3, 3, 5, 6, 6, 8]
-    }
-    let _ = g.read(m, rows_of(m, d, batch[0..batch.len()]), at, batch.len(), true, [])?
-    g.before = []
-    g.keep(at, if branched { [3, 5, 6, 8, 9] } else { [1, 2, 3, 4, 5] })
 }

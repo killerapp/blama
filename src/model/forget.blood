@@ -2,7 +2,7 @@ namespace blama
 
 // Forgetting what can't be seen. Three of four Glimmer layers only look back `window` tokens, so on a card they
 // share a rolling memory: when it is full, its last `window` tokens move to the front, like the drafter's. Their
-// places in it then differ from their positions in the conversation, which is all the attention shaders notice.
+// places in it then differ from their positions in the conversation, which is all the attention programs notice.
 //
 // The price is that the conversation can't be taken back to just any point. What the layers saw there may be
 // gone, and it can't be made again without reading everything before it. So the last few places where a prompt
@@ -122,48 +122,4 @@ pub fn Forget.take(mut f: Forget, start: u64, n: u64, room: u64) -> (Berth, Vec<
 priv fn taken_by(marks: Vec<Haven>, slot: u64) -> bool {
     for m in marks { if m.slot == slot { return true } }
     false
-}
-
-/// Tokens' worth of room for a layer when the conversation has room for `room`.
-pub fn Gpu.room_of(g: Gpu, sliding: bool, room: u64) -> u64 { if sliding { std.num.min(room, g.forget.most) } else { room } }
-
-/// Gets the memory of the layers with a window ready for `n` tokens from `start` on, and answers where they go.
-/// Nothing on the card uses that memory at this point, and what comes next waits for these copies.
-pub fn Gpu.make_way(mut g: Gpu, m: Model, start: u64, n: u64) -> u64 needs { Native } fails { GpuFailure } {
-    let kv = m.shape.kv_heads * m.shape.head * 4
-    let span = g.forget.span() * kv
-    let sliding: Vec<u64> = []
-    for i in 0..g.layers.len() { if m.layers[g.first + i].sliding { sliding.push(i) } }
-    if sliding.len() == 0 {
-        // Nothing here ever forgets, so any point can be gone back to.
-        g.forget.kept = Kept { from: 0, held: start + n }
-        return start
-    }
-    if g.forget.back is .Some((slot, count)) {
-        for j in 0..sliding.len() {
-            let y = g.layers[sliding[j]]
-            g.d.carry(g.slots[slot], j * 2 * span, y.keys, 0, count * kv)
-            g.d.carry(g.slots[slot], (j * 2 + 1) * span, y.values, 0, count * kv)
-        }
-        g.d.hand_over()
-        g.forget.back = .None
-    }
-    let (berth, saves) = g.forget.take(start, n, g.room_of(true, g.room))
-    for s in saves {
-        while g.slots.len() <= s.slot { g.slots.push(g.d.buffer(sliding.len() * 2 * span, true)?) }
-        for j in 0..sliding.len() {
-            let y = g.layers[sliding[j]]
-            g.d.carry(y.keys, s.from * kv, g.slots[s.slot], j * 2 * span, s.count * kv)
-            g.d.carry(y.values, s.from * kv, g.slots[s.slot], (j * 2 + 1) * span, s.count * kv)
-        }
-    }
-    if berth.moved is .Some(from) {
-        if saves.len() > 0 { g.d.hand_over() }
-        for i in sliding {
-            let y = g.layers[i]
-            g.d.carry(y.keys, from * kv, y.keys, 0, m.shape.window * kv)
-            g.d.carry(y.values, from * kv, y.values, 0, m.shape.window * kv)
-        }
-    }
-    berth.at
 }
