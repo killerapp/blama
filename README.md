@@ -9,6 +9,8 @@
 
 **Docs:** [Getting started](docs/getting-started.md) · [What works](docs/status.md) · [Coming from llama.cpp](docs/from-llama-cpp.md) · [API](docs/api.md) · [Reference](docs/reference.md) · [All docs](docs/README.md) · [Website](site/index.html) (not hosted yet: download it and open it in a browser)
 
+**Video:** [blama: A New Engine for Local AI, Written in Blood](https://youtu.be/8-DCD6uKgf0) (2:37)
+
 ## Why blama
 
 - **Made for one model.** Muse Glimmer 1.5, with pictures, videos, tool calls and saved chats.
