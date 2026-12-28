@@ -1,6 +1,6 @@
 # blama
 
-<p align="center"><img src="docs/images/llama.svg" width="420" alt="A llama whose golden veins run into a graphics card marked Ichor"></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/llama.svg"><img src="docs/images/llama.gif" width="420" alt="A llama whose golden veins run into a graphics card marked Ichor, with two spinning fans"></picture></p>
 
 **Muse Glimmer on your NVIDIA card.** blama is a small language-model engine written in [Blood](https://github.com/anomalyco/blood). It reads the same GGUF files as llama.cpp, serves the same kind of API, and runs the model with **Ichor**, its own CUDA engine.
 
