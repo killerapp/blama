@@ -13,7 +13,7 @@ There is no Mac build yet, and nobody has tried one. These are the steps, and th
 
 ## What we don't take on
 
-blama is for CUDA and, later, Macs. AMD, Intel and older NVIDIA cards, and other model families, are what llama.cpp is for. The Vulkan engine stays in the program for now, but isn't supported, so please ask before you work on it.
+blama is for CUDA and, later, Macs. AMD, Intel and older NVIDIA cards, and other model families, are what llama.cpp is for.
 
 ## Sponsor it
 
@@ -41,7 +41,6 @@ python tools/works.py ./blama
 - Say what you ran, and on which system and card. "Not tried on a card" is a fine answer, a guess isn't.
 - When you give a speed, give the card, the model, the options, the length of the prompt and the number of runs.
 - After changing an option or a route, change the documentation too. `python tools/docs.py` finds what no longer matches.
-- After changing a shader, run `shaders/build.sh`.
 - blama is under the MIT License, and so is what you add to it. What follows ninfer in `cuda_read.blood` and `cuda_few.blood` stays under the Apache License 2.0 ([LICENSE-ninfer](LICENSE-ninfer)).
 
 ## With a coding agent

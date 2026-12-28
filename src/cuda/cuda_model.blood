@@ -99,7 +99,7 @@ pub fn spots(s: Shape, batch: u64, room: u64) -> (Spots, u64) {
     (Spots { x, a, looked, mixed, fed, o, angles, scores, packed, tops, lists, look }, next)
 }
 
-/// Why this model has to stay on Vulkan, or nothing if CUDA can run it.
+/// Why CUDA can't run this model, or nothing if CUDA can run it.
 pub fn not_for_cuda(m: Model, d: [u8]) -> Option<str> {
     if m.shape.family != .MuseGlimmer { return .Some("only Glimmer runs through CUDA so far") }
     if !joins(d, m.out) { return .Some("the scores' weights are in another format than Q4_K with even blocks") }

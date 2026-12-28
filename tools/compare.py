@@ -1,7 +1,7 @@
 """Compares blama with itself on small random models: packed weights against the same weights unpacked,
 then a LoRA against the same LoRA already added to the weights.
 
-usage: python tools/compare.py BLAMA [blama options, such as --card 0]
+usage: python tools/compare.py BLAMA [blama options]
 
 Without options, the CPU is compared. The CPU rounds its vectors to 8 bits for packed formats, so
 only a GPU is expected to agree closely there.

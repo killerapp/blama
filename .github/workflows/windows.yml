@@ -44,8 +44,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python tools/pictures.py .\blama.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          # The build machine has no graphics card, so only check that blama says so and carries on.
-          .\blama.exe --gpus
           exit 0
       # GitHub's storage for these is small and shared by all of the account's private repositories.
       - uses: actions/upload-artifact@v7

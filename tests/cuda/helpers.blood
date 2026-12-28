@@ -1,0 +1,56 @@
+// Helpers that the tests of the CUDA engine shared with the tests of an engine that is gone.
+
+namespace blama
+
+pub fn broken<T>(what: str) -> T fails { Fault } { fail Fault { what: what.clone() } }
+
+/// The test runner's own random source can't be used in a test that talks to a driver.
+pub fn pick(mut seed: u64, n: u64) -> u64 {
+    seed = random_step(seed)
+    (seed >> 11) % n
+}
+
+/// `count` numbers from `-size` to `size`.
+pub fn spread(mut seed: u64, count: u64, size: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _i in 0..count { seed = random_step(seed); out.push(((seed >> 40).to_f32() / 8388608.0 - 1.0) * size) }
+    out
+}
+
+pub fn yes(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// Number `i` of head `h` for new token `t`, straight from the definition.
+pub fn plain_glance(c: Case, q: Vec<f32>, open: Vec<f32>, keys: Vec<f32>, values: Vec<f32>, t: u64, h: u64, i: u64, share: u64) -> f64 {
+    let (kw, at, g) = (c.kv_heads * c.head, (t * c.heads + h) * c.head, h / share * c.head)
+    let seen = c.sees(t)
+    let scores: Vec<f64> = []
+    let top = -std.f64.INFINITY
+    for p in seen {
+        let s: f64 = 0.0
+        for j in 0..c.head { s += q[at + j].to_f64() * keys[p * kw + g + j].to_f64() }
+        s = s / std.f64.sqrt(c.head.to_f64())
+        scores.push(s)
+        top = std.num.max(top, s)
+    }
+    let (sum, mix): (f64, f64) = (0.0, 0.0)
+    for k in 0..seen.len() {
+        let e = std.f64.exp(scores[k] - top)
+        sum += e
+        mix += e * values[seen[k] * kw + g + i].to_f64()
+    }
+    let gate = if c.gated { 1.0 / (1.0 + std.f64.exp(-open[at + i].to_f64())) } else { 1.0 }
+    mix / sum * gate
+}
+
+/// The largest difference between `got` and `good`, as a share of the usual size of `good`.
+pub fn apart(got: Vec<f32>, good: Vec<f32>) -> f64 {
+    let far: f64 = 0.0
+    let size: f64 = 0.0
+    for i in 0..good.len() {
+        let d = (got[i] - good[i]).to_f64().abs()
+        // Written this way round, it also catches what isn't a number.
+        if !(d <= far) { far = if d >= 0.0 { d } else { std.f64.INFINITY } }
+        size += good[i].to_f64() * good[i].to_f64()
+    }
+    far / std.f64.sqrt(size / good.len().to_f64())
+}
