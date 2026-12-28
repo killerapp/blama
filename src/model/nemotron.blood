@@ -1,0 +1,223 @@
+namespace blama
+
+// NVIDIA's hybrid Nemotron (Nemotron 3 Nano 4B, Nemotron Nano 9B v2), GGUF family `nemotron_h`, on the processor. Most
+// layers are Mamba-2: instead of looking back at every earlier token, they keep a state of fixed size. A few attend, with
+// no position signal, and the others are a feed-forward step with a squared ReLU. This follows llama.cpp's arithmetic
+// (src/models/nemotron-h.cpp and mamba-base.cpp), and is what a card's answers are compared with.
+
+/// One Mamba-2 layer. `heads` groups of `inner / heads` channels share a step size; `groups` share B and C.
+pub struct Mamba {
+    pub read: Tensor, pub conv: Tensor, pub out: Tensor
+    pub conv_bias: Vec<f32>, pub step_bias: Vec<f32>
+    /// How fast a head forgets (below zero), and how much of its input goes straight through.
+    pub decay: Vec<f32>, pub through: Vec<f32>
+    pub norm: Vec<f32>
+}
+
+pub enum Block {
+    Recurrent(Mamba),
+    Attend { q: Tensor, k: Tensor, v: Tensor, o: Tensor },
+    Feed { up: Tensor, down: Tensor },
+}
+
+pub struct Hybrid {
+    pub blocks: Vec<Block>
+    pub norms: Vec<Vec<f32>>
+    pub inner: u64, pub state: u64, pub groups: u64, pub heads: u64, pub taps: u64
+    pub norm_eps: f32
+}
+
+/// What one layer remembers: the last `taps - 1` inputs of its convolution, oldest first, and its state, `state`
+/// numbers for every channel. An attending layer has its keys and values instead.
+pub struct Trace { pub tail: Vec<f32>, pub state: Vec<f32>, pub keys: Vec<f32>, pub values: Vec<f32> }
+
+priv fn count(d: [u8], key: str) -> u64 { (gguf.get_u32(d, "nemotron_h.$key") ?? 0).to_u64() }
+
+/// A number for every layer, given once or once per layer.
+priv fn each_layer(d: [u8], key: str, layers: u64) -> Vec<u64> fails { Unsupported } {
+    let out: Vec<u64> = []
+    let .Some(e) = gguf.find_kv(d, key) else { fail Unsupported { what: "file without $key" } }
+    if e.as_array_info(d) is .Some(a) {
+        if a.count != layers { fail Unsupported { what: "$key, which doesn't name every layer" } }
+        for i in 0..layers { out.push(word(d, a.data_offset + i * 4).to_u64()) }
+    } else {
+        let .Some(v) = gguf.get_u32(d, key) else { fail Unsupported { what: "file without a number under a key" } }
+        for _i in 0..layers { out.push(v.to_u64()) }
+    }
+    out
+}
+
+/// All rows of a small matrix as numbers.
+priv fn table(f: Reader, d: [u8], name: str, count: u64) -> Vec<f32> fails { Unsupported } {
+    let t = f.need(d, name)?
+    if t.cols * t.rows != count { fail Unsupported { what: "the shape of $name" } }
+    let out: Vec<f32> = []
+    for r in 0..t.rows { read_row(d, t, r, mut out) }
+    out
+}
+
+priv fn shaped(f: Reader, d: [u8], name: str, cols: u64, rows: u64) -> Tensor fails { Unsupported } {
+    let t = f.need(d, name)?
+    if t.cols != cols || t.rows != rows { fail Unsupported { what: "the shape of $name" } }
+    t
+}
+
+pub fn Hybrid.load(f: Reader, d: [u8], s: Shape) -> Hybrid fails { Unsupported } {
+    let (inner, state, groups, heads, taps) = (count(d, "ssm.inner_size"), count(d, "ssm.state_size"), count(d, "ssm.group_count"), count(d, "ssm.time_step_rank"), count(d, "ssm.conv_kernel"))
+    if inner == 0 || state == 0 || groups == 0 || heads == 0 || taps < 2 || inner % heads != 0 || heads % groups != 0 || inner % groups != 0 { fail Unsupported { what: "model shape" } }
+    let layers = count(d, "block_count")
+    let kv = each_layer(d, "nemotron_h.attention.head_count_kv", layers)?
+    let hidden = each_layer(d, "nemotron_h.feed_forward_length", layers)?
+    let (w, mixed) = (s.width, inner + 2 * groups * state)
+    let blocks: Vec<Block> = []
+    let norms: Vec<Vec<f32>> = []
+    for i in 0..layers {
+        let p = "blk.$i"
+        for extra in ["attn_q.bias", "attn_output.bias", "ffn_up.bias", "ffn_down.bias"] {
+            if f.find(d, "$p.$extra")? is .Some(_) { fail Unsupported { what: "$extra, a bias this model family may have" } }
+        }
+        norms.push(f.numbers(d, "$p.attn_norm.weight")?)
+        if hidden[i] > 0 {
+            blocks.push(.Feed { up: shaped(f, d, "$p.ffn_up.weight", w, hidden[i])?, down: shaped(f, d, "$p.ffn_down.weight", hidden[i], w)? })
+        } else if kv[i] > 0 {
+            if kv[i] != s.kv_heads { fail Unsupported { what: "attending layers with different numbers of key heads" } }
+            blocks.push(.Attend {
+                q: shaped(f, d, "$p.attn_q.weight", w, s.heads * s.head)?, k: shaped(f, d, "$p.attn_k.weight", w, s.kv_heads * s.head)?,
+                v: shaped(f, d, "$p.attn_v.weight", w, s.kv_heads * s.head)?, o: shaped(f, d, "$p.attn_output.weight", s.heads * s.head, w)?,
+            })
+        } else {
+            let conv = shaped(f, d, "$p.ssm_conv1d.weight", taps, mixed)?
+            blocks.push(.Recurrent(Mamba {
+                read: shaped(f, d, "$p.ssm_in.weight", w, inner + mixed + heads)?,
+                conv, out: shaped(f, d, "$p.ssm_out.weight", inner, w)?,
+                conv_bias: table(f, d, "$p.ssm_conv1d.bias", mixed)?, step_bias: table(f, d, "$p.ssm_dt.bias", heads)?,
+                decay: table(f, d, "$p.ssm_a", heads)?, through: table(f, d, "$p.ssm_d", heads)?,
+                norm: table(f, d, "$p.ssm_norm.weight", inner)?,
+            }))
+        }
+    }
+    let own = gguf.get_f32(d, "nemotron_h.ssm.norm_epsilon") ?? 0.0
+    Hybrid { blocks, norms, inner, state, groups, heads, taps, norm_eps: if own > 0.0 { own } else { s.eps } }
+}
+
+pub fn Hybrid.fresh(h: Hybrid) -> Vec<Trace> {
+    let channels = h.inner + 2 * h.groups * h.state
+    let out: Vec<Trace> = []
+    for i in 0..h.blocks.len() {
+        let kept = match h.blocks[i] {
+            .Recurrent(_) => Trace { tail: Vec.filled((h.taps - 1) * channels, 0.0), state: Vec.filled(h.inner * h.state, 0.0), keys: [], values: [] },
+            _ => Trace { tail: [], state: [], keys: [], values: [] },
+        }
+        out.push(kept)
+    }
+    out
+}
+
+/// The sizes of a Mamba-2 layer. `state` numbers are remembered for each of `inner` channels.
+@derive(Copy, Eq)
+pub struct Sizes { pub inner: u64, pub state: u64, pub groups: u64, pub heads: u64 }
+
+pub fn Hybrid.sizes(h: Hybrid) -> Sizes { Sizes { inner: h.inner, state: h.state, groups: h.groups, heads: h.heads } }
+/// What the convolution mixes: the channels, then B and C for every group.
+pub fn Sizes.channels(z: Sizes) -> u64 { z.inner + 2 * z.groups * z.state }
+/// What `ssm_in` makes of a token: the gate, the channels and a step size for every head.
+pub fn Sizes.wide(z: Sizes) -> u64 { z.inner + z.channels() + z.heads }
+
+/// The convolution over each of `n` tokens and the `taps - 1` before it, channel by channel, then SiLU. `line` has the
+/// earlier rows and then the tokens', and `weights` the taps of one channel after the other, oldest first.
+pub fn convolve(line: [f32], weights: [f32], bias: [f32], n: u64) -> Vec<f32> {
+    let channels = bias.len()
+    let taps = weights.len() / channels
+    let out: Vec<f32> = Vec.with_capacity(n * channels)
+    for t in 0..n {
+        for c in 0..channels {
+            let sum: f32 = bias[c]
+            for j in 0..taps { sum += line[(t + j) * channels + c] * weights[c * taps + j] }
+            out.push(silu(sum))
+        }
+    }
+    out
+}
+
+/// The state takes one token after the other: what it was fades, and the token is written in through B. C reads it.
+/// `smooth` is what `convolve` made and `made` what `ssm_in` did. Answers the gated output, before its norm.
+pub fn Sizes.scan(z: Sizes, smooth: [f32], made: [f32], step_bias: [f32], decay: [f32], through: [f32], mut state: Vec<f32>, n: u64) -> Vec<f32> {
+    let (channels, wide, per) = (z.channels(), z.wide(), z.inner / z.heads)
+    let got: Vec<f32> = Vec.filled(n * z.inner, 0.0)
+    for t in 0..n {
+        let x = t * channels
+        let dt = t * wide + z.inner + channels
+        for head in 0..z.heads {
+            let step = softplus(made[dt + head] + step_bias[head])
+            let fade = (step * decay[head]).exp()
+            let group = head / (z.heads / z.groups)
+            let b = x + z.inner + group * z.state
+            let c = x + z.inner + (z.groups + group) * z.state
+            for i in 0..per {
+                let at = head * per + i
+                let into = smooth[x + at] * step
+                let sum: f32 = 0.0
+                for k in 0..z.state {
+                    let s = state[at * z.state + k] * fade + into * smooth[b + k]
+                    state[at * z.state + k] = s
+                    sum += s * smooth[c + k]
+                }
+                got[t * z.inner + at] = silu(made[t * wide + at]) * (sum + smooth[x + at] * through[head])
+            }
+        }
+    }
+    got
+}
+
+/// ln(1 + e^x), as ggml has it.
+@inline priv fn softplus(x: f32) -> f32 { if x <= 20.0 { (1.0 + x.exp()).ln() } else { x } }
+@inline priv fn silu(x: f32) -> f32 { x / (1.0 + (0.0 - x).exp()) }
+
+/// Runs `n` tokens, one after the other in `a`, through a Mamba-2 layer. Answers what it adds to them.
+priv fn Hybrid.recur(h: Hybrid, d: [u8], y: Mamba, a: [f32], n: u64, mut kept: Trace) -> Vec<f32> needs { std.tasks.Tasks } {
+    let channels = h.inner + 2 * h.groups * h.state
+    let wide = h.inner + channels + h.heads
+    let all = mul(d, y.read, a, n)
+
+    let weights: Vec<f32> = []
+    for c in 0..y.conv.rows { read_row(d, y.conv, c, mut weights) }
+    let back = h.taps - 1
+    let line: Vec<f32> = std.slice.to_vec(kept.tail[0..back * channels])
+    for t in 0..n { line.append_copy(std.slice.to_vec(all[t * wide + h.inner..t * wide + h.inner + channels])) }
+    let smooth = convolve(line.view_of(), weights.view_of(), y.conv_bias.view_of(), n)
+    kept.tail = std.slice.to_vec(line[n * channels..(n + back) * channels])
+    let got = h.sizes().scan(smooth.view_of(), all.view_of(), y.step_bias.view_of(), y.decay.view_of(), y.through.view_of(), mut kept.state, n)
+    let part = h.inner / h.groups
+    for p in 0..n * h.groups { rms_norm(mut got.items.slice_mut(p * part, (p + 1) * part), y.norm[p % h.groups * part..(p % h.groups + 1) * part], h.norm_eps) }
+    mul(d, y.out, got, n)
+}
+
+/// Reads `n` tokens' vectors in `x` through every layer, changing them in place. `before` tokens came earlier.
+pub fn Hybrid.pass(h: Hybrid, d: [u8], s: Shape, mut x: Vec<f32>, n: u64, before: u64, mut kept: Vec<Trace>) needs { std.tasks.Tasks } {
+    for l in 0..h.blocks.len() {
+        let a = x.clone()
+        for t in 0..n { rms_norm(mut a.items.slice_mut(t * s.width, (t + 1) * s.width), h.norms[l], s.eps) }
+        let more = match h.blocks[l] {
+            .Recurrent(y) => h.recur(d, y, a, n, mut kept[l]),
+            .Feed { up, down } => {
+                let mid = mul(d, up, a, n)
+                for i in 0..mid.len() { let v = std.num.max(mid[i], 0.0); mid[i] = v * v }
+                mul(d, down, mid, n)
+            },
+            .Attend { q, k, v, o } => {
+                let asks = mul(d, q, a, n)
+                kept[l].keys.append_copy(mul(d, k, a, n))
+                kept[l].values.append_copy(mul(d, v, a, n))
+                let keys = kept[l].keys.view_of()
+                let values = kept[l].values.view_of()
+                let mixed: Vec<f32> = Vec.filled(n * s.heads * s.head, 0.0)
+                let look = Look { heads: s.heads, head: s.head, share: s.heads / s.kv_heads, kw: s.kv_heads * s.head, start: before, scale: 1.0 / s.head.to_f32().sqrt(), window: std.u64.MAX }
+                std.tasks.par_for_chunks_mut(mut mixed.items.slice_mut(0, n * s.heads * s.head), s.head) { c, mut out =>
+                    attend(look, asks, keys, values, c, mut out)
+                }
+                mul(d, o, mixed, n)
+            },
+        }
+        axpy(mut x.items.slice_mut(0, n * s.width), 1.0, more)
+    }
+}

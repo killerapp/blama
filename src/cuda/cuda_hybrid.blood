@@ -1,0 +1,503 @@
+namespace blama
+
+// Ichor for the hybrid Nemotrons: a whole pass on an NVIDIA card, in the order of `Hybrid.pass` on the processor. It reads
+// one conversation and keeps its Mamba states and keys and values on the card. Nothing can be turned back: a Mamba state
+// has forgotten what came before, so a step back means reading again from the start.
+//
+// The weights are multiplied by Ichor's 16-bit step (`half_program`), or for a few vectors, as in writing, by
+// `row_program`. NVIDIA's own file has Q5_0 where rows of 3,136 don't fill the blocks of Q4_K, and Q8_0 for the scores.
+// They, Q6_K and Q4_K stay close to their size in the file.
+
+/// The most tokens that one batch reads.
+pub const HYBRID_BATCH: u64 = 512
+/// The most tokens whose scores are made at once.
+priv const HYBRID_SCORED: u64 = 32
+/// Up to this many vectors, `row_program` multiplies them: each reads the weights anew, but every row at once.
+priv const HYBRID_FEW: u64 = 4
+/// Rows of a matrix that cross to the card at a time.
+priv const HYBRID_ROWS: u64 = 4096
+
+/// A matrix on the card, in a format that `half_program` takes, with its rows filled up to whole blocks of 256 columns.
+@derive(Copy)
+priv struct HybridSheet { kind: Kind, at: u64, rows: u64, wide: u64, used: u64 }
+
+/// What a layer is, and where its weights and what it remembers are on the card.
+@derive(Copy)
+priv enum Rung {
+    Recurrent { read: HybridSheet, out: HybridSheet, taps: u64, conv: u64, conv_bias: u64, step_bias: u64, decay: u64, through: u64, norm: u64, tail: Span_, state: Span_ }
+    Attend { q: HybridSheet, k: HybridSheet, v: HybridSheet, o: HybridSheet, keys: Span_, values: Span_ }
+    Feed { up: HybridSheet, down: HybridSheet }
+}
+
+/// Where each step keeps its numbers in the working memory, counted in floats. `big` holds the widest thing a layer makes of
+/// a token, and `packed` 16-bit vectors on their way to the weight step.
+@derive(Copy)
+priv struct HybridDesk { x: u64, a: u64, big: u64, line: u64, smooth: u64, gated: u64, o: u64, packed: u64, scores: u64, look: u64 }
+
+@derive(Copy)
+priv struct HybridSmall { norm: Kernel, add_norm: Kernel, widen: Kernel, pick: Kernel, add: Kernel, queries: Kernel, keys: Kernel, conv: Kernel, scan: Kernel, groups: Kernel }
+
+/// A hybrid Nemotron on a card.
+pub struct CudaHybrid {
+    pub c: Cuda
+    shape: Shape, sizes: Sizes
+    rungs: Vec<Rung>, norms: Vec<u64>, out_norm: u64, out: HybridSheet
+    desk: HybridDesk, work: Span_, look_room: u64
+    small: HybridSmall, squares: Vec<(u64, Kernel)>, weighs: Vec<(Halving, Kernel)>, few: Vec<(Rowing, Kernel)>
+    lookers: Vec<Lookers>
+    /// The most vectors and rows that a group of the reading step takes: (32, 64), unless someone tries others on a card.
+    pub most: (u64, u64)
+    /// How many tokens it has read, and how many it has room for.
+    pub len: u64, pub room: u64
+}
+
+priv fn filled(cols: u64) -> u64 { (cols + 255) / 256 * 256 }
+
+/// The format a matrix has on the card.
+priv fn card_kind(t: Tensor) -> Kind {
+    if t.cols % 256 == 0 && (t.kind == .Q4_K || t.kind == .Q6_K || t.kind == .BF16 || t.kind == .F16) { return t.kind }
+    if t.cols % 32 == 0 && (t.kind == .Q8_0 || t.kind == .Q5_0) { return t.kind }
+    .F16
+}
+priv fn card_row(t: Tensor) -> u64 { filled(t.cols) / 256 * half_block(card_kind(t)) }
+
+/// Rows `from` to `end` of `t` as `half_program` takes them.
+pub fn card_rows(d: [u8], t: Tensor, from: u64, end: u64) -> Vec<u8> {
+    let kind = card_kind(t)
+    if kind == t.kind && kind != .Q8_0 && kind != .Q5_0 && kind != .Q6_K { return std.slice.to_vec(d[t.at + from * t.stride()..t.at + end * t.stride()]) }
+    let long = card_row(t)
+    let out: Vec<u8> = Vec.filled((end - from) * long, 0)
+    let row: Vec<f32> = []
+    for r in from..end {
+        let start = (r - from) * long
+        if kind == .Q8_0 {
+            // Eight parts of 32 numbers have their 8 scales first, and then their bytes.
+            for b in 0..t.cols / 32 {
+                let at = t.at + r * t.stride() + b * t.kind.size()
+                let (group, part) = (start + b / 8 * 272, b % 8)
+                out[group + part * 2] = d[at]
+                out[group + part * 2 + 1] = d[at + 1]
+                for i: u64 in 0..32 { out[group + 16 + part * 32 + i] = d[at + 2 + i] }
+            }
+        } else if kind == .Q6_K {
+            // Its 16 scales and then four times what they are times; then for each 64 weights their lower four bits,
+            // the first 32 in the low halves of 32 bytes, and after those the upper two bits of each, in order.
+            for b in 0..t.cols / 256 {
+                let at = t.at + r * t.stride() + b * 210
+                let to = start + b * 224
+                for i: u64 in 0..16 { out[to + i] = d[at + 192 + i] }
+                for q: u64 in 0..4 { out[to + 16 + q * 4] = d[at + 208]; out[to + 17 + q * 4] = d[at + 209] }
+                // In the file 128 weights lie in 64 bytes of lower bits and 32 bytes with two more for each.
+                for i: u64 in 0..256 {
+                    let (part, j, l) = (i / 128, i % 128 / 32, i % 32)
+                    let byte = d[at + part * 64 + j % 2 * 32 + l]
+                    let four = if j < 2 { byte & 15 } else { byte >> 4 }
+                    let two = d[at + 128 + part * 32 + l] >> (j * 2).to_u8() & 3
+                    let (quarter, n) = (to + 32 + i / 64 * 48, i % 64)
+                    out[quarter + n % 32] = out[quarter + n % 32] | (four << (n / 32 * 4).to_u8())
+                    out[quarter + 32 + n / 4] = out[quarter + 32 + n / 4] | (two << (n % 4 * 2).to_u8())
+                }
+            }
+        } else if kind == .Q5_0 {
+            // Eight scales, then the fifth bits of the parts with even numbers and of those with odd ones, and then the
+            // other four bits.
+            for b in 0..t.cols / 32 {
+                let at = t.at + r * t.stride() + b * t.kind.size()
+                let (group, part) = (start + b / 8 * 176, b % 8)
+                out[group + part * 2] = d[at]
+                out[group + part * 2 + 1] = d[at + 1]
+                let five = group + 16 + part % 2 * 16 + part / 2 * 4
+                for i: u64 in 0..4 { out[five + i] = d[at + 2 + i] }
+                for i: u64 in 0..16 { out[group + 48 + part * 16 + i] = d[at + 6 + i] }
+            }
+        } else {
+            row.clear()
+            read_row(d, t, r, mut row)
+            for i in 0..t.cols {
+                let h = std.num.max(std.num.min(row[i], 65504.0), -65504.0).to_f16().to_bits()
+                out[start + i * 2] = (h & 255).to_u8()
+                out[start + i * 2 + 1] = (h >> 8).to_u8()
+            }
+        }
+    }
+    out
+}
+
+priv fn Cuda.sheet(mut c: Cuda, d: [u8], t: Tensor) -> HybridSheet needs { Cudas } fails { GpuFailure } {
+    let long = card_row(t)
+    let span = c.span(t.rows * long)?
+    let from: u64 = 0
+    while from < t.rows {
+        let end = std.num.min(from + HYBRID_ROWS, t.rows)
+        c.write(span, from * long, card_rows(d, t, from, end).view_of())?
+        from = end
+    }
+    HybridSheet { kind: card_kind(t), at: span.at, rows: t.rows, wide: filled(t.cols), used: t.cols }
+}
+
+/// Fixed numbers, one list after the other, each at a multiple of 16 bytes.
+priv fn Cuda.fixed(mut c: Cuda, numbers: [f32]) -> u64 needs { Cudas } fails { GpuFailure } {
+    let span = c.span(std.num.max(numbers.len(), 4) * 4)?
+    c.write_f32(span, 0, numbers)?
+    span.at
+}
+priv fn Cuda.zeroed(mut c: Cuda, floats: u64) -> Span_ needs { Cudas } fails { GpuFailure } {
+    let span = c.span(floats * 4)?
+    c.fill(span, 0, 0, floats)?
+    span
+}
+
+/// Why this model can't run through CUDA, or nothing if it can.
+pub fn not_for_hybrid_cuda(m: Model) -> Option<str> {
+    if m.hybrid.len() == 0 { return .Some("not a hybrid model") }
+    let h = m.hybrid[0].sizes()
+    if m.shape.head != 128 && m.shape.head != 256 { return .Some("its attention heads have ${m.shape.head} numbers, and Ichor does 128 and 256") }
+    if h.state % 4 != 0 || h.state / 4 > 32 || (h.state / 4) & (h.state / 4 - 1) != 0 || h.inner % 4 != 0 || (h.inner / h.groups) % 4 != 0 || h.channels() % 4 != 0 || h.wide() % 4 != 0 || m.shape.width % 4 != 0 || m.shape.words % 4 != 0 {
+        return .Some("its Mamba layers have sizes that Ichor's steps don't do")
+    }
+    .None
+}
+
+/// Puts `m` on the card, with room for `room` tokens. If it fails, the card is given back.
+pub fn CudaHybrid.open(move c: Cuda, m: Model, d: [u8], room: u64) -> CudaHybrid needs { Cudas } fails { GpuFailure } {
+    let g = c.settle_hybrid(m, d, room) catch { GpuFailure { what } => {
+        c.close()?
+        fail GpuFailure { what }
+    } }
+    std.mem.swap(mut g.c, mut c)
+    g
+}
+
+/// Everything of `open` that may fail. The model has a paper card, which `open` replaces.
+priv fn Cuda.settle_hybrid(mut c: Cuda, m: Model, d: [u8], room: u64) -> CudaHybrid needs { Cudas } fails { GpuFailure } {
+    if not_for_hybrid_cuda(m) is .Some(why) { fail GpuFailure { what: why } }
+    let s = m.shape
+    let h = m.hybrid.get_view(0)
+    let .Some(h) = h else { fail GpuFailure { what: "not a hybrid model" } }
+    let z = h.sizes()
+    let (kv, wide) = (s.kv_heads * s.head, s.heads * s.head)
+    let rungs: Vec<Rung> = []
+    let norms: Vec<u64> = []
+    // Attention keeps its queries, keys and values there, and then what it makes.
+    let big: u64 = wide * 2 + kv * 2
+    for l in 0..h.blocks.len() {
+        norms.push(c.fixed(h.norms[l].view_of())?)
+        match h.blocks[l] {
+            .Recurrent(y) => {
+                big = std.num.max(big, z.wide())
+                let weights: Vec<f32> = []
+                for r in 0..y.conv.rows { read_row(d, y.conv, r, mut weights) }
+                rungs.push(.Recurrent {
+                    read: c.sheet(d, y.read)?, out: c.sheet(d, y.out)?, taps: h.taps, conv: c.fixed(weights.view_of())?,
+                    conv_bias: c.fixed(y.conv_bias.view_of())?, step_bias: c.fixed(y.step_bias.view_of())?, decay: c.fixed(y.decay.view_of())?,
+                    through: c.fixed(y.through.view_of())?, norm: c.fixed(y.norm.view_of())?,
+                    tail: c.zeroed((h.taps - 1) * z.channels())?, state: c.zeroed(z.inner * z.state)?,
+                })
+            },
+            .Attend { q, k, v, o } => rungs.push(.Attend {
+                q: c.sheet(d, q)?, k: c.sheet(d, k)?, v: c.sheet(d, v)?, o: c.sheet(d, o)?,
+                keys: c.span(room * kv * 2)?, values: c.span(room * kv * 2)?,
+            }),
+            .Feed { up, down } => {
+                big = std.num.max(big, up.rows)
+                rungs.push(.Feed { up: c.sheet(d, up)?, down: c.sheet(d, down)? })
+            },
+        }
+    }
+    let out_norm = c.fixed(m.out_norm.view_of())?
+    let out = c.sheet(d, m.out)?
+
+    let b = HYBRID_BATCH
+    // The widest that vectors are on their way to the weight step: a Mamba layer's channels, or what a feed-forward
+    // layer makes.
+    let packs = std.num.max(filled(s.width), filled(z.inner))
+    for r in rungs { if r is .Feed { down, .. } { packs = std.num.max(packs, down.wide) }; if r is .Attend { o, .. } { packs = std.num.max(packs, o.wide) } }
+    let look_room = std.num.max((b * s.heads + s.kv_heads * 64) * (s.head + 4), 64 * 64 * 4 * (s.head + 4))
+    let next: u64 = 0
+    let x = next; next += b * s.width
+    let a = next; next += b * s.width
+    let bigs = next; next += b * big
+    let taps = h.taps
+    let line = next; next += (b + taps - 1) * z.channels()
+    let smooth = next; next += b * z.channels()
+    let gated = next; next += b * z.inner
+    let o = next; next += b * s.width
+    let packed = next; next += b * packs / 2
+    let scores = next; next += HYBRID_SCORED * s.words
+    let look = next; next += look_room
+    let desk = HybridDesk { x, a, big: bigs, line, smooth, gated, o, packed, scores, look }
+    let work = c.span(next * 4)?
+
+    let heading = Heading { head: s.head, keep: false, scaled: false, turned: false, apart: false, eps: s.eps }
+    let small = HybridSmall {
+        norm: c.load(norm_program(s.width, s.eps))?, widen: c.load(widen_program())?, pick: c.load(pick_program(z.channels()))?,
+        add: c.load(add_program(s.width))?, add_norm: c.load(add_norm_program(s.width, s.eps))?,
+        queries: c.load(heads_program(heading))?, keys: c.load(heads_program(Heading { keep: true, ..heading }))?,
+        conv: c.load(conv_program(z.channels(), taps))?, scan: c.load(scan_program(z))?, groups: c.load(group_norm_program(z, h.norm_eps))?,
+    }
+    let squares: Vec<(u64, Kernel)> = []
+    let weighs: Vec<(Halving, Kernel)> = []
+    let few: Vec<(Rowing, Kernel)> = []
+    let sheets: Vec<HybridSheet> = [out]
+    for r in rungs {
+        match r {
+            .Recurrent { read, out, .. } => { sheets.push(read); sheets.push(out) },
+            .Attend { q, k, v, o, .. } => for t in [q, k, v, o] { sheets.push(t) },
+            .Feed { up, down } => {
+                sheets.push(up); sheets.push(down)
+                let known = false
+                for (rows, _) in squares { if rows == up.rows { known = true } }
+                if !known { squares.push((up.rows, c.load(square_program(up.rows))?)) }
+            },
+        }
+    }
+    for t in sheets {
+        let shape = Rowing { kind: t.kind, cols: t.wide, used: t.used }
+        let known = false
+        for (have, _) in few { if have == shape { known = true } }
+        if !known { few.push((shape, c.load(row_program(shape))?)) }
+    }
+    let lookers: Vec<Lookers> = [c.lookers(Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: false, asks: 0, branching: false })?]
+    CudaHybrid {
+        c: Cuda.on_paper(), shape: s, sizes: z, rungs, norms, out_norm, out, desk, work, look_room, small, squares, weighs, few, lookers,
+        most: (32, 64), len: 0, room,
+    }
+}
+
+priv fn tall_of(rows: u64) -> u64 { if rows >= 64 * 128 { 64 } else if rows >= 32 * 128 { 32 } else { 16 } }
+
+/// Puts `n` vectors of `cols` floats, `stride` floats apart from `from` on, where the weight step takes them.
+priv fn CudaHybrid.round_(mut g: CudaHybrid, from: u64, cols: u64, stride: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+    let wide = filled(cols)
+    let k = g.small.widen
+    g.c.run(k, [from, g.work.at + g.desk.packed * 4], [stride.to_u32(), cols.to_u32(), wide.to_u32()], wide / 256, n)?
+}
+/// Multiplies what `round_` left by `t`. Results are `stride` floats apart from `to` on.
+priv fn CudaHybrid.times_(mut g: CudaHybrid, t: HybridSheet, to: u64, stride: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+    if n <= HYBRID_FEW {
+        for (have, kernel) in g.few {
+            if have != (Rowing { kind: t.kind, cols: t.wide, used: t.used }) { continue }
+            g.c.run(kernel, [t.at, g.work.at + g.desk.packed * 4, to], [stride.to_u32()], t.rows, n)?
+            return
+        }
+    }
+    let (most_wide, most_tall) = g.most
+    let wide: u64 = if n > 32 && most_wide == 64 { 64 } else if n > 16 { 32 } else { 16 }
+    let tall = std.num.min(tall_of(t.rows), if wide == 64 { std.num.min(most_tall, 32) } else { most_tall })
+    let shape = Halving { kind: t.kind, cols: t.wide, tall, wide }
+    let found: Option<Kernel> = .None
+    for (have, kernel) in g.weighs { if have == shape { found = .Some(kernel) } }
+    let kernel = match found {
+        .Some(k) => k,
+        .None => {
+            let k = g.c.load(half_program(shape))?
+            g.weighs.push((shape, k))
+            k
+        },
+    }
+    g.c.run(kernel, [t.at, g.work.at + g.desk.packed * 4, to], [t.rows.to_u32(), n.to_u32(), stride.to_u32()], (n + shape.wide - 1) / shape.wide, (t.rows + shape.tall - 1) / shape.tall)?
+}
+
+/// Reads the `n` tokens whose vectors are in `x` after the `start` it has read, and answers scores for all of them, or for the
+/// last one. With `start` 0 it forgets what it read before; going back anywhere else isn't possible.
+pub fn CudaHybrid.read(mut g: CudaHybrid, x: [f32], start: u64, n: u64, all: bool) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+    let s = g.shape
+    assert x.len() == n * s.width && n > 0
+    g.c.use_here()?
+    if start == 0 {
+        for r in g.rungs {
+            if r is .Recurrent { tail, state, .. } { g.c.fill(tail, 0, 0, tail.size / 4)?; g.c.fill(state, 0, 0, state.size / 4)? }
+        }
+    } else if start != g.len {
+        fail GpuFailure { what: "a hybrid model can't go back to token $start from ${g.len}" }
+    }
+    if start + n > g.room { fail GpuFailure { what: "no room for more than ${g.room} tokens" } }
+    let scores: Vec<f32> = []
+    let done: u64 = 0
+    while done < n {
+        let many = std.num.min(n - done, HYBRID_BATCH)
+        g.c.write_f32(g.work, g.desk.x * 4, x[done * s.width..(done + many) * s.width])?
+        g.pass(start + done, many)?
+        done += many
+        g.len = start + done
+        let from: u64 = if all { 0 } else if done == n { many - 1 } else { many }
+        if from < many { g.score(from, many - from, mut scores)? }
+    }
+    scores
+}
+
+/// Takes the batch in `desk.x` through every layer.
+priv fn CudaHybrid.pass(mut g: CudaHybrid, start: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+    let (s, z, p, k) = (g.shape, g.sizes, g.desk, g.small)
+    let at = g.work.at
+    let (x, a, big, o) = (at + p.x * 4, at + p.a * 4, at + p.big * 4, at + p.o * 4)
+    for l in 0..g.rungs.len() {
+        // What the layer before made is added on the way.
+        if l == 0 { g.c.run(k.norm, [x, a, g.norms[l]], [], n, 1)? } else { g.c.run(k.add_norm, [x, a, g.norms[l], o], [], n, 1)? }
+        g.c.mark("norms")?
+        match g.rungs[l] {
+            .Recurrent { read, out, taps, conv, conv_bias, step_bias, decay, through, norm, tail, state } => {
+                g.round_(a, s.width, s.width, n)?
+                g.times_(read, big, z.wide(), n)?
+                g.c.mark("Mamba weights in")?
+                let (channels, back) = (z.channels(), taps - 1)
+                let (line, smooth, gated) = (at + p.line * 4, at + p.smooth * 4, at + p.gated * 4)
+                g.c.carry(tail, 0, g.work, p.line * 4, back * channels * 4)?
+                g.c.run(k.pick, [big + z.inner * 4, line + back * channels * 4], [z.wide().to_u32()], parts_of(channels), n)?
+                g.c.run(k.conv, [line, conv, conv_bias, smooth], [], channels / even_threads(channels), n)?
+                g.c.carry(g.work, (p.line + n * channels) * 4, tail, 0, back * channels * 4)?
+                g.c.mark("convolution")?
+                g.c.run(k.scan, [smooth, big, step_bias, decay, through, state.at, gated], [n.to_u32()], z.inner, 1)?
+                g.c.mark("state scan")?
+                g.c.run(k.groups, [gated, norm], [], z.groups, n)?
+                g.c.mark("group norms")?
+                g.round_(gated, z.inner, z.inner, n)?
+                g.times_(out, o, s.width, n)?
+                g.c.mark("Mamba weights out")?
+            },
+            .Attend { q, k: keys_by, v, o: out, keys, values } => {
+                let (wide, kv) = (s.heads * s.head, s.kv_heads * s.head)
+                let row = wide + kv * 2
+                g.round_(a, s.width, s.width, n)?
+                g.times_(q, big, row, n)?
+                g.times_(keys_by, big + wide * 4, row, n)?
+                g.times_(v, big + (wide + kv) * 4, row, n)?
+                g.c.mark("attention weights")?
+                let off = start * kv * 2
+                g.c.run(k.keys, [big + wide * 4, big, big, big + (wide + kv) * 4, keys.at + off, values.at + off], [row.to_u32()], s.kv_heads, n)?
+                // The answers follow the queries, keys and values of the whole batch.
+                let mixed = big + n * row * 4
+                g.c.look(g.lookers[0], big, big, mixed, keys, values, at + p.look * 4, g.look_room, start, 0, n, .None, row, wide)?
+                g.c.mark("attention")?
+                g.round_(mixed, wide, wide, n)?
+                g.times_(out, o, s.width, n)?
+                g.c.mark("attention weights")?
+            },
+            .Feed { up, down } => {
+                g.round_(a, s.width, s.width, n)?
+                g.times_(up, big, up.rows, n)?
+                g.c.mark("feed-forward up")?
+                for (rows, kernel) in g.squares { if rows == up.rows { g.c.run(kernel, [big], [], parts_of(rows), n)? } }
+                g.round_(big, up.rows, up.rows, n)?
+                g.times_(down, o, s.width, n)?
+                g.c.mark("feed-forward down")?
+            },
+        }
+    }
+    g.c.run(k.add, [x, o], [], parts_of(s.width), n)?
+}
+
+/// Gives the card back.
+pub fn CudaHybrid.close(move g: CudaHybrid) needs { Cudas } fails { GpuFailure } {
+    let c = Cuda.on_paper()
+    std.mem.swap(mut c, mut g.c)
+    c.close()?
+}
+
+/// Where the last scores that were made lie, for tests to look at.
+pub fn CudaHybrid.score_spot(g: CudaHybrid) -> u64 { g.work.at + g.desk.scores * 4 }
+
+/// Appends the scores for `count` tokens from the `from`th on of the batch just read.
+priv fn CudaHybrid.score(mut g: CudaHybrid, from: u64, count: u64, mut out: Vec<f32>) needs { Cudas } fails { GpuFailure } {
+    let (s, p, k) = (g.shape, g.desk, g.small)
+    let at = g.work.at
+    let done: u64 = 0
+    while done < count {
+        let many = std.num.min(count - done, HYBRID_SCORED)
+        let a = at + (p.a + (from + done) * s.width) * 4
+        g.c.run(k.norm, [at + (p.x + (from + done) * s.width) * 4, a, g.out_norm], [], many, 1)?
+        g.round_(a, s.width, s.width, many)?
+        g.times_(g.out, at + p.scores * 4, s.words, many)?
+        g.c.mark("scores")?
+        out.append_copy(g.c.read_f32(g.work, p.scores * 4, many * s.words)?)
+        done += many
+    }
+}
+
+/// Reads a few made-up tokens on the card and on the processor, and fails if their scores differ by more than their ways
+/// of rounding explain. Nothing remembers these tokens.
+pub fn CudaHybrid.prove(mut g: CudaHybrid, m: Model, d: [u8]) needs { Cudas, std.tasks.Tasks } fails { GpuFailure } {
+    let s = m.shape
+    let seed: u64 = 17
+    let n: u64 = 3
+    let x = mixed_up(mut seed, n * s.width, 0.05)
+    let _ = g.read(x[0..2 * s.width], 0, 2, false)?
+    let got = g.read(x[2 * s.width..n * s.width], 2, 1, false)?
+    g.len = 0
+    let kept = m.hybrid[0].fresh()
+    let y = x.clone()
+    m.hybrid[0].pass(d, s, mut y, n, 0, mut kept)
+    let tail = std.slice.to_vec(y[(n - 1) * s.width..n * s.width])
+    rms_norm(mut tail.items.slice_mut(0, s.width), m.out_norm, s.eps)
+    let want = mul(d, m.out, tail, 1)
+    let (off, all): (f64, f64) = (0.0, 0.0)
+    for i in 0..want.len() { let e = (got[i] - want[i]).to_f64(); off += e * e; all += want[i].to_f64() * want[i].to_f64() }
+    // Written so that what is no number counts as wrong.
+    if !(off <= HYBRID_OFF * HYBRID_OFF * all) { fail GpuFailure { what: "a pass on this card gives other scores than the processor" } }
+}
+
+/// The processor rounds vectors to 8 bits where weights are packed, and the card to 16.
+priv const HYBRID_OFF: f64 = 0.06
+
+/// Vectors into 16 bits, with zeros up to whole blocks. x is 256 numbers of a vector, y the vector. Takes the vectors, where
+/// they go, floats from one vector to the next, a vector's numbers and how many it has with the zeros.
+pub fn widen_program() -> Program {
+    let k = Ptx.new()
+    let (from, to, stride, cols, wide) = (k.address(0), k.address(1), k.count(2), k.count(3), k.count(4))
+    let (me, x, y) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let within = k.times(k.times(x, 64, me), 4, .Num(0))
+    let there = k.asks("setp.lt.s32", [within, cols])
+    // What lies past the end is read from the start instead, and not used.
+    let safe = k.words("selp.b32", [within, .Num(0), there])
+    let v = k.load4(k.reach(from, k.words("mad.lo.s32", [y, stride, safe]), 4), 0)
+    let small: Vec<Val> = []
+    for e in v { small.push(k.small(k.reals("selp.f32", [e, .Float(0.0), there]))) }
+    k.line("st.global.v4.b16 ${spot_text(k.reach(to, k.words("mad.lo.s32", [y, wide, within]), 2), 0)}, ${braced(small)}")
+    k.done("filling up vectors", 64, 0, 2, 3)
+}
+
+/// Copies `width` floats of each token from rows that are further apart into rows that touch. x is a part of them (see
+/// `parts_of`), y the token. Takes where from, where to, and floats from one row to the next.
+pub fn pick_program(width: u64) -> Program {
+    assert width % 4 == 0
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (from, to, stride) = (k.address(0), k.address(1), k.count(2))
+    let (me, x, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let within = k.times(k.times(x, threads.to_i64(), me), 4, .Num(0))
+    let v = k.load4(k.reach(from, k.words("mad.lo.s32", [t, stride, within]), 4), 0)
+    k.store4(k.reach(to, k.times(t, width.to_i64(), within), 4), 0, v)
+    k.done("picking channels", threads, 0, 2, 1)
+}
+
+/// The squared ReLU, in place. Takes the vectors, which touch.
+pub fn square_program(width: u64) -> Program {
+    assert width % 4 == 0
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let data = k.address(0)
+    let (me, x, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let at = k.reach(data, k.times(t, width.to_i64(), k.times(k.times(x, threads.to_i64(), me), 4, .Num(0))), 4)
+    let v = k.load4(at, 0)
+    for e in 0..4 {
+        v[e] = k.reals("max.f32", [v[e], .Float(0.0)])
+        v[e] = k.reals("mul.rn.f32", [v[e], v[e]])
+    }
+    k.store4(at, 0, v)
+    k.done("squared ReLU", threads, 0, 1, 0)
+}
+
+/// Adds what a layer made to the running vectors. Takes those and what was made.
+pub fn add_program(width: u64) -> Program {
+    assert width % 4 == 0
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (x, made) = (k.address(0), k.address(1))
+    let (me, part, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let off = k.times(t, width.to_i64(), k.times(k.times(part, threads.to_i64(), me), 4, .Num(0)))
+    let to = k.reach(x, off, 4)
+    let (v, w) = (k.load4(to, 0), k.load4(k.reach(made, off, 4), 0))
+    for e in 0..4 { v[e] = k.reals("add.rn.f32", [v[e], w[e]]) }
+    k.store4(to, 0, v)
+    k.done("adding a layer", threads, 0, 2, 0)
+}

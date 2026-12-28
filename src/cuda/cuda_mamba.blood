@@ -1,0 +1,117 @@
+namespace blama
+
+// Mamba-2 on NVIDIA cards, for the hybrid Nemotrons: the convolution, the state that takes one token after the other,
+// and the norm of each group. They do what `convolve`, `Sizes.scan` and the norm in nemotron.blood do on the processor.
+// The matrices around them are multiplied elsewhere. cuda_hybrid.blood starts them.
+
+/// The convolution and its SiLU. x is a part of the channels, y the token. Takes the rows (the `taps - 1` earlier ones
+/// first), the taps of every channel, the biases and where the results go, then the channels.
+pub fn conv_program(channels: u64, taps: u64) -> Program {
+    let threads = even_threads(channels)
+    assert channels % threads == 0 && taps >= 2
+    let k = Ptx.new()
+    let (line, weights, bias, dst) = (k.address(0), k.address(1), k.address(2), k.address(3))
+    let (me, x, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let c = k.words("mad.lo.s32", [x, .Num(threads.to_i64()), me])
+    let sum = k.real()
+    k.load("ld.global.f32", sum, k.reach(bias, c, 4), 0)
+    let row = k.words("mad.lo.s32", [t, .Num(channels.to_i64()), c])
+    let w = k.reach(weights, c, (taps * 4).to_i64())
+    for j in 0..taps {
+        let (v, by) = (k.real(), k.real())
+        k.load("ld.global.f32", v, k.reach(line, k.add(row, .Num((j * channels).to_i64())), 4), 0)
+        k.load("ld.global.f32", by, w, (j * 4).to_i64())
+        sum = k.reals("fma.rn.f32", [v, by, sum])
+    }
+    k.store("st.global.f32", k.reach(dst, row, 4), 0, k.reals("mul.rn.f32", [sum, k.sigmoid(sum)]))
+    k.done("mamba convolution", threads, 0, 4, 0)
+}
+
+/// The state. x is the channel, and each thread of a group holds four of its numbers in registers while the group goes
+/// through the tokens. Takes what the convolution made, what `ssm_in` made, the step biases, how fast heads forget,
+/// what goes straight through, the state (changed in place) and where the gated results go. Then the tokens.
+pub fn scan_program(z: Sizes) -> Program {
+    let threads = z.state / 4
+    assert z.state % 4 == 0 && threads >= 1 && threads <= 32 && threads & (threads - 1) == 0
+    assert z.inner % z.heads == 0 && z.heads % z.groups == 0 && z.inner % 4 == 0
+    let (inner, channels, wide, state) = (z.inner.to_i64(), z.channels().to_i64(), z.wide().to_i64(), z.state.to_i64())
+    let k = Ptx.new()
+    let (smooth, made, step_bias, decay, through, kept, dst) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4), k.address(5), k.address(6))
+    let n = k.count(7)
+    let (me, ch) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    let head = k.words("div.u32", [ch, .Num((z.inner / z.heads).to_i64())])
+    let group = k.words("div.u32", [head, .Num((z.heads / z.groups).to_i64())])
+    let (bias, lose, keep) = (k.real(), k.real(), k.real())
+    k.load("ld.global.f32", bias, k.reach(step_bias, head, 4), 0)
+    k.load("ld.global.f32", lose, k.reach(decay, head, 4), 0)
+    k.load("ld.global.f32", keep, k.reach(through, head, 4), 0)
+    let mine = k.reach(kept, k.words("mad.lo.s32", [ch, .Num(state), k.times(me, 4, .Num(0))]), 4)
+    let s = k.load4(mine, 0)
+    // Where this channel's numbers are in the first token's rows. Each round moves them on by a token.
+    let value = k.reach(smooth, ch, 4)
+    let b = k.reach(smooth, k.words("mad.lo.s32", [group, .Num(state), k.add(k.times(me, 4, .Num(0)), .Num(inner))]), 4)
+    let c = k.longs("add.s64", [b, .Num(z.groups.to_i64() * state * 4)])
+    let step_at = k.reach(made, k.add(head, .Num(inner + channels)), 4)
+    let gate = k.reach(made, ch, 4)
+    let out = k.reach(dst, ch, 4)
+    let left = k.words("mov.u32", [n])
+    let first = k.asks("setp.eq.s32", [me, .Num(0)])
+    let round = k.label()
+    let (x, dt, g) = (k.real(), k.real(), k.real())
+    k.load("ld.global.f32", x, value, 0)
+    k.load("ld.global.f32", dt, step_at, 0)
+    // ln(1 + e^dt), the step size, and e^(step * decay), what is left of the state after it.
+    let dt = k.reals("add.rn.f32", [dt, bias])
+    let curved = k.reals("mul.rn.f32", [k.reals("lg2.approx.f32", [k.reals("add.rn.f32", [k.exp(dt), .Float(1.0)])]), .Float(0.69314718)])
+    let small = k.asks("setp.le.f32", [dt, .Float(20.0)])
+    let step = k.reals("selp.f32", [curved, dt, small])
+    let fade = k.exp(k.reals("mul.rn.f32", [step, lose]))
+    let into = k.reals("mul.rn.f32", [x, step])
+    let (take, read) = (k.load4(b, 0), k.load4(c, 0))
+    let sum = k.reals("mov.f32", [.Float(0.0)])
+    for e in 0..4 {
+        k.op("fma.rn.f32", s[e], [into, take[e], k.reals("mul.rn.f32", [s[e], fade])])
+        sum = k.reals("fma.rn.f32", [s[e], read[e], sum])
+    }
+    let bits: Vec<i64> = []
+    let bit: u64 = 1
+    while bit < threads { bits.push(bit.to_i64()); bit *= 2 }
+    let all = k.pool("add.rn.f32", sum, bits)
+    k.load("ld.global.f32", g, gate, 0)
+    let y = k.reals("fma.rn.f32", [x, keep, all])
+    let gated = k.reals("mul.rn.f32", [k.reals("mul.rn.f32", [g, k.sigmoid(g)]), y])
+    k.only(first, "st.global.f32 ${spot_text(out, 0)}, ${gated.text()}")
+    for (at, floats) in [(value, channels), (b, channels), (c, channels), (step_at, wide), (gate, wide), (out, inner)] { k.op("add.s64", at, [at, .Num(floats * 4)]) }
+    k.op("add.s32", left, [left, .Num(-1)])
+    let more = k.asks("setp.gt.s32", [left, .Num(0)])
+    k.again(round, more)
+    k.store4(mine, 0, s)
+    k.done("mamba state", threads, 0, 7, 1)
+}
+
+/// The norm of each group of channels, by fixed numbers of its own. x is the group, y the token. Takes the vectors,
+/// scaled where they are, and the fixed numbers.
+pub fn group_norm_program(z: Sizes, eps: f32) -> Program {
+    let part = z.inner / z.groups
+    assert part % 4 == 0
+    let threads = even_threads(part / 4)
+    let k = Ptx.new()
+    let (data, by) = (k.address(0), k.address(1))
+    let (me, g, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let stage = k.stage()
+    let within = k.words("mad.lo.s32", [g, .Num(part.to_i64()), k.times(me, 4, .Num(0))])
+    let at = k.reach(data, k.words("mad.lo.s32", [t, .Num(z.inner.to_i64()), within]), 4)
+    let sum = k.reals("mov.f32", [.Float(0.0)])
+    let all: Vec<[Val; 4]> = []
+    for i in 0..part / 4 / threads { all.push(k.load4(at, (i * threads * 16).to_i64())) }
+    for v in all { k.squares(sum, v) }
+    let scale = k.unit(k.total(sum, me, stage, threads, 0), part, eps)
+    let weights = k.reach(by, within, 4)
+    for i in 0..all.len() {
+        let off = (i * threads * 16).to_i64()
+        let w = k.load4(weights, off)
+        for e in 0..4 { w[e] = k.reals("mul.rn.f32", [k.reals("mul.rn.f32", [all[i][e], scale]), w[e]]) }
+        k.store4(at, off, w)
+    }
+    k.done("mamba norms", threads, 32, 2, 0)
+}

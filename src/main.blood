@@ -229,6 +229,21 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     let seen = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(if sight == "" { path } else { sight }))?
     defer unmap(move seen)
     let eyes: Option<Eyes> = if sight == "" { .None } else { .Some(Eyes.load(seen.view_of(), m, most_seen, std.sys.temp_dir())?) }
+    // A hybrid Nemotron has Ichor or the processor. Its Mamba states can't be turned back, so nothing is guessed.
+    let hybrids: Vec<CudaHybrid> = []
+    if m.shape.family == .Nemotron {
+        if drafter != "" { fail BadUse { why: "--drafter goes with Glimmer only" } }
+        if cuda {
+            let started = std.sys.Clock.now()
+            // For trying group sizes of the reading step on a card: "WIDE,TALL".
+            let shape = std.sys.Env.var("BLAMA_HYBRID_SHAPE") ?? ""
+            let most: (u64, u64) = if shape == "64,32" { (64, 32) } else if shape == "64,16" { (64, 16) } else if shape == "32,32" { (32, 32) } else if shape == "32,16" { (32, 16) } else { (32, 64) }
+            hybrids.push(open_hybrid(m, d, card ?? main_card ?? 0, room, most)?)
+            std.sys.Stdio.eprintln("blama: Ichor, through CUDA on ${hybrids[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s")
+            cuda = false
+        }
+        guess = false
+    }
     let cudas: Vec<CudaModel> = []
     if cuda {
         // Where Ichor can't run there is nothing faster to fall back on, so say why and stop.
@@ -240,6 +255,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     if drafter != "" && !cuda { fail BadUse { why: "--drafter needs --cuda" } }
     let mem = Memory.new(m)
     std.mem.swap(mut mem.cuda, mut cudas)
+    std.mem.swap(mut mem.mamba, mut hybrids)
     if eyes is .Some(e) && mem.cuda.len() > 0 {
         look_too(mut mem, e, seen.view_of())?
     }
@@ -314,6 +330,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, CudaCall 
     let line = "greedy"
     let out = std.bytes.Bytes.new()
     let ear = Listener.new(m, !raw, [], false)
+    if !raw { ear.muse_after(m, ids.view_of()) }
     let thinking = false
     let ahead = Ahead.new(guess, guesses)
     ahead.branch = branch
@@ -367,6 +384,17 @@ priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: B
     if draft_not_for_cuda(r) is .Some(why) { fail GpuFailure { what: "the drafter can't: $why" } }
     let g = start_cuda(m, d, nth, room, whole, rounds, [r.cuda_size(m, CUDA_BATCHES[0]), r.cuda_size(m, CUDA_BATCHES[1])], sight)?
     let why = try { g.attach(move r, file.view_of(), m, d)?; g.prove_drafter()?; g.warm(m)?; "" } catch { GpuFailure { what } => what }
+    if why != "" { g.close()?; fail GpuFailure { what: why } }
+    move g
+}
+/// Puts a hybrid Nemotron on the card. There is nothing to fall back on.
+priv fn open_hybrid(m: Model, d: [u8], nth: u64, room: u64, most: (u64, u64)) -> CudaHybrid needs { Native, CudaCall, std.tasks.Tasks } fails { GpuFailure } {
+    let c = Cuda.open(nth)?
+    if c.kind < 80 { c.close()?; fail GpuFailure { what: "it takes an RTX 30 or newer" } }
+    let g = CudaHybrid.open(move c, m, d, room)?
+    g.most = most
+    // A driver may take a program and still run it wrong.
+    let why = try { g.prove(m, d)?; "" } catch { GpuFailure { what } => what }
     if why != "" { g.close()?; fail GpuFailure { what: why } }
     move g
 }

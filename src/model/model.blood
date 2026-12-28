@@ -5,7 +5,7 @@ namespace blama
 pub struct Unsupported { pub what: str }
 
 @derive(Copy, Eq)
-pub enum Family { Llama, MuseGlimmer }
+pub enum Family { Llama, MuseGlimmer, Nemotron }
 
 @derive(Copy)
 pub struct Shape {
@@ -60,6 +60,8 @@ pub struct Model {
     pub extra: Vec<u8>
     /// The pictures it was shown.
     pub pictures: Album = Album {}
+    /// The layers of a hybrid Nemotron, which are of other kinds than `layers`; that is empty then.
+    pub hybrid: Vec<Hybrid> = []
 }
 
 pub struct Reader { pub info: gguf.Info }
@@ -82,6 +84,15 @@ pub fn Reader.numbers(f: Reader, d: [u8], name: str) -> Vec<f32> fails { Unsuppo
     out
 }
 
+/// The largest of the numbers under `key`, which has one for every layer.
+priv fn most_of(d: [u8], key: str) -> u64 {
+    let .Some(e) = gguf.find_kv(d, key) else { return 0 }
+    let .Some(a) = e.as_array_info(d) else { return (gguf.get_u32(d, key) ?? 0).to_u64() }
+    let most: u64 = 0
+    for i in 0..a.count { most = std.num.max(most, word(d, a.data_offset + i * 4).to_u64()) }
+    most
+}
+
 priv fn turns(base: f32, head: u64) -> Vec<f32> {
     // ggml multiplies its way along the pairs, so this does too.
     let step = std.f32.pow(base, -2.0 / head.to_f32())
@@ -95,7 +106,7 @@ pub fn Model.load(d: [u8]) -> Model fails { Unsupported } {
     let info = gguf.inspect(d, d.len())
     if !info.is_ok() { fail Unsupported { what: "damaged or incomplete GGUF file" } }
     let arch = gguf.get_str(d, "general.architecture") ?? ""
-    let family: Family = if arch == "llama" { .Llama } else if arch == "muse-glimmer" { .MuseGlimmer } else { fail Unsupported { what: "model family $arch" } }
+    let family: Family = if arch == "llama" { .Llama } else if arch == "muse-glimmer" { .MuseGlimmer } else if arch == "nemotron_h" { .Nemotron } else { fail Unsupported { what: "model family $arch" } }
     if (gguf.get_u32(d, "$arch.expert_count") ?? 0) > 0 { fail Unsupported { what: "mixture-of-experts models" } }
     if (gguf.get_str(d, "$arch.rope.scaling.type") ?? "none") != "none" { fail Unsupported { what: "stretched context (rope scaling)" } }
     let f = Reader { info }
@@ -108,9 +119,10 @@ pub fn Model.load(d: [u8]) -> Model fails { Unsupported } {
     let base = if family == .MuseGlimmer { gguf.get_f32(d, "$arch.rope.freq_base_swa") ?? usual } else { usual }
     let shape = Shape {
         family, width, heads, head,
-        layers: (gguf.get_u32(d, "$arch.block_count") ?? 0).to_u64(),
+        layers: if family == .Nemotron { 0 } else { (gguf.get_u32(d, "$arch.block_count") ?? 0).to_u64() },
         hidden: (gguf.get_u32(d, "$arch.feed_forward_length") ?? 0).to_u64(),
-        kv_heads: (gguf.get_u32(d, "$arch.attention.head_count_kv") ?? heads.to_u32()).to_u64(),
+        // A Nemotron names its key heads layer by layer, with 0 where a layer doesn't attend.
+        kv_heads: if family == .Nemotron { most_of(d, "$arch.attention.head_count_kv") } else { (gguf.get_u32(d, "$arch.attention.head_count_kv") ?? heads.to_u32()).to_u64() },
         words: embed.rows,
         train_ctx: (gguf.get_u32(d, "$arch.context_length") ?? 2048).to_u64(),
         eps: gguf.get_f32(d, "$arch.attention.layer_norm_rms_epsilon") ?? 1e-5,
@@ -144,7 +156,13 @@ pub fn Model.load(d: [u8]) -> Model fails { Unsupported } {
         })
     }
     let out: Tensor = match f.find(d, "output.weight")? { .Some(t) => t, .None => embed }
+    let hybrid: Vec<Hybrid> = []
+    if family == .Nemotron {
+        if shape.kv_heads == 0 || heads % shape.kv_heads != 0 { fail Unsupported { what: "model shape" } }
+        hybrid.push(Hybrid.load(f, d, shape)?)
+    }
     Model {
+        hybrid,
         shape, embed, out, layers, turn,
         extra: [],
         calls_tools: glimmer && (gguf.get_str(d, "tokenizer.chat_template") ?? "").contains("reasoning_effort_map"),
@@ -155,7 +173,7 @@ pub fn Model.load(d: [u8]) -> Model fails { Unsupported } {
 
 /// How many tokens to read at once. A processor gains nothing from more, and answers sooner to a
 /// client that hangs up.
-pub fn Memory.stride(mem: Memory) -> u64 { if mem.cuda.len() > 0 { mem.cuda[0].batch } else if mem.on_card() { BATCH } else { 32 } }
+pub fn Memory.stride(mem: Memory) -> u64 { if mem.cuda.len() > 0 { mem.cuda[0].batch } else if mem.mamba.len() > 0 { HYBRID_BATCH } else if mem.on_card() { BATCH } else { 32 } }
 
 priv const PARTS: [(str, Spot); 8] = [
     ("attn_q", .Q), ("attn_k", .K), ("attn_v", .V), ("attn_output", .O),
@@ -176,6 +194,7 @@ pub fn Model.adapt(mut m: Model, d: [u8], strength: f32) fails { Unsupported } {
     if !info.is_ok() { fail Unsupported { what: "damaged or incomplete LoRA file" } }
     if (gguf.get_str(d, "adapter.type") ?? "") != "lora" { fail Unsupported { what: "the LoRA file, which isn't a GGUF LoRA" } }
     let arch = gguf.get_str(d, "general.architecture") ?? ""
+    if m.shape.family == .Nemotron { fail Unsupported { what: "a LoRA for a Nemotron" } }
     let ours = if m.shape.family == .MuseGlimmer { "muse-glimmer" } else { "llama" }
     if arch != ours { fail Unsupported { what: "a LoRA for $arch with a $ours model" } }
     let alpha = gguf.get_f32(d, "adapter.lora.alpha") ?? 0.0
@@ -232,13 +251,17 @@ priv fn Model.times(m: Model, d: [u8], y: Layer, part: Spot, t: Tensor, x: [f32]
 ///
 /// A card keeps its own part, and room on it is for the conversations it holds, so a `Memory` with a card is rewound and used again,
 /// not replaced. `cuda` holds one NVIDIA card with all layers, or none.
-pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>>, pub cuda: Vec<CudaModel> }
+pub struct Memory { pub len: u64, pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>>, pub cuda: Vec<CudaModel>, pub recurrent: Vec<Trace>,
+    /// A hybrid Nemotron on an NVIDIA card, or none. It has its states and keys there.
+    pub mamba: Vec<CudaHybrid>,
+}
 
 pub fn Memory.new(m: Model) -> Memory {
     let keys: Vec<Vec<f32>> = []
     let values: Vec<Vec<f32>> = []
     for _i in 0..m.shape.layers { keys.push([]); values.push([]) }
-    Memory { len: 0, keys, values, cuda: [] }
+    let recurrent = if m.hybrid.len() > 0 { m.hybrid[0].fresh() } else { [] }
+    Memory { len: 0, keys, values, cuda: [], recurrent, mamba: [] }
 }
 
 /// Whether a card does the last layers, and so answers with the likeliest tokens.
@@ -271,6 +294,12 @@ pub fn Memory.row(mut mem: Memory, m: Model, i: u64) -> Vec<f32> needs { Native,
 /// its layers saw there, it goes back further. Answers how many tokens are left; the rest must be read again.
 pub fn Memory.rewind(mut mem: Memory, m: Model, n: u64) -> u64 {
     if n >= mem.len { return mem.len }
+    // A Mamba layer's state can't be turned back: it starts over, and the caller reads again.
+    if m.hybrid.len() > 0 {
+        mem.recurrent = m.hybrid[0].fresh()
+        mem.len = 0
+        return 0
+    }
     let n = if mem.cuda.len() > 0 { mem.cuda[0].talks[mem.cuda[0].now].past.forget.rewind(n) } else { n }
     let w = m.shape.kv_heads * m.shape.head
     for l in 0..mem.keys.len() { mem.keys[l].truncate(n * w); mem.values[l].truncate(n * w) }
@@ -323,11 +352,11 @@ pub fn softmax(mut x: Vec<f32>) {
 }
 
 @derive(Copy)
-priv struct Look { priv heads: u64, priv head: u64, priv share: u64, priv kw: u64, priv start: u64, priv scale: f32, priv window: u64 }
+pub struct Look { pub heads: u64, pub head: u64, pub share: u64, pub kw: u64, pub start: u64, pub scale: f32, pub window: u64 }
 
 /// One head's answer for one token: a blend of the values it finds most relevant.
 /// `c` counts heads across tokens.
-priv fn attend(a: Look, q: [f32], keys: [f32], values: [f32], c: u64, mut out: [f32]) {
+pub fn attend(a: Look, q: [f32], keys: [f32], values: [f32], c: u64, mut out: [f32]) {
     let g = c % a.heads / a.share
     let last = a.start + c / a.heads
     let from: u64 = if last >= a.window { last + 1 - a.window } else { 0 }
@@ -369,6 +398,7 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, 
     let there = mem.cuda.len() > 0 && mem.cuda[0].knows(m, tokens)
     if x.len() == 0 && !there { m.embed_all(d, tokens, mut x) }
     let here: u64 = if mem.cuda.len() > 0 { 0 } else { s.layers }
+    if m.hybrid.len() > 0 && mem.mamba.len() == 0 { m.hybrid[0].pass(d, s, mut x, n, start, mut mem.recurrent) }
     for l in 0..here {
         let y = m.layers.get_view(l)
         let .Some(y) = y else { break }
@@ -419,7 +449,9 @@ pub fn Model.read(m: Model, d: [u8], mut mem: Memory, tokens: [u32], all: bool, 
         axpy(mut x.items.slice_mut(0, n * s.width), 1.0, down)
     }
     mem.len = start + n
-    let scores: Vec<f32> = if mem.cuda.len() > 0 {
+    let scores: Vec<f32> = if mem.mamba.len() > 0 {
+        mem.mamba[0].read(x.view_of(), start, n, all)?
+    } else if mem.cuda.len() > 0 {
         if there { mem.cuda[0].read_tokens(m, d, tokens, start, all, coming.len() > 0)? } else { mem.cuda[0].read(m, x, start, n, all, coming.len() > 0)? }
     } else {
         let from: u64 = if all { 0 } else { n - 1 }
@@ -585,6 +617,7 @@ pub fn random_step(seed: u64) -> u64 {
 /// Times every step on the card from now on.
 pub fn Memory.watch(mut mem: Memory) needs { Native, CudaCall } fails { GpuFailure } {
     if mem.cuda.len() > 0 { mem.cuda[0].c.time_steps()? }
+    if mem.mamba.len() > 0 { mem.mamba[0].c.time_steps()? }
 }
 /// The same as `spent`, for looking at pictures.
 pub fn Memory.spent_looking(mut mem: Memory) -> Vec<(str, u64)> needs { Native, CudaCall } fails { GpuFailure } {
@@ -595,5 +628,6 @@ pub fn Memory.spent_looking(mut mem: Memory) -> Vec<(str, u64)> needs { Native, 
 pub fn Memory.spent(mut mem: Memory) -> Vec<(str, u64)> needs { Native, CudaCall } fails { GpuFailure } {
     let spent: Vec<(str, u64)> = []
     if mem.cuda.len() > 0 { mem.cuda[0].c.add_up()?; std.mem.swap(mut spent, mut mem.cuda[0].c.spent) }
+    if mem.mamba.len() > 0 { mem.mamba[0].c.add_up()?; std.mem.swap(mut spent, mut mem.mamba[0].c.spent) }
     spent
 }

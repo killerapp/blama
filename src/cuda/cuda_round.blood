@@ -4,7 +4,7 @@ namespace blama
 // `place_of` tells.
 
 /// Makes `v`, which every lane of a warp has another one of, what `op` makes of all of them.
-priv fn Ptx.all_of(mut k: Ptx, op: str, one: Val) -> Val {
+fn Ptx.all_of(mut k: Ptx, op: str, one: Val) -> Val {
     let v = one
     for by: i64 in [1i64, 2, 4, 8, 16] {
         let other = if v is .Real(_) { k.real() } else { k.word() }

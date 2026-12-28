@@ -1,0 +1,72 @@
+namespace blama
+
+/// Numbers between -`span` and `span` in no order.
+priv fn scattered(n: u64, seed: u64, span: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n { out.push((((i * 7919 + seed * 104729) % 2001).to_f32() / 1000.0 - 1.0) * span) }
+    out
+}
+
+priv fn about(got: Vec<f32>, want: Vec<f32>) -> bool {
+    if got.len() != want.len() { return false }
+    let top: f32 = 0.0
+    for v in want { top = std.num.max(top, v.abs()) }
+    for i in 0..got.len() { if (got[i] - want[i]).abs() > top * 1e-4 { dbg("at $i: ${got[i]} instead of ${want[i]}"); return false } }
+    true
+}
+
+priv fn tiny_mamba() -> Sizes { Sizes { inner: 384, state: 32, groups: 2, heads: 6 } }
+
+test "the Mamba convolution is right on the paper NVIDIA card" {
+    let (channels, taps, n): (u64, u64, u64) = (tiny_mamba().channels(), 4, 3)
+    let (line, weights, bias) = (scattered((n + taps - 1) * channels, 1, 2.0), scattered(channels * taps, 2, 0.6), scattered(channels, 3, 0.5))
+    let p = conv_program(channels, taps)
+    let card = PtxCard.new(p.text)?
+    let out = card.room(n * channels * 4)
+    let at = [card.give_floats(line), card.give_floats(weights), card.give_floats(bias), out]
+    card.launch((channels / p.threads, n, 1), (p.threads, 1, 1), p.shared, at)?
+    assert about(card.floats(out, n * channels)?, convolve(line.view_of(), weights.view_of(), bias.view_of(), n))
+}
+
+test "the Mamba state and its norms are right on the paper NVIDIA card" {
+    let z = tiny_mamba()
+    let n: u64 = 5
+    let (smooth, made) = (scattered(n * z.channels(), 4, 0.8), scattered(n * z.wide(), 5, 3.0))
+    let (bias, through) = (scattered(z.heads, 6, 3.0), scattered(z.heads, 7, 1.0))
+    let decay: Vec<f32> = []
+    for i in 0..z.heads { decay.push(0.0 - 0.4 - i.to_f32() * 0.3) }
+    let before = scattered(z.inner * z.state, 8, 0.5)
+    let state = before.clone()
+    let want = z.scan(smooth.view_of(), made.view_of(), bias.view_of(), decay.view_of(), through.view_of(), mut state, n)
+
+    let p = scan_program(z)
+    let card = PtxCard.new(p.text)?
+    let (kept, out) = (card.give_floats(before), card.room(n * z.inner * 4))
+    let at = [card.give_floats(smooth), card.give_floats(made), card.give_floats(bias), card.give_floats(decay), card.give_floats(through), kept, out, n]
+    card.launch((z.inner, 1, 1), (p.threads, 1, 1), p.shared, at)?
+    assert about(card.floats(out, n * z.inner)?, want)
+    assert about(card.floats(kept, z.inner * z.state)?, state)
+
+    let part = z.inner / z.groups
+    let by = scattered(z.inner, 9, 1.5)
+    for i in 0..n * z.groups { rms_norm(mut want.items.slice_mut(i * part, (i + 1) * part), by[i % z.groups * part..(i % z.groups + 1) * part], 1e-5) }
+    let norm = group_norm_program(z, 1e-5)
+    let next = PtxCard.new(norm.text)?
+    let data = next.give_floats(card.floats(out, n * z.inner)?)
+    let weights = next.give_floats(by)
+    next.launch((z.groups, n, 1), (norm.threads, 1, 1), norm.shared, [data, weights])?
+    assert about(next.floats(data, n * z.inner)?, want)
+}
+
+/// Nemotron 3 Nano 4B's sizes, for NVIDIA's own assembler to look at where `BLAMA_PTX` names a folder.
+test "the Mamba programs' texts" {
+    provide { std.sys.Host } {
+        let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
+        let z = Sizes { inner: 7680, state: 128, groups: 8, heads: 96 }
+        let n: u64 = 0
+        for p in [conv_program(z.channels(), 4), scan_program(z), group_norm_program(z, 1e-5)] {
+            std.sys.write_text("$to/mamba-$n.ptx", p.text)?
+            n += 1
+        }
+    }
+}

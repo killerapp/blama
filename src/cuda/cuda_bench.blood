@@ -160,6 +160,7 @@ pub fn bench_cuda(card: u64) needs { std.sys.Host, Cudas } fails { GpuFailure } 
     }
     if bad > 0 { fail GpuFailure { what: "$bad of $all programs are wrong" } }
     std.sys.Stdio.eprintln("all $all programs are right")
+    c.time_hybrid()?
 }
 /// Q4_K weights with one scale and one offset for each block, as in Meta's Glimmer files.
 pub fn even_weights(size: u64, mut seed: u64) -> Vec<u8> {

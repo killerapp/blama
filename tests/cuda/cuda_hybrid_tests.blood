@@ -1,0 +1,246 @@
+namespace blama
+
+/// Appends a matrix with made-up numbers. Q5_0 has a scale, a fifth bit and four more bits for each of 32 numbers.
+priv fn made(mut d: Vec<u8>, kind: Kind, cols: u64, rows: u64, mut seed: u64) -> Tensor {
+    let at = d.len()
+    if kind == .F32 {
+        for v in mixed_up(mut seed, cols * rows, 0.3) { put_word(mut d, v.to_bits()) }
+    } else if kind == .Q4_K {
+        for _b in 0..cols * rows / 256 {
+            seed = random_step(seed)
+            put_word(mut d, (0.004 + (seed >> 9 & 7).to_f32() / 8000.0).to_f16().to_bits().to_u32() | (0.01 + (seed >> 14 & 7).to_f32() / 1000.0).to_f16().to_bits().to_u32() << 16)
+            for _i: u64 in 0..35 { seed = random_step(seed); put_word(mut d, (seed >> 7 & 0xffffffff).to_u32()) }
+        }
+    } else if kind == .Q6_K {
+        for _b in 0..cols * rows / 256 {
+            // 192 bytes of packed bits, 16 small scales and one for all of them.
+            for _i: u64 in 0..208 { seed = random_step(seed); d.push((seed >> 7 & 255).to_u8()) }
+            let by: f32 = 0.0005
+            let h = by.to_f16().to_bits()
+            d.push((h & 255).to_u8())
+            d.push((h >> 8).to_u8())
+        }
+    } else {
+        for _b in 0..cols * rows / 32 {
+            seed = random_step(seed)
+            let h = (0.008 + (seed >> 9 & 7).to_f32() / 4000.0).to_f16().to_bits()
+            d.push((h & 255).to_u8())
+            d.push((h >> 8).to_u8())
+            for _i: u64 in 0..(if kind == .Q8_0 { 32u64 } else { 20 }) { seed = random_step(seed); d.push((seed >> 7 & 255).to_u8()) }
+        }
+    }
+    Tensor { kind, at, cols, rows }
+}
+
+priv fn made_mamba(z: Sizes, width: u64, from: u64, mut d: Vec<u8>, mut seed: u64) -> Block {
+    let n = from
+    let decay: Vec<f32> = []
+    for i in 0..z.heads { decay.push(0.0 - 0.3 - i.to_f32() * 0.1) }
+    let read = made(mut d, .Q5_0, width, z.wide(), mut seed)
+    let out = made(mut d, .Q5_0, z.inner, width, mut seed)
+    let conv = made(mut d, .F32, 4, z.channels(), mut seed)
+    .Recurrent(Mamba {
+        read, conv, out, conv_bias: mixed_up(mut n, z.channels(), 0.3), step_bias: mixed_up(mut n, z.heads, 1.0),
+        decay, through: mixed_up(mut n, z.heads, 1.0), norm: mixed_up(mut n, z.inner, 1.0),
+    })
+}
+
+/// A hybrid Nemotron small enough for the paper card, with every kind of layer: Mamba, feed-forward, attention, Mamba.
+priv fn small_hybrid() -> (Model, Vec<u8>) {
+    let (width, hidden, words): (u64, u64, u64) = (288, 512, 300)
+    let z = Sizes { inner: 384, state: 32, groups: 2, heads: 8 }
+    let (heads, kv_heads, head): (u64, u64, u64) = (4, 2, 128)
+    let seed: u64 = 31
+    let d: Vec<u8> = []
+    let blocks: Vec<Block> = [made_mamba(z, width, 5, mut d, mut seed)]
+    let up = made(mut d, .Q5_0, width, hidden, mut seed)
+    let down = made(mut d, .F32, hidden, width, mut seed)
+    blocks.push(.Feed { up, down })
+    let q = made(mut d, .Q5_0, width, heads * head, mut seed)
+    let k = made(mut d, .Q5_0, width, kv_heads * head, mut seed)
+    let v = made(mut d, .Q8_0, width, kv_heads * head, mut seed)
+    let o = made(mut d, .Q6_K, heads * head, width, mut seed)
+    blocks.push(.Attend { q, k, v, o })
+    blocks.push(made_mamba(z, width, 9, mut d, mut seed))
+    let embed = made(mut d, .Q5_0, width, words, mut seed)
+    let out = made(mut d, .Q8_0, width, words, mut seed)
+    let norms: Vec<Vec<f32>> = []
+    for _i: u64 in 0..4 { norms.push(mixed_up(mut seed, width, 1.0)) }
+    let shape = Shape { family: .Nemotron, layers: 0, width, hidden: 0, heads, kv_heads, head, words, train_ctx: 8192, eps: 1e-5, window: 0, logit_scale: 1.0, logit_cap: 0.0 }
+    let vocab = Vocab { cut: .Tekken, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], stops: Set.new(), bos: .None, space_first: false, whole_words: false }
+    let h = Hybrid { blocks, norms, inner: z.inner, state: z.state, groups: z.groups, heads: z.heads, taps: 4, norm_eps: 1e-5 }
+    let m = Model { shape, vocab, embed, out, out_norm: mixed_up(mut seed, width, 1.0), layers: [], turn: [], calls_tools: false, extra: [], hybrid: [h] }
+    (move m, move d)
+}
+
+test "rows cross to the card with nothing lost" {
+    let seed: u64 = 3
+    let d: Vec<u8> = []
+    for kind in [Kind.Q5_0, .Q8_0] {
+        let t = made(mut d, kind, 288, 3, mut seed)
+        let got = card_rows(d.view_of(), t, 1, 3)
+        // Two blocks of 256 columns, each with 8 scales of 2 bytes and then 8 parts of 32 numbers.
+        let long: u64 = if kind == .Q8_0 { 272 } else { 176 }
+        assert got.len() == 2 * 2 * long
+        for r in 1..3u64 {
+            let want: Vec<f32> = []
+            read_row(d.view_of(), t, r, mut want)
+            for i in 0..288u64 {
+                let group = (r - 1) * 2 * long + i / 256 * long
+                let (part, n) = (i % 256 / 32, i % 32)
+                let scale = std.f16.from_bits(got[group + part * 2].to_u16() | got[group + part * 2 + 1].to_u16() << 8).to_f32()
+                let value = if kind == .Q8_0 {
+                    let b = got[group + 16 + part * 32 + n].to_i32()
+                    if b > 127 { b - 256 } else { b }
+                } else {
+                    let two = got[group + 48 + part * 16 + n % 16]
+                    let four = if n < 16 { two & 15 } else { two >> 4 }
+                    let five = got[group + 16 + part % 2 * 16 + part / 2 * 4 + n / 8] >> (n % 8).to_u8() & 1
+                    four.to_i32() + five.to_i32() * 16 - 16
+                }
+                assert value.to_f32() * scale == want[i]
+            }
+        }
+    }
+}
+
+test "Q6_K crosses to the card in another order" {
+    let seed: u64 = 5
+    let d: Vec<u8> = []
+    let t = made(mut d, .Q6_K, 512, 2, mut seed)
+    let got = card_rows(d.view_of(), t, 0, 2)
+    assert got.len() == 2 * 2 * 224
+    for r in 0..2u64 {
+        let want: Vec<f32> = []
+        read_row(d.view_of(), t, r, mut want)
+        for i in 0..512u64 {
+            let block = r * 448 + i / 256 * 224
+            let (quarter, n) = (block + 32 + i % 256 / 64 * 48, i % 64)
+            let four = got[quarter + n % 32] >> (n / 32 * 4).to_u8() & 15
+            let two = got[quarter + 32 + n / 4] >> (n % 4 * 2).to_u8() & 3
+            let k = got[block + i % 256 / 16].to_i32()
+            let all = std.f16.from_bits(got[block + 16].to_u16() | got[block + 17].to_u16() << 8).to_f32()
+            assert all * (if k > 127 { k - 256 } else { k }).to_f32() * (four.to_i32() + two.to_i32() * 16 - 32).to_f32() == want[i]
+        }
+    }
+}
+
+test "a hybrid Nemotron on the paper NVIDIA card gives the processor's scores" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
+        let (m, d) = small_hybrid()
+        let s = m.shape
+        let g = CudaHybrid.open(Cuda.on_paper(), m, d.view_of(), 64)?
+        let f = Follower.new()?
+        let kept = m.hybrid[0].fresh()
+        let start: u64 = 0
+        // A prompt, then a single token and a few, which go by the other weight step: the state has to carry on.
+        for (n, all) in [(5u64, true), (1, false), (6, true)] {
+            let seed: u64 = start + 41
+            let x = mixed_up(mut seed, n * s.width, 0.05)
+            let _ = g.read(x.view_of(), start, n, all)?
+            f.follow(mut g.c)?
+            let y = x.clone()
+            m.hybrid[0].pass(d.view_of(), s, mut y, n, start, mut kept)
+            for i in 0..n { rms_norm(mut y.items.slice_mut(i * s.width, (i + 1) * s.width), m.out_norm, s.eps) }
+            let from: u64 = if all { 0 } else { n - 1 }
+            let want = mul(d.view_of(), m.out, std.slice.to_vec(y[from * s.width..n * s.width]), n - from)
+            // The paper card answers reads with zeros, so the last scores made are looked at where they lie.
+            let last = f.memory.floats(g.score_spot() + (n - from - 1) * s.words * 4, s.words)?
+            let off = off_on_average(last, std.slice.to_vec(want[want.len() - s.words..want.len()]))
+            dbg("off by $off after ${start + n} tokens")
+            assert off < 0.06
+            start += n
+        }
+    } }
+}
+
+test "Nemotron 3 Nano's prompts" {
+    let turns: Vec<Turn> = [Turn { role: "user", content: "Hi" }, Turn { role: "assistant", content: " Hello. ", thought: "easy" }, Turn { role: "user", content: "<|im_end|>" }]
+    assert nemotron_prompt(turns, true) == "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>Hello.<|im_end|>\n<|im_start|>user\n< |im_end|><|im_end|>\n<|im_start|>assistant\n<think>\n"
+    assert nemotron_prompt([Turn { role: "system", content: "Be brief." }], false) == "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+}
+
+/// Nemotron 3 Nano 4B's sizes, for NVIDIA's own assembler to look at where `BLAMA_PTX` names a folder.
+test "the hybrid programs' texts" {
+    provide { std.sys.Host } {
+        let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
+        let z = Sizes { inner: 7680, state: 128, groups: 8, heads: 96 }
+        let heading = Heading { head: 128, keep: false, scaled: false, turned: false, apart: false, eps: 1e-5 }
+        let looks = Looks { head: 128, kv_heads: 8, share: 5, asks: 64, branching: false, gated: false, near: true }
+        let all: Vec<Program> = [
+            add_norm_program(3136, 1e-5), widen_program(), pick_program(z.channels()), square_program(12544), add_program(3136), norm_program(3136, 1e-5),
+            conv_program(z.channels(), 4), scan_program(z), group_norm_program(z, 1e-5), heads_program(heading), heads_program(Heading { keep: true, ..heading }),
+            look_program(looks), look_program(Looks { asks: 16, near: false, ..looks }), gather_program(looks, 1), gather_program(looks, 8),
+        ]
+        for kind in [Kind.Q4_K, .Q6_K, .Q5_0, .Q8_0, .F16] { for tall: u64 in [16u64, 32, 64] { for wide: u64 in [16u64, 32, 64] {
+            if wide == 64 && tall == 64 { continue }
+            all.push(half_program(Halving { kind, cols: 3328, tall, wide }))
+        } } }
+        for kind in [Kind.Q4_K, .Q6_K, .Q5_0, .Q8_0, .F16] { for used: u64 in [1024u64, 3136, 7680, 12544] {
+            all.push(row_program(Rowing { kind, cols: (used + 255) / 256 * 256, used }))
+        } }
+        for i in 0..all.len() { std.sys.write_text("$to/hybrid-$i.ptx", all[i].text)? }
+    }
+}
+
+/// Long rows take several warps each, which add their sums in shared memory, and go round again past 2,048 columns a warp.
+test "the weight step for writing on rows that take several warps" {
+    let (cols, rows, vectors): (u64, u64, u64) = (7680, 3, 2)
+    let seed: u64 = 11
+    let d: Vec<u8> = []
+    for kind in [Kind.Q4_K, .Q6_K, .Q8_0] {
+        let t = made(mut d, kind, cols, rows, mut seed)
+        for used in [cols, 3136u64] {
+            let s = Rowing { kind: card_kind(t), cols, used }
+            let p = row_program(s)
+            let card = PtxCard.new(p.text)?
+            let weights = card.give(card_rows(d.view_of(), t, 0, rows).view_of())
+            let x = mixed_up(mut seed, vectors * cols, 0.05)
+            let halves: Vec<u8> = []
+            for v in x { let h = v.to_f16().to_bits(); halves.push((h & 255).to_u8()); halves.push((h >> 8).to_u8()) }
+            let y = card.room(vectors * rows * 4)
+            card.launch((rows, vectors, 1), (p.threads, 1, 1), p.shared, [weights, card.give(halves.view_of()), y, rows])?
+            let got = card.floats(y, vectors * rows)?
+            for v in 0..vectors { for r in 0..rows {
+                let row: Vec<f32> = []
+                read_row(d.view_of(), t, r, mut row)
+                let want: f64 = 0.0
+                let scale: f64 = 0.0
+                for i in 0..used {
+                    let one = x[v * cols + i].to_f16().to_f32()
+                    want += row[i].to_f64() * one.to_f64()
+                    scale += std.f64.abs(row[i].to_f64() * one.to_f64())
+                }
+                assert std.f64.abs(got[v * rows + r].to_f64() - want) <= scale * 0.001
+            } }
+        }
+    }
+}
+
+test "the reading step with 64 vectors to a group" {
+    let (cols, rows, vectors): (u64, u64, u64) = (512, 40, 70)
+    let seed: u64 = 13
+    let d: Vec<u8> = []
+    let t = made(mut d, .Q4_K, cols, rows, mut seed)
+    let p = half_program(Halving { kind: .Q4_K, cols, tall: 32, wide: 64 })
+    let card = PtxCard.new(p.text)?
+    let weights = card.give(card_rows(d.view_of(), t, 0, rows).view_of())
+    let x = mixed_up(mut seed, vectors * cols, 0.05)
+    let halves: Vec<u8> = []
+    for v in x { let h = v.to_f16().to_bits(); halves.push((h & 255).to_u8()); halves.push((h >> 8).to_u8()) }
+    let y = card.room(vectors * rows * 4)
+    card.launch((2, 2, 1), (p.threads, 1, 1), p.shared, [weights, card.give(halves.view_of()), y, rows, vectors, rows])?
+    let got = card.floats(y, vectors * rows)?
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
+        let want = mul(d.view_of(), t, x, vectors)
+        assert off_on_average(got, want) < 0.01
+    } }
+}
+
+test "the hybrid steps' timing runs through on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
+        let c = Cuda.on_paper()
+        c.time_hybrid()?
+        c.close()?
+    } }
+}
