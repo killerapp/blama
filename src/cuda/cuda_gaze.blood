@@ -1,6 +1,6 @@
 namespace blama
 
-// Looking at pictures on an NVIDIA card through CUDA: what `Eyes.see` does, as gaze.blood does it through Vulkan. All of
+// Looking at pictures on an NVIDIA card through CUDA: what `Eyes.see` does, on the card. All of
 // it is in 16 bits, but for pixels, which get 32. As there, the weights stay in the computer's memory, and each
 // layer's cross to the card when they are needed, once for all pictures that are looked at together.
 

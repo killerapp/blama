@@ -1,7 +1,7 @@
 namespace blama
 
 test "two conversations on the paper NVIDIA card don't disturb each other" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         // The third is taken up in turns by both cards, and closed again.
         let (p, q) = (Pair.new()?, Pair.new()?)
         assert p.g.open_talk(8)? == 1
@@ -27,7 +27,7 @@ test "two conversations on the paper NVIDIA card don't disturb each other" {
 }
 
 test "conversations read together on the paper NVIDIA card get what they get alone" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         // With one scale a token, its rounding doesn't depend on the others in its batch, so scores are as good as equal.
         let (p, q) = (Pair.new()?, Pair.new()?)
         p.g.round_by(.Token)?
@@ -81,7 +81,7 @@ test "conversations read together on the paper NVIDIA card get what they get alo
 }
 
 test "what neighbours on the paper NVIDIA card read doesn't change a bit of a conversation" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let all: Vec<Vec<u32>> = []
         let firsts: Vec<f32> = []
         // The same lengths each time, but the first two read something else.

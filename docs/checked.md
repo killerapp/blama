@@ -9,7 +9,7 @@
 - [x] The server answers this computer only, and refuses sound
 - [x] A whole command for llama-server starts blama too, and requests made for llama-server work
 - [x] Chats, tool calls, JSON schemas, stop texts, penalties, likelihoods, keys and streaming, as OpenAI, Anthropic and llama-server have them
-- [x] Eight of the ten number formats run (not tried here: BF16 and Q4_1), with and without a LoRA, and the Vulkan engine on a software card agrees with the processor
+- [x] Eight of the ten number formats run (not tried here: BF16 and Q4_1), with and without a LoRA
 - [x] Long conversations: going on, going back and changing earlier text gives the replies of a fresh start
 - [x] Pictures and videos, on the command line and over the API
 - [x] The documentation and the website match the program

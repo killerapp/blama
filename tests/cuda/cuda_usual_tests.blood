@@ -84,7 +84,7 @@ fn usual_glimmer() -> (Model, Vec<u8>) {
 }
 
 test "a pass over a community file's formats on the paper NVIDIA card gives the processor's scores" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let (m, d) = usual_glimmer()
         assert !all_even(d, [m.layers[0].q, m.layers[0].k]) && all_even(d, [m.layers[2].up, m.layers[2].gate])
         let p = Pair.of(move m, move d)?

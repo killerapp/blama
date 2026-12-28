@@ -28,6 +28,21 @@ def refuses(blama, folder):
                                ([other, '-p', 'hi'], 1, 'model family gemma'), ([junk, '--no-such-option', '1'], 2, 'unknown option --no-such-option'), ([junk], 2, 'a model and a prompt are needed')):
         got, out, said = run(blama, *options)
         assert (got, out) == (code, b'') and why in said, (options, got, said)
+    # A card that Ichor can't use ends with the reason, and no other engine steps in. CUDA is kept from seeing any card.
+    small = os.path.join(folder, 'small.gguf')
+    write(small, 'llama', T.Q4_K, False, *SHAPE)
+    seen = os.environ.get('CUDA_VISIBLE_DEVICES')
+    os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
+    try:
+        for options in (['--cuda'], ['-ngl', '99']):
+            got, out, said = run(blama, small, '-p', 'hi', *options)
+            assert (got, out) == (1, b'') and "Ichor can't run this here" in said, (options, got, said)
+    finally:
+        if seen is None: del os.environ['CUDA_VISIBLE_DEVICES']
+        else: os.environ['CUDA_VISIBLE_DEVICES'] = seen
+    for option in ('--help', '-h'):
+        got, out, said = run(blama, option)
+        assert got == 0 and out.startswith(b'usage: blama') and not said, (option, got, said)
 
 def writes(blama, folder):
     """The same start gives the same text, on the processor, for both model families."""
@@ -90,27 +105,19 @@ OWN = [('Bad files, unknown models and wrong options are refused with a reason',
        ('Llama-style and Glimmer-style models write text, and the same seed writes the same', writes),
        ('The server answers this computer only, and refuses sound', serves),
        ("A whole command for llama-server starts blama too, and requests made for llama-server work", drops_in)]
-FORMATS = 'Eight of the ten number formats run (not tried here: BF16 and Q4_1), with and without a LoRA'
 TOOLS = [('Chats, tool calls, JSON schemas, stop texts, penalties, likelihoods, keys and streaming, as OpenAI, Anthropic and llama-server have them', 'calls.py'),
-         (FORMATS, 'compare.py'),
+         ('Eight of the ten number formats run (not tried here: BF16 and Q4_1), with and without a LoRA', 'compare.py'),
          ('Long conversations: going on, going back and changing earlier text gives the replies of a fresh start', 'forget.py'),
          ('Pictures and videos, on the command line and over the API', 'pictures.py'),
          ('The documentation and the website match the program', 'docs.py')]
 
 def own(blama, check):
     with tempfile.TemporaryDirectory() as folder: check(blama, folder)
-def pretend(blama):
-    """The number of a Vulkan card that is only software, so that no real one is used. None if there is none."""
-    code, out, _ = run(blama, '--gpus')
-    cards = [line.split(':')[0] for line in out.decode(errors='replace').split('\n') if ', software,' in line and line[:1].isdigit()]
-    return cards[0] if code == 0 and cards else None
 def tool(blama, name):
-    card = pretend(blama) if name == 'compare.py' else None
-    r = subprocess.run([sys.executable, os.path.join(HERE, name), *([blama] if name != 'docs.py' else []), *(['--card', card] if card else [])], capture_output=True, text=True, timeout=900)
+    r = subprocess.run([sys.executable, os.path.join(HERE, name), *([blama] if name != 'docs.py' else [])], capture_output=True, text=True, timeout=900)
     if r.returncode: raise AssertionError((r.stdout + r.stderr)[-2000:])
 
 def main(blama, page):
-    if pretend(blama): TOOLS[1] = (FORMATS + ', and the Vulkan engine on a software card agrees with the processor', 'compare.py')
     jobs, bad, lines = [(what, own, c) for what, c in OWN] + [(what, tool, n) for what, n in TOOLS], 0, []
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         def timed(does, x):
@@ -127,7 +134,7 @@ def main(blama, page):
             print(f'{"works" if not why else "WRONG"}  {what} ({took:.0f} s)' + (f'\n{why}' if why else ''), flush=True)
     print(f'{len(jobs) - bad} of {len(jobs)} work')
     if page and not bad:
-        commit = subprocess.run(['git', '-C', os.path.dirname(HERE), 'log', '-1', '--format=%h', '--', '*.blood', 'package.lock', 'shaders'], capture_output=True, text=True).stdout.strip()
+        commit = subprocess.run(['git', '-C', os.path.dirname(HERE), 'log', '-1', '--format=%h', '--', '*.blood', 'package.lock'], capture_output=True, text=True).stdout.strip()
         with open(page, 'w', encoding='utf-8', newline='\n') as f:
             f.write(f'# Checked\n\n> Alpha software, without any warranty. See the [disclaimer](../DISCLAIMER.md).\n\n`python tools/works.py ./blama --write docs/checked.md` wrote this page on {datetime.date.today()}, on {platform.system()} ({platform.machine()}), without a graphics card. '
                     f"The program's code was last changed in `{commit}`. The models were tiny and random, so this shows that blama computes and answers as it should, and says nothing about speed or about what a real model writes. "

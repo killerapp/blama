@@ -224,7 +224,7 @@ test "beginnings that never come again don't push the others out, on the paper N
 }
 
 test "a new chat reads the same bits after a shared beginning as after reading it, on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let (p, q) = (Pair.new()?, Pair.new()?)
         p.g.attic = Attic.new(1 << 24, 8)
         let begin = some_words(0, 16)
@@ -250,7 +250,7 @@ test "a new chat reads the same bits after a shared beginning as after reading i
 }
 
 test "a server's new chats start after the system message they share" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         for most in [1u64, 2] {
             let (k, d, _f) = paper_desk(most)?
             k.seat.mem.cuda[0].attic = Attic.new(256 << 20)
@@ -288,7 +288,7 @@ test "a system message ends with Glimmer's first end label" {
 }
 
 test "a pass goes on after the attic as if nothing had come between, on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let (p, q) = (Pair.new()?, Pair.new()?)
         p.g.attic = Attic.new(1 << 24, 8)
         let ids = some_words(0, 30)
@@ -333,10 +333,10 @@ priv fn chat_turn(m: Model, d: Vec<u8>, mut mem: Memory, mut seen: Vec<u32>, mut
 }
 
 test "a server's conversations take turns through the attic" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let (m, d) = small_glimmer()
         for limit in [64u64 << 20, 0] {
-            let mem = Memory.new(m, [])
+            let mem = Memory.new(m)
             mem.cuda.push(CudaModel.open(Cuda.on_paper(), m, d, 128, 32, false, .Blocks(1))?)
             mem.cuda[0].attic = Attic.new(limit)
             let on = limit > 0
@@ -366,7 +366,7 @@ test "a server's conversations take turns through the attic" {
 }
 
 test "more people than places on the card take turns through the attic" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let (k, d, _f) = paper_desk(2)?
         k.seat.mem.cuda[0].attic = Attic.new(256 << 20)
         let asks: Vec<Vec<u32>> = [some_words(i * 90 + 1, 620 + i * 30) for i in 0..4u64]

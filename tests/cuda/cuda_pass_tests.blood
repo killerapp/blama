@@ -101,7 +101,7 @@ pub fn Pair.of(move m: Model, move d: Vec<u8>) -> Pair needs { Cudas, std.test.A
     f.follow(mut g.c)?
     // The weight step may read past the last vector, and mustn't care what is there.
     f.memory.put(g.work.at + g.spots.packed * 4, Vec.filled(g.spots.tops - g.spots.packed, 0x5a5a5a5au32))?
-    let mem = Memory.new(m, [])
+    let mem = Memory.new(m)
     Pair { m: move m, d: move d, g: move g, f: move f, mem: move mem }
 }
 pub fn Pair.on_card(mut p: Pair, ids: Vec<u32>, start: u64, all: bool, more: bool) -> Vec<f32> needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
@@ -127,7 +127,7 @@ priv fn alike(got: Vec<f32>, want: Vec<f32>) needs { std.test.Asserts } {
 }
 
 test "a pass on the paper NVIDIA card gives the processor's scores" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let p = Pair.new()?
         let start: u64 = 0
         // A prompt in two parts, one token, and then some for which there is only room after what is remembered has moved.
@@ -143,10 +143,10 @@ test "a pass on the paper NVIDIA card gives the processor's scores" {
 }
 
 test "a pass with a LoRA on the paper NVIDIA card gives the processor's scores" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let p = Pair.new(true)?
         let plain = small_glimmer().0
-        let other = Memory.new(plain, [])
+        let other = Memory.new(plain)
         let start: u64 = 0
         // A prompt whose last token alone gets scores, and a round.
         for (n, all) in [(18u64, false), (3, true)] {
@@ -160,7 +160,7 @@ test "a pass with a LoRA on the paper NVIDIA card gives the processor's scores" 
 }
 
 /// Reads the same with each of `rounds`, and goes back to the first.
-priv fn round_each(rounds: [Bytes8]) needs { Cudas, Call, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { Fault, GpuFailure } {
+priv fn round_each(rounds: [Bytes8]) needs { Cudas, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { Fault, GpuFailure } {
     let p = Pair.new()?
     let ids = some_words(0, 12)
     let want = p.m.read(p.d, mut p.mem, ids, true)?
@@ -178,15 +178,15 @@ priv fn round_each(rounds: [Bytes8]) needs { Cudas, Call, std.sys.Clock, std.tas
 }
 
 test "two columns apart or one give the processor's scores on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } { round_each([.Blocks(2), .Blocks(1)])? } }
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } { round_each([.Blocks(2), .Blocks(1)])? } }
 }
 
 test "one column apart or one scale a token give the processor's scores on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } { round_each([.Blocks(1), .Token])? } }
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } { round_each([.Blocks(1), .Token])? } }
 }
 
 test "guesses that branch and the likeliest tokens on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let p = Pair.new()?
         let first = some_words(0, 11)
         let _ = p.on_card(first, 0, false, true)?
@@ -225,7 +225,7 @@ test "guesses that branch and the likeliest tokens on the paper NVIDIA card" {
 }
 
 test "a round of 32 tokens on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         // With one scale a token, a token's rounding doesn't depend on the others in its batch. So what a chain gives in a round is
         // what it gives alone, but for the order that sums are taken in. That can tip a number to the next of its 255 steps, which small
         // vectors like these notice, but only now and then. Tokens after it inherit that.
@@ -264,7 +264,7 @@ test "a round of 32 tokens on the paper NVIDIA card" {
 }
 
 test "tokens' rows and their vectors give the same scores on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let ids = some_words(3, 5)
         let (a, b) = (Pair.new()?, Pair.new()?)
         let got = a.on_card(ids, 0, true, false)?
@@ -280,12 +280,12 @@ test "tokens' rows and their vectors give the same scores on the paper NVIDIA ca
 }
 
 test "a pass on a real NVIDIA card gives the processor's scores" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let c = Cuda.open(0) catch { GpuFailure { .. } => return }
         let (m, d) = small_glimmer()
         let g = CudaModel.open(move c, m, d, 128, 32, false, .Blocks(1))?
         g.prove(m, d)?
-        let mem = Memory.new(m, [])
+        let mem = Memory.new(m)
         let start: u64 = 0
         // Enough batches that both stages are used again, and that what is remembered moves.
         for (n, more) in [(128u64, true), (128, true), (77, false), (1, false), (16, false), (100, true), (20, false), (1, false), (30, false)] {
@@ -332,10 +332,10 @@ priv fn exact_glimmer() -> (Model, Vec<u8>) {
 }
 
 test "the paper NVIDIA card is as near to unrounded scores as the processor" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let p = Pair.new()?
         let (m, d) = exact_glimmer()
-        let mem = Memory.new(m, [])
+        let mem = Memory.new(m)
         let start: u64 = 0
         let (card, processor): (f64, f64) = (0.0, 0.0)
         for n in [20u64, 4] {
@@ -355,7 +355,7 @@ test "the paper NVIDIA card is as near to unrounded scores as the processor" {
 }
 
 test "nothing of warming up is left on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let p = Pair.new()?
         p.g.warm(p.m)?
         p.f.follow(mut p.g.c)?
@@ -370,7 +370,7 @@ test "nothing of warming up is left on the paper NVIDIA card" {
 }
 
 test "scores of a large batch come in parts on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         let p = Pair.new()?
         let ids = some_words(3, SCORED + 5)
         let want = p.m.read(p.d, mut p.mem, ids, true)?
@@ -397,7 +397,7 @@ priv fn Pair.finish(mut p: Pair, from: u64) -> Vec<f32> needs { Cudas, std.test.
 }
 
 test "going back to a prompt after another one changes no bit on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, Call, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
         // Two prompts begin with the same 12 tokens. In other batches the same tokens wouldn't give the same bits, since a
         // batch chooses together which columns are kept apart.
         let p = Pair.new()?

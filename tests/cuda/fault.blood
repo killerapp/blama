@@ -1,0 +1,5 @@
+namespace blama
+
+/// Why a program failed on the paper NVIDIA card, or a test's other stand-in.
+@derive(Show)
+pub struct Fault { what: str }

@@ -1,6 +1,6 @@
 """Checks how blama sees pictures and videos, on small random models with Glimmer's picture part.
 
-usage: python tools/pictures.py BLAMA [--llama FOLDER] [blama options, such as --card 0]
+usage: python tools/pictures.py BLAMA [--llama FOLDER] [blama options, such as --cuda]
 
 Compares blama's processor with whatever the options choose, such as a graphics card. With --llama, also with
 llama.cpp: FOLDER is its source, built in build/, and a C++ compiler is needed for tools/seen.cpp.
