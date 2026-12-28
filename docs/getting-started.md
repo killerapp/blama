@@ -11,6 +11,17 @@
 
 Blood's support for Windows is experimental. blama has been run on a real card on Windows, with an RTX 4090, and on Linux, with an RTX A6000, by [one tester each](status.md#first-testers).
 
+## Download it
+
+[Release 0.1.0](https://github.com/killerapp/blama/releases/tag/v0.1.0) has the program ready to run:
+
+| File | What it needs |
+|---|---|
+| `blama-0.1.0-windows-x64.zip` | Windows 10 or 11 and the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) |
+| `blama-0.1.0-linux-x64.tar.gz` | Linux with glibc 2.34 or later |
+
+Check your download against `SHA256SUMS`, unpack it, and go on to [Get a model](#get-a-model). The programs aren't signed, so Windows may warn before it runs blama. To build it yourself instead, read on.
+
 ## Build it on Linux
 
 You need Clang 16 or newer.
@@ -45,22 +56,24 @@ blood build blama.main -o blama.exe
 
 blama reads GGUF files. The one it is made for is Meta's INT4 version of Muse Glimmer 1.5, `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, from [Meta's page on Hugging Face](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF). For pictures and videos, also get `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`.
 
+Get the drafter too, `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (1.9 GB), from the same page, and add `--drafter dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` to the commands below. It guesses words ahead, which makes writing much faster, and blama's measured speeds are with it.
+
 To try blama without a big card, a small Llama-style model such as SmolLM2 runs on the processor.
 
 ## A first reply
 
 ```sh
-./blama model.gguf -p "Why is the sky blue?" --cuda
+./blama model.gguf --drafter drafter.gguf -p "Why is the sky blue?" --cuda
 ```
 
-On Windows it is `.\blama.exe`. Leave out `--cuda` to use the processor, which is slow. If CUDA can't be used, blama says why and tries its older Vulkan engine, which isn't supported. For cards that Ichor can't use, take llama.cpp.
+`model.gguf`, `drafter.gguf` and `mmproj.gguf` stand for the files above. Leave out `--drafter` for a model that isn't Glimmer. On Windows the program is `.\blama.exe`. Leave out `--cuda` to use the processor, which is slow. If CUDA can't be used, blama says why and tries its older Vulkan engine, which isn't supported. For cards that Ichor can't use, take llama.cpp.
 
 The first start takes longer, because blama asks the card questions with known answers before it trusts it.
 
 ## A server for your apps
 
 ```sh
-./blama model.gguf --mmproj mmproj.gguf --cuda --ctx 32768 --serve 8000
+./blama model.gguf --drafter drafter.gguf --mmproj mmproj.gguf --cuda --ctx 32768 --serve 8000
 ```
 
 Then give your app the address `http://127.0.0.1:8000/v1`. Any API key will do, unless you start blama with `--api-key`. [The API](api.md) has examples.
