@@ -283,8 +283,8 @@ footer ul{padding-left:20px;margin:0}footer li{margin-bottom:10px;max-width:66ch
 </section>
 
 <section id="start">
-  <h2>Build it</h2>
-  <p>There are no finished downloads yet. You need Blood 0.0.25, Clang 16 or newer, and about a minute.</p>
+  <h2>Get it</h2>
+  <p><a href="https://github.com/killerapp/blama/releases/tag/v0.1.0">Download 0.1.0</a> for Windows (it needs the <a href="https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist">Visual C++ Redistributable</a>) or Linux (glibc 2.34 or later). Or build it yourself with Blood 0.0.25, Clang 16 or newer, and about a minute.</p>
   <div class="row" role="group" aria-label="System"><button id="linux" aria-pressed="true">Linux</button><button id="windows" aria-pressed="false">Windows</button></div>
   <pre id="how-linux" style="margin-block:18px">curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh
 sh install.sh --version 0.0.25
@@ -293,7 +293,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 git clone https://github.com/killerapp/blama &amp;&amp; cd blama
 blood pkg fetch
 blood build blama.main -o blama
-./blama glimmer.gguf -p "Why is the sky blue?" --cuda</pre>
+./blama glimmer.gguf --drafter drafter.gguf -p "Why is the sky blue?" --cuda</pre>
   <pre id="how-windows" style="margin-block:18px" hidden># first install LLVM and Visual Studio's C++ build tools
 Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1 -OutFile install.ps1
 .\install.ps1 -Version 0.0.25
@@ -302,8 +302,8 @@ $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
 git clone https://github.com/killerapp/blama; cd blama
 blood pkg fetch
 blood build blama.main -o blama.exe
-.\blama.exe glimmer.gguf -p "Why is the sky blue?" --cuda</pre>
-  <p>The model is <code>Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf</code> from <a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF">Meta’s page on Hugging Face</a>. The whole card peaked at 18 to 20 GB with it. <a href="https://github.com/killerapp/blama/blob/main/docs/getting-started.md">Getting started</a> has the rest.</p>
+.\blama.exe glimmer.gguf --drafter drafter.gguf -p "Why is the sky blue?" --cuda</pre>
+  <p>The model is <code>Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf</code> from <a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF">Meta’s page on Hugging Face</a>. The drafter, <code>dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf</code>, is on the same page and makes writing much faster. The whole card peaked at 18 to 20 GB with them. <a href="https://github.com/killerapp/blama/blob/main/docs/getting-started.md">Getting started</a> has the rest.</p>
 </section>
 
 <section class="deep" id="blood">
@@ -342,7 +342,7 @@ test "read the page size from a file" {
     </div>
     <ul>
       <li>Anything may change or break from one day to the next, in blama and in Blood.</li>
-      <li>The server asks for no password and answers your own computer only. Don’t pass it on to a network.</li>
+      <li>The server answers your own computer only, and asks for no key unless you give it one with <code>--api-key</code>. Don’t pass it on to a network.</li>
       <li>It drives the graphics card directly. Save your work before the first start.</li>
       <li>Models make things up. Check what they write, and every tool call, before you act on it.</li>
       <li>No model comes with it. Each has terms of its own.</li>

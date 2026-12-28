@@ -28,6 +28,9 @@ def refuses(blama, folder):
                                ([other, '-p', 'hi'], 1, 'model family gemma'), ([junk, '--no-such-option', '1'], 2, 'unknown option --no-such-option'), ([junk], 2, 'a model and a prompt are needed')):
         got, out, said = run(blama, *options)
         assert (got, out) == (code, b'') and why in said, (options, got, said)
+    for option in ('--help', '-h'):
+        got, out, said = run(blama, option)
+        assert got == 0 and out.startswith(b'usage: blama') and not said, (option, got, said)
 
 def writes(blama, folder):
     """The same start gives the same text, on the processor, for both model families."""
