@@ -36,7 +36,7 @@ Start a server with `--serve PORT`. It listens on `127.0.0.1` only, so [keep it 
 | GET | `/slots` | what each conversation is doing, without its text |
 | GET | `/metrics` | totals since the start, for Prometheus |
 
-The README says [which fields count](../README.md#the-api) and what is refused.
+The reference says [which fields count](reference.md#the-api) and what is refused.
 
 ## A chat
 

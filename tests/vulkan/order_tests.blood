@@ -743,7 +743,7 @@ test "the same when layers with a window run out of room" {
     } }
 }
 
-/// What the README says long conversations take, in MB, from the buffers that Glimmer's layers get as they grow.
+/// What docs/reference.md says long conversations take, in MB, from the buffers that Glimmer's layers get as they grow.
 test "a long conversation takes a fraction of the memory" {
     provide { std.Unsafe } { provide { Sys, Call } {
         for (n, whole, some) in [(4096u64, 416u64, 416u64), (8192, 832, 598), (32768, 3328, 1222), (131072, 13312, 3718)] {
