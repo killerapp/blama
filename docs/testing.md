@@ -8,14 +8,14 @@
 blood test --timeout 1500
 ```
 
-runs the tests written in Blood, more than 300, which are in `tests/`. They compare the fast arithmetic with plain sums, follow whole passes of the CUDA engine on a card made of Blood code, and prove some rules for every order of events in a small conversation. Tests that need Vulkan pass without checking anything if there is none.
+runs the tests written in Blood, more than 300, which are in `tests/`. They compare the fast arithmetic with plain sums, follow whole passes of the CUDA engine on a card made of Blood code, and prove some rules for every order of events in a small conversation.
 
 ```sh
 pip install gguf numpy pillow
 python tools/works.py ./blama
 ```
 
-uses the finished program the way people and apps do: the command line, chats, tool calls, JSON schemas, pictures, videos and long conversations. The models are tiny, with random weights, and it writes them itself, so nothing has to be downloaded except those packages. It needs ffmpeg and two to four minutes, and prints one line for each thing that works. With a software Vulkan driver, such as Mesa's, it also compares the Vulkan engine with the processor. It never uses a real card. With `--write docs/checked.md` it also writes [this page](checked.md).
+uses the finished program the way people and apps do: the command line, chats, tool calls, JSON schemas, pictures, videos and long conversations. The models are tiny, with random weights, and it writes them itself, so nothing has to be downloaded except those packages. It needs ffmpeg and two to four minutes, and prints one line for each thing that works. It never uses a graphics card. With `--write docs/checked.md` it also writes [this page](checked.md).
 
 ```sh
 python tools/docs.py

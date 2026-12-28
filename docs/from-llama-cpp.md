@@ -2,7 +2,7 @@
 
 > **Alpha software, without any warranty.** llama.cpp is mature and runs far more models on far more computers. Keep it installed. See the [disclaimer](../DISCLAIMER.md).
 
-If you run Muse Glimmer with llama-server, blama can take its place. It reads the same GGUF files, picture file, drafter and LoRA, and answers the same API. For [any other model](status.md#models), and for cards [without Ichor](status.md#cards), stay with llama.cpp. The Vulkan engine named below isn't supported.
+If you run Muse Glimmer with llama-server, blama can take its place. It reads the same GGUF files, picture file, drafter and LoRA, and answers the same API. For [any other model](status.md#models), and for cards [without Ichor](status.md#cards), stay with llama.cpp.
 
 ## The same command
 
@@ -22,8 +22,8 @@ Your apps keep their address and don't notice. When it starts, blama names the o
 | `-m`, `--mmproj`, `--lora`, `--lora-scaled`, `--image-max-tokens`, `--cache-ram`, `--port` | the same. Without a port or a prompt, `-m` starts a server at 8080 |
 | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`, `--frequency-penalty`, `-n` | the same: what counts where a request says nothing. Without them it is what the model's file says (`general.sampling.temp` and so on), and then llama-server's defaults, such as a temperature of 0.8 and another seed each time |
 | `--alias`, `--api-key`, `--api-key-file`, `--reasoning-effort` | the same. Without the last, Glimmer thinks at `xhigh`, as in its own template |
-| `-ngl 99`, `-ngl all`, `-ngl auto` | the card does everything: with Ichor where it can, else through Vulkan. Without a card, the processor does, and blama says so. `--cuda` and `--gpu` choose for yourself, and `--gpu-layers N` always means Vulkan |
-| `-ngl 20`, fewer than the model has | that many layers go on the card, through Vulkan. `-ngl 0` is the processor |
+| `-ngl 99`, `-ngl all`, `-ngl auto` | the same as `--cuda`: the card does everything, with Ichor. Where Ichor can't run, blama says why and stops. `--gpu-layers` means the same as `-ngl`. A number of layers below the model's stops blama, since Ichor takes all or nothing |
+| `-ngl 20`, fewer than the model has | blama stops, since Ichor takes the whole model. `-ngl 0` is the processor |
 | `-c`, `--ctx-size` | room for each conversation, which grows when it has to. llama-server may share it out among slots |
 | `--host` | only `127.0.0.1`. blama never answers other computers |
 | `-np`, `--parallel` | the same with `--cuda`, 1 unless you say otherwise |
@@ -33,7 +33,7 @@ Your apps keep their address and don't notice. When it starts, blama names the o
 | `-fa`, `-ctk`, `-ctv`, `-b`, `-ub`, `--no-mmap`, `--mlock`, `--cache-reuse`, `--metrics`, `--slots`, `--no-webui`, the ones about logs and threads | accepted, and change nothing |
 | `-hf`, `--chat-template`, `--samplers`, `--reasoning-budget`, `--ssl-key-file`, `--embeddings` and whatever else isn't here | blama stops and names it |
 
-Without `-ngl`, `--gpu` or `--cuda`, blama uses the processor, where llama-server uses a card if there is one.
+Without `-ngl` or `--cuda`, blama uses the processor, where llama-server uses a card if there is one.
 
 This was tried once on an RTX 4090, on 27 December 2026. blama got a command that had been running Muse Glimmer 1.5 with llama-server behind llama-swap, with a drafter, pictures and `-c 196608`. Only the program was changed, and a name, a key, `--metrics` and `--slots` were added. It started with Ichor and passed the same 18 checks as llama-server b13729: chats, streaming, tools, a JSON schema, Responses, Anthropic's messages, a picture, `logprobs` and more. blama used about 1 GB more of the card, 21.2 GB with other programs. That command kept llama-server's picture part off the card, and blama puts its own there. No long conversation was tried, so it isn't known whether one that fills such a context fits. [`tools/dropin.py`](../tools/dropin.py) repeats this with your own command.
 

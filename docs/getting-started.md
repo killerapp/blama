@@ -66,7 +66,7 @@ To try blama without a big card, a small Llama-style model such as SmolLM2 runs 
 ./blama model.gguf --drafter drafter.gguf -p "Why is the sky blue?" --cuda
 ```
 
-`model.gguf`, `drafter.gguf` and `mmproj.gguf` stand for the files above. Leave out `--drafter` for a model that isn't Glimmer. On Windows the program is `.\blama.exe`. Leave out `--cuda` to use the processor, which is slow. If CUDA can't be used, blama says why and tries its older Vulkan engine, which isn't supported. For cards that Ichor can't use, take llama.cpp.
+`model.gguf`, `drafter.gguf` and `mmproj.gguf` stand for the files above. Leave out `--drafter` for a model that isn't Glimmer. On Windows the program is `.\blama.exe`. Leave out `--cuda` to use the processor, which is slow. If Ichor can't run, blama says why and stops. For cards that Ichor can't use, take llama.cpp.
 
 The first start takes longer, because blama asks the card questions with known answers before it trusts it.
 
@@ -82,8 +82,7 @@ Then give your app the address `http://127.0.0.1:8000/v1`. Any API key will do, 
 
 | What you see | What it means |
 |---|---|
-| `no CUDA, so Vulkan: ...` | Ichor can't run here, and the reason follows. Often the driver is missing or too old |
-| `no graphics card found (see --gpus)` | Vulkan doesn't offer a real card. Leave out `--cuda` and `--gpu` to use the processor |
+| `Ichor can't run this here: ...` | The reason follows. Often the driver is missing or too old, or the card or model isn't one Ichor takes |
 | `can't run this model: model family ...` | blama only knows Muse Glimmer and Llama-style models |
 | `can't run this model: stretched context` | Llama 3.1 and later need this, and blama doesn't have it |
 | an empty reply that ends with `length` | Glimmer was still thinking. Allow more tokens, or ask with less `reasoning_effort`, such as `low`. A server starts at `xhigh`, the most |
