@@ -3,7 +3,7 @@ namespace blama
 // How Muse Glimmer sees. A picture is cut into patches of 14 by 14 pixels. Those go through a transformer of
 // their own, 50 layers in Glimmer 1.5, and every 2 by 2 of them become one vector that the language model reads
 // as if it were a token. This file loads that part, prepares pictures for it, and runs it on the processor.
-// gaze.blood runs it on a graphics card, cuda_gaze.blood does so through CUDA, and film.blood takes videos apart.
+// cuda_gaze.blood runs it on an NVIDIA card, and film.blood takes videos apart.
 // Two frames of a video are looked at as one picture, which Glimmer 1.5 then shrinks to half its width and height.
 
 /// One layer: attention, where every patch looks at the others, and a feed-forward step.
@@ -40,9 +40,6 @@ pub struct Eyes {
     pub film: FilmRules
     /// Where videos are unpacked: the folder for temporary files.
     pub scratch: str
-    /// On 8-bit matrix hardware the first so many layers are done in 16 bits and the others in 8. In Glimmer 1.0's 50
-    /// layers, rounding the first ten to 8 bits did most of the harm.
-    pub exact: u64
 }
 
 /// The most tokens two frames of a video may take, the most frames, and whether 2 by 2 patches of them are
@@ -82,7 +79,7 @@ priv fn Reader.level(f: Reader, d: [u8], name: str) -> Level fails { Unsupported
 priv fn vision_count(d: [u8], name: str) -> u64 { (gguf.get_u32(d, "clip.vision.$name") ?? 0).to_u64() }
 
 /// Reads what the picture file `d` says about the pictures of `m`.
-pub fn Eyes.load(d: [u8], m: Model, most: u64, scratch: str, exact: u64) -> Eyes fails { Unsupported } {
+pub fn Eyes.load(d: [u8], m: Model, most: u64, scratch: str) -> Eyes fails { Unsupported } {
     let info = gguf.inspect(d, d.len())
     if !info.is_ok() { fail Unsupported { what: "damaged or incomplete picture file" } }
     let kind = gguf.get_str(d, "clip.vision.projector_type") ?? gguf.get_str(d, "clip.projector_type") ?? ""
@@ -121,7 +118,7 @@ pub fn Eyes.load(d: [u8], m: Model, most: u64, scratch: str, exact: u64) -> Eyes
     let pixels = patch * patch * 3
     let cell = (pixels * 2 + 31) / 32 * 32
     Eyes {
-        layers, width, hidden, heads, head: width / heads, patch, side, cells: f.cells(d, width, pixels, cell)?, cell, spots, joins, most, scratch: scratch.clone(), exact,
+        layers, width, hidden, heads, head: width / heads, patch, side, cells: f.cells(d, width, pixels, cell)?, cell, spots, joins, most, scratch: scratch.clone(),
         eps: gguf.get_f32(d, "clip.vision.attention.layer_norm_epsilon") ?? 1e-5, turned: kind == "muse-glimmer",
         film: if kind == "muse-glimmer" { FilmRules { tokens: 144, frames: 96, pooled: false } } else { FilmRules { tokens: 256, frames: 600, pooled: true } },
         first: f.level(d, "v.pre_ln")?, last: f.level(d, "v.post_ln")?,
@@ -526,10 +523,8 @@ pub fn unpack_base64(text: str, what: str) -> Vec<u8> fails { BadChat } {
 }
 
 /// What the language model sees of a few pictures, on the card if it is ready for that. `d` is the picture file.
-pub fn Memory.see(mut mem: Memory, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, Native, ichor.CudaCall } fails { ichor.GpuFailure } {
+pub fn Memory.see(mut mem: Memory, e: Eyes, d: [u8], many: Vec<Shown>) -> Vec<Vec<f32>> needs { std.tasks.Tasks, ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     if mem.cuda.len() > 0 && mem.cuda[0].gaze.len() > 0 { return mem.cuda[0].gaze[0].see(mut mem.cuda[0].c, e, d, many)? }
-    if mem.looker.len() > 0 { return mem.looker[0].see(e, d, many)? }
-    if mem.gpu.len() > 0 && mem.gpu[0].gaze.len() > 0 { return mem.gpu[0].see(e, d, many)? }
     let out: Vec<Vec<f32>> = []
     for p in many { out.push(e.see(d, p)) }
     out
@@ -555,7 +550,7 @@ pub fn Eyes.gather(e: Eyes, mut a: Album, looks: Vec<Framed>, first: u64, scenes
 }
 
 /// Looks at `now`, and keeps what was seen. Frames that were let go are unpacked again first.
-pub fn Model.look_at(mut m: Model, mut mem: Memory, e: Eyes, d: [u8], now: Vec<Framed>, mut scenes: Vec<Scene>) needs { std.tasks.Tasks, Native, ichor.CudaCall, std.sys.Process, std.sys.Fs } fails { ichor.GpuFailure, BadChat } {
+pub fn Model.look_at(mut m: Model, mut mem: Memory, e: Eyes, d: [u8], now: Vec<Framed>, mut scenes: Vec<Scene>) needs { std.tasks.Tasks, ichor.Native, ichor.CudaCall, std.sys.Process, std.sys.Fs } fails { ichor.GpuFailure, BadChat } {
     let many: Vec<Shown> = []
     for l in now {
         if scenes[l.scene].shown[l.nth].rgb.len() == 0 { scenes[l.scene].unpack(e)? }

@@ -48,3 +48,32 @@ test "a file's mark covers every matrix, in its order, and nothing else" {
         assert m.mark(d) == want
     }
 }
+
+priv fn mat(rows: u64, cols: u64) -> ichor.Tensor { ichor.Tensor { kind: .Q4_K, at: 0, cols, rows } }
+
+/// A model with the sizes of `s` and no numbers. With `lora`, every matrix has an adjustment of rank 16.
+priv fn hollow(s: Shape, lora: bool) -> Model {
+    let (all, kv) = (s.heads * s.head, s.kv_heads * s.head)
+    let glimmer = s.family == .MuseGlimmer
+    let layers: Vec<Layer> = []
+    for i in 0..s.layers {
+        let y = Layer {
+            bends: [], q: mat(all, s.width), k: mat(kv, s.width), v: mat(kv, s.width), o: mat(s.width, all),
+            up: mat(s.hidden, s.width), gate: mat(s.hidden, s.width), down: mat(s.width, s.hidden),
+            attn_gate: if glimmer { .Some(mat(all, s.width)) } else { .None },
+            attn_norm: [], ffn_norm: [], attn_post: [], ffn_post: [], q_norm: [], k_norm: [],
+            sliding: glimmer && i % 4 != 3,
+        }
+        if lora {
+            for (_, part) in PARTS {
+                let .Some(t) = y.part(part) else { continue }
+                y.bends.push(Bend { part, a: ichor.Tensor { kind: .F32, at: 0, cols: t.cols, rows: 16 }, b: ichor.Tensor { kind: .F32, at: 0, cols: 16, rows: t.rows } })
+            }
+        }
+        layers.push(y)
+    }
+    Model {
+        shape: s, embed: mat(s.words, s.width), out: mat(s.words, s.width), out_norm: [], layers, turn: Vec.filled(s.head / 2, 0.5), calls_tools: false, extra: [],
+        vocab: Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], stops: Set.new(), bos: .None, space_first: false, whole_words: false },
+    }
+}

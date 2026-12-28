@@ -6,13 +6,13 @@ pub fn wordy_desk() -> (Desk, Vec<u8>) {
     let (_, d) = small_glimmer()
     while m.vocab.text.len() < m.shape.words { m.vocab.text.push(std.slice.to_vec(std.bytes.of_str("zz${m.vocab.text.len()} ").view_of())); m.vocab.kind.push(1) }
     for i in 0..m.vocab.text.len() { let _ = m.vocab.ids.insert(m.vocab.text[i].clone(), i.to_u32()) }
-    let mem = Memory.new(m, [])
+    let mem = Memory.new(m)
     (Desk { seat: Seat { model: move m, mem: move mem, places: [Place {}], most: 1, room: 512, effort: .Low, guess: false, guesses: 0 }, open: [] }, move d)
 }
 priv const ME: http.ConnId = http.ConnId { slot: 0, gen: 1 }
 
 /// All that is sent for one request.
-priv fn all_of(mut k: Desk, d: [u8], voice: Voice, body: str) -> str needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, ichor.CudaCall, std.sys.Process, std.sys.Fs } fails { BadChat, ichor.GpuFailure } {
+priv fn all_of(mut k: Desk, d: [u8], voice: Voice, body: str) -> str needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, ichor.Native, ichor.CudaCall, std.sys.Process, std.sys.Fs } fails { BadChat, ichor.GpuFailure } {
     let _ = k.take_on(ME, voice, std.bytes.of_str(body).view_of(), std.sys.Clock.now(), 0, "2026-12-26")?
     let out = ""
     while true {
@@ -36,7 +36,7 @@ priv fn texts(s: str, name: str) -> str {
 }
 
 test "a plain completion says the same whole and streamed, in OpenAI's and llama-server's form, and is counted" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, Call, ichor.CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let (k, d) = wordy_desk()
         let rest = "\"prompt\":[7,8,9],\"max_tokens\":12"
         let whole = all_of(mut k, d, .Text, "{$rest}")?
@@ -55,7 +55,7 @@ test "a plain completion says the same whole and streamed, in OpenAI's and llama
 }
 
 test "a client of Anthropic's messages is told when the card fails" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, Call, ichor.CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         for live in [true, false] {
             let (k, d) = wordy_desk()
             let body = std.bytes.of_str("{\"max_tokens\":20,\"stream\":$live,\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}")
@@ -70,7 +70,7 @@ test "a client of Anthropic's messages is told when the card fails" {
 }
 
 test "Responses say the same whole and streamed, go on from what was said before, and end when the card fails" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, Call, ichor.CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let (k, d) = wordy_desk()
         let rest = "\"input\":[{\"role\":\"user\",\"content\":\"a\"},{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"b\"}]},{\"role\":\"user\",\"content\":\"c\"}],\"max_output_tokens\":30"
         let whole = all_of(mut k, d, .Response, "{$rest}")?

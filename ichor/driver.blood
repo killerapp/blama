@@ -5,7 +5,7 @@ namespace ichor
 // (see ptx.blood) and compiles them for the card, so neither NVIDIA's toolkit nor any C is needed.
 // https://docs.nvidia.com/cuda/cuda-driver-api/ describes the functions.
 
-/// CUDA's functions by the shape of their arguments, like `Call` for Vulkan's. `fp` is the function's address.
+/// CUDA's functions by the shape of their arguments. `fp` is the function's address.
 pub shareable extern service CudaCall {
     @indirect priv fn c0(fp: u64) -> i32;
     @indirect priv fn c1(fp: u64, a: u64) -> i32;
@@ -103,7 +103,7 @@ pub struct Span_ { pub at: u64, pub size: u64 }
 
 /// NVIDIA's library, or 0.
 priv fn cuda_library() -> u64 needs { Cudas } {
-    // As with Vulkan, only Windows' own folder is searched, where the graphics driver puts it.
+    // Only Windows' own folder is searched, where the graphics driver puts it.
     if std.os.target() is .Windows { return Sys.load_library(c"nvcuda.dll", 0, 0x800) }
     if std.os.target() is .Linux { return Sys.dlopen(c"libcuda.so.1", 2) }
     0

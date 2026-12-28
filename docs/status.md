@@ -28,9 +28,9 @@ The RTX 4090 and the A6000 were tried, each by one [tester](#first-testers). The
 | RTX 20 and older | Not supported. Ichor needs a compute capability of 8.0 |
 | AMD and Intel | Not supported |
 
-blama's older Vulkan engine is still in the program, and steps in where Ichor can't run. It isn't supported: nobody promises that it works on your card, or that it stays.
+Where Ichor can't run, blama says why and stops. Use llama.cpp on such a card, or the processor for a small model.
 
-On 27 December 2026, `ptxas` 13.5, NVIDIA's assembler, took all 150 programs that the tests write down, for RTX 30, 40 and 50 (`sm_86`, `sm_89` and `sm_120`). For the first two, 7 of them need a little more than the 255 registers a thread can have, on the tested RTX 4090 too. This doesn't show that the answers are right on cards nobody has tried, or how fast they come. Every start of blama asks the card questions with known answers, and it uses Vulkan if one is wrong. [Trying another card](../CONTRIBUTING.md#try-another-card) takes one command.
+On 27 December 2026, `ptxas` 13.5, NVIDIA's assembler, took all 150 programs that the tests write down, for RTX 30, 40 and 50 (`sm_86`, `sm_89` and `sm_120`). For the first two, 7 of them need a little more than the 255 registers a thread can have, on the tested RTX 4090 too. This doesn't show that the answers are right on cards nobody has tried, or how fast they come. Every start of blama asks the card questions with known answers, and it stops if one is wrong. [Trying another card](../CONTRIBUTING.md#try-another-card) takes one command.
 
 ## Systems
 

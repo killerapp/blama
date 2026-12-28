@@ -64,26 +64,6 @@ test "small numbers are printed whole" {
     assert places_of(98.4375, 2) == "98.44"
 }
 
-priv fn refused(d: Vec<u8>, mark: u64) -> bool { try { let _ = unpack_sat(d, mark)?; false } catch { ichor.GpuFailure { .. } => true } }
-
-test "readings come back from a file as they were" {
-    let notes: Vec<f32> = [i.to_f32() * 0.25 - 7.0 for i in 0..NOTE * 3]
-    notes[5] = std.f32.NEG_INFINITY
-    notes[2] = std.f32.from_bits(0x7fc12345)
-    let all: Vec<Sat> = [Sat { ids: [5, 200000, 7], notes }, Sat { ids: [1, 2], notes: Vec.filled(NOTE * 2, 1.5) }]
-    let file = pack_sat(all, 0xb23e350c6ad1ca1c)
-    let back = unpack_sat(file, 0xb23e350c6ad1ca1c)?
-    assert back.len() == 2
-    for i in 0..2 {
-        assert back[i].ids == all[i].ids && back[i].notes.len() == all[i].notes.len()
-        for j in 0..all[i].notes.len() { assert back[i].notes[j].to_bits() == all[i].notes[j].to_bits() }
-    }
-    // Another model, a file cut short, and one of something else.
-    assert refused(file, 1)
-    for n in [0u64, 4, 20, 24, file.len() - 4, file.len() - 1] { assert refused(std.slice.to_vec(file[0..n]), 0xb23e350c6ad1ca1c) }
-    assert refused(Vec.filled(400, 65u8), 0xb23e350c6ad1ca1c)
-}
-
 test "a likeliest token counts as sure by its own reading's chance" {
     // Both readings kept the tokens of a third, whose likeliest was 9.
     let (a, b): (Vec<f32>, Vec<f32>) = (Vec.filled(NOTE * 2, std.f32.NEG_INFINITY), Vec.filled(NOTE * 2, std.f32.NEG_INFINITY))
@@ -105,9 +85,9 @@ test "a reading's neighbours read something else, and are as long" {
 }
 
 test "conversations side by side are read to the end, and what is wrong is forgotten each time" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, Call, ichor.CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let p = Pair.new()?
-        let mem = Memory.new(p.m, [])
+        let mem = Memory.new(p.m)
         // Nobody does what this card is told, so all scores are zeros, but each step goes on from the right place.
         mem.cuda = [CudaModel.open(ichor.Cuda.on_paper(), p.m, p.d, 128, 32, false, .Token)?]
         for who: u64 in 1..3 { assert mem.cuda[0].open_talk(8)? == who }
@@ -117,23 +97,5 @@ test "conversations side by side are read to the end, and what is wrong is forgo
             assert c.prints.len() == 130 && c.notes.len() == 130 * NOTE && mem.who() == 0
             for who in 0..people { assert mem.cuda[0].talks[who].past.forget.kept.place(130) is .Some(_) }
         }
-    } }
-}
-
-/// Passes without checking anything when Vulkan offers no card.
-test "a card reads a text the same 512 tokens at a time as 32 at a time" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, Call, ichor.CudaCall } {
-        let cards = gpu_list() catch { ichor.GpuFailure { .. } => [] }
-        if cards.len() == 0 { return }
-        let (m, _r, d) = small_pair()
-        let mem = Memory.new(m, [Gpu.open(m, d, .None, .Some(0), 256, 0, [])?])
-        // One batch of 512, whose scores come in 16 parts, and one of 45 in 2.
-        assert mem.stride() == BATCH
-        let ids: Vec<u32> = [((i * 37 + i * i % 11) % 300).to_u32() for i in 0..BATCH + 45]
-        let small = m.sit(d, mut mem, ids, SCORED, [])?
-        let large = m.sit(d, mut mem, ids, mem.stride(), small)?
-        let v = weigh(small, large)
-        dbg(v.line())
-        assert (v.after - v.before).abs() < 0.001 && v.apart.abs() < 0.0001 && v.same > 0.98
     } }
 }

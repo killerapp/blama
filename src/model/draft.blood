@@ -1,0 +1,290 @@
+namespace blama
+
+/// Where new tokens go, and which place the last `window` ones before them must first be moved to the
+/// front from, if there would be no room.
+@derive(Copy)
+pub struct Berth { pub at: u64, pub moved: Option<u64> }
+
+/// Glimmer's drafter: a small model that guesses the next several tokens in one go, from what five of
+/// Glimmer's layers made of the text so far. This is the DFlash 2 kind. The layout follows llama.cpp's.
+pub struct Drafter {
+    /// Most tokens it handles at once, the last sure one included.
+    pub block: u64
+    /// The likeliest tokens weighed against each other at each place.
+    top: u64
+    /// It borrows what Glimmer's layers with these numbers are given.
+    taps: Vec<u64>
+    /// Stands for a token to be guessed.
+    mask: u32
+    width: u64, hidden: u64, heads: u64, kv_heads: u64, head: u64, window: u64, eps: f32
+    turn: Vec<f32>
+    fuse: ichor.Tensor, fuse_norm: Vec<f32>, out_norm: Vec<f32>
+    layers: Vec<DraftLayer>
+    /// Which token goes well after which, in `rank` numbers each: `gate` works out from a place what
+    /// matters there. `before` and `after` stay with the CPU, in `pairs`.
+    gate: ichor.Tensor, before: ichor.Tensor, after: ichor.Tensor, pairs: Vec<u8>
+}
+
+/// Numbers that share one weight in a blend, and the tokens it blends.
+priv const GROUP: u64 = 16
+
+/// Which part of the conversation a drafter remembers: `held` tokens from the conversation's token
+/// `from` on. Guesses that were read count too. If they turn out wrong, the next tokens take their place.
+@derive(Copy, Eq, Hash)
+pub struct Kept { pub from: u64, pub held: u64 }
+
+priv const PLACES: u64 = 16
+
+priv const TAPS: u64 = 2
+
+/// Adds the four bytes of `v`, lowest first.
+pub fn put_word(mut out: Vec<u8>, v: u32) { for k: u32 in 0..4 { out.push(((v >> (k * 8)) & 255).to_u8()) } }
+
+priv struct DraftLayer {
+    q: ichor.Tensor, k: ichor.Tensor, v: ichor.Tensor, o: ichor.Tensor, up: ichor.Tensor, gate: ichor.Tensor, down: ichor.Tensor
+    /// The per-token parts of the blends around attention and around the feed-forward part, and their
+    /// fixed parts.
+    attn_blend: ichor.Tensor, ffn_blend: ichor.Tensor, attn_base: Vec<f32>, ffn_base: Vec<f32>
+    attn_norm: Vec<f32>, ffn_norm: Vec<f32>, q_norm: Vec<f32>, k_norm: Vec<f32>
+}
+
+/// The sine and cosine of every pair's angle, for tokens that are `deep` after `start`.
+priv fn angles_of(turn: Vec<f32>, start: u64, deep: Vec<u64>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for t in deep {
+        for by in turn {
+            let (sin, cos) = std.f32.sin_cos((start + t).to_f32() * by)
+            out.push(sin)
+            out.push(cos)
+        }
+    }
+    out
+}
+
+/// Walks through the places, taking the likely token that goes best after the one before it. `found`
+/// has each place's likely tokens and their scores, then what matters at each place.
+pub fn Drafter.choose(r: Drafter, found: Vec<f32>, last: u32, many: u64) -> Vec<u32> {
+    let rank = r.gate.rows
+    let out: Vec<u32> = []
+    let before = last
+    let (way, to): (Vec<f32>, Vec<f32>) = ([], [])
+    for i in 0..many {
+        way.clear()
+        read_row(r.pairs, r.before, before.to_u64(), mut way)
+        for j in 0..rank { way[j] = way[j] * found[PLACES * r.top * 2 + i * rank + j] }
+        let best: u32 = 0
+        let high = std.f32.NEG_INFINITY
+        for c in 0..r.top {
+            let id = found[i * r.top * 2 + c].to_bits()
+            to.clear()
+            read_row(r.pairs, r.after, id.to_u64(), mut to)
+            let score = found[i * r.top * 2 + r.top + c] + dot_f32(way, to)
+            if score > high { high = score; best = id }
+        }
+        out.push(best)
+        before = best
+    }
+    out
+}
+
+/// Takes the `many` guesses that the text is most likely to reach, if the drafter's scores are turned into
+/// chances the usual way. A guess is never likelier than the one it follows, so that one is always taken too.
+/// The likeliest chain comes first, so that nothing needs tidying up when it is right. `many` is also how many places
+/// the drafter looked at. With a larger `most`, it takes up to that many if the ones past `many` are worth it.
+pub fn Drafter.choose_branches(r: Drafter, found: Vec<f32>, last: u32, many: u64, most: u64) -> (Vec<u32>, Vec<u64>) {
+    let rank = r.gate.rows
+    let taken: Vec<Twig> = []
+    let open: Vec<Twig> = []
+    // What goes after another token, for the likely ones of each place that was looked at.
+    let rows: Vec<Vec<f32>> = []
+    let way: Vec<f32> = []
+    let tip: Option<u64> = .None
+    while true {
+        let (place, before, so_far): (u64, u32, f32) = match tip {
+            .Some(i) => (taken[i].place + 1, found[taken[i].place * r.top * 2 + taken[i].which].to_bits(), taken[i].chance),
+            .None => (0, last, 1.0),
+        }
+        if place < many {
+            if place == rows.len() {
+                let all: Vec<f32> = Vec.with_capacity(r.top * rank)
+                for c in 0..r.top { read_row(r.pairs, r.after, found[place * r.top * 2 + c].to_bits().to_u64(), mut all) }
+                rows.push(all)
+            }
+            way.clear()
+            read_row(r.pairs, r.before, before.to_u64(), mut way)
+            let scores: Vec<f32> = []
+            let high = std.f32.NEG_INFINITY
+            for c in 0..r.top {
+                let sum = found[place * r.top * 2 + r.top + c]
+                for j in 0..rank { sum += way[j] * found[PLACES * r.top * 2 + place * rank + j] * rows[place][c * rank + j] }
+                scores.push(sum)
+                high = std.num.max(high, sum)
+            }
+            let all: f32 = 0.0
+            for s in scores { all += std.f32.exp(s - high) }
+            for c in 0..r.top { open.push(Twig { place, which: c, after: tip, chance: so_far * std.f32.exp(scores[c] - high) / all }) }
+        }
+        if taken.len() >= most || open.len() == 0 { break }
+        let best: u64 = 0
+        for i in 1..open.len() { if open[i].chance > open[best].chance { best = i } }
+        tip = .Some(taken.len())
+        taken.push(open[best])
+        open[best] = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+    }
+    // A guess comes true as often as its chance says, so the chances add up to the tokens to expect of a round.
+    if taken.len() > many {
+        let (first, more): (f32, f32) = (1.0, 0.0)
+        for i in 0..taken.len() { if i < many { first += taken[i].chance } else { more += taken[i].chance } }
+        if more < first * DEARER { taken.truncate(many) }
+    }
+    // Guesses were taken from the likeliest on, so the first that follows another is the likeliest that does.
+    let order: Vec<u64> = []
+    let end: Option<u64> = .None
+    for i in 0..taken.len() { if taken[i].after == end { order.push(i); end = .Some(i) } }
+    for i in 0..taken.len() { if !order.contains(i) { order.push(i) } }
+    let ids: Vec<u32> = []
+    let follows: Vec<u64> = [0]
+    let places: Vec<u64> = Vec.filled(taken.len(), 0)
+    for k in 0..order.len() {
+        let t = taken[order[k]]
+        places[order[k]] = k + 1
+        ids.push(found[t.place * r.top * 2 + t.which].to_bits())
+        follows.push(match t.after { .Some(i) => places[i], .None => 0 })
+    }
+    (ids, follows)
+}
+
+/// Where the conversation's token `start` goes, if every token it needs before it is there.
+pub fn Kept.place(k: Kept, start: u64) -> Option<u64> { if start < k.from || start - k.from > k.held { .None } else { .Some(start - k.from) } }
+
+/// Takes in the `n` tokens from `start` on, in a memory for `room` tokens.
+pub fn Kept.take(mut k: Kept, start: u64, n: u64, window: u64, room: u64) -> Berth {
+    // The conversation may have been taken back to a point it no longer remembers.
+    let at: u64 = match k.place(start) { .Some(at) => at, .None => { k.from = start; 0 } }
+    let moved: Option<u64> = .None
+    if at + n > room {
+        // Only the last `window` tokens matter.
+        moved = .Some(at - window)
+        k.from += at - window
+        at = window
+    }
+    k.held = at + n
+    Berth { at, moved }
+}
+
+/// The drafter in the GGUF file `d`, for the model `m`.
+pub fn Drafter.load(d: [u8], m: Model) -> Drafter fails { Unsupported } {
+    let info = gguf.inspect(d, d.len())
+    if !info.is_ok() { fail Unsupported { what: "damaged or incomplete drafter file" } }
+    if (gguf.get_str(d, "general.architecture") ?? "") != "dflash" { fail Unsupported { what: "the drafter file, which isn't a DFlash drafter" } }
+    let f = Reader { info }
+    if f.find(d, "selector_hidden.weight")? is .None { fail Unsupported { what: "this drafter, which isn't a DFlash 2 one" } }
+    let width = setting(d, "dflash.embedding_length")
+    let heads = setting(d, "dflash.attention.head_count")
+    let kv_heads = setting(d, "dflash.attention.head_count_kv")
+    let head = setting(d, "dflash.attention.key_length")
+    let window = setting(d, "dflash.attention.sliding_window")
+    let taps: Vec<u64> = []
+    if gguf.find_kv(d, "dflash.target_layers") is .Some(e) {
+        if e.as_array_info(d) is .Some(a) { for i in 0..a.count { taps.push(word(d, a.data_offset + i * 4).to_u64()) } }
+    }
+    let known = setting(d, "dflash.conv_kernel_size") == TAPS && setting(d, "dflash.conv_group_size") == GROUP && setting(d, "dflash.selector_top_k") == 16
+        && (head == 32 || head == 64 || head == 128 || head == 256) && kv_heads > 0 && window > 0 && window * 2 <= DRAFT_ROOM - BATCH
+        && !(gguf.get_bool(d, "dflash.attention.causal") ?? false)
+    if !known { fail Unsupported { what: "the shape of this drafter" } }
+    if gguf.find_kv(d, "dflash.attention.sliding_window_pattern") is .Some(e) {
+        if e.as_array_info(d) is .Some(a) {
+            for i in 0..a.count { if d[a.data_offset + i] == 0 { fail Unsupported { what: "a drafter with layers that see everything" } } }
+        }
+    }
+    // Without this, the drafter would score its guesses differently.
+    for name in ["dflash.logit_scale", "dflash.final_logit_softcapping", "dflash.embedding_scale", "dflash.attention.scale", "dflash.target_feature_tap"] {
+        if gguf.find_kv(d, name) is .Some(_) { fail Unsupported { what: "a drafter with $name" } }
+    }
+    if width != m.shape.width || m.shape.family != .MuseGlimmer { fail Unsupported { what: "this drafter with this model" } }
+    for t in taps { if t >= m.shape.layers { fail Unsupported { what: "this drafter with this model" } } }
+    let layers: Vec<DraftLayer> = []
+    for i in 0..setting(d, "dflash.block_count") {
+        let p = "blk.$i"
+        layers.push(DraftLayer {
+            q: f.need(d, "$p.attn_q.weight")?, k: f.need(d, "$p.attn_k.weight")?, v: f.need(d, "$p.attn_v.weight")?, o: f.need(d, "$p.attn_output.weight")?,
+            up: f.need(d, "$p.ffn_up.weight")?, gate: f.need(d, "$p.ffn_gate.weight")?, down: f.need(d, "$p.ffn_down.weight")?,
+            attn_blend: f.need(d, "$p.attn_conv_proj.weight")?, ffn_blend: f.need(d, "$p.ffn_conv_proj.weight")?,
+            attn_base: f.bases(d, "$p.attn_conv_base")?, ffn_base: f.bases(d, "$p.ffn_conv_base")?,
+            attn_norm: f.numbers(d, "$p.attn_norm.weight")?, ffn_norm: f.numbers(d, "$p.ffn_norm.weight")?,
+            q_norm: f.numbers(d, "$p.attn_q_norm.weight")?, k_norm: f.numbers(d, "$p.attn_k_norm.weight")?,
+        })
+    }
+    let fuse = f.need(d, "fc.weight")?
+    if fuse.cols != taps.len() * width { fail Unsupported { what: "the shape of this drafter" } }
+    let pairs: Vec<u8> = []
+    let before = f.need(d, "selector_predecessor.weight")?
+    let after = f.need(d, "selector_successor.weight")?
+    if before.rows != m.shape.words || after.rows != m.shape.words || before.cols != after.cols { fail Unsupported { what: "this drafter with this model" } }
+    pairs.append_copy(std.slice.to_vec(d[before.at..before.at + before.size()]))
+    before.at = 0
+    let next = pairs.len()
+    pairs.append_copy(std.slice.to_vec(d[after.at..after.at + after.size()]))
+    after.at = next
+    Drafter {
+        block: setting(d, "dflash.block_size"), top: 16, taps, mask: gguf.get_u32(d, "tokenizer.ggml.mask_token_id") ?? 0,
+        width, hidden: setting(d, "dflash.feed_forward_length"), heads, kv_heads, head, window,
+        eps: gguf.get_f32(d, "dflash.attention.layer_norm_rms_epsilon") ?? 1e-5,
+        turn: turns(gguf.get_f32(d, "dflash.rope.freq_base") ?? 10000.0, head),
+        fuse, fuse_norm: f.numbers(d, "enc.output_norm.weight")?, out_norm: f.numbers(d, "output_norm.weight")?,
+        layers, gate: f.need(d, "selector_hidden.weight")?, before, after, pairs,
+    }
+}
+
+/// A guess that could be checked: its place, which of the likely tokens there it is, the guess it follows (its
+/// number among those taken, or none for the sure token), and how likely the text is to get there.
+@derive(Copy)
+priv struct Twig { place: u64, which: u64, after: Option<u64>, chance: f32 }
+
+priv fn setting(d: [u8], name: str) -> u64 { (gguf.get_u32(d, name) ?? 0).to_u64() }
+
+/// How much longer a round takes with 32 tokens than with 16, as a part of it. For the card's largest weight step it was 5% on an RTX
+/// 4090 (197 us against 187), and attention and the small steps have twice as much to do. An estimate until whole rounds are timed.
+priv const DEARER: f32 = 0.08
+
+/// Tokens the drafter remembers before the older ones are dropped, without the block being guessed.
+priv const DRAFT_ROOM: u64 = 5120
+
+/// The fixed weights of a blend, for both of its sides and every tap.
+priv fn Reader.bases(f: Reader, d: [u8], name: str) -> Vec<f32> fails { Unsupported } {
+    let t = f.need(d, name)?
+    let out: Vec<f32> = []
+    for r in 0..2 * TAPS { read_row(d, ichor.Tensor { kind: t.kind, at: t.at, cols: t.cols, rows: 2 * TAPS }, r, mut out) }
+    out
+}
+
+/// What `choose` weighed, as 32-bit words: the place of the sure token, that token, the number of guesses and
+/// the guesses. Then for each place its 16 likeliest tokens and their scores, and how well each of them goes
+/// after every one of the place before (at the first, after the sure token).
+pub fn Drafter.weighed(r: Drafter, found: Vec<f32>, last: u32, start: u64, chosen: Vec<u32>) -> Vec<u8> {
+    let rank = r.gate.rows
+    let out: Vec<u8> = []
+    for v in [start.to_u32(), last, chosen.len().to_u32()] { put_word(mut out, v) }
+    for v in chosen { put_word(mut out, v) }
+    let earlier: Vec<u32> = [last]
+    let (way, to): (Vec<f32>, Vec<f32>) = ([], [])
+    for i in 0..chosen.len() {
+        let these: Vec<u32> = []
+        for c in 0..r.top { these.push(found[i * r.top * 2 + c].to_bits()) }
+        for c in 0..r.top * 2 { put_word(mut out, found[i * r.top * 2 + c].to_bits()) }
+        to.clear()
+        for id in these { read_row(r.pairs, r.after, id.to_u64(), mut to) }
+        for before in earlier {
+            way.clear()
+            read_row(r.pairs, r.before, before.to_u64(), mut way)
+            for c in 0..r.top {
+                let sum: f32 = 0.0
+                for j in 0..rank { sum += way[j] * found[PLACES * r.top * 2 + i * rank + j] * to[c * rank + j] }
+                put_word(mut out, sum.to_bits())
+            }
+        }
+        earlier = these
+    }
+    out
+}

@@ -27,8 +27,8 @@ pub struct Tensor { pub kind: Kind, pub at: u64, pub cols: u64, pub rows: u64 }
 
 pub fn Tensor.stride(t: Tensor) -> u64 { t.cols / t.kind.span() * t.kind.size() }
 
+pub fn Tensor.size(t: Tensor) -> u64 { t.stride() * t.rows }
+
 pub fn Kind.ggml(k: Kind) -> u32 {
     match k { .F32 => 0, .F16 => 1, .Q4_0 => 2, .Q4_1 => 3, .Q5_0 => 6, .Q8_0 => 8, .Q4_K => 12, .Q5_K => 13, .Q6_K => 14, .BF16 => 30 }
 }
-
-pub fn Tensor.size(t: Tensor) -> u64 { t.stride() * t.rows }

@@ -263,7 +263,7 @@ priv fn Ptx.winner(mut k: Ptx, stage: Val, off: i64, most: u64, seat: Val, write
 /// Finds the columns to keep apart: for every block, the one where most vectors have their largest number, and with
 /// `.Blocks(2)` the one where most have the largest of what is left. A group
 /// does one block, and a thread looks at one vector: up to 64 of them, evenly spread. It takes the addresses of the numbers and of `columns`, how many vectors
-/// there are, and the floats from one to the next. `gated` is as in `round_program`. vote.comp does the same for Vulkan.
+/// there are, and the floats from one to the next. `gated` is as in `round_program`.
 pub fn vote_program(cols: u64, rounds: Bytes8, gated: bool) -> Program {
     let kept = rounds.kept()
     assert cols % 256 == 0 && kept > 0 && kept <= 2

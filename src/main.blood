@@ -1,6 +1,6 @@
 namespace blama
 
-priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --gpus\n       blama --version\nA command made for llama-server works too: -ngl N or all uses the card, with --cuda where it can, and options that change nothing here are named and passed over. -m FILE without a prompt starts a server, at port 8080 if there is no --port. -t N is the temperature with a prompt; with a server a whole number is threads, as in llama-server.\nTo set what the server does where a request doesn't say, use --temp, --top-k, --top-p, --min-p, --repeat-penalty, --repeat-last-n, --presence-penalty, --frequency-penalty, --seed and -n. --alias NAME names the model, and --api-key KEY or --api-key-file FILE lets nobody in without that key.\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo show it pictures, use --mmproj FILE.gguf, the picture file that goes with the model. The API then takes them, and --image FILE adds one to the prompt. Videos work the same way, with --video FILE, if ffmpeg is installed. --image-max-tokens N sets how finely it looks (1024, at most 4096). With --gpu, --image-exact N has a card with 8-bit matrix hardware look in 16 bits for the first N layers only and in 8 for the others, which is faster but moves what it sees (10 is a good start; all, unless you say so).\nTo use a graphics card, add --gpu, or --cuda to have an NVIDIA one do it with Ichor, blama's own engine for CUDA, where it can (new), or --gpu-layers N for only the last N layers, --card N to pick one, --round auto to check guesses in 8 bits on matrix hardware, which it does by itself for the INT4 Glimmer that Meta trained for that, --round off not to, --round token to have it use one scale a token (faster, but worse), or --round WAY,SUBGROUPS,TILES to do so in a certain way, --bulk off to read prompts without 8-bit matrix hardware, or auto, fine or GROUP,ROWS,VECTORS to choose how, --together to do their attention on matrix hardware (--bench-prompts N times both, --bench-cuda N checks and times what blama has for CUDA so far), --profile to see where its time goes, --judge FILE to compare how well the 8-bit steps you turned on and 16-bit ones predict a text (with --cuda, its ways to round to 8 bits; --judge-save FILE keeps the 16-bit reading of a start without --cuda, and --judge-with FILE compares those of --cuda with it; --judge-together N compares what a conversation gets next to N - 1 others with what it gets alone), --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without; with --cuda and a drafter 31 checks up to that many where they are likely enough), --one-chain to never let it guess several tokens for one place, --log-guesses FILE to note what the drafter weighed for every token (slow, see tools/guesses.py), --layout N to check them with a certain shader instead of the fastest (--bench lists them), --try-again to time all shaders anew instead of using what an earlier start found, --no-guess to read one token at a time, --ctx N to set aside room for a conversation of N tokens, --cache-ram N to let --serve with --cuda keep earlier conversations in up to N MB of the computer's memory (4096; 0 for none), --at-once N for how many conversations a server with --cuda answers at the same time (1, so that they wait for each other; each gets memory of its own once it is needed), and --remember-all to keep the whole conversation in every layer, which takes up to four times the memory with Glimmer but lets it go back to any earlier point without rereading.\n"
+priv const USAGE: str = "usage: blama MODEL.gguf -p PROMPT [-n TOKENS] [-t TEMPERATURE] [--top-k N] [--top-p P] [--seed N] [--raw] [--tokens] [--dump FILE]\n       blama MODEL.gguf --serve PORT\n       blama --version\n       blama --help\nA command made for llama-server works too: -ngl N or all means --cuda, and options that change nothing here are named and passed over. -m FILE without a prompt starts a server, at port 8080 if there is no --port. -t N is the temperature with a prompt; with a server a whole number is threads, as in llama-server.\nTo set what the server does where a request doesn't say, use --temp, --top-k, --top-p, --min-p, --repeat-penalty, --repeat-last-n, --presence-penalty, --frequency-penalty, --seed and -n. --alias NAME names the model, and --api-key KEY or --api-key-file FILE lets nobody in without that key.\nFor a model that thinks, --effort low, medium, high or xhigh sets how much.\nTo add a LoRA, use --lora FILE.gguf, and --lora-scale X for more or less of it.\nTo show it pictures, use --mmproj FILE.gguf, the picture file that goes with the model. The API then takes them, and --image FILE adds one to the prompt. Videos work the same way, with --video FILE, if ffmpeg is installed. --image-max-tokens N sets how finely it looks (1024, at most 4096).\nTo use a graphics card, add --cuda, which has an NVIDIA one do it with Ichor, blama's own engine for CUDA (it stops if Ichor can't run). --card N picks one, --round token has it use one scale a token (faster, but worse), --bench-cuda N checks and times what blama has for CUDA, --profile to see where its time goes, --judge FILE to compare how well its ways to round to 8 bits predict a text (--judge-together N compares what a conversation gets next to N - 1 others with what it gets alone), --drafter FILE.gguf to guess tokens with Glimmer's DFlash 2 drafter, --guesses N for how many at once (15 with a drafter, 7 without; with a drafter 31 checks up to that many where they are likely enough), --one-chain to never let it guess several tokens for one place, --log-guesses FILE to note what the drafter weighed for every token (slow, see tools/guesses.py), --no-guess to read one token at a time, --ctx N to set aside room for a conversation of N tokens, --cache-ram N to let --serve with --cuda keep earlier conversations in up to N MB of the computer's memory (4096; 0 for none), --at-once N for how many conversations a server with --cuda answers at the same time (1, so that they wait for each other; each gets memory of its own once it is needed), and --remember-all to keep the whole conversation in every layer, which takes up to four times the memory with Glimmer but lets it go back to any earlier point without rereading.\n"
 
 /// The same as in `package.blood`; `tools/docs.py` holds them together.
 priv const VERSION: str = "0.1.0"
@@ -10,7 +10,7 @@ struct BadUse { why: str }
 pub fn main() -> u8 {
     // Raw memory first: calling a driver through its address needs it.
     provide { std.Unsafe } {
-        provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, Call, ichor.CudaCall } {
+        provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
             try {
                 if run()? is .Some(job) {
                     let Job { seat, path, sight, port, name, keys } = move job
@@ -36,7 +36,7 @@ pub fn main() -> u8 {
 struct Job { seat: Seat, path: str, sight: str, port: u16, name: str, keys: Vec<str> }
 
 /// Does what the command line says, except serving, which it hands back.
-fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, ichor.CudaCall } fails { BadUse, BadChat, ichor.GpuFailure, Unsupported, std.sys.IoError, std.Malformed, std.Overflow } {
+fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, ichor.Native, ichor.CudaCall } fails { BadUse, BadChat, ichor.GpuFailure, Unsupported, std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
     let path = ""
     let prompt = ""
@@ -46,7 +46,6 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, ichor.Cud
     // Pictures and videos, which `true` marks.
     let images: Vec<(str, bool)> = []
     let most_seen = SEEN
-    let exact = std.u64.MAX
     let effort: Option<Effort> = .None
     let lora_scale: f32 = 1.0
     // How many tokens to write. A server has its own idea of what is usual.
@@ -55,30 +54,18 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, ichor.Cud
     let at_once: u64 = 1
     let raw = false
     let ids_only = false
-    let gpu = false
     let cuda = false
     let profile = false
     let guess = true
-    let rounded: Vec<u32> = []
-    let eight = false
-    let asked = false
     // How CUDA rounds vectors.
     let rounds: ichor.Bytes8 = .Blocks(1)
-    let again = false
-    let bulk: Vec<u32> = []
-    let together = false
     let whole = false
-    let careful = true
     let drafter = ""
     let guesses: Option<u64> = .None
     let notes = ""
     let branch = true
     let judged: Vec<str> = []
-    let save = ""
-    let with = ""
     let company: u64 = 0
-    let layout = "auto"
-    let gpu_layers: Option<u64> = .None
     let card: Option<u64> = .None
     let room = ROOM
     // Bytes of the computer's memory for conversations put away.
@@ -100,14 +87,12 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, ichor.Cud
         i += 1
         if a == "--raw" { raw = true; continue }
         if a == "--tokens" { raw = true; ids_only = true; continue }
-        if a == "--profile" { gpu = true; profile = true; continue }
+        if a == "--profile" { profile = true; continue }
         if a == "--no-guess" { guess = false; continue }
         if a == "--one-chain" { branch = false; continue }
-        if a == "--gpu" { gpu = true; continue }
-        if a == "--cuda" { gpu = true; cuda = true; continue }
+        if a == "--cuda" { cuda = true; continue }
+        if a == "--gpu" { fail BadUse { why: "--gpu was the Vulkan engine, which is gone: use --cuda on an NVIDIA card, or leave it out for the processor" } }
         if a == "--remember-all" { whole = true; continue }
-        if a == "--together" { together = true; careful = false; continue }
-        if a == "--try-again" { again = true; continue }
         // llama-server needs this for tool calls. Here they always work.
         if a == "--jinja" { continue }
         if a == "--no-mmproj" { sight = ""; continue }
@@ -116,17 +101,12 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, ichor.Cud
             if more { i += 1 }
             continue
         }
-        if a == "--version" {
-            std.sys.Stdio.write_out("blama $VERSION\n")?
+        if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out(USAGE)?
             return .None
         }
-        if a == "--gpus" {
-            let n: u64 = 0
-            for c in gpu_list()? {
-                std.sys.Stdio.write_out("$n: ${c.name}, ${c.what()}, ${c.memory / 1048576} MB${if c.tiles is .Some(_) { ", matrix hardware" } else { "" }}\n")?
-                for o in c.offers { std.sys.Stdio.write_out("    matrices: $o\n")? }
-                n += 1
-            }
+        if a == "--version" {
+            std.sys.Stdio.write_out("blama $VERSION\n")?
             return .None
         }
         if !a.starts_with("-") { path = a; continue }
@@ -152,7 +132,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, ichor.Cud
         else if a == "--frequency-penalty" { how.frequency_penalty = .Some(std.num.parse_f64(v)?) }
         else if a == "--top-p" { how.top_p = .Some(std.num.parse_f64(v)?) }
         else if a == "--seed" || a == "-s" { how.seed = .Some(if v == "4294967295" { -1 } else { std.num.parse_i64(v)? }) }
-        else if a == "-ngl" || a == "--n-gpu-layers" { layers = .Some(if v == "all" || v == "auto" || v == "-1" || v == "-2" { std.u64.MAX } else { std.num.parse_u64(v)? }) }
+        else if a == "-ngl" || a == "--n-gpu-layers" || a == "--gpu-layers" { layers = .Some(if v == "all" || v == "auto" || v == "-1" || v == "-2" { std.u64.MAX } else { std.num.parse_u64(v)? }) }
         else if a == "-mg" || a == "--main-gpu" { main_card = .Some(std.num.parse_u64(v)?) }
         else if a == "-dev" || a == "--device" { if v == "none" { layers = .Some(0) } else { idle.push(a) } }
         else if a == "-a" || a == "--alias" { name = std.text.trim(v.split(",")[0]) }
@@ -174,15 +154,11 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, ichor.Cud
         else if a == "--reasoning-format" { if v != "auto" && v != "deepseek" { fail BadUse { why: "$a $v: thoughts always come as reasoning_content here, as with auto or deepseek" } } }
         else if a == "--reasoning" || a == "-rea" { if v == "off" { effort = .Some(.Low); idle.push("$a off (Glimmer always thinks a little)") } }
         else if a == "--reasoning-budget" { if v != "-1" { fail BadUse { why: "$a $v: blama can't count thoughts, but --effort low, medium, high or xhigh says how much to think" } } }
-        else if a == "--gpu-layers" && (v == "all" || v == "auto") { layers = .Some(std.u64.MAX) }
-        else if a == "--gpu-layers" { gpu = true; gpu_layers = .Some(std.num.parse_u64(v)?) }
         else if a == "--ctx" || a == "--ctx-size" || a == "-c" { room = std.num.max(std.num.parse_u64(v)?, BATCH) }
         else if a == "--cache-ram" || a == "-cram" { attic = std.num.parse_u64(v)? * 1048576 }
-        else if a == "--card" { gpu = true; card = .Some(std.num.parse_u64(v)?) }
+        else if a == "--card" { cuda = true; card = .Some(std.num.parse_u64(v)?) }
         else if a == "--dump" { dump = v }
-        else if a == "--judge" { gpu = true; judged.push(v) }
-        else if a == "--judge-save" { save = v }
-        else if a == "--judge-with" { with = v }
+        else if a == "--judge" { judged.push(v) }
         else if a == "--judge-together" {
             company = std.num.parse_u64(v)?
             if company < 2 || company > 8 { fail BadUse { why: "--judge-together needs a number from 2 to 8" } }
@@ -193,31 +169,14 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, ichor.Cud
         }
         else if a == "--drafter" || a == "--spec-draft-model" || a == "--model-draft" || a == "-md" { drafter = v }
         else if a == "--round" {
-            // One scale a token is only for CUDA. Should Vulkan have to do it after all, it does as if nobody had asked.
+            if v != "auto" && v != "token" { fail BadUse { why: "--round takes auto or token" } }
             rounds = if v == "token" { .Token } else { .Blocks(1) }
-            asked = rounds == .Blocks(1)
-            rounded = []
-            eight = v == "auto"
-            if v == "auto" || v == "off" || !asked { continue }
-            for p in v.split(",") { rounded.push(std.num.parse_u32(p)?) }
-            if rounded.len() != 3 || rounded[0] > 7 || rounded[1] == 0 || rounded[1] > 16 || rounded[2] == 0 || rounded[2] > 4 { fail BadUse { why: "--round needs auto, off, token (for --cuda) or three numbers, such as 6,8,2" } }
         }
-        else if a == "--bulk" {
-            // One 0 stands for `auto`.
-            careful = false
-            if v == "off" { continue }
-            if v == "auto" { bulk = std.slice.to_vec(BULK_AUTO); continue }
-            if v == "fine" { bulk = std.slice.to_vec(BULK_FINE); continue }
-            for p in v.split(",") { bulk.push(std.num.parse_u32(p)?) }
-            if bulk.len() != 3 || bulk[0] == 0 || bulk[0] > 1024 || bulk[1] == 0 || bulk[1] > 256 || bulk[2] == 0 || bulk[2] > 256 { fail BadUse { why: "--bulk needs three numbers, such as 256,64,128" } }
-        }
-        else if a == "--layout" { layout = v }
         else if a == "--guesses" || a == "--spec-draft-n-max" { guesses = .Some(std.num.parse_u64(v)?) }
         else if a == "--log-guesses" { notes = v }
         else if a == "--mmproj" || a == "-mm" { sight = v }
         else if a == "--image" { images.push((v, false)) }
         else if a == "--video" { images.push((v, true)) }
-        else if a == "--image-exact" { exact = std.num.parse_u64(v)? }
         else if a == "--image-max-tokens" { most_seen = std.num.clamp(std.num.parse_u64(v)?, 1, MOST_SEEN) }
         else if a == "--lora" { lora = v }
         else if a == "--lora-scaled" {
@@ -228,9 +187,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, ichor.Cud
             lora_scale = std.num.parse_f64(scale)?.to_f32()
         }
         else if a == "--lora-scale" { lora_scale = std.num.parse_f64(v)?.to_f32() }
-        else if a == "--bench" { bench_card(std.num.parse_u64(v)?)?; return .None }
         else if a == "--bench-cuda" { bench_cuda(std.num.parse_u64(v)?)?; return .None }
-        else if a == "--bench-prompts" { bench_prompts(std.num.parse_u64(v)?)?; return .None }
         else if a == "--at-once" || a == "--parallel" || a == "-np" {
             at_once = std.num.parse_u64(v)?
             if at_once == 0 || at_once > 16 { fail BadUse { why: "$a needs a number from 1 to 16" } }
@@ -250,22 +207,11 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, ichor.Cud
     // A server thinks as long as llama-server lets Glimmer, by its own template. A prompt in the command has only 200 tokens unless it asks for more.
     let effort: Effort = effort ?? (if port > 0 { .Xhigh } else { .Low })
     if port > 0 && idle.len() > 0 { std.sys.Stdio.eprintln("blama: these options change nothing here: ${with_commas(idle).replace(",", ", ")}") }
-    // Such a command asks for a card without saying how. It may have been written on another computer, so having no card isn't an error.
-    let asked_to = false
-    if layers is .Some(n) && n > 0 && !gpu {
-        let real = false
-        for c in gpu_list() catch { ichor.GpuFailure { .. } => [] } { if !c.what().starts_with("software") { real = true } }
-        if real { gpu = true; cuda = true; asked_to = true }
-        else {
-            std.sys.Stdio.eprintln("blama: there is no graphics card here, so the processor does everything, which is slow")
-            if drafter != "" { std.sys.Stdio.eprintln("blama: the drafter needs a card, so nobody guesses"); drafter = "" }
-        }
-    }
+    // Such a command asks for a card without saying how, which means Ichor.
+    if layers is .Some(n) && n > 0 { cuda = true }
     if path == "" || (prompt == "" && port == 0 && judged.len() == 0 && !looking) { fail BadUse { why: "a model and a prompt are needed" } }
-    if (save != "" || with != "") && judged.len() == 0 { fail BadUse { why: "--judge-save and --judge-with need --judge" } }
-    if company > 0 && (judged.len() == 0 || !cuda) { fail BadUse { why: "--judge-together needs --judge and --cuda" } }
-    if save != "" && cuda { fail BadUse { why: "--judge-save keeps readings in 16 bits, which --cuda doesn't have" } }
-    if with != "" && !cuda { fail BadUse { why: "--judge-with needs --cuda" } }
+    if judged.len() > 0 && !cuda { fail BadUse { why: "--judge needs --cuda" } }
+    if company > 0 && judged.len() == 0 { fail BadUse { why: "--judge-together needs --judge" } }
     if rounds != .Blocks(1) && !cuda { fail BadUse { why: "--round token needs --cuda" } }
     // A drafter's guesses cost little more to check when there are many. More than 15 cost as much as they bring, on average.
     let guesses = guesses ?? (if drafter != "" { FEW - 1 } else { 7 })
@@ -276,77 +222,32 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, ichor.Cud
     // A prompt in the command gets the likeliest words, always the same. A server does as llama-server.
     let lucky = if how.seed is .Some(n) { n < 0 } else { port > 0 }
     let taste = how.taste(if port > 0 { server_taste(d) } else { Taste {} }, lucky, random_step(std.sys.Clock.now()))?
-    if asked_to && layers is .Some(n) && n < m.shape.layers { gpu_layers = .Some(n) }
+    // Ichor takes the whole model or none of it.
+    let partly = if layers is .Some(n) && n > 0 && n < m.shape.layers { "only some layers" } else { "" }
     if lora != "" { m.adapt(std.sys.Fs.read(lora)?, lora_scale)? }
     if images.len() > 0 && sight == "" { fail BadUse { why: "--image and --video need --mmproj" } }
     let seen = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(if sight == "" { path } else { sight }))?
     defer unmap(move seen)
-    let eyes: Option<Eyes> = if sight == "" { .None } else { .Some(Eyes.load(seen.view_of(), m, most_seen, std.sys.temp_dir(), exact)?) }
-    let gpus: Vec<Gpu> = []
+    let eyes: Option<Eyes> = if sight == "" { .None } else { .Some(Eyes.load(seen.view_of(), m, most_seen, std.sys.temp_dir())?) }
     let cudas: Vec<CudaModel> = []
     if cuda {
-        // Whatever keeps it from working, Vulkan may still do.
+        // Where Ichor can't run there is nothing faster to fall back on, so say why and stop.
         let started = std.sys.Clock.now()
-        try { cudas.push(open_cuda(m, d, card ?? main_card ?? 0, room, whole, rounds, if gpu_layers is .Some(n) && n < m.shape.layers { "only some layers" } else { "" }, drafter, if eyes is .Some(e) { room_to_look(e) } else { 0 })?) }
-        catch { ichor.GpuFailure { what } => std.sys.Stdio.eprintln("blama: no CUDA, so Vulkan: $what"), _ => ? }
-        if cudas.len() > 0 { std.sys.Stdio.eprintln("blama: Ichor, through CUDA on ${cudas[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s, reading ${cudas[0].batch} tokens at a time") }
+        try { cudas.push(open_cuda(m, d, card ?? main_card ?? 0, room, whole, rounds, partly, drafter, if eyes is .Some(e) { room_to_look(e) } else { 0 })?) }
+        catch { ichor.GpuFailure { what } => fail ichor.GpuFailure { what: "Ichor can't run this here: $what\nTo use the processor, leave out --cuda and -ngl (slow for Glimmer). For this card or model, use llama.cpp." }, _ => ? }
+        std.sys.Stdio.eprintln("blama: Ichor, through CUDA on ${cudas[0].c.name}, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s, reading ${cudas[0].batch} tokens at a time")
     }
-    if drafter != "" && !gpu { fail BadUse { why: "--drafter needs --gpu or --cuda" } }
-    // What it takes to look at pictures on the card through Vulkan. With CUDA, see `look_beside`.
-    let on_card = gpu && cudas.len() == 0 && (if eyes is .Some(e) { e.even() } else { false })
-    let (least, beside): (u64, u64) = if eyes is .Some(e) && on_card { e.room() } else { (0, 0) }
-    if drafter != "" && cudas.len() == 0 {
-        let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
-        defer unmap(move more)
-        let r = Drafter.load(more.view_of(), m)?
-        let g = Gpu.open(m, d, gpu_layers, card, room, r.size() + beside, rounded, whole, least)?
-        g.attach(move r, more.view_of())?
-        gpus.push(move g)
-    } else if gpu && cudas.len() == 0 {
-        let g = Gpu.open(m, d, gpu_layers, card, room, beside, rounded, whole, least)?
-        gpus.push(move g)
-    }
-    if eyes is .Some(e) && on_card { gpus[0].watch_pictures(e, seen.view_of())? }
-    if gpus.len() > 0 {
-        let before = std.sys.Clock.now()
-        // Rounding is part of how these weights were trained, so nobody has to ask for it either.
-        let trained = !asked && guess && m.trained_for_bytes(d)
-        if trained { eight = true }
-        if profile { std.sys.Stdio.eprintln("blama: the weights' mark is ${m.mark(d)}") }
-        // One sure token is read along with the guesses.
-        gpus[0].tune(m, d, Wishes {
-            layout: if layout == "auto" { .None } else { .Some(std.num.parse_u64(layout)?) }, n: if guess { std.num.min(guesses, FEW - 1) + 1 } else { 0 },
-            eight, again, loud: profile, notes: notes_folder(),
-        })?
-        if trained && (gpus[0].eight.tall is .Some(_) || gpus[0].eight.short is .Some(_)) {
-            std.sys.Stdio.eprintln("blama: Meta trained these weights to work in 8 bits, so guesses are checked that way (--round off turns that off)")
-        }
-        // Nobody has to ask for the steps that make prompts fast without changing what the model makes of them.
-        if careful && gpus[0].can_hurry(m) { gpus[0].hurry(m, d, std.slice.to_vec(BULK_FINE), true)? }
-        else if bulk.len() > 0 || together { gpus[0].hurry(m, d, bulk, together)? }
-        gpus[0].warm(m)?
-        gpus[0].size_up(m, profile)?
-        gpus[0].size_up_looks(m, profile)?
-        if profile { std.sys.Stdio.eprintln("blama: ${tenth((std.sys.Clock.now() - before).to_f64() / 1e9)} s of checks and warming up in all") }
-    }
-    let mem = Memory.new(m, move gpus)
+    if drafter != "" && !cuda { fail BadUse { why: "--drafter needs --cuda" } }
+    let mem = Memory.new(m)
     std.mem.swap(mut mem.cuda, mut cudas)
     if eyes is .Some(e) && mem.cuda.len() > 0 {
-        look_beside(mut mem, e, seen.view_of())?
+        look_too(mut mem, e, seen.view_of())?
     }
     if judged.len() > 0 {
         let texts: Vec<(str, str)> = []
         for f in judged { texts.push((f.clone(), std.sys.Fs.read_text(f)?)) }
-        if mem.cuda.len() > 0 {
-            if company > 0 { judge_company(m, d, mut mem, texts, room, company, rounds == .Token)?; return .None }
-            let plain: Vec<Sat> = if with != "" { unpack_sat(std.sys.Fs.read(with)?, m.mark(d))? } else { [] }
-            judge_cuda(m, d, mut mem, texts, room, plain)?
-            return .None
-        }
-        if company > 0 { fail ichor.GpuFailure { what: "--judge-together reads through CUDA, which doesn't work here" } }
-        if with != "" { fail ichor.GpuFailure { what: "--judge-with compares readings through CUDA, which doesn't work here" } }
-        let kept = judge(m, d, mut mem, texts, room)?
-        if save != "" { std.sys.Fs.write(save, pack_sat(kept, m.mark(d)))? }
+        if company > 0 { judge_company(m, d, mut mem, texts, room, company, rounds == .Token)?; return .None }
+        judge_cuda(m, d, mut mem, texts, room)?
         return .None
     }
     if port > 0 {
@@ -457,7 +358,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, Native, ichor.Cud
 
 /// Puts `m` on NVIDIA card `nth` through CUDA. `odd` is something asked for that can't be done there yet, or nothing.
 /// `drafter` is a drafter's file, or nothing, and `sight` how many bytes looking at pictures would like.
-priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: ichor.Bytes8, odd: str, drafter: str, sight: u64) -> CudaModel needs { Native, ichor.CudaCall, std.tasks.Tasks, std.sys.Fs } fails { ichor.GpuFailure, std.sys.IoError, Unsupported } {
+priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: ichor.Bytes8, odd: str, drafter: str, sight: u64) -> CudaModel needs { ichor.Native, ichor.CudaCall, std.tasks.Tasks, std.sys.Fs } fails { ichor.GpuFailure, std.sys.IoError, Unsupported } {
     if odd != "" { fail ichor.GpuFailure { what: "$odd doesn't work through it yet" } }
     if drafter == "" { return start_cuda(m, d, nth, room, whole, rounds, [0, 0], sight)? }
     let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(drafter))?
@@ -470,7 +371,7 @@ priv fn open_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: i
     move g
 }
 /// The same without a drafter, but with `beside` bytes left for one, for each of `CUDA_BATCHES`.
-priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: ichor.Bytes8, beside: [u64; 2], sight: u64) -> CudaModel needs { Native, ichor.CudaCall, std.tasks.Tasks } fails { ichor.GpuFailure } {
+priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: ichor.Bytes8, beside: [u64; 2], sight: u64) -> CudaModel needs { ichor.Native, ichor.CudaCall, std.tasks.Tasks } fails { ichor.GpuFailure } {
     let c = ichor.Cuda.open(nth)?
     if c.kind < 80 { c.close()?; fail ichor.GpuFailure { what: "it takes an RTX 30 or newer" } }
     let sizes: [u64; 2] = [0, 0]
@@ -492,35 +393,15 @@ priv fn start_cuda(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: 
     move g
 }
 
-/// Bytes that looking at pictures takes next to a model on CUDA, through CUDA or else Vulkan.
-priv fn room_to_look(e: Eyes) -> u64 {
-    if e.not_for_cuda() is .None { return e.cuda_size() }
-    let (floats, more) = e.room()
-    floats * 4 + more
-}
+/// Bytes that looking at pictures takes next to a model. Nothing where CUDA can't look at them, which stops blama soon after.
+priv fn room_to_look(e: Eyes) -> u64 { if e.not_for_cuda() is .None { e.cuda_size() } else { 0 } }
 
-/// Has the card that the model is on through CUDA look at pictures as well. Where CUDA can't, Vulkan does it, and where that can't
-/// either, the processor. `d` is the picture file.
-priv fn look_beside(mut mem: Memory, e: Eyes, d: [u8]) needs { Native, ichor.CudaCall, std.sys.Stdio, std.sys.Clock } fails { ichor.GpuFailure } {
+/// Has the card that the model is on look at pictures as well. `d` is the picture file.
+priv fn look_too(mut mem: Memory, e: Eyes, d: [u8]) needs { ichor.Native, ichor.CudaCall, std.sys.Stdio, std.sys.Clock } fails { ichor.GpuFailure } {
     let started = std.sys.Clock.now()
-    let why = try { mem.cuda[0].watch_pictures(e, d)?; "" } catch { ichor.GpuFailure { what } => what }
-    if why == "" {
-        std.sys.Stdio.eprintln("blama: Ichor looks at pictures, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s")
-        if e.exact < e.layers.len() { std.sys.Stdio.eprintln("blama: --image-exact changes nothing with --cuda, which looks at pictures in 16 bits") }
-        return
-    }
-    std.sys.Stdio.eprintln("blama: Ichor can't look at pictures: $why")
-    try { mem.looker.push(beside_cuda(mem.cuda[0].c, e, d)?); std.sys.Stdio.eprintln("blama: the card looks at them through Vulkan instead") }
-    catch { ichor.GpuFailure { what } => std.sys.Stdio.eprintln("blama: the processor looks at them, which is slow, since Vulkan can't either: $what") }
-}
-
-/// Vulkan on the card that `c` is, only to look at pictures. `d` is the picture file.
-priv fn beside_cuda(c: ichor.Cuda, e: Eyes, d: [u8]) -> Gpu needs { Native, std.sys.Stdio } fails { ichor.GpuFailure } {
-    let (floats, more) = e.room()
-    let size = floats * 4 + more
-    // On Windows, a card that is too full doesn't refuse, but gets very slow.
-    if c.held + size > c.memory / 10 * 9 { fail ichor.GpuFailure { what: "it takes ${size / 1048576} MB, more than CUDA leaves of the card" } }
-    Gpu.only_pictures(e, d, c.name)?
+    try { mem.cuda[0].watch_pictures(e, d)? }
+    catch { ichor.GpuFailure { what } => fail ichor.GpuFailure { what: "Ichor can't look at pictures here: $what\nThe processor would be very slow at it, so leave out --mmproj for text alone, or use llama.cpp." } }
+    std.sys.Stdio.eprintln("blama: Ichor looks at pictures, ready in ${tenth((std.sys.Clock.now() - started).to_f64() / 1e9)} s")
 }
 
 /// Today's date here, or in Greenwich when the computer doesn't know where it is.

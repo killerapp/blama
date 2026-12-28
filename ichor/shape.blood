@@ -1,12 +1,16 @@
 namespace ichor
 
-// How deep the tokens of a branching batch are, and how what is remembered is cut up. Both engines use these.
+// How deep the tokens of a branching batch are, and how what is remembered is cut up.
 
-/// Fewest remembered tokens in a piece. Smaller ones would take as much room as what they sum up.
-pub const PIECE: u64 = 16
 /// Workgroups to aim for unless told otherwise: enough to keep a big card busy.
 pub const CROWD: u64 = 256
-pub const FEWEST: u64 = 32
+
+/// How far each of `n` new tokens is from the first.
+pub fn depths_of(before: Vec<u64>, n: u64) -> Vec<u64> {
+    let deep: Vec<u64> = []
+    for t in 0..n { deep.push(if before.len() == 0 || t == 0 { t } else { deep[before[t]] + 1 }) }
+    deep
+}
 
 /// How `seen` remembered tokens are cut up for `rows` lots of queries: tokens in a piece, and pieces.
 /// All pieces together cover every token once. `room` is how many pieces there is space for, and `crowd`
@@ -18,13 +22,6 @@ pub fn cut_up(seen: u64, rows: u64, room: u64, crowd: u64 = CROWD, fewest: u64 =
     (size, (seen + size - 1) / size)
 }
 
-/// How far each of `n` new tokens is from the first.
-pub fn depths_of(before: Vec<u64>, n: u64) -> Vec<u64> {
-    let deep: Vec<u64> = []
-    for t in 0..n { deep.push(if before.len() == 0 || t == 0 { t } else { deep[before[t]] + 1 }) }
-    deep
-}
-
 /// Whether new token `t` is `j` or comes after it.
 fn follows(before: Vec<u64>, t: u64, j: u64) -> bool {
     if before.len() == 0 { return j <= t }
@@ -32,3 +29,8 @@ fn follows(before: Vec<u64>, t: u64, j: u64) -> bool {
     while at > j { at = before[at] }
     at == j
 }
+
+pub const FEWEST: u64 = 32
+
+/// Fewest remembered tokens in a piece. Smaller ones would take as much room as what they sum up.
+pub const PIECE: u64 = 16

@@ -1,0 +1,62 @@
+// What the processor and the card share about looking at several pictures at once.
+
+namespace blama
+
+/// What a picture of a certain size starts from, but for its pixels: the vectors of its places, how far its
+/// queries and keys turn, and which patches are joined.
+pub struct Ground { pub wide: u64, pub high: u64, pub pooled: bool, pub places: Vec<f32>, pub angles: Vec<f32>, pub fours: Vec<f32> }
+
+/// Patches that go through a feed-forward step at once.
+pub const PORTION: u64 = 1024
+
+/// Room is made for at least this many pairs of frames at once, since the weights cross once for all of them.
+pub const REELED: u64 = 8
+
+/// Pictures that are looked at in one go: patches of all of them and of the largest, and the tokens they become.
+@derive(Copy)
+pub struct Sheaf { priv all: u64 = 0, priv one: u64 = 0, priv tokens: u64 = 0 }
+
+pub fn tuck_level(mut all: Vec<f32>, l: Level) -> u64 { let at = tuck(mut all, l.by); let _ = tuck(mut all, l.more); at }
+
+pub fn EyeLayer.parts(y: EyeLayer) -> [ichor.Tensor; 6] { [y.q, y.k, y.v, y.o, y.up, y.down] }
+
+pub fn Eyes.ground(e: Eyes, p: Shown, o: Walk) -> Ground needs { std.tasks.Tasks } {
+    let w = e.width
+    let n = o.at.len()
+    let blends = e.blends(p, o)
+    let places: Vec<f32> = Vec.filled(n * w, 0.0)
+    std.tasks.par_for_chunks_mut(mut places.items.slice_mut(0, n * w), w) { t, mut out => for (spot, k) in blends[t] { axpy(mut out, k, e.spots[spot * w..(spot + 1) * w]) } }
+    let angles: Vec<f32> = Vec.with_capacity(n * e.head)
+    let turns = e.turns()
+    for (a, b) in o.at { for at in [a + 1, b + 1] { for by in turns { let (sin, cos) = std.f32.sin_cos(at.to_f32() * by); angles.push(sin); angles.push(cos) } } }
+    // Which patches are averaged, and which are joined.
+    let fours: Vec<f32> = [k.to_f32() for k in o.fours(p.wide, p.high)]
+    if p.pooled { for k in plain_fours(p.wide / 2, p.high / 2) { fours.push(k.to_f32()) } }
+    Ground { wide: p.wide, high: p.high, pooled: p.pooled, places, angles, fours }
+}
+
+/// The largest side of the last three matrices.
+pub fn Eyes.joint(e: Eyes) -> u64 { std.num.max(e.width * 4, std.num.max(e.joins[0].rows, std.num.max(e.joins[1].rows, e.joins[2].rows))) }
+
+pub fn Sheaf.with(s: Sheaf, p: Shown) -> Sheaf { let n = p.wide * p.high; Sheaf { all: s.all + n, one: std.num.max(s.one, n), tokens: s.tokens + p.tokens() } }
+
+/// Whether these pictures can be looked at in one go: no more than what fits with the largest picture by itself, or `REELED`
+/// pairs of frames.
+pub fn Eyes.holds(e: Eyes, s: Sheaf) -> bool { s.one <= std.num.max(e.patches(), 256) && e.floats_for(s) <= e.desk() }
+
+/// Floats of working room on the card that such pictures take: the patches of one at a time, the places of all, and what
+/// the last three matrices write and read for all of them.
+priv fn Eyes.floats_for(e: Eyes, s: Sheaf) -> u64 {
+    let (all, n) = (std.num.max(s.all, 256), std.num.max(s.one, 256))
+    let one = n * e.width
+    let up = all * e.width + one + std.num.max(one * 4, n * e.cell)
+    std.num.max(up + PORTION * e.hidden + all * e.head + all * 2, s.tokens * e.joint() * 2)
+}
+
+/// The most of it that is taken at once.
+priv fn Eyes.desk(e: Eyes) -> u64 {
+    let n = e.film.tokens * (if e.film.pooled { 16 } else { 4 })
+    let m = e.patches()
+    let alone = Sheaf { all: m, one: m, tokens: m / 4 }
+    std.num.max(e.floats_for(alone), e.floats_for(Sheaf { all: n * REELED, one: n, tokens: e.film.tokens * REELED }))
+}

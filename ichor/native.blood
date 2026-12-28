@@ -1,11 +1,13 @@
-namespace ichor
+// What blama needs of the computer to call a graphics driver: the C library, raw memory, and why a card refused.
 
-// What any engine needs of the computer: the C library, a place for the arguments of driver calls, and the error.
-// blama's Vulkan code uses these too.
+namespace ichor
 
 /// The GPU, or its driver, refused something.
 @derive(Show)
 pub struct GpuFailure { pub what: str }
+
+/// What the code that calls a driver needs, next to `CudaCall`: the C library and raw memory.
+pub bundle Native = { Sys, std.Unsafe }
 
 pub shareable extern service Sys {
     @target(os: "linux") fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
@@ -20,8 +22,7 @@ pub shareable extern service Sys {
     fn take_f32(@ptr mut numbers: [f32], at: u64, n: std.ffi.CSize) -> u64 = "memcpy";
 }
 
-
-/// A ring of C memory for the arguments of Vulkan calls.
+/// A ring of C memory for the arguments of driver calls.
 @derive(Copy)
 pub struct Nest { pub base: u64, pub used: u64 }
 pub const NEST: u64 = 262144

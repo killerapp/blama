@@ -161,3 +161,22 @@ pub fn bench_cuda(card: u64) needs { std.sys.Host, ichor.Cudas } fails { ichor.G
     if bad > 0 { fail ichor.GpuFailure { what: "$bad of $all programs are wrong" } }
     std.sys.Stdio.eprintln("all $all programs are right")
 }
+/// Q4_K weights with one scale and one offset for each block, as in Meta's Glimmer files.
+pub fn even_weights(size: u64, mut seed: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _i in 0..size / 8 { seed = random_step(seed); for k: u64 in 0..8 { bytes.push(((seed >> (k * 8)) & 255).to_u8()) } }
+    for b in 0..size / 144 {
+        let at = b * 144
+        bytes[at] = 0
+        bytes[at + 1] = 0x10 | (bytes[at + 1] & 3)
+        bytes[at + 2] = 0
+        bytes[at + 3] = 0x10 | (bytes[at + 3] & 3)
+        let (scale, less) = (bytes[at + 4] & 7 | 1, bytes[at + 8] & 63)
+        for i: u64 in 0..4 {
+            bytes[at + 4 + i] = scale
+            bytes[at + 8 + i] = less | (less >> 4) << 6
+            bytes[at + 12 + i] = scale | (less & 15) << 4
+        }
+    }
+    bytes
+}
