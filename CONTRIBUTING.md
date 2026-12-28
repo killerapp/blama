@@ -21,7 +21,7 @@ No time to write code? [Sponsor blama on GitHub](https://github.com/sponsors/kil
 
 ## Try another card
 
-Ichor has only run on an RTX 4090. If you have an RTX 30, 40 or 50, or a workstation card of those generations, this checks every program on it and needs no model:
+Ichor has only run on an RTX 4090 and an RTX A6000. If you have an RTX 30, 40 or 50, or a workstation card of those generations, this checks every program on it and needs no model:
 
 ```sh
 ./blama --bench-cuda 0

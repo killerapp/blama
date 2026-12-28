@@ -13,7 +13,7 @@
 
 - **Made for one model.** Muse Glimmer 1.5, with pictures, videos, tool calls and saved chats.
 - **No CUDA C++.** Ichor writes the card's programs in PTX, NVIDIA's assembly language, from Blood code while it starts. You need the graphics driver, not the CUDA toolkit.
-- **Fast on the card it was tested on.** On one RTX 4090 it read prompts 1.5 to 1.9 times as fast as llama.cpp build b13729, and wrote 1.2 to 1.5 times as fast at temperature 0 (1.2 to 1.3 times at Glimmer's own 1.0). Pictures are hardly faster. These are a few runs on one computer: see [how they were measured](docs/status.md#speed) and [where blama isn't ahead](docs/status.md#where-blama-isnt-ahead).
+- **Fast at text on both cards it was tested on.** On one RTX 4090 it read prompts 1.5 to 1.9 times as fast as llama.cpp build b13729, and wrote 1.2 to 1.5 times as fast at temperature 0 (1.2 to 1.3 times at Glimmer's own 1.0). Pictures are hardly faster. On a second tester's RTX A6000 it led by 1.6 to 1.7 times in both, but llama.cpp was 2 to 7 times as fast with new pictures. These are a few runs on two computers: see [how they were measured](docs/status.md#speed) and [where blama isn't ahead](docs/status.md#where-blama-isnt-ahead).
 - **Takes llama-server's place** for the models it supports, with the common options under the same names. [What carries over and what differs](docs/from-llama-cpp.md).
 
 ![Tokens a second on one RTX 4090, blama next to llama.cpp: blama is higher in every row shown. The numbers are in docs/status.md](docs/images/speed.svg)
@@ -58,10 +58,10 @@ Small Llama-style models such as SmolLM2 run on the processor, which is good for
 
 ## What's untested
 
-- **Other cards.** Only the RTX 4090 was tried. The RTX 3090, 5090 and 24 GB workstation cards of those generations [should work](docs/status.md#cards). `./blama --bench-cuda 0` checks Ichor on yours without a model, and [we'd like to hear what it says](CONTRIBUTING.md#try-another-card).
+- **Other cards.** Only the RTX 4090 and an A6000 were tried, by [one tester each](docs/status.md#first-testers), and new pictures were slow on the A6000. The RTX 3090, 5090 and other workstation cards with 24 GB of those generations [should work](docs/status.md#cards). `./blama --bench-cuda 0` checks Ichor on yours without a model, and [we'd like to hear what it says](CONTRIBUTING.md#try-another-card).
 - **Linux with a card.** It builds and passes its tests there, but Ichor has only run on Windows.
 - **Very long conversations.** Past about 64,000 tokens, nothing was tried on a card.
-- **Anyone else's computer.** Nobody else has repeated the measurements.
+- **Many computers.** Two people have measured it so far.
 
 ## What it doesn't do
 

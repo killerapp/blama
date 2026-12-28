@@ -71,6 +71,10 @@ def main():
     table = pairs(r'^\| ([^|]+) \| ([\d,]+) \| ([\d,]+) \|$', read('docs/status.md'))
     shown = pairs(r"\['([^']+)', (\d+), (\d+)\]", read('site/index.html'))
     if not table or shown != table: bad.append(f'site/index.html: the speeds are {shown}, but docs/status.md has {table}')
+    # So are the testers' tables.
+    told = [r for r in re.findall(r'^\| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$', read('docs/status.md').replace('**', ''), re.M) if r[0] != 'Scene' and '---' not in r[0]]
+    tested = re.findall(r'<tr><td>(.+?)</td><td>(.+?)</td><td>(.+?)</td><td>(.+?)</td></tr>', re.sub('</?b>', '', read('site/index.html')))
+    if not told or told != tested: bad.append(f"site/index.html: the testers' tables differ from docs/status.md: {sorted({*told} ^ {*tested})}")
     drawn = pairs(r'^data-speed="([^"]+?),(\d+),(\d+)"', read('docs/images/speed.svg').replace('<g ', '\n'))
     if drawn != table: bad.append(f'docs/images/speed.svg: the speeds are {drawn}, but docs/status.md has {table}')
     print('\n'.join(bad) if bad else f'{len(pages)} pages match the program: {len(known)} options, {len(routes)} routes')

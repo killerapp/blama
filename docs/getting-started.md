@@ -9,7 +9,7 @@
 - For Muse Glimmer 1.5 with Ichor, blama's CUDA engine: an NVIDIA card of the RTX 30 series or newer and its driver. The CUDA toolkit isn't needed. The model has to fit on the card with room for the conversation. On the 24 GB of an RTX 4090, the whole card peaked at 18 to 20 GB. [Which cards should work](status.md#cards) has a list.
 - For videos: ffmpeg 5.1 or newer.
 
-Blood's support for Windows is experimental. blama has been run on a real card only on Windows, with an RTX 4090. On Linux it builds and passes its tests, but nobody has tried Ichor on a real card there yet.
+Blood's support for Windows is experimental. blama has been run on a real card on Windows, with an RTX 4090, and on Linux, with an RTX A6000, by [one tester each](status.md#first-testers).
 
 ## Build it on Linux
 

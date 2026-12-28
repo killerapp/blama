@@ -41,7 +41,7 @@ The [reference](reference.md#tests) describes the others in `tools/`.
 
 ## What isn't tested
 
-- Ichor on Linux with a real card, and on any card but an RTX 4090.
+- Ichor on any card but an RTX 4090 and an RTX A6000.
 - AMD and Intel cards, and Macs.
 - How blama holds up over days, or against somebody who means harm.
 - Whether what the model says is true.
