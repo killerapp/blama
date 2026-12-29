@@ -6,7 +6,7 @@ test "weights times 16-bit vectors on the paper NVIDIA card, 3" { assert cases_r
 test "weights times 16-bit vectors on the paper NVIDIA card, 4" { assert cases_right(half_cases(), 3) }
 
 test "rounding to 16 bits on the paper NVIDIA card" {
-    let p = halve_program(512)
+    let p = ichor.halve_program(512)
     let card = PtxCard.new(p.text)?
     let x: Vec<f32> = []
     for i in 0..1200 { x.push(if i == 3 { 1e9 } else { i.to_f32() / 7.0 - 60.0 }) }
@@ -22,10 +22,10 @@ test "rounding to 16 bits on the paper NVIDIA card" {
 test "the texts of the weight step in 16 bits" {
     provide { std.sys.Host } {
         let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
-        for tall: u64 in [16u64, 32, 64] { for wide: u64 in [16u64, 32] { for kind in [Kind.Q4_K, Kind.BF16, Kind.F16, Kind.F32] {
-            std.sys.write_text("$to/half-${kind.ggml()}-$tall-$wide.ptx", half_program(Halving { kind, cols: 6656, tall, wide }).text)?
+        for tall: u64 in [16u64, 32, 64] { for wide: u64 in [16u64, 32] { for kind in [ichor.Kind.Q4_K, ichor.Kind.BF16, ichor.Kind.F16, ichor.Kind.F32] {
+            std.sys.write_text("$to/half-${kind.ggml()}-$tall-$wide.ptx", ichor.half_program(ichor.Halving { kind, cols: 6656, tall, wide }).text)?
         } } }
-        std.sys.write_text("$to/halve.ptx", halve_program(6656).text)?
+        std.sys.write_text("$to/halve.ptx", ichor.halve_program(6656).text)?
         std.sys.write_text("$to/tidy.ptx", tidy_program(512).text)?
     }
 }

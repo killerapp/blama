@@ -176,7 +176,7 @@ pub fn best_place(places: Vec<Place>, ids: Vec<u32>) -> Option<u64> {
 
 /// A place for reply `key`, whose prompt is `ids`, or nothing while all are taken. A new one is only made then, since it takes memory on
 /// the card for good.
-priv fn Seat.place_for(mut s: Seat, ids: Vec<u32>, key: u64) -> Option<u64> needs { Native, CudaCall, std.sys.Stdio } fails { GpuFailure } {
+priv fn Seat.place_for(mut s: Seat, ids: Vec<u32>, key: u64) -> Option<u64> needs { ichor.Native, ichor.CudaCall, std.sys.Stdio } fails { ichor.GpuFailure } {
     if best_place(s.places, ids) is .Some(i) { return .Some(i) }
     if s.places.len() >= s.most || s.mem.cuda.len() == 0 || s.refused == key { return .None }
     // The card's room may change, so the next reply that has to wait asks again.
@@ -185,7 +185,7 @@ priv fn Seat.place_for(mut s: Seat, ids: Vec<u32>, key: u64) -> Option<u64> need
         std.sys.Stdio.eprintln("blama: a request waits, since the card has no room for conversation ${s.places.len() + 1}: $why")
         return .None
     }
-    let made = s.mem.cuda[0].open_talk(s.room) catch { GpuFailure { what } => { std.sys.Stdio.eprintln("blama: no room for another conversation: $what"); return .None } }
+    let made = s.mem.cuda[0].open_talk(s.room) catch { ichor.GpuFailure { what } => { std.sys.Stdio.eprintln("blama: no room for another conversation: $what"); return .None } }
     assert made == s.places.len()
     s.places.push(Place {})
     std.sys.Stdio.eprintln("blama: ${s.places.len()} conversations have memory on the card now")
@@ -518,7 +518,7 @@ priv fn Reply.wants(r: Reply) -> u64 { if r.ear.guides() || r.odds is .Some(_) {
 
 /// Takes place `p`, and finds out how much of its conversation is there already, or in the attic. What the place had goes there if it
 /// was about something else.
-priv fn Reply.sit(mut r: Reply, mut s: Seat, p: u64) needs { std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+priv fn Reply.sit(mut r: Reply, mut s: Seat, p: u64) needs { std.sys.Clock, ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     // Waiting for a place isn't reading.
     r.began = std.sys.Clock.now()
     r.place = .Some(p)
@@ -544,7 +544,7 @@ priv fn Reply.has_read(mut r: Reply, mut s: Seat, to: u64) needs { std.sys.Clock
 }
 
 /// Reads up to `most` tokens of its prompt, or looks at a picture that is in them. `sight` is the picture file, if there is one.
-priv fn Reply.read_on(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], most: u64) needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall, std.sys.Process, std.sys.Fs } fails { GpuFailure } {
+priv fn Reply.read_on(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], most: u64) needs { std.tasks.Tasks, std.sys.Clock, ichor.Native, ichor.CudaCall, std.sys.Process, std.sys.Fs } fails { ichor.GpuFailure } {
     s.mem.turn_to(r.place ?? 0)
     let stride = std.num.min(s.mem.stride(), most)
     let to = std.num.min(r.at + stride, r.ids.len())
@@ -554,7 +554,7 @@ priv fn Reply.read_on(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], most: u64
         if g.at >= to + stride || g.at + g.tokens <= r.at || s.model.pictures.has(g.page) { continue }
         let .Some(e) = s.eyes else { break }
         let now = e.gather(mut s.model.pictures, r.looks, i, r.scenes)
-        s.model.look_at(mut s.mem, e, sight, now, mut r.scenes) catch { BadChat { why } => fail GpuFailure { what: why }, _ => ? }
+        s.model.look_at(mut s.mem, e, sight, now, mut r.scenes) catch { BadChat { why } => fail ichor.GpuFailure { what: why }, _ => ? }
         return
     }
     r.next = After { tops: Tops { ids: [], scores: [] }, all: s.model.read(d, mut s.mem, r.ids[r.at..to], false, std.slice.to_vec(r.ids[to..std.num.min(to + stride, r.ids.len())]))? }
@@ -563,12 +563,12 @@ priv fn Reply.read_on(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], most: u64
 }
 
 /// Leaves only the likeliest tokens that keep to the answer's form. Where none does, all have to be looked at, while the card still has their scores.
-priv fn Reply.sift(mut r: Reply, mut s: Seat) needs { Native, CudaCall } fails { GpuFailure } {
+priv fn Reply.sift(mut r: Reply, mut s: Seat) needs { ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     if r.next.tops.ids.len() > 0 && !r.ear.sift(s.model, mut r.next.tops) { r.next = r.ahead.after(s.model, mut s.mem, 0)? }
 }
 
 /// Finds out what follows its last token, by itself. Costs nothing if that was guessed.
-priv fn Reply.go_on(mut r: Reply, mut s: Seat, d: [u8]) needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+priv fn Reply.go_on(mut r: Reply, mut s: Seat, d: [u8]) needs { std.tasks.Tasks, std.sys.Clock, ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     s.mem.turn_to(r.place ?? 0)
     r.next = r.ahead.read(s.model, d, mut s.mem, r.ids, r.wants())?
     r.sift(mut s)?
@@ -577,7 +577,7 @@ priv fn Reply.go_on(mut r: Reply, mut s: Seat, d: [u8]) needs { std.tasks.Tasks,
 
 /// The same in two steps, between which several replies' tokens are read together. This is the first: its last token with guesses of what
 /// follows, `most` tokens at most, and whose those are.
-priv fn Reply.guess(mut r: Reply, mut s: Seat, d: [u8], most: u64) -> (Vec<u32>, Bunch) needs { Native, CudaCall } fails { GpuFailure } {
+priv fn Reply.guess(mut r: Reply, mut s: Seat, d: [u8], most: u64) -> (Vec<u32>, Bunch) needs { ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let who = r.place ?? 0
     s.mem.turn_to(who)
     let batch = r.ahead.prepare(s.model, d, mut s.mem, r.ids, most)?
@@ -585,7 +585,7 @@ priv fn Reply.guess(mut r: Reply, mut s: Seat, d: [u8], most: u64) -> (Vec<u32>,
     (batch, bunch)
 }
 /// The second takes the likeliest `each` tokens after every one of them. The first of them was the `from`th token read.
-pub fn Reply.learn(mut r: Reply, mut s: Seat, move rows: Vec<f32>, each: u64, from: u64) needs { std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+pub fn Reply.learn(mut r: Reply, mut s: Seat, move rows: Vec<f32>, each: u64, from: u64) needs { std.sys.Clock, ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     s.mem.turn_to(r.place ?? 0)
     r.ahead.take(move rows, each, from)
     r.next = r.ahead.after(s.model, mut s.mem, r.wants())?
@@ -740,7 +740,7 @@ priv const ALSO: u32 = 100
 
 /// The parts of the OpenAI and Anthropic APIs that local apps need, and llama-server's own for plain text, tokens and its state.
 /// Replies are written between requests, by `serve_chat`. `name` is what the model is called. With `keys`, a request must bring one of them.
-pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, name: str, keys: Vec<str>): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native, CudaCall, std.sys.Process } {
+pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, name: str, keys: Vec<str>): http.StreamApp needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ichor.Native, ichor.CudaCall, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
         b.add(.Get, "/v1/health", ALSO + 0)?
@@ -923,7 +923,7 @@ priv const BESIDE: u64 = 512
 
 /// Moves all replies on by one step, each in a place of its own as far as there are any, and answers what to send. If it fails, `busy`
 /// says for whom.
-pub fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Vec<Sending> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Native, CudaCall, std.sys.Process, std.sys.Fs } fails { GpuFailure } {
+pub fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Vec<Sending> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, ichor.Native, ichor.CudaCall, std.sys.Process, std.sys.Fs } fails { ichor.GpuFailure } {
     k.busy = []
     // First come, first served.
     for i in 0..k.open.len() {
@@ -962,7 +962,7 @@ pub fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Vec<Sending> 
 priv fn Reply.left(r: Reply) -> u64 { r.ids.len() - r.at }
 
 /// Finds out what follows the last tokens of these replies, with one trip through the weights for all of them.
-priv fn Desk.round(mut k: Desk, d: [u8], these: Vec<u64>) needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+priv fn Desk.round(mut k: Desk, d: [u8], these: Vec<u64>) needs { std.tasks.Tasks, std.sys.Clock, ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     k.busy = [k.open[i].id for i in these]
     if these.len() == 1 { k.open[these[0]].reply.go_on(mut k.seat, d)?; return }
     // They share the places in the batch evenly.
@@ -1082,7 +1082,7 @@ pub fn Desk.give_up(mut k: Desk, what: str) -> Vec<Sending> needs { std.sys.Cloc
 
 /// Serves the chat API on this machine only. One thread answers requests, and moves all
 /// replies on between them, so a client that hangs up stops its reply.
-pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, model: str, sight: str, port: u16) needs { http.StreamApp, std.tasks.Tasks, std.sys.Host, Native, CudaCall } fails { http.RouteConflict, std.sys.IoError } {
+pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, model: str, sight: str, port: u16) needs { http.StreamApp, std.tasks.Tasks, std.sys.Host, ichor.Native, ichor.CudaCall } fails { http.RouteConflict, std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer unmap(move map)
     // Without a picture file, the model's stands in for it, and nothing reads it.
@@ -1110,7 +1110,7 @@ pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, model:
         }
         done = move left
         let steps: Vec<Sending> = try { std.sync.Shared.with_mutex(desk, { mut k => k.work(map.view_of(), more.view_of(), model)? }) } catch {
-            GpuFailure { what } => {
+            ichor.GpuFailure { what } => {
                 std.sys.Stdio.eprintln("blama: GPU: $what")
                 std.sync.Shared.with_mutex(desk, { mut k => k.give_up(what) })
             }

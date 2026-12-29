@@ -1,4 +1,4 @@
-namespace blama
+namespace ichor
 
 // The weight step for NVIDIA cards: Q4_K weights times many vectors rounded to 8 bits, on the tensor cores. Reading a
 // prompt spends nearly all its time here. The programs are written for one number of columns, so that every

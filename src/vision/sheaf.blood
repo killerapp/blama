@@ -18,7 +18,7 @@ pub struct Sheaf { priv all: u64 = 0, priv one: u64 = 0, priv tokens: u64 = 0 }
 
 pub fn tuck_level(mut all: Vec<f32>, l: Level) -> u64 { let at = tuck(mut all, l.by); let _ = tuck(mut all, l.more); at }
 
-pub fn EyeLayer.parts(y: EyeLayer) -> [Tensor; 6] { [y.q, y.k, y.v, y.o, y.up, y.down] }
+pub fn EyeLayer.parts(y: EyeLayer) -> [ichor.Tensor; 6] { [y.q, y.k, y.v, y.o, y.up, y.down] }
 
 pub fn Eyes.ground(e: Eyes, p: Shown, o: Walk) -> Ground needs { std.tasks.Tasks } {
     let w = e.width

@@ -4,13 +4,13 @@ test "attention's text" {
     provide { std.sys.Host } {
         let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
         for (name, near, asks) in [("32-near", true, 32u64), ("64-near", true, 64)] {
-            std.sys.write_text("$to/look-$name.ptx", look_program(Looks { head: 128, kv_heads: 2, share: 16, asks, branching: false, gated: true, near }).text)?
+            std.sys.write_text("$to/look-$name.ptx", ichor.look_program(ichor.Looks { head: 128, kv_heads: 2, share: 16, asks, branching: false, gated: true, near }).text)?
         }
         for asks in [16u64, 32] {
             for branching in [false, true] {
-                let s = Looks { head: 128, kv_heads: 2, share: 16, asks, branching, gated: true }
-                std.sys.write_text("$to/look-$asks-$branching.ptx", look_program(s).text)?
-                for lanes in [1u64, 8] { std.sys.write_text("$to/gather-$asks-$lanes.ptx", gather_program(s, lanes).text)? }
+                let s = ichor.Looks { head: 128, kv_heads: 2, share: 16, asks, branching, gated: true }
+                std.sys.write_text("$to/look-$asks-$branching.ptx", ichor.look_program(s).text)?
+                for lanes in [1u64, 8] { std.sys.write_text("$to/gather-$asks-$lanes.ptx", ichor.gather_program(s, lanes).text)? }
             }
         }
     }
@@ -30,19 +30,19 @@ priv fn cuda_off_by(c: Case, asks: u64 = 0, near: bool = false) -> f64 fails { F
         laid[t * stride + i] = q[t * c.heads * c.head + i]
         laid[t * stride + c.heads * c.head + 64 + i] = open[t * c.heads * c.head + i]
     } }
-    let s = Looks { head: c.head, kv_heads: c.kv_heads, share, asks, branching: false, gated: c.gated, near }
-    let sight: Option<Outlook> = if c.block || c.branches { .Some(sights_of(c.before(), c.n, c.block, c.window)) } else { .None }
-    let how = looking(s, c.start, c.window, c.n, sight, stride, c.heads * c.head, c.room)
+    let s = ichor.Looks { head: c.head, kv_heads: c.kv_heads, share, asks, branching: false, gated: c.gated, near }
+    let sight: Option<ichor.Outlook> = if c.block || c.branches { .Some(ichor.sights_of(c.before(), c.n, c.block, c.window)) } else { .None }
+    let how = ichor.looking(s, c.start, c.window, c.n, sight, stride, c.heads * c.head, c.room)
     assert how.room <= c.room
-    let s = Looks { asks: how.asks, branching: how.branching, near: how.near, ..s }
-    let first = look_program(s)
+    let s = ichor.Looks { asks: how.asks, branching: how.branching, near: how.near, ..s }
+    let first = ichor.look_program(s)
     let card = PtxCard.new(first.text)?
     let given: Vec<u64> = [card.give_floats(laid), card.give(halves_of(keys)), card.give(halves_of(values)), card.room(how.room * 4)]
     let parts = given[3]
     for x in how.look { given.push(x.to_u64()) }
     card.launch((how.groups.0, how.groups.1, 1), (first.threads, 1, 1), first.shared, given)?
     let found = card.floats(parts, how.room)?
-    let second = gather_program(s, how.lanes)
+    let second = ichor.gather_program(s, how.lanes)
     let card = PtxCard.new(second.text)?
     let open_at = card.give_floats(laid) + (c.heads * c.head + 64) * 4
     let given: Vec<u64> = [card.give_floats(found), open_at, card.room(all * 4)]
@@ -81,8 +81,8 @@ test "attention for more queries at once, or with queries in shared memory, on t
     assert cuda_off_by(many, 64)? <= 0.01
     assert cuda_off_by(many, 32, true)? <= 0.01
     // By itself, a large batch goes that way.
-    let s = Looks { head: 128, kv_heads: 2, share: 16, asks: 0, branching: false, gated: true }
-    for (n, asks) in [(1u64, 16u64), (16, 32), (511, 32), (512, 64), (1024, 64)] { assert looking(s, 100, 0, n, .None, 4096, 4096, 16777216).asks == asks }
+    let s = ichor.Looks { head: 128, kv_heads: 2, share: 16, asks: 0, branching: false, gated: true }
+    for (n, asks) in [(1u64, 16u64), (16, 32), (511, 32), (512, 64), (1024, 64)] { assert ichor.looking(s, 100, 0, n, .None, 4096, 4096, 16777216).asks == asks }
 }
 
 test "one token's attention on the paper NVIDIA card is that of the plain sums" {
@@ -148,7 +148,7 @@ test "pieces cover what is remembered once" {
     for rows: u64 in [1u64, 2, 3, 8, 32, 128, 512] {
         for room: u64 in [1u64, 5, 100000] {
             for seen: u64 in 1..5000 {
-                let (size, count) = cut_up(seen, rows, room)
+                let (size, count) = ichor.cut_up(seen, rows, room)
                 // The card starts piece i at i * size, and ends the last one with the last token.
                 assert count > 0 && (count - 1) * size < seen && count * size >= seen
                 assert count <= room

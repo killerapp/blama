@@ -208,7 +208,7 @@ test "a request asks for its answer's form as llama-server takes it" {
 }
 
 test "a server's reply is the JSON that was asked for" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let (k, d) = wordy_desk()
         let whole: u64 = 0
         for seed: u64 in 0..6 {

@@ -18,11 +18,11 @@ pub struct Drafter {
     mask: u32
     width: u64, hidden: u64, heads: u64, kv_heads: u64, head: u64, window: u64, eps: f32
     turn: Vec<f32>
-    fuse: Tensor, fuse_norm: Vec<f32>, out_norm: Vec<f32>
+    fuse: ichor.Tensor, fuse_norm: Vec<f32>, out_norm: Vec<f32>
     layers: Vec<DraftLayer>
     /// Which token goes well after which, in `rank` numbers each: `gate` works out from a place what
     /// matters there. `before` and `after` stay with the CPU, in `pairs`.
-    gate: Tensor, before: Tensor, after: Tensor, pairs: Vec<u8>
+    gate: ichor.Tensor, before: ichor.Tensor, after: ichor.Tensor, pairs: Vec<u8>
 }
 
 /// Numbers that share one weight in a blend, and the tokens it blends.
@@ -41,10 +41,10 @@ priv const TAPS: u64 = 2
 pub fn put_word(mut out: Vec<u8>, v: u32) { for k: u32 in 0..4 { out.push(((v >> (k * 8)) & 255).to_u8()) } }
 
 priv struct DraftLayer {
-    q: Tensor, k: Tensor, v: Tensor, o: Tensor, up: Tensor, gate: Tensor, down: Tensor
+    q: ichor.Tensor, k: ichor.Tensor, v: ichor.Tensor, o: ichor.Tensor, up: ichor.Tensor, gate: ichor.Tensor, down: ichor.Tensor
     /// The per-token parts of the blends around attention and around the feed-forward part, and their
     /// fixed parts.
-    attn_blend: Tensor, ffn_blend: Tensor, attn_base: Vec<f32>, ffn_base: Vec<f32>
+    attn_blend: ichor.Tensor, ffn_blend: ichor.Tensor, attn_base: Vec<f32>, ffn_base: Vec<f32>
     attn_norm: Vec<f32>, ffn_norm: Vec<f32>, q_norm: Vec<f32>, k_norm: Vec<f32>
 }
 
@@ -255,7 +255,7 @@ priv const DRAFT_ROOM: u64 = 5120
 priv fn Reader.bases(f: Reader, d: [u8], name: str) -> Vec<f32> fails { Unsupported } {
     let t = f.need(d, name)?
     let out: Vec<f32> = []
-    for r in 0..2 * TAPS { read_row(d, Tensor { kind: t.kind, at: t.at, cols: t.cols, rows: 2 * TAPS }, r, mut out) }
+    for r in 0..2 * TAPS { read_row(d, ichor.Tensor { kind: t.kind, at: t.at, cols: t.cols, rows: 2 * TAPS }, r, mut out) }
     out
 }
 
