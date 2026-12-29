@@ -14,4 +14,4 @@
 | [Plan for Macs](mac-plan.md) | how an engine for Apple silicon could be built, and what is known so far |
 | [Checked](checked.md) | the last results of the checks that need no graphics card |
 
-The [reference](reference.md) explains every option and how it was measured. The website is one file, `site/index.html`. Open it in a browser.
+The [reference](reference.md) explains every option and how it was measured. The [website](https://killerapp.github.io/blama/) is one file, `site/index.html`.
