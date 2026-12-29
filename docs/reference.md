@@ -337,4 +337,4 @@ A package of its own, which blama depends on. It knows nothing of blama: no mode
 
 - `tools/`: checks and measurements written in Python
 - `docs/`: [the documentation](README.md), with this reference
-- `site/`: the website
+- `site/`: the [website](https://killerapp.github.io/blama/). To put a change online, start the workflow by hand (Actions, Website, Run workflow)

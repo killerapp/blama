@@ -7,7 +7,7 @@
 > [!WARNING]
 > **Alpha software. No warranty, and not for production.** blama is new, and so is Blood, which calls itself early pre-alpha. Anything may break or change. Read the [disclaimer](DISCLAIMER.md) before you use it.
 
-**Docs:** [Getting started](docs/getting-started.md) · [What works](docs/status.md) · [Coming from llama.cpp](docs/from-llama-cpp.md) · [API](docs/api.md) · [Reference](docs/reference.md) · [All docs](docs/README.md) · [Website](site/index.html) (not hosted yet: download it and open it in a browser)
+**Docs:** [Getting started](docs/getting-started.md) · [What works](docs/status.md) · [Coming from llama.cpp](docs/from-llama-cpp.md) · [API](docs/api.md) · [Reference](docs/reference.md) · [All docs](docs/README.md) · [Website](https://killerapp.github.io/blama/)
 
 **Video:** [blama: A New Engine for Local AI, Written in Blood](https://youtu.be/8-DCD6uKgf0) (2:37)
 
