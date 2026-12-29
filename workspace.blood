@@ -1,0 +1,9 @@
+// blama, and Ichor, its engine for NVIDIA cards.
+Workspace {
+    members: [".", "ichor"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

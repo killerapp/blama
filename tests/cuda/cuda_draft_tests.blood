@@ -31,9 +31,9 @@ test "the texts of the drafter's small steps" {
 }
 
 /// What the drafter finds after a prompt and a round in each of two conversations. With `together`, both rounds are one batch.
-priv fn two_with_drafter(together: bool) -> Vec<Vec<f32>> needs { Cudas, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { GpuFailure, Fault } {
+priv fn two_with_drafter(together: bool) -> Vec<Vec<f32>> needs { ichor.Cudas, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
     let (m, r, d) = draft_pair()
-    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, .Token)?
+    let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 64, false, .Token)?
     g.attach(move r, d, m, d)?
     assert g.open_talk(64)? == 1
     g.c.fill(g.work, g.spots.packed * 4, 0x5a5a5a5a, g.spots.tops - g.spots.packed)?
@@ -72,9 +72,9 @@ priv fn two_with_drafter(together: bool) -> Vec<Vec<f32>> needs { Cudas, std.sys
 
 /// What conversation 0 and its drafter remember after a round in which guesses that branch came true. With `between`, another conversation
 /// reads before those are moved side by side, is put away in the attic, reads something else and is brought back.
-priv fn left_untidy(between: bool) -> Vec<Vec<u32>> needs { Cudas, std.test.Asserts } fails { GpuFailure, Fault } {
+priv fn left_untidy(between: bool) -> Vec<Vec<u32>> needs { ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
     let (m, r, d) = draft_pair()
-    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, .Token)?
+    let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 64, false, .Token)?
     g.attach(move r, d, m, d)?
     g.attic = Attic.new(1 << 26, 8)
     assert g.open_talk(64)? == 1
@@ -95,7 +95,7 @@ priv fn left_untidy(between: bool) -> Vec<Vec<u32>> needs { Cudas, std.test.Asse
         let _ = g.read_tokens(m, d, others, 0, false, true)?
         let prompt = theirs.clone()
         prompt.push(299)
-        let .Some((id, n)) = g.attic.best(prompt, m.shape.window) else { fail GpuFailure { what: "not in the attic" } }
+        let .Some((id, n)) = g.attic.best(prompt, m.shape.window) else { fail ichor.GpuFailure { what: "not in the attic" } }
         g.recall_talk(id, n)?
         assert g.talks[0].untidy is .Some(_) && g.talks[1].untidy is .None
         g.now = 0
@@ -111,13 +111,13 @@ priv fn left_untidy(between: bool) -> Vec<Vec<u32>> needs { Cudas, std.test.Asse
 priv fn some_ids(from: u64, n: u64) -> Vec<u32> { [((from + i * 37) % 300).to_u32() for i in 0..n] }
 
 test "guesses that came true wait for their conversation while another one runs, is put away and comes back" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         assert left_untidy(true)? == left_untidy(false)?
     } }
 }
 
 test "the drafter remembers two conversations read together as it does each alone" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let (both, alone) = (two_with_drafter(true)?, two_with_drafter(false)?)
         for who: u64 in 0..2 {
             let far = apart(both[who], alone[who])
@@ -142,9 +142,9 @@ test "which tokens of a long read the drafter needs" {
 }
 
 /// What the drafter finds after a prompt of `n` tokens read 8 at a time, and where its memory of it begins.
-priv fn after_long_prompt(foreseen: bool) -> (Vec<f32>, u64, u64) needs { Cudas, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { GpuFailure, Fault } {
+priv fn after_long_prompt(foreseen: bool) -> (Vec<f32>, u64, u64) needs { ichor.Cudas, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
     let (m, r, d) = draft_pair()
-    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, .Token)?
+    let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 64, false, .Token)?
     g.attach(move r, d, m, d)?
     // A short reach, so that a short prompt is long enough.
     g.draft[0].margin = 2
@@ -165,7 +165,7 @@ priv fn after_long_prompt(foreseen: bool) -> (Vec<f32>, u64, u64) needs { Cudas,
 }
 
 test "the drafter leaves out the start of a long prompt and finds the same after it" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let (all, all_from, all_held) = after_long_prompt(false)?
         let (few, few_from, few_held) = after_long_prompt(true)?
         assert all_from == 0 && all_held == 32

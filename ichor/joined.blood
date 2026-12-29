@@ -1,0 +1,15 @@
+namespace ichor
+
+// A Glimmer on an NVIDIA card through CUDA: which models can go there, their weights and what they remember, and
+// where a pass keeps its numbers.
+
+/// Matrices that are multiplied by the same vectors, one below the other, as one. A result has the rows of the
+/// first, then those of the second and so on, so the card starts one step instead of up to four. The weights are in two
+/// planes, one after the other in `span`; see read.blood.
+pub struct Joined { pub span: Span_, pub cols: u64, pub rows: u64, pub first: Vec<u64> }
+
+/// The addresses of the two planes.
+pub fn Joined.weights(j: Joined) -> u64 { j.span.at }
+pub fn Joined.scales(j: Joined) -> u64 { j.span.at + j.rows * (j.cols / 2) }
+/// Bytes that both take for `t`.
+pub fn planes(t: Tensor) -> u64 { t.rows * (t.cols / 256) * 136 }

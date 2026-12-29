@@ -7,7 +7,7 @@ priv fn lay_case() -> CudaCase {
     let x = mixed_up(mut 5, width * n, 2.0)
     let want: Vec<(u64, f32)> = []
     for t in 0..n { for i in 0..width { want.push((t * stride + i, x[t * width + i])) } }
-    CudaCase { program: lay_program(width), given: [.Words(bits_of(x)), .Room(n * stride)], counts: [stride.to_u32()], x: parts_of(width), y: n, out: 1, want, slack: 0.0 }
+    CudaCase { program: lay_program(width), given: [.Words(bits_of(x)), .Room(n * stride)], counts: [stride.to_u32()], x: ichor.parts_of(width), y: n, out: 1, want, slack: 0.0 }
 }
 
 priv fn blend_case() -> CudaCase {
@@ -21,7 +21,7 @@ priv fn blend_case() -> CudaCase {
     } }
     CudaCase {
         program: blend_program(width), given: [.Words(bits_of(x)), .Room(n * width), .Words(bits_of(fixed)), .Words(bits_of(own))], counts: [stride.to_u32()],
-        x: parts_of(width), y: n, out: 1, want, slack: 1e-5,
+        x: ichor.parts_of(width), y: n, out: 1, want, slack: 1e-5,
     }
 }
 

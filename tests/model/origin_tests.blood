@@ -1,11 +1,11 @@
 namespace blama
 
 /// `t` moved to `end`, and what comes next 64 bytes after it.
-priv fn placed_next(t: Tensor, mut end: u64, mut spots: Vec<(u64, u64)>) -> Tensor {
+priv fn placed_next(t: ichor.Tensor, mut end: u64, mut spots: Vec<(u64, u64)>) -> ichor.Tensor {
     let at = end
     end += t.size() + 64
     spots.push((at, t.size()))
-    Tensor { kind: t.kind, at, cols: t.cols, rows: t.rows }
+    ichor.Tensor { kind: t.kind, at, cols: t.cols, rows: t.rows }
 }
 
 test "a file's mark covers every matrix, in its order, and nothing else" {
@@ -49,7 +49,7 @@ test "a file's mark covers every matrix, in its order, and nothing else" {
     }
 }
 
-priv fn mat(rows: u64, cols: u64) -> Tensor { Tensor { kind: .Q4_K, at: 0, cols, rows } }
+priv fn mat(rows: u64, cols: u64) -> ichor.Tensor { ichor.Tensor { kind: .Q4_K, at: 0, cols, rows } }
 
 /// A model with the sizes of `s` and no numbers. With `lora`, every matrix has an adjustment of rank 16.
 priv fn hollow(s: Shape, lora: bool) -> Model {
@@ -67,7 +67,7 @@ priv fn hollow(s: Shape, lora: bool) -> Model {
         if lora {
             for (_, part) in PARTS {
                 let .Some(t) = y.part(part) else { continue }
-                y.bends.push(Bend { part, a: Tensor { kind: .F32, at: 0, cols: t.cols, rows: 16 }, b: Tensor { kind: .F32, at: 0, cols: 16, rows: t.rows } })
+                y.bends.push(Bend { part, a: ichor.Tensor { kind: .F32, at: 0, cols: t.cols, rows: 16 }, b: ichor.Tensor { kind: .F32, at: 0, cols: 16, rows: t.rows } })
             }
         }
         layers.push(y)

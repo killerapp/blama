@@ -149,7 +149,7 @@ test "more guesses than places are taken only where they are worth it" {
         } }
         let (ids, before) = r.choose_branches(found, 4, 15, 31)
         assert ids.len() == count && before.len() == count + 1
-        for d in depths_of(before, count + 1) { assert d <= 15 }
+        for d in ichor.depths_of(before, count + 1) { assert d <= 15 }
         for i in 1..count + 1 { assert before[i] < i }
         // No two are the same token after the same one.
         for i in 0..count { for j in 0..i { assert ids[i] != ids[j] || before[i + 1] != before[j + 1] } }
@@ -181,7 +181,7 @@ test "branches are the likeliest guesses, each after the one it follows" {
         // Whatever wasn't taken is no likelier than what was.
         let (least, most) = (1.0f64, 0.0f64)
         let chance: Vec<f64> = [1.0]
-        let deep = depths_of(before, 16)
+        let deep = ichor.depths_of(before, 16)
         for k in 0..16 {
             if deep[k] == 15 { continue }
             let shares = shares_after(r, found, deep[k], if k == 0 { 4 } else { ids[k - 1] })
@@ -254,7 +254,7 @@ pub fn small_pair(width: u64 = 512, head: u64 = 64) -> (Model, Drafter, Vec<u8>)
     let m = Model { shape, vocab, embed: four_bit(9, 300, width), out: four_bit(11, 300, width), out_norm: Vec.filled(width, 1.0), layers, turn: turns(10000.0, head), calls_tools: false, extra: [] }
     let mine: Vec<DraftLayer> = []
     for i in 0..2u64 {
-        let blend = Tensor { kind: .BF16, at: halves + i * 512, cols: 512, rows: 128 }
+        let blend = ichor.Tensor { kind: .BF16, at: halves + i * 512, cols: 512, rows: 128 }
         mine.push(DraftLayer {
             q: four_bit(i + 20, head * 4, 512), k: four_bit(i + 21, head * 2, 512), v: four_bit(i + 22, head * 2, 512), o: four_bit(i + 23, 512, head * 4),
             up: four_bit(i + 24, 512, 512), gate: four_bit(i + 25, 512, 512), down: four_bit(i + 26, 512, 512), attn_blend: blend, ffn_blend: blend,
@@ -265,12 +265,12 @@ pub fn small_pair(width: u64 = 512, head: u64 = 64) -> (Model, Drafter, Vec<u8>)
     let r = Drafter {
         block: 16, top: 16, taps: [0, 1, 2], mask: 7, width: 512, hidden: 512, heads: 4, kv_heads: 2, head, window: 24, eps: 1e-5, turn: turns(10000.0, head),
         // Wider than the numbers at hand, so it takes the same ones three times.
-        fuse: Tensor { kind: .Q4_K, at: 0, cols: 1536, rows: 512 }, fuse_norm: Vec.filled(512, 1.0), out_norm: Vec.filled(512, 1.0), layers: mine,
-        gate: Tensor { kind: .BF16, at: halves, cols: 512, rows: 32 }, before: Tensor { kind: .BF16, at: 0, cols: 32, rows: 300 }, after: Tensor { kind: .BF16, at: 19200, cols: 32, rows: 300 },
+        fuse: ichor.Tensor { kind: .Q4_K, at: 0, cols: 1536, rows: 512 }, fuse_norm: Vec.filled(512, 1.0), out_norm: Vec.filled(512, 1.0), layers: mine,
+        gate: ichor.Tensor { kind: .BF16, at: halves, cols: 512, rows: 32 }, before: ichor.Tensor { kind: .BF16, at: 0, cols: 32, rows: 300 }, after: ichor.Tensor { kind: .BF16, at: 19200, cols: 32, rows: 300 },
         pairs: std.slice.to_vec(d[halves..halves + 38400]),
     }
     (move m, move r, move d)
 }
 
 /// Q4_K weights from the block `at` on.
-priv fn four_bit(at: u64, rows: u64, cols: u64) -> Tensor { Tensor { kind: .Q4_K, at: at * 144, cols, rows } }
+priv fn four_bit(at: u64, rows: u64, cols: u64) -> ichor.Tensor { ichor.Tensor { kind: .Q4_K, at: at * 144, cols, rows } }

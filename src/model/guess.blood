@@ -37,9 +37,9 @@ pub fn Ahead.new(on: bool, count: u64) -> Ahead { Ahead { on, count, guess: [], 
 
 /// What follows `ids`. All but the last of them must have been read. `want` is how many of the
 /// likeliest tokens the choice is made from, or 0 if it takes every score.
-pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, want: u64) -> After needs { std.tasks.Tasks, std.sys.Clock, Native, CudaCall } fails { GpuFailure } {
+pub fn Ahead.read(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, want: u64) -> After needs { std.tasks.Tasks, std.sys.Clock, ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     if a.ready(m, mut mem, ids, want)? is .Some(after) { return after }
-    let batch = a.prepare(m, d, mut mem, ids, CUDA_ROUND)?
+    let batch = a.prepare(m, d, mut mem, ids, ichor.CUDA_ROUND)?
     if !mem.on_card() { return After { tops: Tops { ids: [], scores: [] }, all: m.read(d, mut mem, batch, false)? } }
     // Copying every score back and looking through them takes longer than the card needs to choose.
     let each = asked_of(m, want)
@@ -58,7 +58,7 @@ pub fn Ahead.knows(a: Ahead, ids: Vec<u32>) -> bool { a.found(ids[ids.len() - 1]
 
 /// What follows `ids` if the last of them was guessed, and nothing otherwise. Scores of the batch it was guessed in must still be
 /// on the card.
-pub fn Ahead.ready(mut a: Ahead, m: Model, mut mem: Memory, ids: Vec<u32>, want: u64) -> Option<After> needs { Native, CudaCall } fails { GpuFailure } {
+pub fn Ahead.ready(mut a: Ahead, m: Model, mut mem: Memory, ids: Vec<u32>, want: u64) -> Option<After> needs { ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let .Some(at) = a.found(ids[ids.len() - 1]) else { return .None }
     a.taken.push(at)
     // Guesses of other branches may lie between those that came true.
@@ -69,7 +69,7 @@ pub fn Ahead.ready(mut a: Ahead, m: Model, mut mem: Memory, ids: Vec<u32>, want:
 
 /// Gets the next batch ready, of at most `most` tokens: the last of `ids`, and guesses of what follows it. `a.before` says how those
 /// branch. After reading them, `take` wants the answers.
-pub fn Ahead.prepare(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, most: u64) -> Vec<u32> needs { Native, CudaCall } fails { GpuFailure } {
+pub fn Ahead.prepare(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, most: u64) -> Vec<u32> needs { ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let next = ids[ids.len() - 1]
     // Forget the guesses that were wrong.
     // They are always recent enough, since nothing is ever dropped after the last sure token.
@@ -80,7 +80,7 @@ pub fn Ahead.prepare(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<
     a.guess = if !a.on || !mem.on_card() || most < 2 { [] }
         else if !mem.has_drafter() { repeat_of(ids, a.count) }
         else {
-            let count = std.num.min(std.num.min(a.count, most - 1), if mem.cuda.len() > 0 { CUDA_ROUND - 1 } else { GUESSES })
+            let count = std.num.min(std.num.min(a.count, most - 1), if mem.cuda.len() > 0 { ichor.CUDA_ROUND - 1 } else { GUESSES })
             if mem.noting() {
                 // Every token gets guesses, so none is kept to be checked with the ones after it.
                 let _ = mem.guess(m, d, next, ids.len() - 1, count)?
@@ -109,10 +109,10 @@ pub fn Ahead.take(mut a: Ahead, move rows: Vec<f32>, each: u64, base: u64) { a.r
 priv fn Memory.has_drafter(mem: Memory) -> bool { mem.cuda.len() > 0 && mem.cuda[0].draft.len() > 0 }
 priv fn Memory.noting(mem: Memory) -> bool { mem.cuda[0].draft[0].noting }
 priv fn Memory.can_branch(mem: Memory) -> bool { mem.cuda.len() > 0 }
-priv fn Memory.guess(mut mem: Memory, m: Model, d: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Native, CudaCall } fails { GpuFailure } {
+priv fn Memory.guess(mut mem: Memory, m: Model, d: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     mem.cuda[0].guess(m, d, last, start, count)?
 }
-priv fn Memory.branch(mut mem: Memory, m: Model, d: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Native, CudaCall } fails { GpuFailure } {
+priv fn Memory.branch(mut mem: Memory, m: Model, d: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     mem.cuda[0].branch(m, d, last, start, count)?
 }
 /// Starts to note what the drafter weighs, for `--log-guesses`.
@@ -132,7 +132,7 @@ priv fn Ahead.found(a: Ahead, next: u32) -> Option<u64> {
 priv fn Ahead.last(a: Ahead) -> u64 { if a.taken.len() > 0 { a.taken[a.taken.len() - 1] } else { 0 } }
 
 /// What follows the last guess that came true. The card still has every score of that batch.
-pub fn Ahead.after(a: Ahead, m: Model, mut mem: Memory, want: u64) -> After needs { Native, CudaCall } fails { GpuFailure } {
+pub fn Ahead.after(a: Ahead, m: Model, mut mem: Memory, want: u64) -> After needs { ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let tops = Tops { ids: [], scores: [] }
     if want == 0 || (want > a.each && a.each < m.shape.words) { return After { tops, all: mem.row(m, a.base + a.last())? } }
     let size = a.rows.len() / (a.guess.len() + 1)

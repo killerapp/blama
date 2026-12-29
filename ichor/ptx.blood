@@ -1,4 +1,4 @@
-namespace blama
+namespace ichor
 
 // Writes programs for NVIDIA cards, as PTX: the portable assembly that NVIDIA's graphics driver compiles for the
 // card it finds (https://docs.nvidia.com/cuda/parallel-thread-execution/). blama writes them while it starts, so

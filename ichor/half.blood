@@ -1,4 +1,4 @@
-namespace blama
+namespace ichor
 
 // Weights times vectors in 16-bit floats, on NVIDIA cards. The drafter's go this way: Meta trained it with 16-bit
 // vectors, and some of its matrices aren't Q4_K.

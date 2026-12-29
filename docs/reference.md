@@ -70,7 +70,7 @@ Audio isn't possible: Glimmer has no part that hears, and Meta's page for it say
 ./blama model.gguf -p "Hello" --cuda        # with Ichor, on NVIDIA cards
 ```
 
-`--cuda` turns on Ichor, blama's own CUDA engine, written in Blood and named after the blood of the Greek gods. There is no CUDA C++ in it. While blama starts, Blood code writes the card's programs instruction by instruction in PTX, NVIDIA's assembly language (`ptx.blood`), and the graphics driver turns them into machine code. So the width of the model's matrices is written into the programs as plain numbers, and waits, copies and registers are placed by hand. It is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and stops. Pictures and videos go through Ichor too (`cuda_gaze.blood`), from their pixels to what Glimmer reads: in 16 bits, but for the pixels, which get 32. That takes about 690 MB next to the model with `--image-max-tokens 4096` and about 440 with the usual 1,024, by calculation. The start checks these steps like the others, and tries the picture file's own weights next to plain sums. Where that fails, or a picture file has another shape, blama says so and stops; leave out `--mmproj` for text alone. Measured on an RTX 4090 on 26 December 2026 with Glimmer 1.5 and `--image-max-tokens 4096`: 5.3 seconds for a 20-second video, 1.3 for a picture of 4,015 tokens, and 0.5 for one of 1,600. The card's memory reached 19,534 MiB at most, other programs included. For one page of small print, what the model gets was held against the processor with nothing rounded: Ichor was 6.5% off, and under 1% without the 20 tokens that differed most.
+`--cuda` turns on Ichor, blama's own CUDA engine, written in Blood and named after the blood of the Greek gods. There is no CUDA C++ in it. While blama starts, Blood code writes the card's programs instruction by instruction in PTX, NVIDIA's assembly language (`ichor/ptx.blood`), and the graphics driver turns them into machine code. So the width of the model's matrices is written into the programs as plain numbers, and waits, copies and registers are placed by hand. It is new. It needs an RTX 30 or newer, the graphics driver and nothing else, and does Glimmer in Q4_K only, all of it on the card. Every start checks its programs against known answers. Where anything is missing or wrong, blama says so and stops. Pictures and videos go through Ichor too (`cuda_gaze.blood`), from their pixels to what Glimmer reads: in 16 bits, but for the pixels, which get 32. That takes about 690 MB next to the model with `--image-max-tokens 4096` and about 440 with the usual 1,024, by calculation. The start checks these steps like the others, and tries the picture file's own weights next to plain sums. Where that fails, or a picture file has another shape, blama says so and stops; leave out `--mmproj` for text alone. Measured on an RTX 4090 on 26 December 2026 with Glimmer 1.5 and `--image-max-tokens 4096`: 5.3 seconds for a 20-second video, 1.3 for a picture of 4,015 tokens, and 0.5 for one of 1,600. The card's memory reached 19,534 MiB at most, other programs included. For one page of small print, what the model gets was held against the processor with nothing rounded: Ichor was 6.5% off, and under 1% without the 20 tokens that differed most.
 
 Timed on an RTX 4090 on 25 December 2026, with Glimmer 1.5 and its drafter. Tokens a second, one run each. The columns for Ichor and llama.cpp are from one session, with blama `d34d20c` and llama.cpp b13678 (CUDA, the same drafter, keys and values in `q8_0`).:
 
@@ -278,7 +278,7 @@ blood test --timeout 150
 
 ## Files
 
-The program is in `src/`, its tests are in `tests/` with the same folders, and `package.blood` at the top is where a build starts.
+The program is in `src/`, its engine for NVIDIA cards in `ichor/`, its tests in `tests/` with the same folders as `src/`, and `package.blood` at the top is where a build starts. `workspace.blood` ties the two packages together.
 
 ### `src/`
 
@@ -312,17 +312,26 @@ The program is in `src/`, its tests are in `tests/` with the same folders, and `
 - `sheaf.blood`: which pictures are looked at in one go
 - `film.blood`: taking videos apart with ffmpeg
 
-### `src/cuda/`: Ichor, the CUDA engine (only used with `--cuda`)
+### `ichor/`: Ichor, the engine for NVIDIA cards
 
+A package of its own, which blama depends on. It knows nothing of blama: no model, tokenizer or server. The compiler holds it to that, so a change that reaches from it into `src/` doesn't build.
+
+- `driver.blood`: the card: memory, copies, programs and starting them, through CUDA's driver
 - `native.blood`: what calling a driver needs from the computer
-- `ptx.blood`, `cuda.blood`: the base: writing programs for NVIDIA cards in PTX, and calling CUDA's driver
-- `cuda_model.blood`, `cuda_pass.blood`: a Glimmer's weights and working numbers on such a card, and a whole pass through it
-- `cuda_read.blood`, `cuda_few.blood`, `cuda_round.blood`, `cuda_plan.blood`, `cuda_weigh.blood`: multiplying by its weights there, for many tokens and for a few, rounding vectors to 8 bits for that, and choosing between them. The first two follow ninfer's `fq4_gemm.cu` ([JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows), Apache License 2.0, in `LICENSE-ninfer`), rewritten as PTX and changed
-- `cuda_look.blood`, `cuda_steps.blood`, `cuda_past.blood`, `cuda_bend.blood`: attention there, the small steps between, what is remembered, and LoRAs
+- `ptx.blood`: writing programs for NVIDIA cards in PTX
+- `read.blood`, `few.blood`, `plan.blood`, `weigh.blood`, `round.blood`: multiplying by 4-bit weights, for many tokens and for a few, choosing between them, and rounding vectors to 8 bits for that. The first two follow ninfer's `fq4_gemm.cu` ([JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows), Apache License 2.0, in `LICENSE-ninfer`), rewritten as PTX and changed
+- `look.blood`, `steps.blood`, `half.blood`: attention, the small steps between, and multiplying by weights in 16 bits
+- `weights.blood`, `joined.blood`: the weight formats it takes, and matrices joined into one on the card
+- `shape.blood`: the shape of a branching batch, and how what is remembered is cut up
+
+### `src/cuda/`: a Glimmer on Ichor (only used with `--cuda`)
+
+- `cuda_model.blood`, `cuda_pass.blood`: a Glimmer's weights and working numbers on the card, and a whole pass through it
+- `cuda_past.blood`, `cuda_bend.blood`: what is remembered, and LoRAs
 - `cuda_talk.blood`, `cuda_attic.blood`: all that belongs to one conversation there, and conversations put away in the computer's memory
-- `cuda_draft.blood`, `cuda_half.blood`: the drafter there, and multiplying by its weights in 16 bits
+- `cuda_draft.blood`: the drafter there
 - `cuda_gaze.blood`: pictures and videos there
-- `cuda_bench.blood`, `cuda_*_cases.blood`: questions with known answers that a card is checked with
+- `cuda_plan.blood`, `cuda_bench.blood`, `cuda_*_cases.blood`: questions with known answers that a card is checked with
 
 ### Elsewhere
 

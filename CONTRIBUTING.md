@@ -9,7 +9,7 @@ blama is alpha software without any warranty ([disclaimer](DISCLAIMER.md)), and 
 There is no Mac build yet, and nobody has tried one. These are the steps, and there is [a longer plan](docs/mac-plan.md):
 
 1. **Get it to build and pass on the processor.** Blood runs on macOS 15 and later on Apple silicon. blama's plain arithmetic already gives the right results on Arm: built for Linux on Arm and run under qemu, 16 small models gave the same scores as on x86-64. Its fast kernels are for x86-64 only, so ones for Arm in `quant.blood` would add speed. `dot_tests.blood` (in `tests/model`) compares each kernel with plain arithmetic.
-2. **Then the graphics chip.** `cuda_pass.blood` shows what an engine has to offer the rest of blama. Ichor writes its programs as text in PTX (`ptx.blood`); on a Mac that would be Metal's own language, which the system compiles when a program starts. Open an issue first, so that two people don't build the same.
+2. **Then the graphics chip.** `cuda_pass.blood` shows what an engine has to offer the rest of blama. Ichor writes its programs as text in PTX (`ichor/ptx.blood`); on a Mac that would be Metal's own language, which the system compiles when a program starts. Open an issue first, so that two people don't build the same.
 
 ## What we don't take on
 
@@ -41,7 +41,7 @@ python tools/works.py ./blama
 - Say what you ran, and on which system and card. "Not tried on a card" is a fine answer, a guess isn't.
 - When you give a speed, give the card, the model, the options, the length of the prompt and the number of runs.
 - After changing an option or a route, change the documentation too. `python tools/docs.py` finds what no longer matches.
-- blama is under the MIT License, and so is what you add to it. What follows ninfer in `cuda_read.blood` and `cuda_few.blood` stays under the Apache License 2.0 ([LICENSE-ninfer](LICENSE-ninfer)).
+- blama is under the MIT License, and so is what you add to it. What follows ninfer in `ichor/read.blood` and `ichor/few.blood` stays under the Apache License 2.0 ([LICENSE-ninfer](LICENSE-ninfer)).
 
 ## With a coding agent
 

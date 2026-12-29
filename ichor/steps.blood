@@ -1,4 +1,4 @@
-namespace blama
+namespace ichor
 
 // The small steps of a pass on NVIDIA cards: norms, adding up, positions, gates, final scores, the likeliest tokens and
 // LoRAs. They do what the Vulkan shaders do that are named with each. Every address points at the first number a step

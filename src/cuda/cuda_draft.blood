@@ -7,20 +7,20 @@ namespace blama
 pub fn draft_not_for_cuda(r: Drafter) -> Option<str> {
     if r.head != 128 && r.head != 256 { return .Some("its heads have ${r.head} numbers, not 128 or 256") }
     if r.heads % r.kv_heads != 0 || r.width % 256 != 0 || r.hidden % 256 != 0 { return .Some("its shape is one that blama's CUDA steps don't do") }
-    let all: Vec<Tensor> = [r.fuse, r.gate]
+    let all: Vec<ichor.Tensor> = [r.fuse, r.gate]
     for i in 0..r.layers.len() {
         let y = r.layers.get_view(i)
         let .Some(y) = y else { break }
         for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down, y.attn_blend, y.ffn_blend] { all.push(t) }
     }
-    for t in all { if !halves_well(t) { return .Some("it has weights in another format than Q4_K or floats") } }
+    for t in all { if !ichor.halves_well(t) { return .Some("it has weights in another format than Q4_K or floats") } }
     .None
 }
 
 /// One layer. `looks` has the queries', keys' and values' weights one below the other, `past` only those of keys and
 /// values, and `feeds` the two halves of the feed-forward step's first part. The rest are addresses of fixed numbers.
 priv struct CudaDraftLayer {
-    looks: Halved, past: Halved, o: Halved, feeds: Halved, down: Halved, attn_blend: Halved, ffn_blend: Halved
+    looks: ichor.Halved, past: ichor.Halved, o: ichor.Halved, feeds: ichor.Halved, down: ichor.Halved, attn_blend: ichor.Halved, ffn_blend: ichor.Halved
     attn_base: u64, ffn_base: u64, attn_norm: u64, ffn_norm: u64, q_norm: u64, k_norm: u64
 }
 
@@ -34,26 +34,26 @@ pub struct CudaDraft {
     /// Tokens it remembers beyond its window from before the end of a long read, for going back.
     pub margin: u64
     pub r: Drafter
-    priv layers: Vec<CudaDraftLayer>, priv fuse: Halved, priv gate: Halved, priv fuse_norm: u64, priv out_norm: u64
+    priv layers: Vec<CudaDraftLayer>, priv fuse: ichor.Halved, priv gate: ichor.Halved, priv fuse_norm: u64, priv out_norm: u64
     /// How many tokens it remembers of a conversation at most.
     priv room: u64
-    priv work: Span_, priv at: CudaDraftSpots, priv look_room: u64
+    priv work: ichor.Span_, priv at: CudaDraftSpots, priv look_room: u64
     /// What stands for the tokens to be guessed, as often as there may be some.
-    priv blank: Span_
+    priv blank: ichor.Span_
     /// Two places to put numbers for the card, used in turns, and when it is done with each.
-    priv stages: Vec<(Near_, Moment_)>, priv turn: u64
-    priv halvers: Halvers, priv lookers: Lookers
-    priv lay: Kernel, priv blend: Kernel, priv norm: Kernel, priv join: Kernel, priv asks: Kernel, priv answers: Kernel, priv swish: Kernel, priv list: Kernel, priv choose: Kernel, priv tidy: Kernel
+    priv stages: Vec<(ichor.Near_, ichor.Moment_)>, priv turn: u64
+    priv halvers: ichor.Halvers, priv lookers: ichor.Lookers
+    priv lay: ichor.Kernel, priv blend: ichor.Kernel, priv norm: ichor.Kernel, priv join: ichor.Kernel, priv asks: ichor.Kernel, priv answers: ichor.Kernel, priv swish: ichor.Kernel, priv list: ichor.Kernel, priv choose: ichor.Kernel, priv tidy: ichor.Kernel
     /// For `--log-guesses`, as in `Draft`.
     pub noting: bool = false, pub notes: Vec<u8> = []
 }
 
 /// lay.comp: copies vectors of `width` numbers. x is a part of the vector (see `parts_of`), y the vector. Takes where they are, where they go,
 /// and floats from one to the next there.
-pub fn lay_program(width: u64) -> Program {
+pub fn lay_program(width: u64) -> ichor.Program {
     assert width % 4 == 0
-    let threads = even_threads(width / 4)
-    let k = Ptx.new()
+    let threads = ichor.even_threads(width / 4)
+    let k = ichor.Ptx.new()
     let (from, to, stride) = (k.address(0), k.address(1), k.count(2))
     let (me, x, y) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
     let i = k.times(k.times(x, threads.to_i64(), me), 4, .Num(0))
@@ -66,10 +66,10 @@ pub fn lay_program(width: u64) -> Program {
 /// worked out per token for each `GROUP` numbers. x is a part of the vector (see `parts_of`), y the token. Takes the vectors, where
 /// the blends go, the fixed parts (`width` for the token and `width` for the one before), and the worked out ones,
 /// likewise. Then floats from one token's worked out parts to the next one's.
-pub fn blend_program(width: u64) -> Program {
+pub fn blend_program(width: u64) -> ichor.Program {
     assert width % GROUP == 0
-    let threads = even_threads(width / 4)
-    let k = Ptx.new()
+    let threads = ichor.even_threads(width / 4)
+    let k = ichor.Ptx.new()
     let (from, to, fixed, own, stride) = (k.address(0), k.address(1), k.address(2), k.address(3), k.count(4))
     let (me, x, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
     let part = k.times(x, threads.to_i64(), me)
@@ -80,7 +80,7 @@ pub fn blend_program(width: u64) -> Program {
     let back = k.longs("selp.b64", [.Num(-(width * 4).to_i64()), .Num(0), later])
     let base = k.reach(fixed, i, 4)
     let mine = k.reach(own, k.words("mad.lo.s32", [t, stride, k.words("shr.u32", [part, .Num(2)])]), 4)
-    let sums: Vec<Val> = []
+    let sums: Vec<ichor.Val> = []
     for tap in 0..TAPS {
         let v = k.load4(if tap == 0 { here } else { k.longs("add.s64", [here, back]) }, 0)
         let w = k.load4(base, (tap * width * 4).to_i64())
@@ -135,10 +135,10 @@ pub fn Drafter.cuda_size(r: Drafter, m: Model, batch: u64) -> u64 {
 }
 
 /// Puts a drafter on the card. `d` is its file and `whole` the model's. The model reads up to `batch` tokens at once.
-pub fn Cuda.attach(mut c: Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8], batch: u64) -> CudaDraft needs { Cudas } fails { GpuFailure } {
-    if draft_not_for_cuda(r) is .Some(why) { fail GpuFailure { what: why } }
+pub fn attach(mut c: ichor.Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8], batch: u64) -> CudaDraft needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    if draft_not_for_cuda(r) is .Some(why) { fail ichor.GpuFailure { what: why } }
     let norms: Vec<f32> = []
-    let halvers = Halvers.new()
+    let halvers = ichor.Halvers.new()
     let layers: Vec<CudaDraftLayer> = []
     let room = r.cuda_room(batch)
     for i in 0..r.layers.len() {
@@ -182,42 +182,42 @@ pub fn Cuda.attach(mut c: Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8],
     let rows: Vec<f32> = Vec.with_capacity(PLACES * r.width)
     for _i in 0..PLACES { rows.append_copy(row) }
     c.write_f32(blank, 0, rows)?
-    let stages: Vec<(Near_, Moment_)> = []
+    let stages: Vec<(ichor.Near_, ichor.Moment_)> = []
     for _i: u64 in 0..2 { stages.push((c.near((r.width + std.num.max(batch, PLACES) * r.head) * 4)?, c.moment()?)) }
-    let heading = Heading { head: r.head, keep: false, scaled: true, turned: true, apart: true, eps: r.eps }
+    let heading = ichor.Heading { head: r.head, keep: false, scaled: true, turned: true, apart: true, eps: r.eps }
     CudaDraft {
         layers, fuse, gate, fuse_norm: fixed.at + fuse_norm * 4, out_norm: fixed.at + out_norm * 4, room,
         work, at: r.cuda_spots(m.shape.words, batch, work.at).0, look_room: r.look_room(batch), blank, stages, turn: 0, halvers,
-        lookers: c.lookers(Looks { head: r.head, kv_heads: r.kv_heads, share: r.heads / r.kv_heads, asks: 0, branching: false, gated: false })?,
-        lay: c.load(lay_program(r.width))?, blend: c.load(blend_program(r.width))?, norm: c.load(norm_program(r.width, r.eps))?, join: c.load(join_program(r.width, false, r.eps, r.eps))?,
-        asks: c.load(heads_program(heading))?, answers: c.load(heads_program(Heading { keep: true, ..heading }))?, swish: c.load(swish_program(r.hidden))?,
-        list: c.load(best_program(m.shape.words, r.top, false))?, choose: c.load(best_program(m.shape.words, r.top, true))?, tidy: c.load(tidy_program(r.kv_heads * r.head * 2))?,
+        lookers: c.lookers(ichor.Looks { head: r.head, kv_heads: r.kv_heads, share: r.heads / r.kv_heads, asks: 0, branching: false, gated: false })?,
+        lay: c.load(lay_program(r.width))?, blend: c.load(blend_program(r.width))?, norm: c.load(ichor.norm_program(r.width, r.eps))?, join: c.load(ichor.join_program(r.width, false, r.eps, r.eps))?,
+        asks: c.load(ichor.heads_program(heading))?, answers: c.load(ichor.heads_program(ichor.Heading { keep: true, ..heading }))?, swish: c.load(ichor.swish_program(r.hidden))?,
+        list: c.load(ichor.best_program(m.shape.words, r.top, false))?, choose: c.load(ichor.best_program(m.shape.words, r.top, true))?, tidy: c.load(tidy_program(r.kv_heads * r.head * 2))?,
         r: move r,
         margin: MARGIN,
     }
 }
 
 /// Memory for what `a` remembers of a conversation.
-pub fn Cuda.draft_past(mut c: Cuda, a: CudaDraft) -> DraftPast needs { Cudas } fails { GpuFailure } {
+pub fn draft_past(mut c: ichor.Cuda, a: CudaDraft) -> DraftPast needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let each = a.r.kv_heads * a.r.head * 2
-    DraftPast { layers: c.span_pairs(Vec.filled(a.layers.len(), (a.room + PLACES) * each))?, kept: Kept { from: 0, held: 0 }, each, window: a.r.window }
+    DraftPast { layers: span_pairs(mut c, Vec.filled(a.layers.len(), (a.room + PLACES) * each))?, kept: Kept { from: 0, held: 0 }, each, window: a.r.window }
 }
 
 /// Keeps what layer `l` of the model is about to be given, if the drafter wants it: `n` vectors at address `x`.
-pub fn Cuda.tap(mut c: Cuda, a: CudaDraft, l: u64, x: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+pub fn tap(mut c: ichor.Cuda, a: CudaDraft, l: u64, x: u64, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     for i in 0..a.r.taps.len() {
-        if a.r.taps[i] == l { c.run(a.lay, [x, a.at.taps + i * a.r.width * 4], [a.r.fuse.cols.to_u32()], parts_of(a.r.width), n)? }
+        if a.r.taps[i] == l { c.run(a.lay, [x, a.at.taps + i * a.r.width * 4], [a.r.fuse.cols.to_u32()], ichor.parts_of(a.r.width), n)? }
     }
 }
 
 /// Matrices times `n` vectors that lie side by side.
-priv fn Cuda.draft_mul(mut c: Cuda, a: CudaDraft, h: Halved, from: u64, to: u64, stride: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+priv fn draft_mul(mut c: ichor.Cuda, a: CudaDraft, h: ichor.Halved, from: u64, to: u64, stride: u64, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     c.round_half(a.halvers, h.cols, from, h.cols, a.at.packed, n)?
     c.times_half(a.halvers, h, a.at.packed, to, stride, n)?
 }
 
 /// Gives the card the angles for some tokens, and a first running vector if there is one.
-priv fn Cuda.draft_begin(mut c: Cuda, mut a: CudaDraft, x: Vec<f32>, angles: Vec<f32>) needs { Cudas } fails { GpuFailure } {
+priv fn draft_begin(mut c: ichor.Cuda, mut a: CudaDraft, x: Vec<f32>, angles: Vec<f32>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let turn = a.turn
     a.turn = (turn + 1) % a.stages.len()
     let moment = a.stages[turn].1
@@ -233,7 +233,7 @@ priv fn Cuda.draft_begin(mut c: Cuda, mut a: CudaDraft, x: Vec<f32>, angles: Vec
 
 /// Gets `n` tokens' keys and values at `keys` ready and puts them into the memory of layer `l` from place `at` on. Their angles begin with
 /// those of token `first`.
-priv fn Cuda.draft_keep(mut c: Cuda, a: CudaDraft, p: DraftPast, l: u64, keys: u64, stride: u64, first: u64, at: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+priv fn draft_keep(mut c: ichor.Cuda, a: CudaDraft, p: DraftPast, l: u64, keys: u64, stride: u64, first: u64, at: u64, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let kv = a.r.kv_heads * a.r.head
     let (k, v) = p.layers[l]
     c.run(a.answers, [keys, a.layers[l].k_norm, a.at.angles + first * a.r.head * 4, keys + kv * 4, k.at + at * kv * 2, v.at + at * kv * 2], [stride.to_u32()], a.r.kv_heads, n)?
@@ -241,27 +241,27 @@ priv fn Cuda.draft_keep(mut c: Cuda, a: CudaDraft, p: DraftPast, l: u64, keys: u
 
 /// Lets the drafter remember the tokens that the model has just read, which belong to conversations of `talks` as `shares` says. Doesn't wait for the
 /// card.
-pub fn Cuda.inform(mut c: Cuda, mut a: CudaDraft, mut talks: Vec<CudaTalk>, shares: Vec<Bunch>) needs { Cudas } fails { GpuFailure } {
+pub fn inform(mut c: ichor.Cuda, mut a: CudaDraft, mut talks: Vec<CudaTalk>, shares: Vec<Bunch>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let (width, kv) = (a.r.width, a.r.kv_heads * a.r.head)
     let places: Vec<u64> = []
     let angles: Vec<f32> = []
     let n: u64 = 0
     for s in shares {
         let Berth { at, moved } = talks[s.who].draft[0].kept.take(s.start, s.n, a.r.window, a.room)
-        if moved is .Some(from) { for (keys, values) in talks[s.who].draft[0].layers { c.slide(keys, values, from, a.r.window, kv * 2)? } }
+        if moved is .Some(from) { for (keys, values) in talks[s.who].draft[0].layers { slide(mut c, keys, values, from, a.r.window, kv * 2)? } }
         places.push(at)
-        angles.append_copy(angles_of(a.r.turn, s.start, depths_of(s.before, s.n)))
+        angles.append_copy(angles_of(a.r.turn, s.start, ichor.depths_of(s.before, s.n)))
         n += s.n
     }
-    c.draft_begin(mut a, [], angles)?
-    c.draft_mul(a, a.fuse, a.at.taps, a.at.a, width, n)?
+    draft_begin(mut c, mut a, [], angles)?
+    draft_mul(mut c, a, a.fuse, a.at.taps, a.at.a, width, n)?
     c.run(a.norm, [a.at.a, a.at.a, a.fuse_norm], [], n, 1)?
     c.round_half(a.halvers, width, a.at.a, width, a.at.packed, n)?
     for l in 0..a.layers.len() {
         c.times_half(a.halvers, a.layers[l].past, a.at.packed, a.at.looked, 2 * kv, n)?
         let first: u64 = 0
         for i in 0..shares.len() {
-            c.draft_keep(a, talks[shares[i].who].draft[0], l, a.at.looked + first * 2 * kv * 4, 2 * kv, first, places[i], shares[i].n)?
+            draft_keep(mut c, a, talks[shares[i].who].draft[0], l, a.at.looked + first * 2 * kv * 4, 2 * kv, first, places[i], shares[i].n)?
             first += shares[i].n
         }
     }
@@ -269,19 +269,19 @@ pub fn Cuda.inform(mut c: Cuda, mut a: CudaDraft, mut talks: Vec<CudaTalk>, shar
 }
 
 /// Blends `n` vectors. `side` 0 is the blend before a step, 1 the one after.
-priv fn Cuda.draft_blend(mut c: Cuda, a: CudaDraft, from: u64, to: u64, base: u64, side: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+priv fn draft_blend(mut c: ichor.Cuda, a: CudaDraft, from: u64, to: u64, base: u64, side: u64, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let w = a.r.width
-    c.run(a.blend, [from, to, base + side * TAPS * w * 4, a.at.blend + side * TAPS * (w / GROUP) * 4], [(2 * TAPS * (w / GROUP)).to_u32()], parts_of(w), n)?
+    c.run(a.blend, [from, to, base + side * TAPS * w * 4, a.at.blend + side * TAPS * (w / GROUP) * 4], [(2 * TAPS * (w / GROUP)).to_u32()], ichor.parts_of(w), n)?
     c.mark("drafter: blends")?
 }
 
 /// Guesses the `count` tokens after `last`, which is the conversation's token `start`. The model must have read everything
 /// before it. `whole` is the model's file, `out` its `m.out` on
 /// the card, and `packed` where `Cuda.weigh` has room for rounded vectors.
-pub fn Cuda.guess(mut c: Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: Weighers, out: Joined, packed: u64, last: u32, start: u64, count: u64) -> Vec<u32> needs { Cudas } fails { GpuFailure } {
-    let many = c.consider(mut a, past, m, whole, weighers, out, packed, last, start, count)?
+pub fn guess(mut c: ichor.Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: ichor.Weighers, out: ichor.Joined, packed: u64, last: u32, start: u64, count: u64) -> Vec<u32> needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let many = consider(mut c, mut a, past, m, whole, weighers, out, packed, last, start, count)?
     if many == 0 { return [] }
-    let found = c.considered(a)?
+    let found = considered(mut c, a)?
     let chosen = a.r.choose(found, last, many)
     if a.noting {
         let line = a.r.weighed(found, last, start, chosen)
@@ -292,14 +292,14 @@ pub fn Cuda.guess(mut c: Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whol
 
 /// The same, but where the drafter isn't sure, some of the guesses are other choices for the same place. See `Gpu.branch`. With a
 /// `count` above 15 it takes that many where they are worth it (see `DEARER`).
-pub fn Cuda.branch(mut c: Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: Weighers, out: Joined, packed: u64, last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Cudas } fails { GpuFailure } {
-    let many = c.consider(mut a, past, m, whole, weighers, out, packed, last, start, count)?
+pub fn branch(mut c: ichor.Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: ichor.Weighers, out: ichor.Joined, packed: u64, last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let many = consider(mut c, mut a, past, m, whole, weighers, out, packed, last, start, count)?
     if many == 0 { return ([], []) }
-    a.r.choose_branches(c.considered(a)?, last, many, if count >= PLACES { count } else { many })
+    a.r.choose_branches(considered(mut c, a)?, last, many, if count >= PLACES { count } else { many })
 }
 
 /// Waits for what `consider` found, as `Drafter.choose` takes it.
-priv fn Cuda.considered(mut c: Cuda, a: CudaDraft) -> Vec<f32> needs { Cudas } fails { GpuFailure } {
+priv fn considered(mut c: ichor.Cuda, a: CudaDraft) -> Vec<f32> needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let (at, floats) = a.found_at()
     c.read_f32(a.work, at - a.work.at, floats)?
 }
@@ -307,7 +307,7 @@ priv fn Cuda.considered(mut c: Cuda, a: CudaDraft) -> Vec<f32> needs { Cudas } f
 pub fn CudaDraft.found_at(a: CudaDraft) -> (u64, u64) { (a.at.picks, PLACES * (a.r.top * 2 + a.r.gate.rows)) }
 
 /// Lets the drafter work out what it makes of the `count` places after `last`. Answers how many places it does.
-pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: Weighers, out: Joined, packed: u64, last: u32, start: u64, count: u64) -> u64 needs { Cudas } fails { GpuFailure } {
+pub fn consider(mut c: ichor.Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: ichor.Weighers, out: ichor.Joined, packed: u64, last: u32, start: u64, count: u64) -> u64 needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let .Some(at) = past.kept.place(start) else { return 0 }
     let n = std.num.min(count + 1, std.num.min(a.r.block, PLACES))
     if n < 2 { return 0 }
@@ -317,41 +317,41 @@ pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, past: DraftPast, m: Model, w
     // As they are in the file: only Glimmer itself scales them.
     let x: Vec<f32> = Vec.with_capacity(width)
     read_row(whole, m.embed, last.to_u64(), mut x)
-    c.draft_begin(mut a, x, angles_of(a.r.turn, start, depths_of([], n)))?
+    draft_begin(mut c, mut a, x, angles_of(a.r.turn, start, ichor.depths_of([], n)))?
     c.carry(a.blank, 0, a.work, p.x - a.work.at + width * 4, (n - 1) * width * 4)?
     // They all see each other.
-    let sight = sights_of([], n, true, a.r.window)
+    let sight = ichor.sights_of([], n, true, a.r.window)
     c.run(a.norm, [p.x, p.a, a.layers[0].attn_norm], [], n, 1)?
     c.mark("drafter: adding and norms")?
     for l in 0..a.layers.len() {
         let on = a.layers.get_view(l)
         let .Some(on) = on else { break }
-        c.draft_mul(a, on.attn_blend, p.a, p.blend, on.attn_blend.rows, n)?
-        c.draft_blend(a, p.a, p.b, on.attn_base, 0, n)?
-        c.draft_mul(a, on.looks, p.b, p.looked, beside, n)?
+        draft_mul(mut c, a, on.attn_blend, p.a, p.blend, on.attn_blend.rows, n)?
+        draft_blend(mut c, a, p.a, p.b, on.attn_base, 0, n)?
+        draft_mul(mut c, a, on.looks, p.b, p.looked, beside, n)?
         c.mark("drafter: weights")?
         c.run(a.asks, [p.looked, on.q_norm, p.angles], [beside.to_u32()], a.r.heads, n)?
         // Written after what is remembered, where the next tokens to remember will replace them.
-        c.draft_keep(a, past, l, p.looked + all * 4, beside, 0, at, n)?
+        draft_keep(mut c, a, past, l, p.looked + all * 4, beside, 0, at, n)?
         let (keys, values) = past.layers[l]
         c.look(a.lookers, p.looked, p.looked, p.mixed, keys, values, p.look, a.look_room, at, a.r.window, n, .Some(sight.clone()), beside, all)?
         c.mark("drafter: attention")?
-        c.draft_mul(a, on.o, p.mixed, p.a, width, n)?
+        draft_mul(mut c, a, on.o, p.mixed, p.a, width, n)?
         c.mark("drafter: weights")?
-        c.draft_blend(a, p.a, p.b, on.attn_base, 1, n)?
+        draft_blend(mut c, a, p.a, p.b, on.attn_base, 1, n)?
         // Added to the running vectors, and scaled for the next step.
         c.run(a.join, [p.b, p.x, p.a, on.ffn_norm, on.ffn_norm], [], n, 1)?
         c.mark("drafter: adding and norms")?
-        c.draft_mul(a, on.ffn_blend, p.a, p.blend, on.ffn_blend.rows, n)?
-        c.draft_blend(a, p.a, p.b, on.ffn_base, 0, n)?
-        c.draft_mul(a, on.feeds, p.b, p.fed, 2 * hidden, n)?
+        draft_mul(mut c, a, on.ffn_blend, p.a, p.blend, on.ffn_blend.rows, n)?
+        draft_blend(mut c, a, p.a, p.b, on.ffn_base, 0, n)?
+        draft_mul(mut c, a, on.feeds, p.b, p.fed, 2 * hidden, n)?
         c.mark("drafter: weights")?
-        c.run(a.swish, [p.fed, p.fed + hidden * 4], [(2 * hidden).to_u32()], parts_of(hidden), n)?
+        c.run(a.swish, [p.fed, p.fed + hidden * 4], [(2 * hidden).to_u32()], ichor.parts_of(hidden), n)?
         c.mark("drafter: adding and norms")?
         c.round_half(a.halvers, hidden, p.fed, 2 * hidden, p.packed, n)?
         c.times_half(a.halvers, on.down, p.packed, p.a, width, n)?
         c.mark("drafter: weights")?
-        c.draft_blend(a, p.a, p.b, on.ffn_base, 1, n)?
+        draft_blend(mut c, a, p.a, p.b, on.ffn_base, 1, n)?
         let next = if l + 1 == a.layers.len() { a.out_norm } else { a.layers[l + 1].attn_norm }
         c.run(a.join, [p.b, p.x, p.a, next, next], [], n, 1)?
         c.mark("drafter: adding and norms")?
@@ -363,7 +363,7 @@ pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, past: DraftPast, m: Model, w
     c.round_half(a.halvers, width, p.a + width * 4, width, p.packed, many)?
     c.times_half(a.halvers, a.gate, p.packed, p.picks + PLACES * a.r.top * 8, a.r.gate.rows, many)?
     c.mark("drafter: weights")?
-    c.run(a.list, [p.scores, p.lists], [], (words + BEST_PART - 1) / BEST_PART, many)?
+    c.run(a.list, [p.scores, p.lists], [], (words + ichor.BEST_PART - 1) / ichor.BEST_PART, many)?
     c.run(a.choose, [p.lists, p.picks], [], 1, many)?
     c.mark("choosing")?
     many
@@ -371,31 +371,31 @@ pub fn Cuda.consider(mut c: Cuda, mut a: CudaDraft, past: DraftPast, m: Model, w
 
 /// Puts what is remembered of the guesses at `taken` in the batch read at `start` side by side, as `CudaModel.tidy_up` does for
 /// the model.
-pub fn Cuda.settle(mut c: Cuda, a: CudaDraft, p: DraftPast, start: u64, taken: Vec<u64>) needs { Cudas } fails { GpuFailure } {
+pub fn settle(mut c: ichor.Cuda, a: CudaDraft, p: DraftPast, start: u64, taken: Vec<u64>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let .Some(at) = p.kept.place(start) else { return }
-    c.tidy(a.tidy, p.layers, a.r.kv_heads * a.r.head * 2, at, taken)?
+    tidy(mut c, a.tidy, p.layers, a.r.kv_heads * a.r.head * 2, at, taken)?
 }
 
 /// Puts a drafter next to its model. `d` is its file and `whole` the model's.
-pub fn CudaModel.attach(mut g: CudaModel, move r: Drafter, d: [u8], m: Model, whole: [u8]) needs { Cudas } fails { GpuFailure } {
+pub fn CudaModel.attach(mut g: CudaModel, move r: Drafter, d: [u8], m: Model, whole: [u8]) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
-    let a = g.c.attach(move r, d, m, whole, g.batch)?
-    for t in mut g.talks { t.draft = [g.c.draft_past(a)?] }
+    let a = attach(mut g.c, move r, d, m, whole, g.batch)?
+    for t in mut g.talks { t.draft = [draft_past(mut g.c, a)?] }
     g.draft = [move a]
 }
 /// Tries the drafter's steps on this card, as `CudaModel.prove` does the model's. Fails if one is wrong.
-pub fn CudaModel.prove_drafter(mut g: CudaModel) needs { Cudas } fails { GpuFailure } {
-    for t in draft_cases() { let _ = g.c.try_case(t, 1)? }
+pub fn CudaModel.prove_drafter(mut g: CudaModel) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    for t in draft_cases() { let _ = try_case(mut g.c, t, 1)? }
     g.c.stop_timing()
 }
 /// Like `Gpu.guess` and `Gpu.branch`.
-pub fn CudaModel.guess(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { Cudas } fails { GpuFailure } {
+pub fn CudaModel.guess(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
     g.tidy_up(g.now)?
-    g.c.guess(mut g.draft[0], g.talks[g.now].draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
+    guess(mut g.c, mut g.draft[0], g.talks[g.now].draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
 }
-pub fn CudaModel.branch(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { Cudas } fails { GpuFailure } {
+pub fn CudaModel.branch(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
     g.tidy_up(g.now)?
-    g.c.branch(mut g.draft[0], g.talks[g.now].draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
+    branch(mut g.c, mut g.draft[0], g.talks[g.now].draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
 }
