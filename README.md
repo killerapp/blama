@@ -73,7 +73,7 @@ Small Llama-style models such as SmolLM2 run on the processor, which is good for
 ## What it doesn't do
 
 - Models other than Muse Glimmer and small Llama-style ones: no Llama 3.1 or later, no mixture-of-experts.
-- Ichor runs Glimmer in Q4_K only.
+- Ichor runs Glimmer only. Meta's Q4_K file is the one tried on a card; other weight formats have run on a simulated card only.
 - Cards with less than 24 GB for Glimmer, and AMD or Intel cards. Use llama.cpp on those.
 - Macs. An engine for them [is wanted](CONTRIBUTING.md#a-mac-version), and pull requests are welcome.
 - Sound, embeddings and reranking. It answers only your own computer.

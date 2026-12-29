@@ -1,0 +1,194 @@
+namespace blama
+
+// A tiny Qwen 4 of pseudo-random weights. The right answers were recorded from llama.cpp (CPU,
+// F32 keys and values, no flash attention) reading the very file this builds.
+
+priv struct Sampled {
+    facts: std.bytes.Writer = std.bytes.Writer.new()
+    pairs: u64 = 0
+    head: std.bytes.Writer = std.bytes.Writer.new()
+    data: std.bytes.Writer = std.bytes.Writer.new()
+    tensors: u64 = 0
+}
+
+priv fn sampled_text(mut w: std.bytes.Writer, s: str) {
+    let b = std.bytes.of_str(s)
+    w.push_u64_le(b.len())
+    for c in b.view_of() { w.push_u8(c) }
+}
+
+priv fn Sampled.key(mut s: Sampled, key: str, kind: u32) {
+    sampled_text(mut s.facts, key)
+    s.facts.push_u32_le(kind)
+    s.pairs += 1
+}
+
+priv fn Sampled.text(mut s: Sampled, key: str, v: str) {
+    s.key(key, 8)
+    sampled_text(mut s.facts, v)
+}
+
+priv fn Sampled.whole(mut s: Sampled, key: str, v: u32) {
+    s.key(key, 4)
+    s.facts.push_u32_le(v)
+}
+
+priv fn Sampled.broken(mut s: Sampled, key: str, v: f32) {
+    s.key(key, 6)
+    s.facts.push_u32_le(v.to_bits())
+}
+
+priv fn Sampled.wholes(mut s: Sampled, key: str, v: [u32]) {
+    s.key(key, 9)
+    s.facts.push_u32_le(4)
+    s.facts.push_u64_le(v.len())
+    for n in v { s.facts.push_u32_le(n) }
+}
+
+priv fn Sampled.longs(mut s: Sampled, key: str, v: [u64]) {
+    s.key(key, 9)
+    s.facts.push_u32_le(10)
+    s.facts.push_u64_le(v.len())
+    for n in v { s.facts.push_u64_le(n) }
+}
+
+/// An F32 tensor of numbers around `middle`, each at most `spread / 2` from it.
+@overflow(wrap)
+priv fn Sampled.noise(mut s: Sampled, name: str, dims: [u64], middle: f32, spread: f32) {
+    sampled_text(mut s.head, name)
+    s.head.push_u32_le(dims.len().to_u32())
+    let count: u64 = 1
+    for n in dims { s.head.push_u64_le(n); count *= n }
+    s.head.push_u32_le(0)
+    s.head.push_u64_le(s.data.len())
+    s.tensors += 1
+    let state: u64 = s.tensors
+    for _i in 0..count {
+        state = state * 6364136223846793005 + 1442695040888963407
+        let part = (state >> 40).to_u32().to_f32() / 16777216.0 - 0.5
+        s.data.push_u32_le((middle + part * spread).to_bits())
+    }
+    while s.data.len() % 32 != 0 { s.data.push_u8(0) }
+}
+
+/// 8 layers, of which the 4th and 8th attend; the 2nd reads the n-gram table. Matrices that read
+/// the same input are written as one if `merged`.
+priv fn sampled_qwen4(merged: bool) -> Vec<u8> {
+    let s = Sampled {}
+    s.text("general.architecture", "qwen4exp")
+    let facts: Vec<(str, u32)> = [("block_count", 8), ("context_length", 128), ("embedding_length", 8), ("feed_forward_length", 10),
+        ("attention.head_count", 2), ("attention.head_count_kv", 1), ("attention.key_length", 4), ("attention.value_length", 4),
+        ("expert_count", 3), ("expert_used_count", 2), ("expert_feed_forward_length", 6), ("expert_shared_feed_forward_length", 10),
+        ("ssm.conv_kernel", 4), ("ssm.state_size", 4), ("ssm.group_count", 2), ("ssm.time_step_rank", 4), ("ssm.inner_size", 16),
+        ("full_attention_interval", 4), ("rope.dimension_count", 2), ("hyper_connection.count", 4), ("hyper_connection.low_rank", 5),
+        ("attention.indexer.head_count", 2), ("attention.indexer.key_length", 4), ("attention.indexer.top_k", 8),
+        ("ple.ngram_size", 3), ("ple.heads_per_ngram", 1), ("ple.conv_kernel", 4), ("ple.eos_token_id", 1),
+        ("ple.image_token_id", 2), ("embedding_length_per_layer_input", 4), ("vocab_size", 32)]
+    for (k, v) in facts { s.whole("qwen4exp.$k", v) }
+    s.broken("qwen4exp.attention.layer_norm_rms_epsilon", 0.000001)
+    s.broken("qwen4exp.rope.freq_base", 1000.0)
+    s.wholes("qwen4exp.rope.dimension_sections", [1, 0, 0, 0])
+    s.wholes("qwen4exp.attention.compress_ratios", [0, 0, 0, 4, 0, 0, 0, 4])
+    s.wholes("qwen4exp.ple.layers", [1])
+    s.longs("qwen4exp.ple.layer_multipliers", [23703573157769, 20109073645365, 8052911324071])
+    s.longs("qwen4exp.ple.head_offsets", [0, 23])
+    s.longs("qwen4exp.ple.head_vocab_sizes", [23, 37])
+    s.text("tokenizer.ggml.model", "none")
+
+    s.noise("token_embd.weight", [8, 32], 0.0, 2.0)
+    s.noise("output.weight", [8, 32], 0.0, 1.0)
+    s.noise("output_hc_norm.weight", [32], 1.0, 0.5)
+    s.noise("output_hc_down.weight", [32, 5], 0.0, 0.5)
+    s.noise("output_hc_up.weight", [5, 32], 0.0, 2.0)
+    s.noise("per_layer_token_embd.weight", [4, 60], 0.0, 2.0)
+    for il in 0..8 {
+        let b = "blk.$il"
+        for side in ["hc_attn", "hc_ffn"] {
+            s.noise("$b.${side}_norm.weight", [32], 1.0, 0.5)
+            s.noise("$b.${side}_up.weight", [5, 32], 0.0, 2.0)
+            if merged { s.noise("$b.${side}_down_inject.weight", [32, 9], 0.0, 0.6) }
+            else { s.noise("$b.${side}_down.weight", [32, 5], 0.0, 0.6); s.noise("$b.${side}_inject.weight", [32, 4], 0.0, 0.6) }
+        }
+        if il % 4 == 3 {
+            s.noise("$b.attn_q.weight", [8, 16], 0.0, 1.0)
+            s.noise("$b.attn_k.weight", [8, 4], 0.0, 1.0)
+            s.noise("$b.attn_v.weight", [8, 4], 0.0, 1.0)
+            s.noise("$b.attn_output.weight", [8, 8], 0.0, 1.0)
+            s.noise("$b.attn_q_norm.weight", [4], 1.0, 0.5)
+            s.noise("$b.attn_k_norm.weight", [4], 1.0, 0.5)
+            s.noise("$b.indexer.q_proj.weight", [8, 8], 0.0, 1.0)
+            s.noise("$b.indexer.k_proj.weight", [8, 4], 0.0, 1.0)
+            s.noise("$b.indexer.q_norm.weight", [4], 1.0, 0.5)
+            s.noise("$b.indexer.k_norm.weight", [4], 1.0, 0.5)
+        } else {
+            if merged { s.noise("$b.attn_qkv_gate.weight", [8, 48], 0.0, 1.0) }
+            else { s.noise("$b.attn_qkv.weight", [8, 32], 0.0, 1.0); s.noise("$b.attn_gate.weight", [8, 16], 0.0, 1.0) }
+            s.noise("$b.ssm_conv1d.weight", [4, 32], 0.0, 2.0)
+            s.noise("$b.ssm_dt.bias", [4], 0.0, 1.0)
+            s.noise("$b.ssm_a", [4], -0.3, 0.2)
+            if merged { s.noise("$b.ssm_beta_alpha.weight", [8, 8], 0.0, 1.0) }
+            else { s.noise("$b.ssm_beta.weight", [8, 4], 0.0, 1.0); s.noise("$b.ssm_alpha.weight", [8, 4], 0.0, 1.0) }
+            s.noise("$b.ssm_norm.weight", [4], 1.0, 0.5)
+            s.noise("$b.ssm_out.weight", [16, 8], 0.0, 1.0)
+        }
+        if il == 1 {
+            s.noise("$b.ple_key.weight", [8, 32], 0.0, 1.0)
+            s.noise("$b.ple_value.weight", [8, 8], 0.0, 1.0)
+            s.noise("$b.ple_norm_key.weight", [32], 1.0, 0.5)
+            s.noise("$b.ple_norm_query.weight", [32], 1.0, 0.5)
+            s.noise("$b.ple_norm_conv.weight", [32], 1.0, 0.5)
+            s.noise("$b.ple_conv1d.weight", [4, 1, 32], 0.0, 2.0)
+        }
+        s.noise("$b.ffn_gate_inp.weight", [8, 3], 0.0, 1.0)
+        s.noise("$b.ffn_down_exps.weight", [6, 8, 3], 0.0, 1.0)
+        s.noise("$b.ffn_gate_exps.weight", [8, 6, 3], 0.0, 1.0)
+        s.noise("$b.ffn_up_exps.weight", [8, 6, 3], 0.0, 1.0)
+        s.noise("$b.ffn_gate_inp_shexp.weight", [8], 0.0, 1.0)
+        s.noise("$b.ffn_gate_shexp.weight", [8, 10], 0.0, 1.0)
+        s.noise("$b.ffn_up_shexp.weight", [8, 10], 0.0, 1.0)
+        s.noise("$b.ffn_down_shexp.weight", [10, 8], 0.0, 1.0)
+    }
+
+    let w = std.bytes.Writer.new()
+    for c in std.bytes.of_str("GGUF").view_of() { w.push_u8(c) }
+    w.push_u32_le(3)
+    w.push_u64_le(s.tensors)
+    w.push_u64_le(s.pairs)
+    for c in s.facts.view_of() { w.push_u8(c) }
+    for c in s.head.view_of() { w.push_u8(c) }
+    while w.len() % 32 != 0 { w.push_u8(0) }
+    for c in s.data.view_of() { w.push_u8(c) }
+    w.into_vec()
+}
+
+/// The words the sample reads: with ends of text, and more than the 8 tokens attention keeps.
+priv fn sampled_words() -> Vec<u32> {
+    [5, 9, 3, 17, 30, 2, 9, 3, 1, 22, 23, 9, 3, 17, 20, 8, 31, 12, 5, 9, 3, 17, 1, 1, 30, 31, 2, 3, 4, 5, 6, 7]
+}
+
+test "a tiny Qwen 4 scores every next word as llama.cpp does" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Over all 32 words and then all 32 scores of each: their sum, and their sum weighted by place.
+        let cases: Vec<(bool, f64, f64)> = [(false, 27.27842240128666, 1213.5813841070049), (true, -6.51069421460852, 113.55807477142662)]
+        for (merged, sum, mix) in cases {
+            let file = sampled_qwen4(merged)
+            let parts = Parts {}
+            parts.add(file.view_of())?
+            let m = Qwen4Run.load(file.view_of(), move parts)?
+            let files: Vec<[u8]> = [file.view_of()]
+            let past = Qwen4Past.new(m)
+            let (a, b): (f64, f64) = (0.0, 0.0)
+            let i: u64 = 0
+            for word in sampled_words() {
+                for v in m.read(files.view_of(), mut past, word) {
+                    a += v.to_f64()
+                    b += v.to_f64() * (i % 97 + 1).to_f64()
+                    i += 1
+                }
+            }
+            std.sys.Stdio.eprintln("merged $merged: $a and $b")
+            assert a - sum < 0.001 && sum - a < 0.001
+            assert b - mix < 0.02 && mix - b < 0.02
+        }
+    }
+}

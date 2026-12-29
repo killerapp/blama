@@ -1,0 +1,252 @@
+namespace blama
+
+// What a Qwen 4 file (llama.cpp's `qwen4exp`) holds, and a check that it has every tensor the
+// model needs in the shape it needs. It computes nothing yet. Follows llama.cpp's
+// src/models/qwen4exp.cpp and the shapes ggml-org's conversion of Qwen4-35B-A3B logged.
+
+pub struct Qwen4 {
+    /// Without the drafting head's block.
+    pub layers: u64
+    /// Whether the file also holds the block that drafts the next tokens (MTP).
+    pub drafts: bool
+    pub width: u64
+    pub words: u64
+    /// For each layer, whether it looks back through attention that picks what to look at (QSA).
+    /// The others keep a gated delta net's state.
+    pub sparse: Vec<bool>
+    pub experts: u64
+    pub used: u64
+    pub expert_width: u64
+    pub shared_width: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub head: u64
+    /// Gated delta net: numbers in a head, key heads and value heads, and how far its filter reaches.
+    pub state: u64
+    pub key_heads: u64
+    pub value_heads: u64
+    pub filter: u64
+    /// Hyper-connections: streams, and the width they are mixed through.
+    pub streams: u64
+    pub mixer: u64
+    pub index_heads: u64
+    pub index_width: u64
+    pub budget: u64
+    /// The layer that reads the n-gram table, the table's row width and rows.
+    pub ple_layer: Option<u64>
+    pub ple_width: u64
+    pub ple_rows: u64
+}
+
+priv fn fact(d: [u8], key: str) -> u64 fails { Unsupported } {
+    if gguf.get_u32(d, key) is .Some(n) { return n.to_u64() }
+    if gguf.get_i32(d, key) is .Some(n) && n >= 0 { return n.to_u64() }
+    if gguf.get_u64(d, key) is .Some(n) { return n }
+    fail Unsupported { what: "file without $key" }
+}
+
+fn count_of(d: [u8], key: str) -> u64 fails { Unsupported } {
+    let n = fact(d, key)?
+    if n == 0 || n > 0x4000_0000 { fail Unsupported { what: "$key of $n" } }
+    n
+}
+
+/// An array of whole numbers, none below zero.
+fn numbers(d: [u8], key: str) -> Vec<u64> fails { Unsupported } {
+    let .Some(e) = gguf.find_kv(d, key) else { fail Unsupported { what: "file without $key" } }
+    let .Some(a) = e.as_array_info(d) else { fail Unsupported { what: "$key, which isn't a list" } }
+    let size = a.elem_type.scalar_size()
+    if size == 0 || size > 8 || a.count > 4096 || a.data_offset + a.count * size > d.len() { fail Unsupported { what: "the list $key" } }
+    let out: Vec<u64> = []
+    for i in 0..a.count {
+        let v: u64 = 0
+        for b in 0..size { v |= d[a.data_offset + i * size + b].to_u64() << (8 * b).to_u32() }
+        out.push(v)
+    }
+    out
+}
+
+/// The dimensions of more than one, which is all that says how numbers lie.
+priv fn squeezed(dims: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in dims { if n != 1 { out.push(n) } }
+    out
+}
+
+/// Checks tensors off against what the files hold.
+priv struct Ticked {
+    used: Map<str, bool> = Map.new()
+}
+
+priv fn shape_text(dims: [u64]) -> str {
+    let s = ""
+    for n in dims { s = if s == "" { "$n" } else { "$s x $n" } }
+    s
+}
+
+priv fn Ticked.has(mut t: Ticked, p: Parts, name: str, want: [u64]) -> () fails { Unsupported } {
+    let .Some(h) = p.held.get_cloned(name) else { fail Unsupported { what: "file without $name" } }
+    let dims = h.dims
+    let have = squeezed(dims[0..4])
+    let wanted = squeezed(want)
+    let same = have.len() == wanted.len()
+    if same { for i in 0..have.len() { if have[i] != wanted[i] { same = false } } }
+    if !same { fail Unsupported { what: "$name of ${shape_text(have.view_of())} where the model needs ${shape_text(wanted.view_of())}" } }
+    t.used.insert(name.clone(), true)
+}
+
+/// A norm with one row for each stream, written flat or as a table.
+priv fn Ticked.norm(mut t: Ticked, p: Parts, name: str, width: u64, streams: u64) -> () fails { Unsupported } {
+    if p.held.get_cloned(name) is .Some(h) && h.dims[1] == 1 { t.has(p, name, [width * streams])?; return }
+    t.has(p, name, [width, streams])?
+}
+
+/// Reads the facts from `d`, the first part, and checks the tensors of all parts against them.
+pub fn Qwen4.load(d: [u8], p: Parts) -> Qwen4 fails { Unsupported } {
+    p.done()?
+    let arch = gguf.get_str(d, "general.architecture") ?? ""
+    if arch != "qwen4exp" { fail Unsupported { what: "model family $arch" } }
+    let blocks = count_of(d, "qwen4exp.block_count")?
+    // The last block may be the drafting head's, which `block_count` counts too.
+    let nextn = if gguf.find_kv(d, "qwen4exp.nextn_predict_layers") is .Some(_) { fact(d, "qwen4exp.nextn_predict_layers")? } else { 0 }
+    if nextn >= blocks || nextn > 1 { fail Unsupported { what: "$nextn drafting blocks among $blocks" } }
+    let layers = blocks - nextn
+    let width = count_of(d, "qwen4exp.embedding_length")?
+    if blocks > 512 { fail Unsupported { what: "$blocks layers" } }
+    let ratios = numbers(d, "qwen4exp.attention.compress_ratios")?
+    if ratios.len() < blocks { fail Unsupported { what: "compress_ratios for ${ratios.len()} of $blocks layers" } }
+    let sparse: Vec<bool> = []
+    for il in 0..blocks { sparse.push(ratios[il] != 0) }
+    let drafts = nextn == 1 && p.held.contains("blk.$layers.nextn.eh_proj.weight")
+    if drafts && !sparse[layers] { fail Unsupported { what: "a drafting block without attention of the picking kind" } }
+    let ple: Vec<u64> = if gguf.find_kv(d, "qwen4exp.ple.layers") is .Some(_) { numbers(d, "qwen4exp.ple.layers")? } else { [] }
+    if ple.len() > 1 { fail Unsupported { what: "more than one layer with an n-gram table" } }
+    if ple.len() == 1 && (ple[0] >= layers || sparse[ple[0]]) { fail Unsupported { what: "n-gram table in layer ${ple[0]}" } }
+    let ple_width: u64 = 0
+    let ple_rows: u64 = 0
+    let ple_filter: u64 = 0
+    if ple.len() == 1 {
+        ple_width = count_of(d, "qwen4exp.embedding_length_per_layer_input")?
+        ple_filter = count_of(d, "qwen4exp.ple.conv_kernel")?
+        let starts = numbers(d, "qwen4exp.ple.head_offsets")?
+        let sizes = numbers(d, "qwen4exp.ple.head_vocab_sizes")?
+        let ngram = count_of(d, "qwen4exp.ple.ngram_size")?
+        let each = count_of(d, "qwen4exp.ple.heads_per_ngram")?
+        if ngram < 2 || ngram > 8 || each > 64 { fail Unsupported { what: "n-grams of $ngram with $each heads each" } }
+        let heads = (ngram - 1) * each
+        if starts.len() < heads || sizes.len() < heads { fail Unsupported { what: "n-gram table ranges for ${starts.len()} of $heads heads" } }
+        for h in 0..heads {
+            if starts[h] > 0x7fff_ffff || sizes[h] == 0 || sizes[h] > 0x7fff_ffff { fail Unsupported { what: "n-gram table range of head $h" } }
+            ple_rows = std.num.max(ple_rows, starts[h] + sizes[h])
+        }
+    }
+    let q = Qwen4 {
+        layers, drafts, width, words: 0, sparse,
+        experts: count_of(d, "qwen4exp.expert_count")?,
+        used: count_of(d, "qwen4exp.expert_used_count")?,
+        expert_width: count_of(d, "qwen4exp.expert_feed_forward_length")?,
+        shared_width: count_of(d, "qwen4exp.expert_shared_feed_forward_length")?,
+        heads: count_of(d, "qwen4exp.attention.head_count")?,
+        kv_heads: count_of(d, "qwen4exp.attention.head_count_kv")?,
+        head: count_of(d, "qwen4exp.attention.key_length")?,
+        state: count_of(d, "qwen4exp.ssm.state_size")?,
+        key_heads: count_of(d, "qwen4exp.ssm.group_count")?,
+        value_heads: count_of(d, "qwen4exp.ssm.time_step_rank")?,
+        filter: count_of(d, "qwen4exp.ssm.conv_kernel")?,
+        streams: count_of(d, "qwen4exp.hyper_connection.count")?,
+        mixer: count_of(d, "qwen4exp.hyper_connection.low_rank")?,
+        index_heads: count_of(d, "qwen4exp.attention.indexer.head_count")?,
+        index_width: count_of(d, "qwen4exp.attention.indexer.key_length")?,
+        budget: count_of(d, "qwen4exp.attention.indexer.top_k")?,
+        ple_layer: if ple.len() == 1 { .Some(ple[0]) } else { .None },
+        ple_width, ple_rows,
+    }
+    if q.streams < 2 || q.streams > 64 { fail Unsupported { what: "${q.streams} hyper-connection streams" } }
+    if q.used > q.experts { fail Unsupported { what: "${q.used} of ${q.experts} experts" } }
+    let t = Ticked {}
+    let n = q.width
+    let hc = q.streams
+    let low = q.mixer
+    let wide = hc * n
+    let keys = q.state * q.key_heads
+    let values = q.state * q.value_heads
+    let .Some(embed) = p.held.get_cloned("token_embd.weight") else { fail Unsupported { what: "file without token_embd.weight" } }
+    q.words = embed.dims[1]
+    t.has(p, "token_embd.weight", [n, q.words])?
+    // Without its own, the last step uses the table of words.
+    if p.held.contains("output.weight") { t.has(p, "output.weight", [n, q.words])? }
+    t.norm(p, "output_hc_norm.weight", n, hc)?
+    t.has(p, "output_hc_down.weight", [wide, low])?
+    t.has(p, "output_hc_up.weight", [low, wide])?
+    if ple.len() == 1 {
+        let .Some(table) = p.held.get_cloned("per_layer_token_embd.weight") else { fail Unsupported { what: "file without per_layer_token_embd.weight" } }
+        if table.dims[1] < q.ple_rows { fail Unsupported { what: "an n-gram table of ${table.dims[1]} rows where the heads reach ${q.ple_rows}" } }
+        q.ple_rows = table.dims[1]
+        t.has(p, "per_layer_token_embd.weight", [q.ple_width, q.ple_rows])?
+        if p.held.contains("per_layer_token_embd.scale") { t.has(p, "per_layer_token_embd.scale", [1])? }
+    }
+    for il in 0..if drafts { blocks } else { layers } {
+        let b = "blk.$il"
+        for side in ["hc_attn", "hc_ffn"] {
+            t.norm(p, "$b.${side}_norm.weight", n, hc)?
+            t.has(p, "$b.${side}_up.weight", [low, wide])?
+            // Two matrices that read the same input may be written as one.
+            if p.held.contains("$b.${side}_down_inject.weight") { t.has(p, "$b.${side}_down_inject.weight", [wide, low + hc])? }
+            else { t.has(p, "$b.${side}_down.weight", [wide, low])?; t.has(p, "$b.${side}_inject.weight", [wide, hc])? }
+        }
+        if q.sparse[il] {
+            let asks = q.head * q.heads * 2
+            let kept = q.head * q.kv_heads
+            if p.held.contains("$b.attn_qkv.weight") { t.has(p, "$b.attn_qkv.weight", [n, asks + 2 * kept])? }
+            else {
+                t.has(p, "$b.attn_q.weight", [n, asks])?
+                t.has(p, "$b.attn_k.weight", [n, kept])?
+                t.has(p, "$b.attn_v.weight", [n, kept])?
+            }
+            t.has(p, "$b.attn_output.weight", [q.head * q.heads, n])?
+            t.has(p, "$b.attn_q_norm.weight", [q.head])?
+            t.has(p, "$b.attn_k_norm.weight", [q.head])?
+            t.has(p, "$b.indexer.q_proj.weight", [n, q.index_heads * q.index_width])?
+            t.has(p, "$b.indexer.k_proj.weight", [n, q.index_width])?
+            t.has(p, "$b.indexer.q_norm.weight", [q.index_width])?
+            t.has(p, "$b.indexer.k_norm.weight", [q.index_width])?
+        } else {
+            if p.held.contains("$b.attn_qkv_gate.weight") { t.has(p, "$b.attn_qkv_gate.weight", [n, 2 * keys + 2 * values])? }
+            else { t.has(p, "$b.attn_qkv.weight", [n, 2 * keys + values])?; t.has(p, "$b.attn_gate.weight", [n, values])? }
+            t.has(p, "$b.ssm_conv1d.weight", [q.filter, 2 * keys + values])?
+            t.has(p, "$b.ssm_dt.bias", [q.value_heads])?
+            t.has(p, "$b.ssm_a", [q.value_heads])?
+            if p.held.contains("$b.ssm_beta_alpha.weight") { t.has(p, "$b.ssm_beta_alpha.weight", [n, 2 * q.value_heads])? }
+            else { t.has(p, "$b.ssm_beta.weight", [n, q.value_heads])?; t.has(p, "$b.ssm_alpha.weight", [n, q.value_heads])? }
+            t.has(p, "$b.ssm_norm.weight", [q.state])?
+            t.has(p, "$b.ssm_out.weight", [values, n])?
+        }
+        if q.ple_layer is .Some(at) && at == il {
+            t.has(p, "$b.ple_key.weight", [n, wide])?
+            t.has(p, "$b.ple_value.weight", [n, n])?
+            t.norm(p, "$b.ple_norm_key.weight", n, hc)?
+            t.norm(p, "$b.ple_norm_query.weight", n, hc)?
+            t.norm(p, "$b.ple_norm_conv.weight", n, hc)?
+            t.has(p, "$b.ple_conv1d.weight", [ple_filter, 1, wide])?
+        }
+        if il >= layers {
+            t.has(p, "$b.nextn.eh_proj.weight", [2 * n, n])?
+            t.has(p, "$b.nextn.enorm.weight", [n])?
+            t.has(p, "$b.nextn.hnorm.weight", [wide])?
+            t.norm(p, "$b.nextn.hc_head_norm.weight", n, hc)?
+            t.has(p, "$b.nextn.hc_head_down.weight", [wide, low])?
+            t.has(p, "$b.nextn.hc_head_up.weight", [low, wide])?
+        }
+        // The experts are three-dimensional: each has its own matrix.
+        t.has(p, "$b.ffn_gate_inp.weight", [n, q.experts])?
+        t.has(p, "$b.ffn_down_exps.weight", [q.expert_width, n, q.experts])?
+        if p.held.contains("$b.ffn_gate_up_exps.weight") { t.has(p, "$b.ffn_gate_up_exps.weight", [n, 2 * q.expert_width, q.experts])? }
+        else { t.has(p, "$b.ffn_gate_exps.weight", [n, q.expert_width, q.experts])?; t.has(p, "$b.ffn_up_exps.weight", [n, q.expert_width, q.experts])? }
+        t.has(p, "$b.ffn_gate_inp_shexp.weight", [n])?
+        t.has(p, "$b.ffn_gate_shexp.weight", [n, q.shared_width])?
+        t.has(p, "$b.ffn_up_shexp.weight", [n, q.shared_width])?
+        t.has(p, "$b.ffn_down_shexp.weight", [q.shared_width, n])?
+    }
+    for name in p.names { if !t.used.contains(name) { fail Unsupported { what: "a tensor this model has no use for, $name" } } }
+    q
+}

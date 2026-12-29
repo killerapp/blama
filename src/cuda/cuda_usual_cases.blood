@@ -1,0 +1,173 @@
+namespace blama
+
+// The steps of cuda_usual.blood with numbers to work on and the answers that the processor gives, for `cuda_cases`.
+
+pub const USUAL: [Kind; 4] = [.Q4_K, .Q5_K, .Q6_K, .Q8_0]
+
+/// Random weights of any of those formats, or BF16. 16-bit scales are kept small and finite, and `small` times as large.
+pub fn usual_sample(kind: Kind, cols: u64, rows: u64, mut seed: u64, small: f32 = 1.0) -> (Vec<u8>, Tensor) {
+    let t = Tensor { kind, at: 0, cols, rows }
+    let d: Vec<u8> = []
+    if kind == .BF16 {
+        for v in mixed_up(mut seed, cols * rows, 0.05 * small) {
+            let bits = as_bfloat(v).to_bits()
+            d.push(((bits >> 16) & 255).to_u8())
+            d.push((bits >> 24).to_u8())
+        }
+        return (move d, t)
+    }
+    for _i in 0..t.stride() * rows { seed = random_step(seed); d.push((seed >> 33).to_u8()) }
+    // Where each block has its 16-bit floats.
+    let size = kind.size()
+    let spots: Vec<u64> = match kind { .Q4_K | .Q5_K => [0u64, 2], .Q6_K => [208u64], _ => [0u64] }
+    for b in 0..d.len() / size {
+        for at in spots {
+            seed = random_step(seed)
+            let w = ((0.001 + ((seed >> 40) % 1000).to_f32() / 100000.0) * small).to_f16().to_bits()
+            d[b * size + at] = (w & 255).to_u8()
+            d[b * size + at + 1] = (w >> 8).to_u8()
+        }
+    }
+    (move d, t)
+}
+
+/// What the card should answer: each row of `t`, unpacked as the processor does it, times each vector rounded as the
+/// processor rounds it for Q8_K. All rows of the first vector, then of the next.
+pub fn usual_right(d: [u8], t: Tensor, x: [f32], count: u64) -> Vec<f64> {
+    let s = Steps.new()
+    s.push(x, 256)
+    let (all, row): (Vec<f64>, Vec<f32>) = (Vec.filled(t.rows * count, 0.0), [])
+    for r in 0..t.rows {
+        row.clear()
+        read_row(d, t, r, mut row)
+        for v in 0..count {
+            let sum: f64 = 0.0
+            for c in 0..t.cols { sum += row[c].to_f64() * (s.q[v * t.cols + c].to_i64().to_f64() * s.scale[v * (t.cols / 256) + c / 256].to_f64()) }
+            all[v * t.rows + r] = sum
+        }
+    }
+    all
+}
+
+priv fn usual_words(bytes: [u8]) -> Vec<u32> {
+    let all: Vec<u32> = Vec.with_capacity<u32>(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { all.push(word(bytes, i * 4)) }
+    all
+}
+
+/// `one` over and over, `len` words in all.
+priv fn cycled(one: [u32], len: u64) -> Vec<u32> {
+    let all: Vec<u32> = Vec.with_capacity<u32>(len)
+    while all.len() < len { all.push(one[all.len() % one.len()]) }
+    all
+}
+
+/// The weight step for `rows` by `cols` weights and `count` vectors. A few rows and vectors are repeated as often as it
+/// takes, so that large sizes don't keep the processor busy.
+pub fn usual_case(kind: Kind, rows: u64, cols: u64, count: u64) -> CudaCase {
+    let (few_rows, few): (u64, u64) = (std.num.min(rows, 32), std.num.min(count, 8))
+    let seed: u64 = rows + cols + count
+    let (d, t) = usual_sample(kind, cols, few_rows, mut seed)
+    let x = mixed_up(mut seed, cols * few, 2.0)
+    let s = Steps.new()
+    s.push(x, 256)
+    let packed: Vec<u8> = []
+    pack_blocks(d, t, 0, few_rows * (cols / 256), mut packed)
+    let (one_weights, one_bytes, one_scales, one_sums): (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) = (usual_words(packed), [], bits_of(std.slice.to_vec(s.scale[0..s.scale.len()])), [])
+    let bytes: Vec<u8> = [(v.to_i32() & 255).to_u8() for v in s.q]
+    one_bytes.append_copy(usual_words(bytes))
+    // The processor has the sum of every 16, the card takes them by 32.
+    for i in 0..s.sums.len() / 2 { one_sums.push(((s.sums[i * 2] + s.sums[i * 2 + 1]).to_i64() & 0xffffffff).to_u32()) }
+    let right = usual_right(d, t, x, few)
+    // All answers if they are few, or else those of some rows and vectors all over the place, the last ones included.
+    let want: Vec<(u64, f32)> = []
+    let all = rows * count <= 4000
+    let v: u64 = 0
+    while v < count {
+        let r: u64 = 0
+        while r < rows {
+            want.push((v * rows + r, right[v % few * few_rows + r % few_rows].to_f32()))
+            r += if all || r + 1 == rows { 1 } else { std.num.min(1021, rows - 1 - r) }
+        }
+        v += if all || v + 1 == count { 1 } else { std.num.min(37, count - 1 - v) }
+    }
+    let program = usual_program(cols, kind)
+    program.name = "$rows by $cols weights of ${usual_name(kind)}, $count tokens"
+    let (gx, gy) = usual_grid(rows, count)
+    let given: Vec<Given> = [
+        .Words(cycled(one_weights, rows * (cols / 256) * usual_block(kind) / 4)), .Words(cycled(one_bytes, count * cols / 4)),
+        .Words(cycled(one_scales, count * (cols / 256))), .Words(cycled(one_sums, count * (cols / 32))), .Room(rows * count),
+    ]
+    CudaCase { program, given, counts: [rows.to_u32(), rows.to_u32(), count.to_u32()], x: gx, y: gy, out: 4, want, slack: 0.0001, weights: (rows * cols * count).to_f64() / 1000000000.0 }
+}
+
+/// Small ones, for the pretend card and to begin with on a real one.
+pub fn usual_cases() -> Vec<CudaCase> {
+    let all: Vec<CudaCase> = []
+    for kind in USUAL { all.push(usual_case(kind, 40, 768, 3)) }
+    all.push(bfloat_case(40, 768, 3, false))
+    all.push(bfloat_case(37, 512, 70, true))
+    all
+}
+
+/// The first part of Glimmer's feed-forward step is larger, but its attention's matrices show the same.
+pub fn long_usual_cases() -> Vec<CudaCase> {
+    let all: Vec<CudaCase> = []
+    for kind in USUAL { for count: u64 in [1u64, 1024] { all.push(usual_case(kind, 8704, 6656, count)) } }
+    // Qwen 4's mixers of the four streams are of about this size.
+    for count: u64 in [1u64, 1024] { all.push(bfloat_case(256, 8192, count, false)) }
+    all
+}
+
+/// `x` rounded to the nearest bfloat16, of two equally near the even one.
+pub fn as_bfloat(x: f32) -> f32 {
+    let bits = x.to_bits()
+    std.f32.from_bits(((bits.to_u64() + 0x7fff + ((bits >> 16) & 1).to_u64()) & 0xffff0000).to_u32())
+}
+
+/// The weight step for BF16 weights, with random weights and vectors. A few rows and vectors are repeated as often as
+/// it takes. With `gated`, the vectors go through the feed-forward gate on the way.
+pub fn bfloat_case(rows: u64, cols: u64, count: u64, gated: bool) -> CudaCase {
+    let (few_rows, few): (u64, u64) = (std.num.min(rows, 32), std.num.min(count, 8))
+    let seed: u64 = rows + cols + count
+    let weights: Vec<u8> = []
+    let values: Vec<f32> = []
+    for v in mixed_up(mut seed, few_rows * cols, 0.5) {
+        let b = as_bfloat(v)
+        values.push(b)
+        weights.push(((b.to_bits() >> 16) & 255).to_u8())
+        weights.push((b.to_bits() >> 24).to_u8())
+    }
+    // Every vector has its gates after it, or numbers that don't matter.
+    let stride = cols * 2
+    let x = mixed_up(mut seed, few * stride, 2.0)
+    let seen: Vec<f32> = []
+    for v in 0..few {
+        for c in 0..cols {
+            let (a, z) = (x[v * stride + c], x[v * stride + cols + c])
+            seen.push(as_bfloat(if gated { (a.to_f64() * z.to_f64() / (1.0 + std.f64.exp(-(z.to_f64())))).to_f32() } else { a }))
+        }
+    }
+    let right: Vec<f64> = []
+    for v in 0..few { for r in 0..few_rows {
+        let sum: f64 = 0.0
+        for c in 0..cols { sum += values[r * cols + c].to_f64() * seen[v * cols + c].to_f64() }
+        right.push(sum)
+    } }
+    let want: Vec<(u64, f32)> = []
+    let all = rows * count <= 4000
+    let v: u64 = 0
+    while v < count {
+        let r: u64 = 0
+        while r < rows {
+            want.push((v * rows + r, right[v % few * few_rows + r % few_rows].to_f32()))
+            r += if all || r + 1 == rows { 1 } else { std.num.min(1021, rows - 1 - r) }
+        }
+        v += if all || v + 1 == count { 1 } else { std.num.min(37, count - 1 - v) }
+    }
+    let program = bfloat_program(cols, gated)
+    program.name = "$rows by $cols ${if gated { "gated " } else { "" }}weights of BF16, $count tokens"
+    let (gx, gy) = usual_grid(rows, count)
+    let given: Vec<Given> = [.Words(cycled(usual_words(weights), rows * cols / 2)), .Words(cycled(bits_of(x), count * stride)), .Room(rows * count)]
+    CudaCase { program, given, counts: [rows.to_u32(), rows.to_u32(), count.to_u32(), stride.to_u32()], x: gx, y: gy, out: 2, want, slack: 0.001, weights: (rows * cols * count).to_f64() / 1000000000.0 }
+}

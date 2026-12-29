@@ -4,9 +4,15 @@ namespace blama
 // where a pass keeps its numbers.
 
 /// Matrices that are multiplied by the same vectors, one below the other, as one. A result has the rows of the
-/// first, then those of the second and so on, so the card starts one step instead of up to four. The weights are in two
-/// planes, one after the other in `span`; see cuda_read.blood.
-pub struct Joined { pub span: Span_, pub cols: u64, pub rows: u64, pub first: Vec<u64> }
+/// first, then those of the second and so on, so the card starts one step instead of up to four. Where all of them are
+/// Q4_K with even blocks, the weights are in two planes, one after the other in `span`; see cuda_read.blood. Otherwise
+/// `runs` says where each matrix is, block for block, and cuda_usual.blood multiplies by it.
+pub struct Joined { pub span: Span_, pub cols: u64, pub rows: u64, pub first: Vec<u64>, pub runs: Vec<Run> }
+
+/// One matrix of a `Joined` that isn't in two planes: its rows are `first..first + rows` of the results, and its
+/// blocks begin `at` bytes into the span.
+@derive(Copy)
+pub struct Run { pub kind: Kind, pub first: u64, pub rows: u64, pub at: u64 }
 
 /// The addresses of the two planes.
 pub fn Joined.weights(j: Joined) -> u64 { j.span.at }
@@ -25,8 +31,51 @@ pub fn Cuda.drop_splitter(mut c: Cuda, s: Splitter) needs { Cudas } fails { GpuF
 /// Whether a matrix can be used there: Q4_K, with a scale and an offset for whole blocks.
 pub fn joins(d: [u8], t: Tensor) -> bool { t.kind == .Q4_K && t.cols % 256 == 0 && flat(d, t) }
 
+/// Whether all of `parts` can go to the card in two planes.
+pub fn all_even(d: [u8], parts: [Tensor]) -> bool {
+    for t in parts { if !joins(d, t) { return false } }
+    true
+}
+
+/// Bytes of the card that `parts` take as one matrix.
+pub fn joined_size(d: [u8], parts: [Tensor]) -> u64 {
+    let even = all_even(d, parts)
+    let sum: u64 = 0
+    for t in parts { sum += if even { planes(t) } else { t.rows * (t.cols / 256) * usual_block(t.kind) } }
+    sum
+}
+
+/// Copies `parts` to the card block for block, for cuda_usual.blood.
+priv fn Cuda.join_usual(mut c: Cuda, d: [u8], parts: [Tensor]) -> Joined needs { Cudas } fails { GpuFailure } {
+    let (cols, rows, first, runs, size): (u64, u64, Vec<u64>, Vec<Run>, u64) = (parts[0].cols, 0, [], [], 0)
+    for t in parts {
+        assert usual(t) && t.cols == cols
+        first.push(rows)
+        runs.push(Run { kind: t.kind, first: rows, rows: t.rows, at: size })
+        rows += t.rows
+        size += t.rows * (t.cols / 256) * usual_block(t.kind)
+    }
+    let span = c.span(size)?
+    let packed: Vec<u8> = []
+    for i in 0..parts.len() {
+        let (t, run, done) = (parts[i], runs[i], 0u64)
+        let all = t.rows * (cols / 256)
+        while done < all {
+            let n = std.num.min(all - done, USUAL_AT_ONCE)
+            packed.clear()
+            pack_blocks(d, t, done, n, mut packed)
+            c.write(span, run.at + done * usual_block(t.kind), packed[0..packed.len()])?
+            done += n
+        }
+    }
+    Joined { span, cols, rows, first: move first, runs: move runs }
+}
+/// Blocks put in order at a time, to hold little memory beside the file.
+priv const USUAL_AT_ONCE: u64 = 65536
+
 /// Copies `parts` to the card as one matrix.
 pub fn Cuda.join(mut c: Cuda, s: Splitter, d: [u8], parts: [Tensor]) -> Joined needs { Cudas } fails { GpuFailure } {
+    if !all_even(d, parts) { return c.join_usual(d, parts)? }
     let (cols, rows, first): (u64, u64, Vec<u64>) = (parts[0].cols, 0, [])
     for t in parts {
         assert t.kind == .Q4_K && t.cols == cols
@@ -34,7 +83,7 @@ pub fn Cuda.join(mut c: Cuda, s: Splitter, d: [u8], parts: [Tensor]) -> Joined n
         rows += t.rows
     }
     let blocks = cols / 256
-    let j = Joined { span: c.span(rows * blocks * 136)?, cols, rows, first }
+    let j = Joined { span: c.span(rows * blocks * 136)?, cols, rows, first, runs: [] }
     for i in 0..parts.len() {
         let (t, done) = (parts[i], 0u64)
         while done < t.rows * blocks {
@@ -87,10 +136,10 @@ pub fn spots(s: Shape, batch: u64, room: u64) -> (Spots, u64) {
     let o = next; next += batch * s.width
     let angles = next; next += batch * s.head
     let scores = next; next += ABREAST * s.words
-    // Vectors rounded to 8 bits, and three words for every 256 of their numbers.
+    // Vectors rounded to 8 bits, and nine words for every 256 of their numbers (cuda_read.blood takes up to three).
     let packed = next
     let most = std.num.max(std.num.max(s.width, s.hidden), all)
-    next += batch * (most / 4 + (most / 256 + 1) * 3)
+    next += batch * (most / 4 + (most / 256 + 1) * 9)
     let tops = next; next += ABREAST * TOPS * 2
     let lists = next; next += ABREAST * lists_size(s.words, TOPS)
     // What `Cuda.look` finds in its first step: a head and four more numbers for every query of every piece. A prompt
@@ -102,14 +151,14 @@ pub fn spots(s: Shape, batch: u64, room: u64) -> (Spots, u64) {
 /// Why CUDA can't run this model, or nothing if CUDA can run it.
 pub fn not_for_cuda(m: Model, d: [u8]) -> Option<str> {
     if m.shape.family != .MuseGlimmer { return .Some("only Glimmer runs through CUDA so far") }
-    if !joins(d, m.out) { return .Some("the scores' weights are in another format than Q4_K with even blocks") }
+    if !joins(d, m.out) && !usual(m.out) { return .Some("the scores' weights are in a format or shape that blama's CUDA steps don't do") }
     for i in 0..m.layers.len() {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }
         for b in y.bends { if !bends_well(b) { return .Some("the LoRA has a shape that blama's CUDA steps don't do") } }
         let .Some(gate) = y.attn_gate else { return .Some("layer $i has no attention gate") }
         for t in [y.q, y.k, y.v, gate, y.o, y.up, y.gate, y.down] {
-            if !joins(d, t) { return .Some("layer $i has weights in another format than Q4_K with even blocks") }
+            if !joins(d, t) && !usual(t) { return .Some("layer $i has weights in a format or shape that blama's CUDA steps don't do") }
         }
         if y.q.cols != y.k.cols || y.q.cols != y.v.cols || y.q.cols != gate.cols || y.up.cols != y.gate.cols { return .Some("layer $i has matrices that don't fit together") }
     }
@@ -117,13 +166,13 @@ pub fn not_for_cuda(m: Model, d: [u8]) -> Option<str> {
 }
 
 /// Bytes of the card a model takes with room for `room` remembered tokens, `most` of them in layers with a window.
-pub fn cuda_size(m: Model, batch: u64, room: u64, most: u64) -> u64 {
+pub fn cuda_size(m: Model, d: [u8], batch: u64, room: u64, most: u64) -> u64 {
     let s = m.shape
-    let sum = spots(s, batch, room).1 * 4 + planes(m.out) + m.bend_size(batch)
+    let sum = spots(s, batch, room).1 * 4 + joined_size(d, [m.out]) + m.bend_size(batch)
     for i in 0..m.layers.len() {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }
-        for t in [y.q, y.k, y.v, y.attn_gate ?? y.q, y.o, y.up, y.gate, y.down] { sum += planes(t) }
+        sum += joined_size(d, [y.q, y.k, y.v, y.attn_gate ?? y.q]) + joined_size(d, [y.o]) + joined_size(d, [y.up, y.gate]) + joined_size(d, [y.down])
         sum += (if y.sliding { std.num.min(room, most) } else { room }) * s.kv_heads * s.head * 4
     }
     sum

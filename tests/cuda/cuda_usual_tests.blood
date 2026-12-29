@@ -1,0 +1,125 @@
+namespace blama
+
+// The weight step for weights as most files have them, run as PTX text on the pretend card of ptx_run_tests.blood, and
+// compared with the processor's unpacking of the same weights.
+
+/// Rounds and multiplies on the pretend card, and answers how far off the results are.
+fn usual_off(kind: Kind, cols: u64, rows: u64, count: u64, seed: u64) -> f64 fails { Fault } {
+    let s = seed
+    let (d, t) = usual_sample(kind, cols, rows, mut s)
+    let x = mixed_up(mut s, cols * count, 2.0)
+    // Vectors lie apart, as they do in a pass.
+    let stride = cols + 4
+    let spread: Vec<f32> = Vec.filled(stride * count, 0.0)
+    for v in 0..count { for c in 0..cols { spread[v * stride + c] = x[v * cols + c] } }
+    let packed: Vec<u8> = []
+    pack_blocks(d, t, 0, rows * (cols / 256), mut packed)
+
+    let round = usual_round_program(cols, false)
+    let c = PtxCard.new(round.text.clone())?
+    let from = c.give_floats(spread)
+    let bytes = c.room(cols * count)
+    let scales = c.room(cols / 256 * count * 4)
+    let sums = c.room(cols / 32 * count * 4)
+    c.launch((count, cols / 256, 1), (round.threads, 1, 1), round.shared, [from, bytes, scales, sums, stride])?
+
+    // The bytes are the processor's.
+    let want = Steps.new()
+    want.push(x, 256)
+    let got = c.words(bytes, cols * count / 4)?
+    for i in 0..cols * count { if (got[i / 4] >> ((i % 4) * 8).to_u32() & 255) != ((want.q[i].to_i32() & 255).to_u32()) { return 1000.0 } }
+
+    let program = usual_program(cols, kind)
+    let w = PtxCard.new(program.text.clone())?
+    // The other card gets what the first one made of the vectors.
+    let (bytes, scales, sums) = (w.give_words(c.words(bytes, cols * count / 4)?), w.give_floats(c.floats(scales, cols / 256 * count)?), w.give_words(c.words(sums, cols / 32 * count)?))
+    let weights = w.give(packed)
+    // A matrix below another one in the same results.
+    let total = rows + 3
+    let out = w.room(total * count * 4)
+    let (gx, gy) = usual_grid(rows, count)
+    w.launch((gx, gy, 1), (program.threads, 1, 1), program.shared, [weights, bytes, scales, sums, out, rows, total, count])?
+    let all: Vec<f32> = []
+    for v in 0..count { all.append_copy(w.floats(out + v * total * 4, rows)?) }
+    farthest(all, usual_right(d, t, x, count))
+}
+
+test "usual weights are multiplied right: Q4_K" { assert usual_off(.Q4_K, 512, 37, 3, 5)? < 0.00001 }
+test "usual weights are multiplied right: Q5_K" { assert usual_off(.Q5_K, 512, 37, 3, 6)? < 0.00001 }
+test "usual weights are multiplied right: Q6_K" { assert usual_off(.Q6_K, 512, 37, 3, 7)? < 0.00001 }
+test "usual weights are multiplied right: Q8_0" { assert usual_off(.Q8_0, 512, 37, 3, 8)? < 0.00001 }
+test "usual weights with more vectors than a group takes" { for kind in USUAL { assert usual_off(kind, 256, 16, 71, 9)? < 0.00001 } }
+test "usual weights for one vector" { for kind in USUAL { assert usual_off(kind, 768, 48, 1, 10)? < 0.00001 } }
+
+/// New random weights in `kind` for `t`, put after what `d` has.
+fn remade(mut d: Vec<u8>, mut seed: u64, t: Tensor, kind: Kind, small: f32) -> Tensor {
+    seed = random_step(seed)
+    let (bytes, made) = usual_sample(kind, t.cols, t.rows, mut seed, small)
+    made.at = d.len()
+    d.append_copy(bytes)
+    made
+}
+
+/// `small_glimmer` with its matrices in the formats of a community file, mixed as llama.cpp mixes them, and one of the
+/// parts Q4_K with even blocks as before.
+fn usual_glimmer() -> (Model, Vec<u8>) {
+    let (m, d) = small_glimmer()
+    let seed: u64 = 401
+    for l in 0..m.layers.len() {
+        m.layers[l].q = remade(mut d, mut seed, m.layers[l].q, .Q4_K, 0.1)
+        m.layers[l].k = remade(mut d, mut seed, m.layers[l].k, .Q4_K, 0.1)
+        m.layers[l].v = remade(mut d, mut seed, m.layers[l].v, if l == 1 { .BF16 } else { .Q5_K }, if l == 1 { 1.0 } else { 0.05 })
+        m.layers[l].o = remade(mut d, mut seed, m.layers[l].o, .Q6_K, 0.02)
+        m.layers[l].down = remade(mut d, mut seed, m.layers[l].down, if l == 1 { .BF16 } else { .Q8_0 }, if l == 1 { 1.0 } else { 0.1 })
+        if m.layers[l].attn_gate is .Some(gate) { m.layers[l].attn_gate = .Some(remade(mut d, mut seed, gate, .Q8_0, 0.1)) }
+        // The last layer keeps its feed-forward step in two planes.
+        if l < 2 {
+            m.layers[l].up = remade(mut d, mut seed, m.layers[l].up, .Q4_K, 0.1)
+            m.layers[l].gate = remade(mut d, mut seed, m.layers[l].gate, .Q6_K, 0.02)
+        }
+    }
+    m.out = remade(mut d, mut seed, m.out, .Q6_K, 0.02)
+    m.embed = remade(mut d, mut seed, m.embed, .Q4_K, 0.1)
+    (move m, move d)
+}
+
+test "a pass over a community file's formats on the paper NVIDIA card gives the processor's scores" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
+        let (m, d) = usual_glimmer()
+        assert !all_even(d, [m.layers[0].q, m.layers[0].k]) && all_even(d, [m.layers[2].up, m.layers[2].gate])
+        let p = Pair.of(move m, move d)?
+        let start: u64 = 0
+        for (n, all) in [(18u64, false), (1, false), (3, true)] {
+            let ids = some_words(start, n)
+            let got = p.on_card(ids, start, all, false)?
+            let want = p.m.read(p.d, mut p.mem, ids, all)?
+            let off = off_on_average(got, want)
+            dbg("usual formats: off by $off")
+            assert off < 0.06
+            start += n
+        }
+    } }
+}
+
+test "the steps for usual weights that --bench-cuda runs are right on the paper NVIDIA card" { for t in usual_cases() { t.on_paper()? } }
+
+/// Glimmer's sizes, for NVIDIA's own assembler to look at where `BLAMA_PTX` names a folder.
+test "the texts of the steps for usual weights" {
+    provide { std.sys.Host } {
+        let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
+        for kind in USUAL {
+            std.sys.write_text("$to/usual-${usual_name(kind)}.ptx", usual_program(6656, kind).text)?
+        }
+        std.sys.write_text("$to/usual-wide-Q4_K.ptx", usual_program(39936, .Q4_K).text)?
+        std.sys.write_text("$to/bfloat.ptx", bfloat_program(8192, false).text)?
+        std.sys.write_text("$to/bfloat-gated.ptx", bfloat_program(19968, true).text)?
+        std.sys.write_text("$to/usual-round.ptx", usual_round_program(6656, false).text)?
+        std.sys.write_text("$to/usual-round-gated.ptx", usual_round_program(19968, true).text)?
+    }
+}
+
+test "BF16 weights are multiplied right, for one vector and more than a group takes" {
+    for (rows, cols, count) in [(16u64, 256u64, 1u64), (48, 512, 9), (33, 256, 71)] { bfloat_case(rows, cols, count, false).on_paper()? }
+}
+
+test "BF16 weights are multiplied right through the gate" { bfloat_case(20, 512, 5, true).on_paper()? }

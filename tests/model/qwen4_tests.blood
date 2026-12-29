@@ -1,0 +1,251 @@
+namespace blama
+
+priv fn put_text(mut w: std.bytes.Writer, s: str) {
+    let b = std.bytes.of_str(s)
+    w.push_u64_le(b.len())
+    for c in b.view_of() { w.push_u8(c) }
+}
+
+priv struct Written {
+    keys: std.bytes.Writer = std.bytes.Writer.new()
+    pairs: u64 = 0
+    tensors: Vec<(str, Vec<u64>)> = []
+}
+
+priv fn Written.fact(mut s: Written, key: str, v: u32) {
+    put_text(mut s.keys, key)
+    s.keys.push_u32_le(4)
+    s.keys.push_u32_le(v)
+    s.pairs += 1
+}
+
+priv fn Written.list(mut s: Written, key: str, v: [u32]) {
+    put_text(mut s.keys, key)
+    s.keys.push_u32_le(9)
+    s.keys.push_u32_le(4)
+    s.keys.push_u64_le(v.len())
+    for n in v { s.keys.push_u32_le(n) }
+    s.pairs += 1
+}
+
+priv fn Written.add(mut s: Written, name: str, dims: [u64]) {
+    let d: Vec<u64> = []
+    for n in dims { d.push(n) }
+    s.tensors.push((name.clone(), d))
+}
+
+/// A GGUF file holding the tensors `from..to`, as part `no` of `of`, F32 and all zero.
+priv fn Written.part(s: Written, from: u64, to: u64, no: u32, of: u32, facts: bool) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for c in std.bytes.of_str("GGUF").view_of() { w.push_u8(c) }
+    w.push_u32_le(3)
+    w.push_u64_le(to - from)
+    w.push_u64_le(3 + if facts { s.pairs } else { 0 })
+    // The types gguf-split writes them in: two 16-bit numbers and a signed 32-bit one.
+    for (key, v) in [("split.no", no), ("split.count", of)] {
+        put_text(mut w, key)
+        w.push_u32_le(2)
+        w.push_u8((v & 255).to_u8())
+        w.push_u8((v >> 8).to_u8())
+    }
+    put_text(mut w, "split.tensors.count")
+    w.push_u32_le(5)
+    w.push_u32_le(s.tensors.len().to_u32())
+    if facts { for c in s.keys.view_of() { w.push_u8(c) } }
+    let at: u64 = 0
+    for i in from..to {
+        let (name, dims) = s.tensors[i]
+        put_text(mut w, name)
+        w.push_u32_le(dims.len().to_u32())
+        let size: u64 = 4
+        for n in dims { w.push_u64_le(n); size *= n }
+        w.push_u32_le(0)
+        w.push_u64_le(at)
+        at += (size + 31) / 32 * 32
+    }
+    let out = w.into_vec()
+    while out.len() % 32 != 0 { out.push(0) }
+    for _ in 0..at { out.push(0) }
+    out
+}
+
+/// A tiny_qwen4 Qwen 4 of 4 layers, the last one sparse and the second reading the n-gram table.
+priv fn tiny_qwen4(merged: bool, drafts: bool = false) -> Written {
+    let s = Written {}
+    put_text(mut s.keys, "general.architecture")
+    s.keys.push_u32_le(8)
+    put_text(mut s.keys, "qwen4exp")
+    s.pairs += 1
+    let facts: Vec<(str, u32)> = [("embedding_length", 8), ("expert_count", 3), ("expert_used_count", 2),
+        ("expert_feed_forward_length", 6), ("expert_shared_feed_forward_length", 10), ("attention.head_count", 2),
+        ("attention.head_count_kv", 1), ("attention.key_length", 4), ("ssm.state_size", 4), ("ssm.group_count", 2),
+        ("ssm.time_step_rank", 3), ("ssm.conv_kernel", 4), ("hyper_connection.count", 4), ("hyper_connection.low_rank", 5),
+        ("attention.indexer.head_count", 2), ("attention.indexer.key_length", 3), ("attention.indexer.top_k", 8),
+        ("embedding_length_per_layer_input", 2), ("ple.conv_kernel", 4), ("ple.ngram_size", 3), ("ple.heads_per_ngram", 1)]
+    if drafts { s.fact("qwen4exp.nextn_predict_layers", 1) }
+    let blocks: u64 = if drafts { 5 } else { 4 }
+    s.fact("qwen4exp.block_count", blocks.to_u32())
+    for (k, v) in facts {
+        s.fact("qwen4exp.$k", v)
+    }
+    if drafts { s.list("qwen4exp.attention.compress_ratios", [0, 0, 0, 4, 4]) } else { s.list("qwen4exp.attention.compress_ratios", [0, 0, 0, 4]) }
+    s.list("qwen4exp.ple.layers", [1])
+    s.list("qwen4exp.ple.head_offsets", [0, 20])
+    s.list("qwen4exp.ple.head_vocab_sizes", [20, 30])
+    s.add("token_embd.weight", [8, 32])
+    s.add("output.weight", [8, 32])
+    s.add("output_hc_norm.weight", [32])
+    s.add("output_hc_down.weight", [32, 5])
+    s.add("output_hc_up.weight", [5, 32])
+    s.add("per_layer_token_embd.weight", [2, 64])
+    for il in 0..blocks {
+        let b = "blk.$il"
+        for side in ["hc_attn", "hc_ffn"] {
+            s.add("$b.${side}_norm.weight", [8, 4])
+            s.add("$b.${side}_up.weight", [5, 32])
+            if merged { s.add("$b.${side}_down_inject.weight", [32, 9]) }
+            else { s.add("$b.${side}_down.weight", [32, 5]); s.add("$b.${side}_inject.weight", [32, 4]) }
+        }
+        if il == 4 {
+            s.add("$b.nextn.eh_proj.weight", [16, 8])
+            s.add("$b.nextn.enorm.weight", [8])
+            s.add("$b.nextn.hnorm.weight", [32])
+            s.add("$b.nextn.hc_head_norm.weight", [32])
+            s.add("$b.nextn.hc_head_down.weight", [32, 5])
+            s.add("$b.nextn.hc_head_up.weight", [5, 32])
+        }
+        if il >= 3 {
+            s.add("$b.attn_q.weight", [8, 16])
+            s.add("$b.attn_k.weight", [8, 4])
+            s.add("$b.attn_v.weight", [8, 4])
+            s.add("$b.attn_output.weight", [8, 8])
+            s.add("$b.attn_q_norm.weight", [4])
+            s.add("$b.attn_k_norm.weight", [4])
+            s.add("$b.indexer.q_proj.weight", [8, 6])
+            s.add("$b.indexer.k_proj.weight", [8, 3])
+            s.add("$b.indexer.q_norm.weight", [3])
+            s.add("$b.indexer.k_norm.weight", [3])
+        } else {
+            if merged { s.add("$b.attn_qkv_gate.weight", [8, 40]) }
+            else { s.add("$b.attn_qkv.weight", [8, 28]); s.add("$b.attn_gate.weight", [8, 12]) }
+            s.add("$b.ssm_conv1d.weight", [4, 28])
+            s.add("$b.ssm_dt.bias", [3])
+            s.add("$b.ssm_a", [3])
+            if merged { s.add("$b.ssm_beta_alpha.weight", [8, 6]) }
+            else { s.add("$b.ssm_beta.weight", [8, 3]); s.add("$b.ssm_alpha.weight", [8, 3]) }
+            s.add("$b.ssm_norm.weight", [4])
+            s.add("$b.ssm_out.weight", [12, 8])
+        }
+        if il == 1 {
+            s.add("$b.ple_key.weight", [8, 32])
+            s.add("$b.ple_value.weight", [8, 8])
+            s.add("$b.ple_norm_key.weight", [32])
+            s.add("$b.ple_norm_query.weight", [32])
+            s.add("$b.ple_norm_conv.weight", [32])
+            s.add("$b.ple_conv1d.weight", [4, 32])
+        }
+        s.add("$b.ffn_gate_inp.weight", [8, 3])
+        s.add("$b.ffn_down_exps.weight", [6, 8, 3])
+        s.add("$b.ffn_gate_exps.weight", [8, 6, 3])
+        s.add("$b.ffn_up_exps.weight", [8, 6, 3])
+        s.add("$b.ffn_gate_inp_shexp.weight", [8, 1])
+        s.add("$b.ffn_gate_shexp.weight", [8, 10])
+        s.add("$b.ffn_up_shexp.weight", [8, 10])
+        s.add("$b.ffn_down_shexp.weight", [10, 8])
+    }
+    s
+}
+
+/// Loads the sample in three parts, the first with the facts and no tensors, as ggml-org's are.
+priv fn read(s: Written) -> Qwen4 fails { Unsupported } {
+    let n = s.tensors.len()
+    let first = s.part(0, 0, 0, 3, true)
+    let second = s.part(0, n / 2, 1, 3, false)
+    let third = s.part(n / 2, n, 2, 3, false)
+    let p = Parts {}
+    p.add(first.view_of())?
+    p.add(second.view_of())?
+    p.add(third.view_of())?
+    Qwen4.load(first.view_of(), p)?
+}
+
+priv fn qwen4_refusal(s: Written) -> str {
+    match try read(s) { .Ok(_) => "", .Err(e) => e.what }
+}
+
+test "a Qwen 4 file in three parts has every tensor the model needs" {
+    for merged in [true, false] {
+        let q = read(tiny_qwen4(merged))?
+        assert q.layers == 4 && q.width == 8 && q.words == 32
+        assert q.sparse[3] && !q.sparse[0] && !q.sparse[2]
+        assert q.ple_layer == .Some(1) && q.ple_rows == 64 && q.experts == 3
+    }
+}
+
+test "a Qwen 4 file with a tensor missing, misshapen or left over is refused" {
+    let s = tiny_qwen4(true)
+    for i in 0..s.tensors.len() {
+        if s.tensors[i].0 == "blk.2.ssm_a" { s.tensors[i] = ("blk.2.something", s.tensors[i].1.clone()) }
+    }
+    assert qwen4_refusal(s) == "file without blk.2.ssm_a"
+    let s2 = tiny_qwen4(true)
+    for i in 0..s2.tensors.len() {
+        if s2.tensors[i].0 == "blk.0.ffn_up_exps.weight" { s2.tensors[i] = (s2.tensors[i].0.clone(), [8, 6, 2]) }
+    }
+    assert qwen4_refusal(s2) == "blk.0.ffn_up_exps.weight of 8 x 6 x 2 where the model needs 8 x 6 x 3"
+    let s3 = tiny_qwen4(true)
+    s3.add("blk.0.extra.weight", [2])
+    assert qwen4_refusal(s3) == "a tensor this model has no use for, blk.0.extra.weight"
+}
+
+test "parts that are missing or out of order are refused" {
+    let s = tiny_qwen4(true)
+    let n = s.tensors.len()
+    let first = s.part(0, n / 2, 0, 2, true)
+    let second = s.part(n / 2, n, 1, 2, false)
+    let p = Parts {}
+    p.add(first.view_of())?
+    assert (match try p.done() { .Ok(_) => "", .Err(e) => e.what }) == "only 1 of the file's 2 parts"
+    let p2 = Parts {}
+    assert (match try p2.add(second.view_of()) { .Ok(_) => "", .Err(e) => e.what }) == "part 2 of the file where part 1 belongs"
+}
+
+test "the parts of a file are named after the first" {
+    let names = part_names("models/Qwen4-Q4_K-00001-of-00003.gguf")
+    assert names.len() == 3 && names[2] == "models/Qwen4-Q4_K-00003-of-00003.gguf"
+    assert part_names("model.gguf").len() == 1 && part_names("m-00002-of-00003.gguf").len() == 1
+}
+
+/// A vocabulary of "a", "b" and "ab" with no merge of the first two, split the way `pre` says.
+priv fn little_vocab(pre: str) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for c in std.bytes.of_str("GGUF").view_of() { w.push_u8(c) }
+    w.push_u32_le(3)
+    w.push_u64_le(0)
+    w.push_u64_le(4)
+    for (key, value) in [("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", pre.clone())] {
+        put_text(mut w, key)
+        w.push_u32_le(8)
+        put_text(mut w, value)
+    }
+    for (key, list) in [("tokenizer.ggml.tokens", ["a", "b", "ab"]), ("tokenizer.ggml.merges", ["x y", "y x", "x x"])] {
+        put_text(mut w, key)
+        w.push_u32_le(9)
+        w.push_u32_le(8)
+        w.push_u64_le(3)
+        for s in list { put_text(mut w, s) }
+    }
+    w.into_vec()
+}
+
+test "Qwen 4 takes a whole piece that is in the vocabulary, without merging its way there" {
+    let four = little_vocab("qwen4")
+    let older = little_vocab("qwen35")
+    assert Vocab.load(four.view_of())?.encode("ab", false) == [2]
+    assert Vocab.load(older.view_of())?.encode("ab", false) == [0, 1]
+}
+
+test "a Qwen 4 file with its drafting head has one more block" {
+    let q = read(tiny_qwen4(true, true))?
+    assert q.layers == 4 && q.drafts
+}

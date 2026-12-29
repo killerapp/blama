@@ -1,0 +1,19 @@
+namespace blama
+
+// The step for packed weights, run as PTX text on the pretend card of ptx_run_tests.blood.
+
+test "packed weights are multiplied right: Q3_K" { packed_case(.Q3K, 37, 512, 3).on_paper()? }
+test "packed weights are multiplied right: IQ3_XXS" { packed_case(.Iq3Xxs, 37, 512, 3).on_paper()? }
+test "packed weights are multiplied right: IQ3_S" { packed_case(.Iq3S, 37, 512, 3).on_paper()? }
+test "packed weights are multiplied right: IQ4_XS" { packed_case(.Iq4Xs, 37, 512, 3).on_paper()? }
+test "packed weights with more vectors than a group takes" { for format in PACKED { packed_case(format, 16, 256, 71).on_paper()? } }
+test "packed weights for one vector" { for format in PACKED { packed_case(format, 48, 768, 1).on_paper()? } }
+test "the steps for packed weights that --bench-cuda runs are right on the paper NVIDIA card" { for t in packed_cases() { t.on_paper()? } }
+
+/// For NVIDIA's own assembler to look at where `BLAMA_PTX` names a folder.
+test "the texts of the steps for packed weights" {
+    provide { std.sys.Host } {
+        let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
+        for format in PACKED { std.sys.write_text("$to/packed-${packed_name(format)}.ptx", packed_program(2048, format).text)? }
+    }
+}

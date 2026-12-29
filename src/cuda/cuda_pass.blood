@@ -97,6 +97,8 @@ priv fn Cuda.settle_in(mut c: Cuda, m: Model, d: [u8], batch: u64, room: u64, wh
     c.drop_splitter(by)?
     let talks: Vec<CudaTalk> = [c.new_talk(s, sliding, batch, room, whole)?]
     let weighers = c.weighers(sizes_of(s), s.hidden, rounds)?
+    for on in layers { for j in [on.looks.clone(), on.o.clone(), on.feeds.clone(), on.down.clone()] { c.learn(mut weighers, j, s.hidden)? } }
+    c.learn(mut weighers, out.clone(), s.hidden)?
     let lookers = c.lookers(Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: true, asks: 0, branching: false })?
     let h = Heading { head: s.head, keep: false, scaled: true, turned: false, apart: false, eps: s.eps }
     let steady = Steady {
@@ -120,7 +122,9 @@ priv fn sizes_of(s: Shape) -> Vec<(u64, u64)> {
 /// Has the weight step round vectors by `rounds` from now on.
 pub fn CudaModel.round_by(mut g: CudaModel, rounds: Bytes8) needs { Cudas } fails { GpuFailure } {
     g.c.use_here()?
-    g.weighers = g.c.weighers(sizes_of(g.shape), g.shape.hidden, rounds)?
+    let w = g.c.weighers(sizes_of(g.shape), g.shape.hidden, rounds)?
+    w.keep_usual(g.weighers)
+    g.weighers = move w
 }
 /// The programs of the weight step, for `use_weighers` to go back to.
 pub fn CudaModel.its_weighers(g: CudaModel) -> Weighers { g.weighers.clone() }
@@ -382,7 +386,7 @@ priv fn CudaModel.check_weights(mut g: CudaModel, d: [u8], j: Joined, parts: [Te
     for v in ends {
         for i in 0..parts.len() {
             for from in [0u64, parts[i].rows - rows] {
-                let t = Tensor { kind: .Q4_K, at: parts[i].at + from * (parts[i].cols / 256 * 144), cols: parts[i].cols, rows }
+                let t = Tensor { kind: parts[i].kind, at: parts[i].at + from * parts[i].stride(), cols: parts[i].cols, rows }
                 let want = mul(d, t, some[v % 8 * j.cols..(v % 8 + 1) * j.cols], 1)
                 let got = g.c.read_f32(g.work, (y + v * j.rows + j.first[i] + from) * 4, rows)?
                 let (off, all): (f64, f64) = (0.0, 0.0)

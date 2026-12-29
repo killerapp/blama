@@ -94,7 +94,7 @@ pub fn Group.shares(t: Group, r: Bytes8) -> u64 {
     2 * (t.rows() * 128 + t.vectors() * 256 + words)
 }
 
-priv fn four(mut k: Ptx) -> [Val; 4] { [k.word(), k.word(), k.word(), k.word()] }
+pub fn four(mut k: Ptx) -> [Val; 4] { [k.word(), k.word(), k.word(), k.word()] }
 
 /// Starts copy `nth` of block `block` to the half of shared memory that begins at `half`. With `after`, not before
 /// that is known.

@@ -8,7 +8,9 @@
 |---|---|
 | Muse Glimmer 1.5, Meta's INT4 file | Works with Ichor. This is what blama is made for |
 | The same with a LoRA on top, such as an uncensored one | Works with Ichor |
+| Muse Glimmer 1.5 from others, in Q4_K, Q5_K, Q6_K, Q8_0, BF16 or a mix | New in Ichor. Right answers on a simulated card only, never run on a real one |
 | Muse Glimmer 1.0 | Loads, tested far less |
+| Qwen 4 | Not yet. The model math runs on the processor and matches llama.cpp on a tiny model of made-up weights, and its tokenizer, chat format, split files and packed weights are written and tested. No command uses the math yet, it has not read a real file's weights, and nothing runs it on a graphics card |
 | Small Llama-style models, such as SmolLM2 | Work on the processor, not with Ichor. Good for tests; to use such models, take llama.cpp |
 | Everything else | Doesn't work: Llama 3.1 and later, mixture-of-experts models, and most families llama.cpp knows |
 

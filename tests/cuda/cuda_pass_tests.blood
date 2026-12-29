@@ -90,6 +90,9 @@ pub struct Pair { pub m: Model, pub d: Vec<u8>, pub g: CudaModel, pub f: Followe
 pub fn Pair.new(bent: bool = false) -> Pair needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
     let (m, d) = small_glimmer()
     if bent { m.bend_all() }
+    Pair.of(move m, move d)?
+}
+pub fn Pair.of(move m: Model, move d: Vec<u8>) -> Pair needs { Cudas, std.test.Asserts } fails { Fault, GpuFailure } {
     assert not_for_cuda(m, d) is .None
     let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 32, false, .Blocks(1))?
     // Little enough room in layers with a window that what they remember has to move.

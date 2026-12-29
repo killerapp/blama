@@ -144,6 +144,110 @@ priv fn has(v: std.json.Value, key: str) -> bool {
     false
 }
 
+/// A stretch of a Qwen 4 prompt. Special tokens spelled in it count only where `special` is true,
+/// which is never in what a person, a tool or an earlier reply wrote.
+pub struct Wording { pub text: str, pub special: bool }
+
+priv fn protocol(mut out: Vec<Wording>, text: str) { if text != "" { out.push(Wording { text: text.clone(), special: true }) } }
+priv fn wording_data(mut out: Vec<Wording>, text: str) { if text != "" { out.push(Wording { text: text.clone(), special: false }) } }
+
+/// Lays a conversation out as Qwen 4 was trained to see it, following the encoder published with the
+/// model (encoding_qwen4.py). No `effort` turns thinking off. The reply begins inside its thought,
+/// or right after an empty one. Pictures, and putting tool results in the order of their calls, are
+/// left out.
+pub fn qwen4_prompt(turns: Vec<Turn>, tools: Vec<Tool>, effort: Option<Effort>) -> Vec<Wording> fails { BadChat } {
+    let out: Vec<Wording> = []
+    // It was trained on no `medium`.
+    let how = match effort { .Some(e) => match e { .Low => "low", .Medium => "high", .High => "high", .Xhigh => "xhigh" }, .None => "off" }
+    protocol(mut out, "<|im_start|>system\n")
+    wording_data(mut out, "Reasoning effort is set to $how.")
+    if tools.len() > 0 {
+        protocol(mut out, "\n\n")
+        protocol(mut out, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+        for t in tools {
+            wording_data(mut out, "{\"type\": \"function\", \"function\": {\"name\": ${std.json.encode(t.name)}, \"description\": ${std.json.encode(t.about)}, \"parameters\": ${spaced(t.takes)}}}")
+            protocol(mut out, "\n")
+        }
+        protocol(mut out, "</tools>\n\nIf you choose to call a function, use exactly this format:\n")
+        protocol(mut out, "<tool_call>\n")
+        wording_data(mut out, "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n")
+        protocol(mut out, "</tool_call>")
+    }
+    protocol(mut out, "<|im_end|>\n")
+    for t in turns {
+        if t.role == "system" || t.role == "developer" || t.role == "user" {
+            protocol(mut out, "<|im_start|>${if t.role == "user" { "user" } else { "system" }}\n")
+            wording_data(mut out, t.content)
+            protocol(mut out, "<|im_end|>\n")
+        } else if t.role == "tool" {
+            protocol(mut out, "<|im_start|>tool\n")
+            wording_data(mut out, t.content)
+            protocol(mut out, "\n<|im_end|>\n")
+        } else if t.role == "assistant" {
+            protocol(mut out, "<|im_start|>assistant\n")
+            protocol(mut out, "<think>")
+            wording_data(mut out, t.thought.trim())
+            protocol(mut out, "</think>")
+            wording_data(mut out, t.content.trim())
+            for c in t.calls {
+                protocol(mut out, "<tool_call>\n")
+                let body = "<function=${c.name}>\n"
+                if c.args is .Object { keys, values } {
+                    for i in 0..keys.len() {
+                        let v = values.get(i)
+                        let text = match v { .Str { value } => value.clone(), _ => spaced(v) }
+                        body.push("<parameter=${keys.get(i)}>\n$text\n</parameter>\n")
+                    }
+                }
+                body.push("</function>\n")
+                wording_data(mut out, body)
+                protocol(mut out, "</tool_call>")
+            }
+            protocol(mut out, "<|im_end|>")
+            protocol(mut out, "\n")
+        } else {
+            fail BadChat { why: "no such speaker as ${t.role}" }
+        }
+    }
+    protocol(mut out, "<|im_start|>assistant\n")
+    protocol(mut out, "<think>")
+    if effort is .None { protocol(mut out, "</think>") }
+    out
+}
+
+/// The tokens of a prompt laid out in stretches, each cut on its own.
+pub fn wording_tokens(v: Vocab, stretches: Vec<Wording>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in stretches { for id in v.encode(s.text, false, s.special) { out.push(id) } }
+    out
+}
+
+/// Reads a tool call as Qwen 4 writes it between `<tool_call>` and `</tool_call>`, and answers its
+/// arguments as a JSON object. Answers nothing when it isn't a whole call.
+pub fn read_qwen_call(text: str, tool: Tool) -> Option<str> {
+    let start = text.find("<function=") catch { NotFound { .. } => return .None }
+    let end = std.text.find_from(text, "\n</function>", start) catch { NotFound { .. } => return .None }
+    let out = "{"
+    let at = start
+    while true {
+        let open = std.text.find_from(text, "\n<parameter=", at) catch { NotFound { .. } => break }
+        if open >= end { break }
+        let name_at = open + 12
+        let name_end = std.text.find_from(text, ">\n", name_at) catch { NotFound { .. } => return .None }
+        // The value may have any line in it but this one.
+        let value_end = std.text.find_from(text, "\n</parameter>", name_end + 1) catch { NotFound { .. } => return .None }
+        let name = text[name_at..name_end].clone()
+        let value = if value_end > name_end + 2 { text[name_end + 2..value_end].clone() } else { "" }
+        if out.len() > 1 { out.push(",") }
+        out.push("${std.json.encode(name)}:${read_value(tool.takes, name, value)}")
+        // Past the value, which may itself spell `</function>`.
+        at = value_end + 13
+        if at > end { end = std.text.find_from(text, "\n</function>", at) catch { NotFound { .. } => return .None } }
+    }
+    out.push("}")
+    .Some(out)
+}
+
 /// JSON with a space after every comma and colon, which is how the model saw it in training.
 priv fn spaced(v: std.json.Value) -> str {
     let out = ""
