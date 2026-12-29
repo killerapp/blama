@@ -129,6 +129,43 @@ pub fn keep_case(s: ichor.Heading, heads: u64, n: u64, second: bool) -> CudaCase
     CudaCase { program: ichor.heads_program(s), given: [.Words(bits_of(x)), .Words(bits_of(by)), .Words(bits_of(turn)), .Words(bits_of(v)), .Room(own * n / 2), .Room(own * n / 2)], counts: [stride.to_u32()], x: heads, y: n, out: if second { 5 } else { 4 }, want, slack: 5e-4, halves: true }
 }
 
+/// `join_ready_program`: with `about`, checks the rounded vector's scales and sums, and otherwise the vector itself.
+pub fn join_ready_case(width: u64, rounds: ichor.Bytes8, about: bool) -> CudaCase {
+    let c = join_case(width, 1, true, true)
+    // `join_case` shows some of the new vector only, so it is worked out again here.
+    let seed: u64 = 6
+    let (made, x) = (mixed_up(mut seed, width, 3.0), mixed_up(mut seed, width, 5.0))
+    let (after, before) = (mixed_up(mut seed, width, 2.0), mixed_up(mut seed, width, 2.0))
+    let k = unit_of(made, 1e-8)
+    let sums: Vec<f32> = [(x[i].to_f64() + made[i].to_f64() * k * after[i].to_f64()).to_f32() for i in 0..width]
+    let k = unit_of(sums, 1e-5)
+    let next: Vec<f32> = [(sums[i].to_f64() * k * before[i].to_f64()).to_f32() for i in 0..width]
+    rounding_too(move c, ichor.join_ready_program(width, 1e-8, 1e-5, rounds), next, rounds, about)
+}
+
+/// `both_heads_program`. Checks the queries, or with `keys` the keys.
+pub fn both_case(s: ichor.Heading, heads: u64, kv: u64, n: u64, keys: bool) -> CudaCase {
+    let seed: u64 = 19
+    let stride = (heads + kv) * s.head + 64
+    let (queries, by_q, turn) = (mixed_up(mut seed, stride * n, 3.0), mixed_up(mut seed, s.head, 2.0), some_turns(s.head, n))
+    let (own, by_k, values) = (mixed_up(mut seed, stride * n, 3.0), mixed_up(mut seed, s.head, 2.0), mixed_up(mut seed, stride * n, 3.0))
+    let want: Vec<(u64, f32)> = []
+    for t in 0..n {
+        let turns = turn[t * s.head..(t + 1) * s.head]
+        if keys {
+            let made = plain_heads(s, own[t * stride..t * stride + kv * s.head], by_k, turns)
+            for i in 0..made.len() { want.push((t * kv * s.head + i, made[i])) }
+        } else {
+            let made = plain_heads(s, queries[t * stride..t * stride + heads * s.head], by_q, turns)
+            for i in 0..made.len() { want.push((t * stride + i, made[i])) }
+        }
+    }
+    CudaCase {
+        program: ichor.both_heads_program(s), given: [.Words(bits_of(queries)), .Words(bits_of(by_q)), .Words(bits_of(turn)), .Words(bits_of(own)), .Words(bits_of(by_k)), .Words(bits_of(values)), .Room(kv * s.head * n / 2), .Room(kv * s.head * n / 2)],
+        counts: [stride.to_u32(), heads.to_u32(), kv.to_u32()], x: heads + kv, y: n, out: if keys { 6 } else { 0 }, want, slack: if keys { 5e-4 } else { 3e-6 }, halves: keys,
+    }
+}
+
 pub fn swish_case(width: u64, n: u64) -> CudaCase {
     let seed: u64 = 8
     let stride = width * 2
@@ -248,6 +285,8 @@ pub fn step_cases() -> Vec<CudaCase> {
         norm_case(6656, 2), norm_case(96, 3), rows_case(6656, 2), rows_case(512, 3), join_case(6656, 1, true, true), join_case(6656, 1, true, false), join_case(128, 3, false, true),
         heads_case(h, 3, 2), heads_case(ichor.Heading { apart: true, ..h }, 2, 2), heads_case(ichor.Heading { turned: false, ..h }, 2, 1), heads_case(ichor.Heading { head: 32, scaled: false, ..h }, 2, 2),
         keep_case(ichor.Heading { keep: true, ..h }, 2, 3, false), keep_case(ichor.Heading { keep: true, ..h }, 2, 3, true),
+        join_ready_case(6656, .Blocks(1), false), join_ready_case(6656, .Blocks(1), true), join_ready_case(512, .Blocks(2), true),
+        both_case(h, 4, 2, 2, false), both_case(h, 4, 2, 2, true),
         swish_case(1248, 2), finals_case(1184, 2),
         lists_case(9000, 1), lists_case(5000, TOPS), choose_case(9000, 1), choose_case(9000, TOPS),
         lower_case(1664, 16, 5, 2), lower_case(1664, 4, 3, 3), lower_case(256, 32, 1, 1), raise_case(16, 128, 5, 2), raise_case(4, 96, 18, 1), raise_case(32, 64, 1, 1),
@@ -255,4 +294,5 @@ pub fn step_cases() -> Vec<CudaCase> {
 }
 
 /// Choosing among as many tokens as Glimmer knows, the gate by itself, and unpacking tokens, for a real card.
-pub fn long_step_cases() -> Vec<CudaCase> { [swish_case(19968, 1), swish_case(19968, 16), swish_case(19968, 512), rows_case(6656, 1), rows_case(6656, 16), rows_case(6656, 512), lists_case(202048, TOPS), choose_case(202048, TOPS), lists_case(202048, 16), choose_case(202048, 16)] }
+/// The first five are a new token's small steps, apart and started as one.
+pub fn long_step_cases() -> Vec<CudaCase> { [join_case(6656, 1, true, true), join_ready_case(6656, .Blocks(1), false), heads_case(a_heading(), 32, 1), keep_case(ichor.Heading { keep: true, ..a_heading() }, 2, 1, false), both_case(a_heading(), 32, 2, 1, false), swish_case(19968, 1), swish_case(19968, 16), swish_case(19968, 512), rows_case(6656, 1), rows_case(6656, 16), rows_case(6656, 512), lists_case(202048, TOPS), choose_case(202048, TOPS), lists_case(202048, 16), choose_case(202048, 16)] }

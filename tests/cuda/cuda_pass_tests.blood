@@ -409,3 +409,24 @@ test "going back to a prompt after another one changes no bit on the paper NVIDI
         assert p.finish(12)? == want
     } }
 }
+
+test "starting small steps as one changes nothing in a pass" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        for bent in [false, true] {
+            let (one, two) = (Pair.new(bent)?, Pair.new(bent)?)
+            two.g.merged = false
+            let start: u64 = 0
+            // Prompts, which end in a last layer that does one token alone, and single tokens.
+            for (n, all) in [(20u64, false), (1, false), (1, true), (4, false), (1, false), (6, true), (1, false)] {
+                let ids = some_words(start, n)
+                let got = one.on_card(ids, start, all, false)?
+                let want = two.on_card(ids, start, all, false)?
+                assert got.len() == want.len()
+                for i in 0..got.len() { assert got[i].to_bits() == want[i].to_bits() }
+                start += n
+            }
+            // Fewer starts: a single token alone saves several in every layer.
+            assert one.f.runs + 40 < two.f.runs
+        }
+    } }
+}

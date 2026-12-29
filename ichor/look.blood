@@ -380,6 +380,39 @@ pub fn gather_program(s: Looks, lanes: u64) -> Program {
     let (parts, open, dst) = (k.address(0), k.address(1), k.address(2))
     let (pieces, lots, open_stride, dst_stride) = (k.count(3), k.count(4), k.count(5), k.count(6))
     let (me, h, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    k.gather_head(s, lanes, [parts, open, dst], [pieces, lots, open_stride, dst_stride], me, h, t)
+    k.done("putting attention together", lanes * s.head / 4, if lanes > 1 { 64 + s.head / 4 * 128 } else { 0 }, 3, 4)
+}
+
+/// `gather_program` for one new token, whose answers are rounded right away as `ready_program` would: one start for two.
+/// A group does two heads of 128 numbers, which make a block of 256. Takes what `gather_program` takes, and before the
+/// counts where `vectors`, `about`, `apart` and `columns` go. Half as many groups across as `gather_program`, one down.
+pub fn gather_ready_program(s: Looks, lanes: u64, rounds: Bytes8) -> Program {
+    assert (lanes == 1 || lanes == 8) && s.head == 128 && s.kv_heads * s.share % 2 == 0
+    let k = Ptx.new()
+    let (parts, open, dst) = (k.address(0), k.address(1), k.address(2))
+    let (vectors, about, apart, columns) = (k.address(3), k.address(4), k.address(5), k.address(6))
+    let (pieces, lots, open_stride, dst_stride) = (k.count(7), k.count(8), k.count(9), k.count(10))
+    let (me, block, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let first = k.times(block, 2, .Num(0))
+    for i: i64 in [0i64, 1] {
+        // The second head uses the room that the first one's threads may still be reading.
+        if i > 0 && lanes > 1 { k.meet() }
+        k.gather_head(s, lanes, [parts, open, dst], [pieces, lots, open_stride, dst_stride], me, k.add(first, .Num(i)), t)
+    }
+    k.meet()
+    // One warp does the block.
+    let idle = k.leap(k.asks("setp.ge.u32", [me, .Num(32)]), false)
+    let blocks = s.kv_heads * s.share / 2
+    k.ready_one(rounds, dst, vectors, about, apart, columns, me, block, blocks, blocks)
+    k.land(idle)
+    k.done("putting attention together and rounding", lanes * s.head / 4, if lanes > 1 { 64 + s.head / 4 * 128 } else { 0 }, 7, 4)
+}
+
+/// What a group of `gather_program` does: head `h` of token `t`.
+priv fn Ptx.gather_head(mut k: Ptx, s: Looks, lanes: u64, at_: [Val; 3], counts: [Val; 4], me: Val, h: Val, t: Val) {
+    let (parts, open, dst) = (at_[0], at_[1], at_[2])
+    let (pieces, lots, open_stride, dst_stride) = (counts[0], counts[1], counts[2], counts[3])
     let stage = k.stage()
     let quarter = (s.head / 4).to_i64()
     let lane = k.words("div.u32", [me, .Num(quarter)])
@@ -452,7 +485,6 @@ pub fn gather_program(s: Looks, lanes: u64) -> Program {
     // With several lanes, all have the answer, and the first writes it.
     let writes = k.asks("setp.eq.s32", [lane, .Num(0)])
     k.only(writes, "st.global.v4.f32 ${spot_text(to, 0)}, ${braced(blend)}")
-    k.done("putting attention together", lanes * s.head / 4, if lanes > 1 { 64 + s.head / 4 * 128 } else { 0 }, 3, 4)
 }
 
 /// How `n` new tokens look at what a layer remembers: which settings, how many warps' worth put an answer together,
@@ -479,12 +511,12 @@ pub fn looking(s: Looks, start: u64, window: u64, n: u64, sight: Option<Outlook>
 }
 
 /// Attention's programs on the card, for a model or a drafter.
-pub struct Lookers { priv s: Looks, priv kernels: Vec<(u64, bool, Kernel)>, priv gathers: Vec<(u64, u64, Kernel)> }
+pub struct Lookers { priv s: Looks, priv kernels: Vec<(u64, bool, Kernel)>, priv gathers: Vec<(u64, u64, Kernel)>, priv readying: Vec<(u64, u64, Kernel)> }
 
 /// Has them compiled. `s.asks` is 0, and `s.branching` doesn't matter here.
 pub fn Cuda.lookers(mut c: Cuda, s: Looks) -> Lookers needs { Cudas } fails { GpuFailure } {
     assert s.asks == 0
-    let all = Lookers { s, kernels: [], gathers: [] }
+    let all = Lookers { s, kernels: [], gathers: [], readying: [] }
     for asks: u64 in [16u64, 32, 64] {
         for branching in [false, true] {
             // Rounds of guesses are too small for so many.
@@ -496,14 +528,34 @@ pub fn Cuda.lookers(mut c: Cuda, s: Looks) -> Lookers needs { Cudas } fails { Gp
     all
 }
 
+/// Also has compiled what rounds the answers of a single token as it puts them together, where heads allow it: of 128
+/// numbers, and an even number of them.
+pub fn Cuda.lookers_ready(mut c: Cuda, mut all: Lookers, rounds: Bytes8) needs { Cudas } fails { GpuFailure } {
+    let s = all.s
+    if rounds == .Token || s.head != 128 || s.kv_heads * s.share % 2 != 0 { return }
+    for asks: u64 in [16u64, 32, 64] {
+        for lanes: u64 in [1u64, 8] { all.readying.push((asks, lanes, c.load(gather_ready_program(Looks { asks, ..s }, lanes, rounds))?)) }
+    }
+}
+
 /// Attention for `n` new tokens, from `queries` and `gates` to `answers`, all of them addresses. See `looking` for the rest.
 /// `parts` is `room` floats of working room.
-pub fn Cuda.look(mut c: Cuda, all: Lookers, queries: u64, gates: u64, answers: u64, keys: Span_, values: Span_, parts: u64, room: u64, start: u64, window: u64, n: u64, sight: Option<Outlook>, stride: u64, out: u64) needs { Cudas } fails { GpuFailure } {
+pub fn Cuda.look(mut c: Cuda, all: Lookers, queries: u64, gates: u64, answers: u64, keys: Span_, values: Span_, parts: u64, room: u64, start: u64, window: u64, n: u64, sight: Option<Outlook>, stride: u64, out: u64, then: Option<Places> = .None) -> bool needs { Cudas } fails { GpuFailure } {
     let how = looking(all.s, start, window, n, sight, stride, out, room)
     for (asks, branching, kernel) in all.kernels {
         if asks == how.asks && branching == how.branching { c.run(kernel, [queries, keys.at, values.at, parts], how.look, how.groups.0, how.groups.1)? }
     }
+    // With `then`, and the program for it, the one token's answers are rounded too, which the answer tells.
+    if then is .Some(to) && n == 1 {
+        for (asks, lanes, kernel) in all.readying {
+            if asks == how.asks && lanes == how.lanes {
+                c.run(kernel, [parts, gates, answers, to.vectors, to.about, to.apart, to.columns], how.gather, all.s.kv_heads * all.s.share / 2, 1)?
+                return true
+            }
+        }
+    }
     for (asks, lanes, kernel) in all.gathers {
         if asks == how.asks && lanes == how.lanes { c.run(kernel, [parts, gates, answers], how.gather, all.s.kv_heads * all.s.share, n)? }
     }
+    false
 }

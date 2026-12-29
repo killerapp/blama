@@ -233,6 +233,44 @@ pub fn ready_program(cols: u64, rounds: Bytes8, gated: bool, most: u64) -> Progr
     move k.done("${if gated { "gating, " } else { "" }}voting and rounding $cols numbers", 256, kept * most * 8, 5, 2)
 }
 
+/// What `ready_program` does for one vector, as the end of another step: rounds its blocks from `first` to before `end`,
+/// every `by`th, with the same results. A warp does a block and votes alone, for its largest number is the only vote
+/// there is. `x` is the address of the vector; the other addresses and `columns` are as `ready_program` takes them. All of
+/// a warp must come here together, with the same `first`.
+pub fn Ptx.ready_one(mut k: Ptx, rounds: Bytes8, x: Val, vectors: Val, about: Val, apart: Val, columns: Val, me: Val, first: Val, end: u64, by: u64) {
+    assert rounds != .Token
+    let kept = rounds.kept()
+    let lane = k.words("and.b32", [me, .Num(31)])
+    let column = k.first_column(lane)
+    let is_first = k.asks("setp.eq.u32", [lane, .Num(0)])
+    let block = k.words("mov.b32", [first])
+    let out = k.leap(k.asks("setp.ge.u32", [block, .Num(end.to_i64())]), false)
+    let turn = k.label()
+    let v = k.lane_of(k.reach(k.reach(x, block, 1024), column, 4), 0)
+    let won: Vec<Val> = []
+    for round in 0..kept {
+        let (top, place) = (k.reals("mov.f32", [.Float(0.0)]), k.words("mov.b32", [.Num(256)]))
+        for e: u64 in 0..8 {
+            let (size, c) = (k.reals("abs.f32", [v[e]]), k.add(column, .Num(beyond(e))))
+            let more = k.asks("setp.gt.f32", [size, top])
+            for w in won { more = k.asks("and.pred", [more, k.asks("setp.ne.u32", [c, w])]) }
+            k.op("selp.f32", top, [size, top, more])
+            k.op("selp.b32", place, [c, place, more])
+        }
+        let whole = k.all_of("max.f32", top)
+        let here = k.asks("setp.eq.f32", [top, whole])
+        let best = k.all_of("min.u32", k.words("selp.b32", [place, .Num(256), here]))
+        // Without a largest number, the first column.
+        won.push(k.words("selp.b32", [best, .Num(0), k.asks("setp.lt.u32", [best, .Num(256)])]))
+        k.only(is_first, "st.global.b32 ${spot_text(k.reach(columns, block, kept.to_i64() * 4), round.to_i64() * 4)}, ${won[round].text()}")
+    }
+    let into = Into { bytes: k.reach(k.reach(vectors, block, 256), lane, 8), about: k.reach(about, block, 8), apart: k.reach(apart, block, 4) }
+    k.round_block(rounds, v, column, won, .Num(0), is_first, into)
+    k.op("add.s32", block, [block, .Num(by.to_i64())])
+    k.again(turn, k.asks("setp.lt.u32", [block, .Num(end.to_i64())]))
+    k.land(out)
+}
+
 /// Counts the `most` votes at `stage + off` for places up to 255, where 256 is none. The most wins, and of places with
 /// equally many the first. Uses as much room again behind them. Everyone answers it, with `seat` one of the votes, and those
 /// with `writes` have one each.

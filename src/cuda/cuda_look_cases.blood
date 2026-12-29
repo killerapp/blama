@@ -61,8 +61,8 @@ pub fn look_case(s: ichor.Looks, start: u64, window: u64, n: u64, room: u64, few
     CudaCase { program: ichor.look_program(ichor.Looks { asks: how.asks, near: how.near, ..s }), given: [.Words(bits_of(q)), .Words(half_words(keys)), .Words(half_words(values)), .Room(how.room)], counts: how.look, x: how.groups.0, y: how.groups.1, out: 3, want, slack: 2e-3 }
 }
 
-/// The second step for `n` tokens and made-up findings of `pieces` pieces.
-pub fn gather_case(s: ichor.Looks, pieces: u64, n: u64) -> CudaCase {
+/// The second step for `n` tokens and made-up findings of `pieces` pieces. It checks some answers, or with `every` all.
+pub fn gather_case(s: ichor.Looks, pieces: u64, n: u64, every: bool = false) -> CudaCase {
     let seed: u64 = 16
     let (heads, one) = (s.kv_heads * s.share, s.head + 4)
     let (stride, lots) = (heads * s.head, (n * s.share + s.asks - 1) / s.asks)
@@ -71,14 +71,15 @@ pub fn gather_case(s: ichor.Looks, pieces: u64, n: u64) -> CudaCase {
     for i in 0..found.len() / one { found[i * one + 1] = found[i * one + 1].abs() + 1.0 }
     let gates = mixed_up(mut seed, stride * n, 5.0)
     let want: Vec<(u64, f32)> = []
-    for c in 0..std.num.min(heads * n, 24) {
-        let (t, h) = (c * 5 % n, c * 3 % heads)
+    let places: Vec<u64> = if every { [j for j in 0..s.head] } else { [0, 5, 66, 127] }
+    for c in 0..std.num.min(heads * n, if every { heads * n } else { 24 }) {
+        let (t, h) = if every { (c / heads, c % heads) } else { (c * 5 % n, c * 3 % heads) }
         let i = t * s.share + h % s.share
         let from = ((h / s.share * lots + i / s.asks) * pieces * s.asks + i % s.asks) * one
         let (top, all): (f64, f64) = (-1e38, 0.0)
         for p in 0..pieces { top = std.num.max(top, found[from + p * s.asks * one].to_f64()) }
         for p in 0..pieces { let at = from + p * s.asks * one; all += std.f64.exp(found[at].to_f64() - top) * found[at + 1].to_f64() }
-        for j in [0u64, 5, 66, 127] {
+        for j in places.clone() {
             let sum: f64 = 0.0
             for p in 0..pieces { let at = from + p * s.asks * one; sum += std.f64.exp(found[at].to_f64() - top) * found[at + 4 + j].to_f64() }
             let to = (t * heads + h) * s.head + j
@@ -86,6 +87,16 @@ pub fn gather_case(s: ichor.Looks, pieces: u64, n: u64) -> CudaCase {
         }
     }
     CudaCase { program: ichor.gather_program(s, if pieces == 1 { 1 } else { 8 }), given: [.Words(bits_of(found)), .Words(bits_of(gates)), .Room(stride * n)], counts: [pieces.to_u32(), lots.to_u32(), stride.to_u32(), stride.to_u32()], x: heads, y: n, out: 2, want, slack: 1e-5 }
+}
+
+/// `gather_ready_program`, for one token. With `about`, checks the rounded answers' scales and sums.
+pub fn gather_ready_case(s: ichor.Looks, pieces: u64, about: bool) -> CudaCase {
+    let c = gather_case(s, pieces, 1, true)
+    // Every answer of the one token, in order.
+    let made: Vec<f32> = [w.1 for w in c.want.clone()]
+    c.x = s.kv_heads * s.share / 2
+    c.y = 1
+    rounding_too(move c, ichor.gather_ready_program(s, if pieces == 1 { 1 } else { 8 }, .Blocks(1)), made, .Blocks(1), about)
 }
 
 priv fn glimmers(asks: u64, branching: bool) -> ichor.Looks { ichor.Looks { head: 128, kv_heads: 2, share: 16, asks, branching, gated: true } }
@@ -97,6 +108,7 @@ pub fn look_cases() -> Vec<CudaCase> {
         look_case(small, 200, 0, 1, 4224, 4), look_case(ichor.Looks { asks: 0, ..small }, 200, 150, 9, 100000, 24), look_case(ichor.Looks { asks: 32, ..small }, 100, 80, ichor.CUDA_ROUND, 100000, 48), look_case(ichor.Looks { asks: 32, branching: false, ..small }, 100, 80, 20, 16896, 24),
         look_case(ichor.Looks { asks: 64, branching: false, ..small }, 100, 80, 40, 100000, 48), look_case(ichor.Looks { asks: 32, branching: false, near: true, ..small }, 150, 0, 20, 100000, 24),
         gather_case(small, 1, 3), gather_case(small, 40, 3), gather_case(ichor.Looks { asks: 32, gated: false, ..small }, 5, 9),
+        gather_ready_case(small, 1, false), gather_ready_case(small, 40, false), gather_ready_case(small, 40, true),
     ]
 }
 /// Glimmer's own sizes, to time one layer's attention on a real card: one token and rounds of 16 and 32 in a layer with a window and
@@ -110,6 +122,6 @@ pub fn long_look_cases() -> Vec<CudaCase> {
         look_case(glimmers(32, false), 4000, 2048, 512, room, 6), look_case(glimmers(32, false), 12000, 0, 512, room, 6),
         look_case(ichor.Looks { near: true, ..glimmers(32, false) }, 4000, 2048, 512, room, 6), look_case(ichor.Looks { near: true, ..glimmers(32, false) }, 12000, 0, 512, room, 6),
         look_case(glimmers(64, false), 4000, 2048, 512, room, 6), look_case(glimmers(64, false), 12000, 0, 512, room, 6),
-        gather_case(glimmers(16, true), 32, 1), gather_case(glimmers(32, true), 16, 16), gather_case(glimmers(32, false), 1, 512),
+        gather_case(glimmers(16, true), 32, 1), gather_ready_case(glimmers(16, true), 32, false), gather_case(glimmers(32, true), 16, 16), gather_case(glimmers(32, false), 1, 512),
     ]
 }
