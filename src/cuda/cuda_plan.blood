@@ -199,19 +199,28 @@ pub fn turned_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8) -> Cu
     c
 }
 
+/// Other shapes of group for one token, to time beside the 1 by 8 that `weigh_plan` starts. One token waits for the card's memory
+/// and not for arithmetic, and only a run on a card shows which shape asks for the weights fastest. None of these is used yet. Shapes
+/// with 1,024 threads are left out, since a thread then has too few registers.
+pub fn one_token_sheets() -> Vec<ichor.Sheet> {
+    [ichor.Sheet { wide: 1, down: down, parts: parts } for (down, parts) in [(1u64, 4u64), (1, 16), (2, 8), (4, 4)]]
+}
+
 /// Small weight steps, for the pretend card and to begin with on a real one.
 pub fn weigh_cases() -> Vec<CudaCase> {
     let all: Vec<CudaCase> = []
     for rounds in [ichor.Bytes8.Blocks(1), .Token] {
         for count: u64 in [1u64, 16, 32, 40] { all.push(weigh_case(40, 768, count, rounds)) }
         for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] { all.push(weigh_case(g.rows() + 10, 768, g.vectors() + 3, rounds, .Some(.Read(g)))) }
+        // More columns than the most parts, so that every warp takes several turns.
+        for s in one_token_sheets() { all.push(weigh_case(s.rows() + 10, 8448, 1, rounds, .Some(.Few(s)))) }
     }
     all
 }
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 23
+pub const WEIGH_TIMINGS: u64 = 27
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
@@ -234,6 +243,8 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         19 => weigh_case(rows, cols, 1024, one), 20 => weigh_case(rows, cols, 1024, one, .Some(.Read(ichor.SMALL))),
         // Whether fetching weights holds reading back. Turned round, 128 cores work on 128 different sets of rows at once instead of 8, and all
         // weights go by before a set comes up again. The last has so few weights (29 MB) that they stay in a 4090's cache of 72 MB.
-        21 => turned_case(rows, cols, 2048, one), _ => weigh_case(8192, cols, 2048, one),
+        21 => turned_case(rows, cols, 2048, one), 22 => weigh_case(8192, cols, 2048, one),
+        // One token in other shapes. Compare with case 9.
+        _ => weigh_case(rows, cols, 1, one, .Some(.Few(one_token_sheets()[nth - 23]))),
     }
 }
