@@ -1,0 +1,65 @@
+namespace ichor
+
+// Which of the weight steps to start, for so many rows and vectors on a card of so many cores.
+
+// Which of the weight steps for NVIDIA cards to start, and samples with known answers to check them with.
+
+/// A program of few.blood or read.blood.
+@derive(Copy, Eq)
+pub enum Weigh { Few(Sheet), Read(Group) }
+
+pub fn Weigh.program(w: Weigh, cols: u64, rounds: Bytes8) -> Program {
+    match w { .Few(s) => few_program(cols, rounds, s), .Read(g) => read_program(cols, rounds, g) }
+}
+
+/// `x` by `y` groups of a program, for rows `from` to `to`.
+@derive(Copy)
+pub struct Launch { pub weigh: Weigh, pub from: u64, pub to: u64, pub x: u64, pub y: u64 }
+
+/// The counts that a program takes. All take the same addresses: weights, scales, vectors, about, apart, columns, results.
+pub fn Launch.counts(p: Launch, rows: u64, count: u64) -> Vec<u32> {
+    match p.weigh { .Few(_) => [rows.to_u32(), count.to_u32()], .Read(_) => [rows.to_u32(), p.from.to_u32(), p.to.to_u32(), count.to_u32()] }
+}
+
+/// How many vectors there has to be room for in a batch of `count`. A group reads all it could make results of, though
+/// what is in the others doesn't matter.
+pub fn padded_vectors(count: u64) -> u64 { std.num.max((count + 31) / 32 * 32, 128) }
+
+/// For a card whose groups can't share as much as `LARGE` takes.
+pub const MIDDLE: Group = Group { tall: 4, wide: 2, down: 2, across: 4 }
+
+fn reading(g: Group, from: u64, to: u64, count: u64) -> Launch {
+    Launch { weigh: .Read(g), from, to, x: (count + g.vectors() - 1) / g.vectors(), y: (to - from + g.rows() - 1) / g.rows() }
+}
+
+/// All rows with the same program.
+fn launch_of(w: Weigh, rows: u64, count: u64) -> Launch {
+    match w {
+        .Read(g) => reading(g, 0, rows, count)
+        .Few(s) => Launch { weigh: w, from: 0, to: rows, x: (count + s.vectors() - 1) / s.vectors(), y: (rows + s.rows() - 1) / s.rows() }
+    }
+}
+
+/// What to start, one after the other, to multiply `rows` rows, at least 16, by `count` vectors, on a card with so many `cores`
+/// whose groups can share `shared` bytes. The shapes and where they change are those ninfer's authors timed on an
+/// RTX 4090 (docs/maintainer/muse-int4-linear.md there). `--bench-cuda` times blama's programs in these shapes.
+pub fn weigh_plan(rows: u64, count: u64, cores: u64, shared: u64, rounds: Bytes8) -> Vec<Launch> {
+    assert rows >= 16 && count > 0
+    if count < 200 || rows < 64 {
+        let s = if count <= 8 { Sheet { wide: 1, down: 1, parts: 8 } } else if count <= 16 { Sheet { wide: 2, down: 1, parts: 8 } }
+            else if count <= 32 { Sheet { wide: 4, down: 1, parts: 4 } } else if rows >= 2048 { Sheet { wide: 4, down: 8, parts: 1 } } else { Sheet { wide: 4, down: 4, parts: 1 } }
+        return [launch_of(.Few(s), rows, count)]
+    }
+    let big = if LARGE.shares(rounds) <= shared { LARGE } else { MIDDLE }
+    let one = reading(big, 0, rows, count)
+    let groups = one.x * one.y
+    // A core does one large group at a time. With few of them, small ones keep more cores busy.
+    if rows < big.rows() || groups * 2 <= cores { return [reading(SMALL, 0, rows, count)] }
+    // The last round of groups would leave at least half of the cores idle, so its rows are done in small ones.
+    let over = groups % cores
+    if groups > cores && over != 0 && over * 2 <= cores && over % one.x == 0 {
+        let head = (one.y - over / one.x) * big.rows()
+        if rows - head >= SMALL.rows() { return [reading(big, 0, head, count), reading(SMALL, head, rows, count)] }
+    }
+    [one]
+}

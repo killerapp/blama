@@ -1,4 +1,4 @@
-namespace blama
+namespace ichor
 
 // Attention on NVIDIA cards, as programs that ptx.blood writes. It takes two steps, as glimpse.comp and gather.comp
 // do: groups of threads each look at a piece of what is remembered for several queries at once, and then what they

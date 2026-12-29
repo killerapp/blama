@@ -1,0 +1,34 @@
+namespace ichor
+
+/// The ggml tensor formats blama reads.
+@derive(Copy, Eq)
+pub enum Kind { F32, F16, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, BF16 }
+
+pub fn Kind.from_ggml(t: u32) -> Option<Kind> {
+    match t {
+        0 => .Some(.F32), 1 => .Some(.F16), 2 => .Some(.Q4_0), 3 => .Some(.Q4_1), 6 => .Some(.Q5_0),
+        8 => .Some(.Q8_0), 12 => .Some(.Q4_K), 13 => .Some(.Q5_K), 14 => .Some(.Q6_K), 30 => .Some(.BF16), _ => .None,
+    }
+}
+
+/// Weights per block.
+pub fn Kind.span(k: Kind) -> u64 {
+    match k { .F32 | .F16 | .BF16 => 1, .Q4_0 | .Q4_1 | .Q5_0 | .Q8_0 => 32, .Q4_K | .Q5_K | .Q6_K => 256 }
+}
+
+/// Bytes per block.
+pub fn Kind.size(k: Kind) -> u64 {
+    match k { .F32 => 4, .F16 | .BF16 => 2, .Q4_0 => 18, .Q4_1 => 20, .Q5_0 => 22, .Q8_0 => 34, .Q4_K => 144, .Q5_K => 176, .Q6_K => 210 }
+}
+
+/// A weight matrix inside the mapped file: `rows` rows of `cols` weights.
+@derive(Copy)
+pub struct Tensor { pub kind: Kind, pub at: u64, pub cols: u64, pub rows: u64 }
+
+pub fn Tensor.stride(t: Tensor) -> u64 { t.cols / t.kind.span() * t.kind.size() }
+
+pub fn Tensor.size(t: Tensor) -> u64 { t.stride() * t.rows }
+
+pub fn Kind.ggml(k: Kind) -> u32 {
+    match k { .F32 => 0, .F16 => 1, .Q4_0 => 2, .Q4_1 => 3, .Q5_0 => 6, .Q8_0 => 8, .Q4_K => 12, .Q5_K => 13, .Q6_K => 14, .BF16 => 30 }
+}

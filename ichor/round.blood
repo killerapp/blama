@@ -1,4 +1,4 @@
-namespace blama
+namespace ichor
 
 // Rounds vectors to 8 bits for the weight steps on NVIDIA cards, in the two ways `Bytes8` has and in the order that
 // `place_of` tells.

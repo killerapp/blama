@@ -15,12 +15,12 @@ priv fn about(got: Vec<f32>, want: Vec<f32>) -> bool {
     true
 }
 
-priv fn tiny_mamba() -> Sizes { Sizes { inner: 384, state: 32, groups: 2, heads: 6 } }
+priv fn tiny_mamba() -> ichor.MambaSizes { ichor.MambaSizes { inner: 384, state: 32, groups: 2, heads: 6 } }
 
 test "the Mamba convolution is right on the paper NVIDIA card" {
     let (channels, taps, n): (u64, u64, u64) = (tiny_mamba().channels(), 4, 3)
     let (line, weights, bias) = (scattered((n + taps - 1) * channels, 1, 2.0), scattered(channels * taps, 2, 0.6), scattered(channels, 3, 0.5))
-    let p = conv_program(channels, taps)
+    let p = ichor.conv_program(channels, taps)
     let card = PtxCard.new(p.text)?
     let out = card.room(n * channels * 4)
     let at = [card.give_floats(line), card.give_floats(weights), card.give_floats(bias), out]
@@ -37,9 +37,9 @@ test "the Mamba state and its norms are right on the paper NVIDIA card" {
     for i in 0..z.heads { decay.push(0.0 - 0.4 - i.to_f32() * 0.3) }
     let before = scattered(z.inner * z.state, 8, 0.5)
     let state = before.clone()
-    let want = z.scan(smooth.view_of(), made.view_of(), bias.view_of(), decay.view_of(), through.view_of(), mut state, n)
+    let want = scan_state(z, smooth.view_of(), made.view_of(), bias.view_of(), decay.view_of(), through.view_of(), mut state, n)
 
-    let p = scan_program(z)
+    let p = ichor.scan_program(z)
     let card = PtxCard.new(p.text)?
     let (kept, out) = (card.give_floats(before), card.room(n * z.inner * 4))
     let at = [card.give_floats(smooth), card.give_floats(made), card.give_floats(bias), card.give_floats(decay), card.give_floats(through), kept, out, n]
@@ -50,7 +50,7 @@ test "the Mamba state and its norms are right on the paper NVIDIA card" {
     let part = z.inner / z.groups
     let by = scattered(z.inner, 9, 1.5)
     for i in 0..n * z.groups { rms_norm(mut want.items.slice_mut(i * part, (i + 1) * part), by[i % z.groups * part..(i % z.groups + 1) * part], 1e-5) }
-    let norm = group_norm_program(z, 1e-5)
+    let norm = ichor.group_norm_program(z, 1e-5)
     let next = PtxCard.new(norm.text)?
     let data = next.give_floats(card.floats(out, n * z.inner)?)
     let weights = next.give_floats(by)
@@ -62,9 +62,9 @@ test "the Mamba state and its norms are right on the paper NVIDIA card" {
 test "the Mamba programs' texts" {
     provide { std.sys.Host } {
         let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
-        let z = Sizes { inner: 7680, state: 128, groups: 8, heads: 96 }
+        let z = ichor.MambaSizes { inner: 7680, state: 128, groups: 8, heads: 96 }
         let n: u64 = 0
-        for p in [conv_program(z.channels(), 4), scan_program(z), group_norm_program(z, 1e-5)] {
+        for p in [ichor.conv_program(z.channels(), 4), ichor.scan_program(z), ichor.group_norm_program(z, 1e-5)] {
             std.sys.write_text("$to/mamba-$n.ptx", p.text)?
             n += 1
         }

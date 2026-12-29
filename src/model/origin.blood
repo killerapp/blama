@@ -17,7 +17,7 @@ priv const PEEK: u64 = 1024
 /// seconds at every start. A file that was trained further, or had something taken out of it, differs in
 /// most matrices. Names and chat templates don't count.
 pub fn Model.mark(m: Model, d: [u8]) -> u64 {
-    let all: Vec<Tensor> = [m.embed]
+    let all: Vec<ichor.Tensor> = [m.embed]
     for y in m.layers {
         for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down] { all.push(t) }
         if y.attn_gate is .Some(t) { all.push(t) }

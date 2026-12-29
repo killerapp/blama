@@ -4,7 +4,7 @@ namespace blama
 
 /// The programs for a model's LoRAs, by columns and rows, the LoRAs' weights as they are in `Model.extra`, and room for what lies
 /// between their halves.
-pub struct Benders { priv lower: Vec<(u64, u64, Kernel)>, priv raise: Vec<(u64, u64, Kernel)>, priv weights: Span_, priv small: Span_ }
+pub struct Benders { priv lower: Vec<(u64, u64, ichor.Kernel)>, priv raise: Vec<(u64, u64, ichor.Kernel)>, priv weights: ichor.Span_, priv small: ichor.Span_ }
 
 /// Whether they can do this one. Their halves are 32-bit floats already.
 pub fn bends_well(b: Bend) -> bool { b.a.kind == .F32 && b.b.kind == .F32 && b.a.cols % 4 == 0 && b.b.rows % 4 == 0 && (b.a.rows == 4 || b.a.rows % 16 == 0) && b.a.at % 16 == 0 && b.b.at % 16 == 0 }
@@ -21,7 +21,7 @@ priv fn Model.bend_room(m: Model, batch: u64) -> u64 {
 pub fn Model.bend_size(m: Model, batch: u64) -> u64 { let room = m.bend_room(batch); if room == 0 { 0 } else { room * 4 + m.extra.len() } }
 
 /// Gets ready for `m`'s LoRAs, if it has any, and up to `batch` vectors at once.
-pub fn Cuda.benders(mut c: Cuda, m: Model, batch: u64) -> Vec<Benders> needs { Cudas } fails { GpuFailure } {
+pub fn benders(mut c: ichor.Cuda, m: Model, batch: u64) -> Vec<Benders> needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let room = m.bend_room(batch)
     if room == 0 { return [] }
     let w = Benders { lower: [], raise: [], weights: c.span(m.extra.len())?, small: c.span(room * 4)? }
@@ -29,20 +29,20 @@ pub fn Cuda.benders(mut c: Cuda, m: Model, batch: u64) -> Vec<Benders> needs { C
     for y in m.layers { for b in y.bends {
         let known = false
         for (cols, rows, _) in w.lower { if cols == b.a.cols && rows == b.a.rows { known = true } }
-        if !known { w.lower.push((b.a.cols, b.a.rows, c.load(lower_program(b.a.cols, b.a.rows))?)) }
+        if !known { w.lower.push((b.a.cols, b.a.rows, c.load(ichor.lower_program(b.a.cols, b.a.rows))?)) }
         known = false
         for (cols, rows, _) in w.raise { if cols == b.b.cols && rows == b.b.rows { known = true } }
-        if !known { w.raise.push((b.b.cols, b.b.rows, c.load(raise_program(b.b.cols, b.b.rows))?)) }
+        if !known { w.raise.push((b.b.cols, b.b.rows, c.load(ichor.raise_program(b.b.cols, b.b.rows))?)) }
     } }
     [move w]
 }
 
 /// Adds what the LoRAs of layer `y` make of the `n` vectors at `x`, which are `stride` floats apart. `parts` are the matrices
 /// that were multiplied by these, each with the address of its first result. Results are `out` floats apart.
-pub fn Cuda.bend(mut c: Cuda, all: Vec<Benders>, y: Layer, parts: [(Spot, u64)], x: u64, stride: u64, out: u64, n: u64) needs { Cudas } fails { GpuFailure } {
+pub fn bend(mut c: ichor.Cuda, all: Vec<Benders>, y: Layer, parts: [(Spot, u64)], x: u64, stride: u64, out: u64, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     if y.bends.len() == 0 { return }
     let w = all.get_view(0)
-    let .Some(w) = w else { fail GpuFailure { what: "a LoRA that the card wasn't told about" } }
+    let .Some(w) = w else { fail ichor.GpuFailure { what: "a LoRA that the card wasn't told about" } }
     for (part, to) in parts { for b in y.bends {
         if b.part != part { continue }
         let cut = bend_parts(b.a.cols, n)

@@ -1,32 +1,5 @@
 namespace blama
 
-/// The ggml tensor formats this engine reads.
-@derive(Copy, Eq)
-pub enum Kind { F32, F16, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, BF16 }
-
-pub fn Kind.from_ggml(t: u32) -> Option<Kind> {
-    match t {
-        0 => .Some(.F32), 1 => .Some(.F16), 2 => .Some(.Q4_0), 3 => .Some(.Q4_1), 6 => .Some(.Q5_0),
-        8 => .Some(.Q8_0), 12 => .Some(.Q4_K), 13 => .Some(.Q5_K), 14 => .Some(.Q6_K), 30 => .Some(.BF16), _ => .None,
-    }
-}
-
-/// Weights per block.
-pub fn Kind.span(k: Kind) -> u64 {
-    match k { .F32 | .F16 | .BF16 => 1, .Q4_0 | .Q4_1 | .Q5_0 | .Q8_0 => 32, .Q4_K | .Q5_K | .Q6_K => 256 }
-}
-
-/// Bytes per block.
-pub fn Kind.size(k: Kind) -> u64 {
-    match k { .F32 => 4, .F16 | .BF16 => 2, .Q4_0 => 18, .Q4_1 => 20, .Q5_0 => 22, .Q8_0 => 34, .Q4_K => 144, .Q5_K => 176, .Q6_K => 210 }
-}
-
-/// A weight matrix inside the mapped file: `rows` rows of `cols` weights.
-@derive(Copy)
-pub struct Tensor { pub kind: Kind, pub at: u64, pub cols: u64, pub rows: u64 }
-
-pub fn Tensor.stride(t: Tensor) -> u64 { t.cols / t.kind.span() * t.kind.size() }
-
 @inline priv fn half(d: [u8], at: u64) -> f32 {
     std.f16.from_bits(d[at].to_u16() | (d[at + 1].to_u16() << 8)).to_f32()
 }
@@ -307,7 +280,7 @@ priv fn row_f32(w: [u8], x: [f32]) -> f32 {
 }
 
 /// One weight row times quantized vector `v` of `x`.
-pub fn dot_row(kind: Kind, w: [u8], cols: u64, x: Steps, v: u64) -> f32 {
+pub fn dot_row(kind: ichor.Kind, w: [u8], cols: u64, x: Steps, v: u64) -> f32 {
     let blocks = cols / kind.span()
     let q = x.q[v * cols..(v + 1) * cols]
     let sums = x.sums[v * cols / 16..(v + 1) * cols / 16]
@@ -325,7 +298,7 @@ pub fn dot_row(kind: Kind, w: [u8], cols: u64, x: Steps, v: u64) -> f32 {
 }
 
 /// Row `r` of `t` as plain numbers.
-pub fn read_row(d: [u8], t: Tensor, r: u64, mut out: Vec<f32>) {
+pub fn read_row(d: [u8], t: ichor.Tensor, r: u64, mut out: Vec<f32>) {
     let base = t.at + r * t.stride()
     let w = d[base..base + t.stride()]
     // These two are read while a card waits, so they get faster ways of their own.
@@ -434,7 +407,7 @@ priv fn row_bf16(w: [u8], mut out: [f32]) {
 priv const SOLO: u64 = 250_000
 
 /// Fills `out` with rows `first..` of `t` times each of the `n` vectors, row by row.
-priv fn fill_rows(d: [u8], t: Tensor, x: [f32], steps: Steps, n: u64, first: u64, mut out: [f32]) {
+priv fn fill_rows(d: [u8], t: ichor.Tensor, x: [f32], steps: Steps, n: u64, first: u64, mut out: [f32]) {
     let stride = t.stride()
     let row: Vec<f32> = []
     for i in 0..out.len() / n {
@@ -449,7 +422,7 @@ priv fn fill_rows(d: [u8], t: Tensor, x: [f32], steps: Steps, n: u64, first: u64
 }
 
 /// `x` holds `n` vectors of `t.cols`; answers `n` vectors of `t.rows`, rows split over threads.
-pub fn mul(d: [u8], t: Tensor, x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+pub fn mul(d: [u8], t: ichor.Tensor, x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let steps = Steps.new()
     if t.kind.span() > 1 { steps.push(x, t.kind.span()) }
     let flip: Vec<f32> = Vec.filled(t.rows * n, 0.0)

@@ -85,11 +85,11 @@ test "a reading's neighbours read something else, and are as long" {
 }
 
 test "conversations side by side are read to the end, and what is wrong is forgotten each time" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let p = Pair.new()?
         let mem = Memory.new(p.m)
         // Nobody does what this card is told, so all scores are zeros, but each step goes on from the right place.
-        mem.cuda = [CudaModel.open(Cuda.on_paper(), p.m, p.d, 128, 32, false, .Token)?]
+        mem.cuda = [CudaModel.open(ichor.Cuda.on_paper(), p.m, p.d, 128, 32, false, .Token)?]
         for who: u64 in 1..3 { assert mem.cuda[0].open_talk(8)? == who }
         let ids = some_words(5, 130)
         for people in [1u64, 3] {

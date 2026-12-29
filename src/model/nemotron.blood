@@ -7,7 +7,7 @@ namespace blama
 
 /// One Mamba-2 layer. `heads` groups of `inner / heads` channels share a step size; `groups` share B and C.
 pub struct Mamba {
-    pub read: Tensor, pub conv: Tensor, pub out: Tensor
+    pub read: ichor.Tensor, pub conv: ichor.Tensor, pub out: ichor.Tensor
     pub conv_bias: Vec<f32>, pub step_bias: Vec<f32>
     /// How fast a head forgets (below zero), and how much of its input goes straight through.
     pub decay: Vec<f32>, pub through: Vec<f32>
@@ -16,8 +16,8 @@ pub struct Mamba {
 
 pub enum Block {
     Recurrent(Mamba),
-    Attend { q: Tensor, k: Tensor, v: Tensor, o: Tensor },
-    Feed { up: Tensor, down: Tensor },
+    Attend { q: ichor.Tensor, k: ichor.Tensor, v: ichor.Tensor, o: ichor.Tensor },
+    Feed { up: ichor.Tensor, down: ichor.Tensor },
 }
 
 pub struct Hybrid {
@@ -56,7 +56,7 @@ priv fn table(f: Reader, d: [u8], name: str, count: u64) -> Vec<f32> fails { Uns
     out
 }
 
-priv fn shaped(f: Reader, d: [u8], name: str, cols: u64, rows: u64) -> Tensor fails { Unsupported } {
+priv fn shaped(f: Reader, d: [u8], name: str, cols: u64, rows: u64) -> ichor.Tensor fails { Unsupported } {
     let t = f.need(d, name)?
     if t.cols != cols || t.rows != rows { fail Unsupported { what: "the shape of $name" } }
     t
@@ -113,16 +113,6 @@ pub fn Hybrid.fresh(h: Hybrid) -> Vec<Trace> {
     out
 }
 
-/// The sizes of a Mamba-2 layer. `state` numbers are remembered for each of `inner` channels.
-@derive(Copy, Eq)
-pub struct Sizes { pub inner: u64, pub state: u64, pub groups: u64, pub heads: u64 }
-
-pub fn Hybrid.sizes(h: Hybrid) -> Sizes { Sizes { inner: h.inner, state: h.state, groups: h.groups, heads: h.heads } }
-/// What the convolution mixes: the channels, then B and C for every group.
-pub fn Sizes.channels(z: Sizes) -> u64 { z.inner + 2 * z.groups * z.state }
-/// What `ssm_in` makes of a token: the gate, the channels and a step size for every head.
-pub fn Sizes.wide(z: Sizes) -> u64 { z.inner + z.channels() + z.heads }
-
 /// The convolution over each of `n` tokens and the `taps - 1` before it, channel by channel, then SiLU. `line` has the
 /// earlier rows and then the tokens', and `weights` the taps of one channel after the other, oldest first.
 pub fn convolve(line: [f32], weights: [f32], bias: [f32], n: u64) -> Vec<f32> {
@@ -141,7 +131,7 @@ pub fn convolve(line: [f32], weights: [f32], bias: [f32], n: u64) -> Vec<f32> {
 
 /// The state takes one token after the other: what it was fades, and the token is written in through B. C reads it.
 /// `smooth` is what `convolve` made and `made` what `ssm_in` did. Answers the gated output, before its norm.
-pub fn Sizes.scan(z: Sizes, smooth: [f32], made: [f32], step_bias: [f32], decay: [f32], through: [f32], mut state: Vec<f32>, n: u64) -> Vec<f32> {
+pub fn scan_state(z: ichor.MambaSizes, smooth: [f32], made: [f32], step_bias: [f32], decay: [f32], through: [f32], mut state: Vec<f32>, n: u64) -> Vec<f32> {
     let (channels, wide, per) = (z.channels(), z.wide(), z.inner / z.heads)
     let got: Vec<f32> = Vec.filled(n * z.inner, 0.0)
     for t in 0..n {
@@ -186,7 +176,7 @@ priv fn Hybrid.recur(h: Hybrid, d: [u8], y: Mamba, a: [f32], n: u64, mut kept: T
     for t in 0..n { line.append_copy(std.slice.to_vec(all[t * wide + h.inner..t * wide + h.inner + channels])) }
     let smooth = convolve(line.view_of(), weights.view_of(), y.conv_bias.view_of(), n)
     kept.tail = std.slice.to_vec(line[n * channels..(n + back) * channels])
-    let got = h.sizes().scan(smooth.view_of(), all.view_of(), y.step_bias.view_of(), y.decay.view_of(), y.through.view_of(), mut kept.state, n)
+    let got = scan_state(ichor.MambaSizes { inner: h.inner, state: h.state, groups: h.groups, heads: h.heads }, smooth.view_of(), all.view_of(), y.step_bias.view_of(), y.decay.view_of(), y.through.view_of(), mut kept.state, n)
     let part = h.inner / h.groups
     for p in 0..n * h.groups { rms_norm(mut got.items.slice_mut(p * part, (p + 1) * part), y.norm[p % h.groups * part..(p % h.groups + 1) * part], h.norm_eps) }
     mul(d, y.out, got, n)

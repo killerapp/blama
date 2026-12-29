@@ -30,8 +30,8 @@ test "guesses that came true move side by side on the paper NVIDIA card" {
 }
 
 /// Every word of a token's keys is its place in the conversation, and of its values that and a lot more.
-priv fn Cuda.play(mut c: Cuda, mut p: CudaPast, mut text: Vec<u32>, start: u64, n: u64, mut next: u32) needs { Cudas, std.test.Asserts } fails { GpuFailure } {
-    let at = c.make_way(mut p, start, n)?
+priv fn play_on_card(mut c: ichor.Cuda, mut p: CudaPast, mut text: Vec<u32>, start: u64, n: u64, mut next: u32) needs { ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure } {
+    let at = make_way(mut c, mut p, start, n)?
     text.truncate(start)
     for _i in 0..n { text.push(next); next += 1 }
     for layer in 0..p.layers.len() {
@@ -49,8 +49,8 @@ priv fn Cuda.play(mut c: Cuda, mut p: CudaPast, mut text: Vec<u32>, start: u64, 
 }
 
 test "a long conversation keeps what its layers look at, on a card" {
-    provide { std.Unsafe } { provide { Sys, CudaCall } {
-        let c = Cuda.open(0) catch { GpuFailure { .. } => return }
+    provide { std.Unsafe } { provide { ichor.Sys, ichor.CudaCall } {
+        let c = ichor.Cuda.open(0) catch { ichor.GpuFailure { .. } => return }
         // A window of 40 tokens of 16 bytes, and batches of up to 24.
         let p = CudaPast.new(40, 16, 24, false)
         for _i: u64 in 0..3 { p.layers.push((c.span(p.forget.most * 16)?, c.span(p.forget.most * 16)?)) }
@@ -60,7 +60,7 @@ test "a long conversation keeps what its layers look at, on a card" {
             seed = random_step(seed)
             let n = seed / 7 % 24 + 1
             let before = p.forget.kept.from
-            c.play(mut p, mut text, text.len(), n, mut next)?
+            play_on_card(mut c, mut p, mut text, text.len(), n, mut next)?
             if p.forget.kept.from != before { moves += 1 }
             if i % 9 == 4 { p.forget.mark(text.len()) }
             if i % 23 == 22 {
