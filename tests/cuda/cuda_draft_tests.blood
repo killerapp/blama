@@ -127,3 +127,52 @@ test "the drafter remembers two conversations read together as it does each alon
         assert apart(both[0], both[1]) > 0.1
     } }
 }
+
+test "which tokens of a long read the drafter needs" {
+    // With nothing known about what comes, all of them.
+    assert drafter_needs(0, 100, [], 20)
+    // Only what is within reach of an end.
+    assert !drafter_needs(0, 100, [1000], 20) && !drafter_needs(880, 100, [1000], 20)
+    assert drafter_needs(881, 100, [1000], 20) && drafter_needs(980, 20, [1000], 20)
+    // Reading past the last end that was known.
+    assert drafter_needs(1000, 10, [1000], 20)
+    // A system message's end counts like the prompt's.
+    assert drafter_needs(200, 100, [300, 1000], 20) && drafter_needs(181, 100, [300, 1000], 20)
+    assert !drafter_needs(100, 100, [300, 1000], 20) && !drafter_needs(300, 100, [300, 1000], 20)
+}
+
+/// What the drafter finds after a prompt of `n` tokens read 8 at a time, and where its memory of it begins.
+priv fn after_long_prompt(foreseen: bool) -> (Vec<f32>, u64, u64) needs { Cudas, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { GpuFailure, Fault } {
+    let (m, r, d) = draft_pair()
+    let g = CudaModel.open(Cuda.on_paper(), m, d, 128, 64, false, .Token)?
+    g.attach(move r, d, m, d)?
+    // A short reach, so that a short prompt is long enough.
+    g.draft[0].margin = 2
+    g.c.fill(g.work, g.spots.packed * 4, 0x5a5a5a5a, g.spots.tops - g.spots.packed)?
+    let f = Follower.new()?
+    let n: u64 = 32
+    let at: u64 = 0
+    while at < n {
+        let prompt: Vec<f32> = []
+        for i in at..at + 8 { read_row(d, m.embed, i * 37 % 300, mut prompt) }
+        if foreseen { g.ends = [n] }
+        let _ = g.read(m, prompt, at, 8, false, at + 8 < n)?
+        at += 8
+    }
+    let _ = g.branch(m, d, 9, n, 3)?
+    f.follow(mut g.c)?
+    (f.memory.floats(g.draft[0].found_at().0, 3 * 32)?, g.talks[0].draft[0].kept.from, g.talks[0].draft[0].kept.held)
+}
+
+test "the drafter leaves out the start of a long prompt and finds the same after it" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Sys, CudaCall } {
+        let (all, all_from, all_held) = after_long_prompt(false)?
+        let (few, few_from, few_held) = after_long_prompt(true)?
+        assert all_from == 0 && all_held == 32
+        // 10 of window and 2 more: the batches that end at 8 and 16 are out of reach.
+        assert few_from == 16 && few_held == 16
+        let far = apart(few, all)
+        dbg("off by $far")
+        assert few == all
+    } }
+}

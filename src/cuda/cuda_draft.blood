@@ -31,6 +31,8 @@ priv struct CudaDraftSpots { taps: u64, x: u64, a: u64, b: u64, blend: u64, look
 
 /// A drafter on the card.
 pub struct CudaDraft {
+    /// Tokens it remembers beyond its window from before the end of a long read, for going back.
+    pub margin: u64
     pub r: Drafter
     priv layers: Vec<CudaDraftLayer>, priv fuse: Halved, priv gate: Halved, priv fuse_norm: u64, priv out_norm: u64
     /// How many tokens it remembers of a conversation at most.
@@ -95,6 +97,9 @@ pub fn blend_program(width: u64) -> Program {
     k.store4(k.reach(to, k.times(t, width.to_i64(), i), 4), 0, [sums[0], sums[1], sums[2], sums[3]])
     k.done("blending", threads, 0, 4, 1)
 }
+
+/// How far back from where a conversation is taken up the drafter wants to remember.
+pub fn CudaDraft.reach(a: CudaDraft) -> u64 { a.r.window + a.margin }
 
 /// Tokens the drafter remembers, for batches of up to `batch`: twice its window, so that what moves doesn't overlap where it goes.
 priv fn Drafter.cuda_room(r: Drafter, batch: u64) -> u64 { 2 * r.window + 2 * batch }
@@ -188,6 +193,7 @@ pub fn Cuda.attach(mut c: Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8],
         asks: c.load(heads_program(heading))?, answers: c.load(heads_program(Heading { keep: true, ..heading }))?, swish: c.load(swish_program(r.hidden))?,
         list: c.load(best_program(m.shape.words, r.top, false))?, choose: c.load(best_program(m.shape.words, r.top, true))?, tidy: c.load(tidy_program(r.kv_heads * r.head * 2))?,
         r: move r,
+        margin: MARGIN,
     }
 }
 

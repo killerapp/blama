@@ -557,6 +557,8 @@ priv fn Reply.read_on(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], most: u64
         s.model.look_at(mut s.mem, e, sight, now, mut r.scenes) catch { BadChat { why } => fail GpuFailure { what: why }, _ => ? }
         return
     }
+    // The system message's memory may be saved for other chats to begin with.
+    s.mem.foresee(if r.at < r.system { [r.system, r.ids.len()] } else { [r.ids.len()] })
     r.next = After { tops: Tops { ids: [], scores: [] }, all: s.model.read(d, mut s.mem, r.ids[r.at..to], false, std.slice.to_vec(r.ids[to..std.num.min(to + stride, r.ids.len())]))? }
     if r.at < r.system && r.system <= to { s.mem.keep_beginning(std.slice.to_vec(r.ids[0..r.system]))? }
     r.has_read(mut s, to)

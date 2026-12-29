@@ -258,6 +258,11 @@ pub fn Memory.turn_to(mut mem: Memory, who: u64) {
 pub fn Memory.keep(mut mem: Memory, start: u64, taken: Vec<u64>) {
     if mem.cuda.len() > 0 { mem.cuda[0].keep(start, taken) }
 }
+/// Says where this conversation will be taken up again once it has read all of a long text, so that the drafter can leave out what it
+/// will never look at. Holds for the next `read` only.
+pub fn Memory.foresee(mut mem: Memory, ends: Vec<u64>) {
+    if mem.cuda.len() > 0 { mem.cuda[0].ends = ends.clone() }
+}
 /// How the next `read` answers: see `brief` and `before` in `CudaModel`.
 pub fn Memory.ask(mut mem: Memory, brief: u64, before: Vec<u64>) {
     if mem.cuda.len() > 0 { mem.cuda[0].brief = brief; mem.cuda[0].before = before.clone() }
@@ -461,6 +466,7 @@ pub fn Model.read_all(m: Model, d: [u8], mut mem: Memory, ids: [u32]) -> Vec<f32
     let at: u64 = 0
     while at < ids.len() {
         let to = std.num.min(at + mem.stride(), ids.len())
+        mem.foresee([ids.len()])
         scores = m.read(d, mut mem, ids[at..to], false, std.slice.to_vec(ids[to..std.num.min(to + mem.stride(), ids.len())]))?
         at = to
     }

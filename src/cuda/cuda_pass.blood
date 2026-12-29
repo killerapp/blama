@@ -38,6 +38,8 @@ pub struct CudaModel {
     pub batch: u64
     /// How many of the likeliest tokens to answer instead of all scores, and which new token each new one follows, as in `Gpu`.
     pub brief: u64, pub before: Vec<u64>
+    /// Where the next read's conversation will be taken up again, if that is known to be further on. See `drafter_needs`.
+    pub ends: Vec<u64> = []
     spots: Spots, work: Span_, layers: Vec<Stored>, sliding: Vec<bool>, fixed: Vec<Fixed>, out: Joined, out_norm: u64
     lookers: Lookers, weighers: Weighers, steady: Steady
     /// Two places to put numbers for the card, used in turns, and when it is done with each.
@@ -165,6 +167,9 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     let n: u64 = 0
     for a in shares { n += a.n }
     assert n > 0 && n <= g.batch && (shares.len() == 1 || (all && !more && n <= ABREAST))
+    // What was said about this read says nothing about the next one.
+    let ends: Vec<u64> = []
+    std.mem.swap(mut ends, mut g.ends)
     // A server's threads take turns.
     g.c.use_here()?
     let p = g.spots
@@ -277,7 +282,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
         g.c.mark("adding and norms")?
     }
     if more {
-        g.inform(shares)?
+        g.inform(shares, ends)?
         return []
     }
     let from: u64 = if all { 0 } else { n - 1 }
@@ -287,7 +292,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     let few = std.num.min(g.brief, s.words)
     if few == 0 {
         g.c.mark("final scores")?
-        g.inform(shares)?
+        g.inform(shares, ends)?
         return g.c.read_f32(g.work, p.scores * 4, count * s.words)?
     }
     assert few <= TOPS
@@ -295,7 +300,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     g.c.run(pair[0], [scores, at + p.lists * 4], [], (s.words + BEST_PART - 1) / BEST_PART, count)?
     g.c.run(pair[1], [at + p.lists * 4, at + p.tops * 4], [], 1, count)?
     g.c.mark("final scores")?
-    g.inform(shares)?
+    g.inform(shares, ends)?
     g.c.read_f32(g.work, p.tops * 4, count * asked * 2)?
 }
 
@@ -317,8 +322,23 @@ pub fn CudaModel.scores_of(mut g: CudaModel, from: u64, count: u64) -> Vec<f32> 
 }
 
 /// Lets the drafter remember what was just read. The card has the steps for the scores first, and nobody waits for these.
-priv fn CudaModel.inform(mut g: CudaModel, shares: Vec<Bunch>) needs { Cudas } fails { GpuFailure } {
-    if g.draft.len() > 0 { g.c.inform(mut g.draft[0], mut g.talks, shares)? }
+priv fn CudaModel.inform(mut g: CudaModel, shares: Vec<Bunch>, ends: Vec<u64>) needs { Cudas } fails { GpuFailure } {
+    if g.draft.len() == 0 { return }
+    if shares.len() == 1 && !drafter_needs(shares[0].start, shares[0].n, ends, g.draft[0].reach()) { return }
+    g.c.inform(mut g.draft[0], mut g.talks, shares)?
+}
+
+/// Whether the drafter may ever look at one of the `n` tokens from `start` on. `ends` are the places further on where guessing or
+/// saving will take the conversation up, and it looks no further back from them than `reach`. With none known, it needs all.
+pub fn drafter_needs(start: u64, n: u64, ends: Vec<u64>, reach: u64) -> bool {
+    if ends.len() == 0 { return true }
+    let past = start + n
+    let last: u64 = 0
+    for e in ends {
+        if start < e && past + reach > e { return true }
+        last = std.num.max(last, e)
+    }
+    past >= last
 }
 
 /// Notes that of the batch read at `start`, the tokens at `taken` came true, one after the other. The first
