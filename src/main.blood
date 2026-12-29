@@ -300,6 +300,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, ichor.Native, ich
     let every: Vec<u8> = []
     while read < ids.len() {
         let to = std.num.min(read + (if dump != "" { SCORED } else { mem.stride() }), ids.len())
+        mem.foresee([ids.len()])
         scores = m.read(d, mut mem, ids[read..to], dump != "", if dump != "" { [] } else { std.slice.to_vec(ids[to..std.num.min(to + mem.stride(), ids.len())]) })?
         if dump != "" {
             every.append_copy(bytes_of(scores))
