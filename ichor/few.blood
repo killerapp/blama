@@ -6,9 +6,11 @@ namespace ichor
 // while it multiplies this one, straight into its registers. This too follows ninfer's fq4_gemm.cu (Apache
 // License 2.0, see LICENSE-ninfer).
 
-/// What a group makes: 16 * `down` rows by 8 * `wide` vectors. `parts` warps share the columns of each 16 rows.
+/// What a group makes at a time: 16 * `down` rows by 8 * `wide` vectors. `parts` warps share the columns of each 16 rows.
+/// It does `turns` such lots of rows one after the other, and asks for the first weights of each while it finishes the one
+/// before, so that the card's memory always has something to bring.
 @derive(Copy, Eq)
-pub struct Sheet { pub wide: u64, pub down: u64, pub parts: u64 }
+pub struct Sheet { pub wide: u64, pub down: u64, pub parts: u64, pub turns: u64 }
 
 pub fn Sheet.rows(s: Sheet) -> u64 { s.down * 16 }
 pub fn Sheet.vectors(s: Sheet) -> u64 { s.wide * 8 }
@@ -32,6 +34,33 @@ priv struct Few {
     whole: Val, columns: Val
     /// The columns kept apart in the block that is loaded next.
     coming: Vec<Val>, f: Vec<[Val; 4]>, none: Val
+}
+
+/// Where a thread is in its group's rows, and what it needs to find them and to write the results.
+priv struct Place {
+    weights: Val, scales: Val, out: Val, rows: Val, count: Val
+    /// The thread's vectors and rows: of which pair of the warp's, and which of four.
+    nth: Val, g: Val, q: Val
+    /// The warp's part of the columns and its rows of a lot, and the group's first lot.
+    part: Val, down: Val, first_lot: Val
+}
+
+/// The first row of lot `lot` that the thread's warp has, and the thread's own.
+priv fn Few.rows_of(mut r: Few, at: Place, lot: Val) -> (Val, Val) {
+    let want = r.k.times(r.k.times(r.k.add(at.first_lot, lot), r.s.down.to_i64(), at.down), 16, .Num(0))
+    // The last 16 rows are moved back until they are full.
+    (want, r.k.add(r.k.words("min.u32", [want, r.k.add(at.rows, .Num(-16))]), at.g))
+}
+
+/// Has the loads that follow take the weights of lot `lot`.
+priv fn Few.aim(mut r: Few, at: Place, lot: Val) {
+    let (_, row) = r.rows_of(at, lot)
+    let whole = r.k.reach(at.weights, row, r.blocks * 128)
+    let a = r.k.reach(whole, at.q, 16)
+    let scales = r.k.reach(at.scales, row, r.blocks * 8)
+    r.k.op("mov.b64", r.whole, [whole])
+    r.k.op("mov.b64", r.a, [a])
+    r.k.op("mov.b64", r.scales, [scales])
 }
 
 /// Asks for everything of block `block`, and for the columns kept apart in `after`, which is loaded next.
@@ -114,10 +143,60 @@ priv fn Few.sum(mut r: Few, h: Held) {
     for n in 0..r.s.wide { r.k.add_up(rounds, r.f[n], sums[n], h.about[n], h.scale, less, apart) }
 }
 
+/// The block that is loaded after `block`: the warp's next, or its first again, for the next lot.
+priv fn Few.after(mut r: Few, block: Val, part: Val) -> Val {
+    let next = r.k.add(block, .Num(r.s.parts.to_i64()))
+    r.k.words("selp.b32", [part, next, r.k.asks("setp.ge.u32", [next, .Num(r.blocks)])])
+}
+
+/// Multiplies the last block of a lot, which is in `last`. If the group has another lot, its first block is asked for
+/// before that, into `free`, so that the card's memory is not left waiting; with `back`, it is then moved to where `last` was.
+priv fn Few.end_lot(mut r: Few, at: Place, lot: Val, lots: Val, last: Held, free: Held, back: bool) {
+    if r.s.turns == 1 { r.sum(last); return }
+    let next = r.k.add(lot, .Num(1))
+    let none = r.k.a_place()
+    let done = r.k.a_place()
+    r.k.line("@${r.k.asks("setp.ge.u32", [next, lots]).text()} bra past$none")
+    r.aim(at, next)
+    r.reload(free, at.part, r.after(at.part, at.part))
+    r.sum(last)
+    if back { r.move_to(last, free) }
+    r.k.line("bra past$done")
+    r.k.land(none)
+    r.sum(last)
+    r.k.land(done)
+}
+
+/// Adds up the sums of lot `lot` and writes its results, and leaves the sums at nothing for the next.
+priv fn Few.finish(mut r: Few, at: Place, lot: Val, warp: Val, lane: Val, first: Val) {
+    if r.s.parts > 1 { r.gather(warp, lane, first) }
+    let (row_want, row) = r.rows_of(at, lot)
+    for n in 0..r.s.wide { for v: u64 in 0..2 {
+        let nth = r.k.add(at.nth, .Num((n * 8 + v).to_i64()))
+        let on = r.k.asks("and.pred", [first, r.k.asks("setp.lt.u32", [nth, at.count])])
+        let base = r.k.longs("add.s64", [at.out, r.k.longs("shl.b64", [r.k.longs("mul.wide.u32", [nth, at.rows]), .Num(2)])])
+        let scale = r.k.real()
+        if r.rounds == .Token { r.k.load("ld.global.nc.f32", scale, r.apart, ((n * 8 + v) * 4).to_i64()) }
+        for i: u64 in 0..2 {
+            let to = r.k.add(row, .Num(i.to_i64() * 8))
+            let on = r.k.asks("and.pred", [on, r.k.asks("setp.ge.u32", [to, row_want])])
+            let x = r.f[n][i * 2 + v]
+            if r.rounds == .Token { x = r.k.reals("mul.rn.f32", [x, scale]) }
+            let to_ = r.k.reach(base, to, 4)
+            r.k.only(on, "st.global.f32 ${spot_text(to_, 0)}, ${x.text()}")
+        }
+    } }
+    for n in 0..r.s.wide { for i: u64 in 0..4 { r.k.op("mov.f32", r.f[n][i], [.Float(0.0)]) } }
+}
+
 /// The weight step for `cols` columns with groups that make `s`. It takes the same addresses as `read_program`, and
 /// two counts: rows, at least 16, and vectors. There has to be room for as many vectors as its groups make.
+///
+/// A warp goes through the blocks of its columns for one lot of rows after another, and its loads run one block ahead of
+/// its multiplications. Before it multiplies a lot's last block, it asks for the next lot's first. Then the lot's sums
+/// are added up and written.
 pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet) -> Program {
-    assert cols % 256 == 0 && cols > 0 && rounds.kept() <= 2
+    assert cols % 256 == 0 && cols > 0 && rounds.kept() <= 2 && s.turns > 0
     let k = Ptx.new()
     let blocks = (cols / 256).to_i64()
     let parts = s.parts.to_i64()
@@ -128,67 +207,72 @@ pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet) -> Program {
     let part = k.words("rem.u32", [warp, .Num(parts)])
     let down = k.words("div.u32", [warp, .Num(parts)])
     let (g, q) = (k.words("shr.u32", [lane, .Num(2)]), k.words("and.b32", [lane, .Num(3)]))
-    // The last 16 rows are moved back until they are full.
-    let row_want = k.times(k.times(gy, s.down.to_i64(), down), 16, .Num(0))
-    let row = k.add(k.words("min.u32", [row_want, k.add(rows, .Num(-16))]), g)
-    let whole = k.reach(weights, row, blocks * 128)
     let tile = k.times(gx, s.wide.to_i64() * 8, .Num(0))
     let nth = k.times(q, 2, tile)
-    let (a, at_scales) = (k.reach(whole, q, 16), k.reach(scales, row, blocks * 8))
     let b = k.reach(k.reach(vectors, k.add(tile, g), blocks * 256), q, 32)
     let (at_about, at_apart) = (k.reach(about, nth, blocks * rounds.wide().to_i64()), k.reach(apart, nth, if rounds == .Token { 4 } else { blocks * 4 }))
+    let at = Place { weights, scales, out, rows, count, nth, g, q, part, down, first_lot: k.times(gy, s.turns.to_i64(), .Num(0)) }
+    // How many lots this group has: the last group may have fewer than the others.
+    let span = (s.down * 16).to_i64()
+    let left = k.words("sub.s32", [rows, k.times(at.first_lot, span, .Num(0))])
+    let lots = k.words("min.u32", [k.words("div.u32", [k.add(left, .Num(span - 1)), .Num(span)]), .Num(s.turns.to_i64())])
     let f: Vec<[Val; 4]> = []
     for _n in 0..s.wide { f.push([k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)])]) }
     let coming: Vec<Val> = []
     for _i in 0..rounds.kept() { coming.push(k.word()) }
-    let r = Few { s, rounds, blocks, a, scales: at_scales, b, about: at_about, apart: at_apart, whole, columns, coming, f, none: k.words("mov.b32", [.Num(0)]), k }
+    let (whole, a, row_scales) = (k.long(), k.long(), k.long())
+    let r = Few { s, rounds, blocks, a, scales: row_scales, b, about: at_about, apart: at_apart, whole, columns, coming, f, none: k.words("mov.b32", [.Num(0)]), k }
+    let lot = r.k.words("mov.b32", [.Num(0)])
     let block = r.k.words("mov.b32", [part])
-    let past = r.k.asks("setp.ge.u32", [block, .Num(blocks)])
-    if blocks < parts { r.k.only(past, "bra summed") }
+    let first = r.k.asks("setp.eq.u32", [part, .Num(0)])
+    // There may be fewer blocks than parts, and then a warp without one only takes part in adding up.
+    let idle: Val = if blocks < parts { r.k.asks("setp.ge.u32", [part, .Num(blocks)]) } else { .Num(0) }
+    let finish = r.k.a_place()
+    let start = r.k.a_place()
+    if blocks < parts { r.k.line("@${idle.text()} bra past$start") }
     r.load_columns(block)
+    r.aim(at, lot)
     // Two sets of registers take turns: one is multiplied while the other is loaded.
-    let one = r.load(block, r.k.add(block, .Num(parts)))
+    let one = r.load(block, r.after(block, part))
+    r.k.land(start)
+    // With one lot, nothing goes back, and the assembler need not keep the blocks' registers for another.
+    let lot_again: u64 = if s.turns > 1 { r.k.label() } else { 0 }
+    if blocks < parts { r.k.line("@${idle.text()} bra past$finish") }
     let turn = r.k.label()
     r.k.op("add.s32", block, [block, .Num(parts)])
-    r.k.op("setp.ge.u32", past, [block, .Num(blocks)])
-    r.k.only(past, "bra last_one")
-    let two = r.load(block, r.k.add(block, .Num(parts)))
+    let last_one = r.k.leap(r.k.asks("setp.ge.u32", [block, .Num(blocks)]), false)
+    let two = r.load(block, r.after(block, part))
     r.sum(one)
     r.k.op("add.s32", block, [block, .Num(parts)])
-    r.k.op("setp.ge.u32", past, [block, .Num(blocks)])
-    r.k.only(past, "bra last_two")
-    r.reload(one, block)
+    let last_two = r.k.leap(r.k.asks("setp.ge.u32", [block, .Num(blocks)]), false)
+    r.reload(one, block, r.after(block, part))
     r.sum(two)
     r.k.line("bra again$turn")
-    r.k.mark("last_one")
-    r.sum(one)
-    r.k.line("bra summed")
-    r.k.mark("last_two")
-    r.sum(two)
-    r.k.mark("summed")
-    let first = r.k.asks("setp.eq.u32", [part, .Num(0)])
-    if s.parts > 1 { r.gather(warp, lane, first) }
-    for n in 0..s.wide { for v: u64 in 0..2 {
-        let nth = r.k.add(nth, .Num((n * 8 + v).to_i64()))
-        let on = r.k.asks("and.pred", [first, r.k.asks("setp.lt.u32", [nth, count])])
-        let base = r.k.longs("add.s64", [out, r.k.longs("shl.b64", [r.k.longs("mul.wide.u32", [nth, rows]), .Num(2)])])
-        let scale = r.k.real()
-        if rounds == .Token { r.k.load("ld.global.nc.f32", scale, r.apart, ((n * 8 + v) * 4).to_i64()) }
-        for i: u64 in 0..2 {
-            let to = r.k.add(row, .Num(i.to_i64() * 8))
-            let on = r.k.asks("and.pred", [on, r.k.asks("setp.ge.u32", [to, row_want])])
-            let x = r.f[n][i * 2 + v]
-            if rounds == .Token { x = r.k.reals("mul.rn.f32", [x, scale]) }
-            let at = r.k.reach(base, to, 4)
-            r.k.only(on, "st.global.f32 ${spot_text(at, 0)}, ${x.text()}")
-        }
-    } }
+    r.k.land(last_one)
+    r.end_lot(at, lot, lots, one, two, true)
+    r.k.line("bra past$finish")
+    r.k.land(last_two)
+    r.end_lot(at, lot, lots, two, one, false)
+    // Every warp comes here once for each lot.
+    r.k.land(finish)
+    r.finish(at, lot, warp, lane, first)
+    r.k.op("mov.b32", block, [part])
+    r.k.op("add.s32", lot, [lot, .Num(1)])
+    if s.turns > 1 { r.k.again(lot_again, r.k.asks("setp.lt.u32", [lot, lots])) }
     move r.k.done("a few vectors by $cols columns", s.threads(), s.shares(), 7, 2)
 }
 
-/// Loads block `block` into the registers of `to`.
-priv fn Few.reload(mut r: Few, to: Held, block: Val) {
-    let new = r.load(block, r.k.add(block, .Num(r.s.parts.to_i64())))
+/// A place to jump to that `Ptx.land` puts down later.
+priv fn Ptx.a_place(mut k: Ptx) -> u64 { k.labels += 1; k.labels }
+
+/// Loads block `block` into the registers of `to`, and asks for the columns of `after`.
+priv fn Few.reload(mut r: Few, to: Held, block: Val, after: Val) {
+    let new = r.load(block, after)
+    r.move_to(to, new)
+}
+
+/// Moves what `from` holds to the registers of `to`.
+priv fn Few.move_to(mut r: Few, to: Held, new: Held) {
     let moves: Vec<(Val, Val)> = []
     for half: u64 in 0..2 { for i: u64 in 0..2 { for j: u64 in 0..4 {
         moves.push((to.a[half][i][j], new.a[half][i][j]))
@@ -211,17 +295,21 @@ priv fn Few.reload(mut r: Few, to: Held, block: Val) {
 
 /// Adds up what the warps that share columns have, in the first of them.
 priv fn Few.gather(mut r: Few, warp: Val, lane: Val, first: Val) {
+    // The warps that add up the lot before may still be reading.
+    if r.s.turns > 1 { r.k.meet() }
     let stage = r.k.stage()
     let mine = r.k.times(warp, r.s.wide.to_i64() * 512, r.k.times(lane, 16, stage))
     for n in 0..r.s.wide { r.k.line("@!${first.text()} st.shared.v4.f32 ${spot_text(mine, n.to_i64() * 512)}, ${braced(r.f[n])}") }
     r.k.meet()
-    r.k.line("@!${first.text()} bra gathered")
+    r.k.labels += 1
+    let gathered = r.k.labels
+    r.k.line("@!${first.text()} bra past$gathered")
     for p in 1..r.s.parts { for n in 0..r.s.wide {
         let x = [r.k.real(), r.k.real(), r.k.real(), r.k.real()]
         r.k.line("ld.shared.v4.f32 ${braced(x)}, ${spot_text(mine, ((p * r.s.wide + n) * 512).to_i64())}")
         for i: u64 in 0..4 { r.k.op("add.rn.f32", r.f[n][i], [r.f[n][i], x[i]]) }
     } }
-    r.k.mark("gathered")
+    r.k.land(gathered)
 }
 
 /// A place to jump to by name.

@@ -186,7 +186,7 @@ pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, with: 
         v += if all || v + 1 == count { 1 } else { std.num.min(37, count - 1 - v) }
     }
     let program = run.weigh.program(cols, rounds)
-    program.name = "$rows by $cols weights, $count tokens, ${match rounds { .Token => "one scale a token", .Blocks(0) => "a scale for 256", .Blocks(n) => "a scale for 256 and $n apart" }}, ${match run.weigh { .Few(w) => "few ${w.wide},${w.down},${w.parts}", .Read(g) => "groups of ${g.rows()} by ${g.vectors()}" }}"
+    program.name = "$rows by $cols weights, $count tokens, ${match rounds { .Token => "one scale a token", .Blocks(0) => "a scale for 256", .Blocks(n) => "a scale for 256 and $n apart" }}, ${match run.weigh { .Few(w) => "few ${w.wide},${w.down},${w.parts},${w.turns}", .Read(g) => "groups of ${g.rows()} by ${g.vectors()}" }}"
     CudaCase { program, given, counts: run.counts(rows, count), x: run.x, y: run.y, out: 6, want, slack: 0.0001, weights: ((run.to - run.from) * cols * count).to_f64() / 1000000000.0 }
 }
 
@@ -199,11 +199,20 @@ pub fn turned_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8) -> Cu
     c
 }
 
-/// Other shapes of group for one token, to time beside the 1 by 8 that `weigh_plan` starts. One token waits for the card's memory
-/// and not for arithmetic, and only a run on a card shows which shape asks for the weights fastest. None of these is used yet. Shapes
-/// with 1,024 threads are left out, since a thread then has too few registers.
+/// Other shapes of group for one token, to time beside the 1 by 16 that `weigh_plan` starts. One token waits for the card's memory
+/// and not for arithmetic, and only a run on a card shows which shape asks for the weights fastest. Shapes with 1,024 threads
+/// are left out, since a thread then has too few registers.
 pub fn one_token_sheets() -> Vec<ichor.Sheet> {
-    [ichor.Sheet { wide: 1, down: down, parts: parts } for (down, parts) in [(1u64, 4u64), (1, 16), (2, 8), (4, 4)]]
+    [ichor.Sheet { wide: 1, down: down, parts: parts, turns: 1 } for (down, parts) in [(1u64, 4u64), (1, 8), (2, 8), (4, 4)]]
+}
+
+/// Groups that take several lots of rows one after the other, each with the vectors to time it with. `weigh_plan` starts
+/// none yet: what they gain only shows on a card. Compare each with the same shape and one lot.
+pub fn streaming_sheets() -> Vec<(u64, ichor.Sheet)> {
+    [
+        (1, ichor.Sheet { wide: 1, down: 1, parts: 16, turns: 4 }), (1, ichor.Sheet { wide: 1, down: 1, parts: 16, turns: 16 }),
+        (1, ichor.Sheet { wide: 1, down: 1, parts: 8, turns: 4 }), (16, ichor.Sheet { wide: 2, down: 1, parts: 8, turns: 4 }),
+    ]
 }
 
 /// Small weight steps, for the pretend card and to begin with on a real one.
@@ -214,13 +223,15 @@ pub fn weigh_cases() -> Vec<CudaCase> {
         for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] { all.push(weigh_case(g.rows() + 10, 768, g.vectors() + 3, rounds, .Some(.Read(g)))) }
         // More columns than the most parts, so that every warp takes several turns.
         for s in one_token_sheets() { all.push(weigh_case(s.rows() + 10, 8448, 1, rounds, .Some(.Few(s)))) }
+        // Two groups down, and the second with fewer lots than it takes.
+        for (count, s) in streaming_sheets() { all.push(weigh_case(s.rows() * s.turns + s.rows() + 10, 768, count, rounds, .Some(.Few(s)))) }
     }
     all
 }
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 28
+pub const WEIGH_TIMINGS: u64 = 32
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
@@ -238,7 +249,7 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         13 => weigh_case(rows, cols, 32, one), 14 => weigh_case(rows, cols, 32, .Token), 15 => weigh_case(rows, cols, 64, one), 16 => weigh_case(rows, cols, 128, one),
         // The last kinds run out of registers a little with a column apart. Groups of half as many tokens don't, but read
         // the weights twice as often.
-        17 => weigh_case(rows, cols, 32, one, .Some(.Few(ichor.Sheet { wide: 2, down: 1, parts: 8 }))), 18 => weigh_case(rows, cols, 128, one, .Some(.Few(ichor.Sheet { wide: 2, down: 8, parts: 1 }))),
+        17 => weigh_case(rows, cols, 32, one, .Some(.Few(ichor.Sheet { wide: 2, down: 1, parts: 8, turns: 1 }))), 18 => weigh_case(rows, cols, 128, one, .Some(.Few(ichor.Sheet { wide: 2, down: 8, parts: 1, turns: 1 }))),
         // Prompts are read 1,024 tokens at a time, and small groups do the rows that would leave cores idle.
         19 => weigh_case(rows, cols, 1024, one), 20 => weigh_case(rows, cols, 1024, one, .Some(.Read(ichor.SMALL))),
         // Whether fetching weights holds reading back. Turned round, 128 cores work on 128 different sets of rows at once instead of 8, and all
@@ -247,6 +258,11 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         // The rows that small groups do at the end of a prompt's batch, which the cases above leave out.
         23 => weigh_case(64, cols, 1024, one),
         // One token in other shapes. Compare with case 9.
-        _ => weigh_case(rows, cols, 1, one, .Some(.Few(one_token_sheets()[nth - 24]))),
+        24 | 25 | 26 | 27 => weigh_case(rows, cols, 1, one, .Some(.Few(one_token_sheets()[nth - 24]))),
+        // Streaming. Compare with cases 9 and 11.
+        _ => {
+            let (count, s) = streaming_sheets()[nth - 28]
+            weigh_case(rows, cols, count, one, .Some(.Few(s)))
+        },
     }
 }
