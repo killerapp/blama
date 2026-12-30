@@ -89,3 +89,11 @@ test "the changing number at the start of Claude Code's instructions is evened o
     assert steady("x-anthropic-billing-header: v=2; cch=0a1b2; Be brief.") == "x-anthropic-billing-header: v=2; cch=fffff; Be brief."
     for s in ["Be brief. cch=0a1b2;", "x-anthropic-billing-header: v=2;", "x-anthropic-billing-header: cch=0a1b2", "x-anthropic-billing-header: cch=0a1b23;", "x-anthropic-billing-header: cch=", "x-anthropic-billing-header: cch=1éé;", ""] { assert steady(s) == s }
 }
+
+test "each chat completion has an id of its own, in the shape llama-server gives them" {
+    assert chat_id(1) == chat_id(1) && chat_id(1) != chat_id(2)
+    for seed: u64 in [0u64, 1, 1000000] {
+        let id = chat_id(seed)
+        assert id.starts_with("chatcmpl-") && id.len() == 41
+    }
+}

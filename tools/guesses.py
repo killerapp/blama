@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What the drafter's guesses would be worth if they were used in other ways.
 
-  blama MODEL.gguf --drafter FILE.gguf --log-guesses LOG -t 0 ...   notes what was weighed for every token
+  blama MODEL.gguf --drafter FILE.gguf --log-guesses LOG --temp 0 ...   notes what was weighed for every token
   python3 tools/guesses.py LOG...                                   plays rounds on those notes
 
 A chain is what blama checks now: one guess for each place. A tree checks as many tokens, but spends some on

@@ -28,7 +28,7 @@ Your apps keep their address and don't notice. When it starts, blama names the o
 | `--host` | only `127.0.0.1`. blama never answers other computers |
 | `-np`, `--parallel` | the same with `--cuda`, 1 unless you say otherwise |
 | `-md`, `--spec-draft-n-max` | the same, for Glimmer's DFlash 2 drafter. `--spec-type` changes nothing |
-| `-t 8`, `--threads` | changes nothing for a server: blama picks its threads itself. **With `-p`, or with a decimal point, `-t` is the temperature** |
+| `-t 8`, `--threads` | changes nothing: blama picks its threads itself. The temperature is `--temp` |
 | `--jinja`, `--chat-template-kwargs` | Glimmer's chat format and tool calls are built in. Of the second, `reasoning_effort` and `enable_thinking` count |
 | `-fa`, `-ctk`, `-ctv`, `-b`, `-ub`, `--no-mmap`, `--mlock`, `--cache-reuse`, `--metrics`, `--slots`, `--no-webui`, the ones about logs and threads | accepted, and change nothing |
 | `-hf`, `--chat-template`, `--samplers`, `--reasoning-budget`, `--ssl-key-file`, `--embeddings` and whatever else isn't here | blama stops and names it |

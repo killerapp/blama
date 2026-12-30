@@ -49,10 +49,10 @@ def writes(blama, folder):
     for family in ('llama', 'muse-glimmer'):
         model = os.path.join(folder, f'{family}.gguf')
         write(model, family, T.Q4_K, False, *SHAPE)
-        for options in (['-t', '0'], ['-t', '0.9', '--seed', '7']):
+        for options in (['--temp', '0'], ['--temp', '0.9', '--seed', '7']):
             first, again = (run(blama, model, '-p', 'hello', '--raw', '-n', '24', *options) for _ in range(2))
             assert first[0] == again[0] == 0 and first[1] == again[1] and first[1].strip(), (family, options, first, again)
-        seeds = {run(blama, model, '-p', 'hello', '--raw', '-n', '24', '-t', '1.5', '--seed', str(n))[1] for n in range(4)}
+        seeds = {run(blama, model, '-p', 'hello', '--raw', '-n', '24', '--temp', '1.5', '--seed', str(n))[1] for n in range(4)}
         assert len(seeds) > 1, 'the seed changes nothing'
 
 def serves(blama, folder):

@@ -29,7 +29,7 @@ Sound (Glimmer can't hear), pictures and videos that a request only links to, mi
 ```sh
 blood build blama.main -o blama
 ./blama model.gguf -p "Why is the sky blue?"
-./blama model.gguf -p "Once upon a time" --raw -n 100 -t 0.8
+./blama model.gguf -p "Once upon a time" --raw -n 100 --temp 0.8
 ./blama model.gguf --serve 8000
 ```
 
