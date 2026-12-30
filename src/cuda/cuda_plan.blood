@@ -1,13 +1,14 @@
 namespace blama
 
-/// The processor's version of `split_program`: the two planes of `t`.
-pub fn split_weights(d: [u8], t: ichor.Tensor) -> (Vec<u8>, Vec<f32>) {
-    let (weights, scales): (Vec<u8>, Vec<f32>) = ([], [])
+/// The processor's version of `split_program`: the two planes of `t`, the second as the words it takes on the card. `least` is for a `.Word` plane,
+/// into which every block has to fit.
+pub fn split_weights(d: [u8], t: ichor.Tensor, plane: ichor.Plane = .Floats, least: u32 = 0) -> (Vec<u8>, Vec<u32>) {
+    let (weights, scales): (Vec<u8>, Vec<u32>) = ([], [])
     for b in 0..t.size() / 144 {
         let at = t.at + b * 144
         weights.append_copy(std.slice.to_vec(d[at + 16..at + 144]))
-        scales.push(half(d, at) * (word(d, at + 4) & 63).to_f32())
-        scales.push(half(d, at + 2) * (word(d, at + 8) & 63).to_f32())
+        let (scale, less) = scales_of(d, at)
+        if plane == .Word { scales.push(ichor.word_of(scale, less, least) ?? 0) } else { scales.push(scale); scales.push(less) }
     }
     (weights, scales)
 }
@@ -66,12 +67,13 @@ pub fn round_vectors(x: [f32], cols: u64, rounds: ichor.Bytes8) -> Rounded {
 
 /// A weight step to try: weights as in a model file, vectors as floats, both also as the programs want them, and room for
 /// `padded` vectors.
-pub struct Sample { pub rows: u64, pub cols: u64, pub count: u64, pub padded: u64, pub file: Vec<u8>, pub x: Vec<f32>, pub weights: Vec<u8>, pub scales: Vec<f32>, pub rounded: Rounded }
+pub struct Sample { pub rows: u64, pub cols: u64, pub count: u64, pub padded: u64, pub file: Vec<u8>, pub x: Vec<f32>, pub weights: Vec<u8>, pub scales: Vec<u32>, pub plane: ichor.Plane, pub least: u32, pub rounded: Rounded }
 
-/// Random weights and vectors. As in Glimmer, some columns stand far out in all vectors.
-pub fn weigh_sample(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, seed: u64) -> Sample {
+/// Random weights and vectors. As in Glimmer, some columns stand far out in all vectors. For a `.Word` plane the scales are like those
+/// of Meta's file.
+pub fn weigh_sample(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, seed: u64, plane: ichor.Plane = .Floats) -> Sample {
     let s = seed
-    let file = even_weights(rows * cols / 256 * 144, mut s)
+    let file = even_weights(rows * cols / 256 * 144, mut s, plane == .Word)
     let x: Vec<f32> = []
     for _v in 0..count { for c in 0..cols {
         s = random_step(s)
@@ -87,8 +89,10 @@ pub fn weigh_sample(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, seed
     rounded.vectors.append_copy(filler.vectors)
     rounded.about.append_copy(filler.about)
     rounded.apart.append_copy(filler.apart)
-    let (weights, scales) = split_weights(file, ichor.Tensor { kind: .Q4_K, at: 0, cols, rows })
-    Sample { rows, cols, count, padded, file, x, weights, scales, rounded }
+    let t = ichor.Tensor { kind: .Q4_K, at: 0, cols, rows }
+    let least = if plane == .Word { least_of([scales_between(file, t)]) ?? 0 } else { 0 }
+    let (weights, scales) = split_weights(file, t, plane, least)
+    Sample { rows, cols, count, padded, file, x, weights, scales, plane, least, rounded }
 }
 
 /// The rounded vectors in full size again.
@@ -154,9 +158,9 @@ priv fn repeated(one: [u32], times: u64) -> Vec<u32> {
 
 /// The weight step for sizes as large as Glimmer's, with sample numbers and known answers. A few rows and vectors are repeated as
 /// often as it takes. Where the plan has two parts, this is the first. `with` tries other groups than the plan has.
-pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, with: Option<ichor.Weigh> = .None) -> CudaCase {
+pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, with: Option<ichor.Weigh> = .None, plane: ichor.Plane = .Word) -> CudaCase {
     let (few_rows, few): (u64, u64) = (std.num.min(rows, 32), std.num.min(count, 8))
-    let s = weigh_sample(few_rows, cols, few, rounds, rows + cols + count)
+    let s = weigh_sample(few_rows, cols, few, rounds, rows + cols + count, plane)
     let (blocks, padded) = (cols / 256, ichor.padded_vectors(count))
     let run = if with is .Some(w) { ichor.launch_of(w, rows, count) } else { ichor.weigh_plan(rows, count, CORES, 101376, rounds)[0] }
     // Of the sample, only the vectors that count are repeated.
@@ -165,9 +169,9 @@ pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, with: 
     let apart = if rounds == .Token { 1 } else if rounds.kept() > 0 { blocks } else { 0 }
     let (down, across) = ((rows + few_rows - 1) / few_rows, (padded + few - 1) / few)
     let weights = repeated(words_in(s.weights), down)
-    let scales = repeated(bits_of(s.scales), down)
+    let scales = repeated(s.scales, down)
     weights.truncate(rows * blocks * 32)
-    scales.truncate(rows * blocks * 2)
+    scales.truncate(rows * blocks * plane.size() / 4)
     let given: Vec<Given> = [
         .Words(weights), .Words(scales), .Words(repeated(words_in(r.vectors[0..few * cols]), across)), .Words(repeated(bits_of(std.slice.to_vec(r.about[0..few * per])), across)),
         .Words(repeated(r.apart[0..few * apart], across)), .Words(repeated(r.columns, 1)), .Room(rows * count),
@@ -185,9 +189,9 @@ pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, with: 
         }
         v += if all || v + 1 == count { 1 } else { std.num.min(37, count - 1 - v) }
     }
-    let program = run.weigh.program(cols, rounds)
-    program.name = "$rows by $cols weights, $count tokens, ${match rounds { .Token => "one scale a token", .Blocks(0) => "a scale for 256", .Blocks(n) => "a scale for 256 and $n apart" }}, ${match run.weigh { .Few(w) => "few ${w.wide},${w.down},${w.parts}${if w.lone { " alone" } else { "" }}", .Read(g) => "groups of ${g.rows()} by ${g.vectors()}" }}"
-    CudaCase { program, given, counts: run.counts(rows, count), x: run.x, y: run.y, out: 6, want, slack: 0.0001, weights: ((run.to - run.from) * cols * count).to_f64() / 1000000000.0 }
+    let program = run.weigh.program(cols, rounds, .None, plane)
+    program.name = "$rows by $cols weights, $count tokens, ${match rounds { .Token => "one scale a token", .Blocks(0) => "a scale for 256", .Blocks(n) => "a scale for 256 and $n apart" }}, ${match run.weigh { .Few(w) => "few ${w.wide},${w.down},${w.parts}${if w.lone { " alone" } else { "" }}", .Read(g) => "groups of ${g.rows()} by ${g.vectors()}" }}${if plane == .Floats { ", scales as two floats" } else { "" }}"
+    CudaCase { program, given, counts: run.counts(rows, count, plane, s.least), x: run.x, y: run.y, out: 6, want, slack: 0.0001, weights: ((run.to - run.from) * cols * count).to_f64() / 1000000000.0 }
 }
 
 /// The same with groups of `g` where the rows are those of two matrices that take turns, and the second gates the first.
@@ -195,7 +199,7 @@ pub fn gated_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, g: ich
     let c = weigh_case(rows, cols, count, rounds, .Some(.Read(g)))
     // As `weigh_case` made them: 32 rows and up to 8 vectors, over and over.
     let few = std.num.min(count, 8)
-    let right = weigh_sample(32, cols, few, rounds, rows + cols + count).right(rounds)
+    let right = weigh_sample(32, cols, few, rounds, rows + cols + count, .Word).right(rounds)
     let want: Vec<(u64, f32)> = []
     let v: u64 = 0
     while v < count {
@@ -211,7 +215,7 @@ pub fn gated_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, g: ich
     c.slack = 0.0005
     // Nobody writes the second half of a vector's results, and the paper card doesn't let that be read.
     c.given[6] = .Words(Vec.filled(rows * count, 0))
-    c.program = ichor.read_program(cols, rounds, g, false, .Gated)
+    c.program = ichor.read_program(cols, rounds, g, false, .Gated, false, .Word)
     c.program.name = "$rows by $cols weights, $count tokens, groups of ${g.rows()} by ${g.vectors()}, gated"
     c
 }
@@ -226,7 +230,7 @@ pub fn planes_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, g: ic
     for i in 0..few { for up: u32 in 0..4 { taken.push((all[i] >> (up * 8)).to_u8()) } }
     c.given[2] = .Words(repeated(words_in(ichor.planes_of(taken)), (all.len() + few - 1) / few))
     let name = c.program.name.clone()
-    c.program = ichor.read_program(cols, rounds, g, false, if gated { .Gated } else { .None }, true)
+    c.program = ichor.read_program(cols, rounds, g, false, if gated { .Gated } else { .None }, true, .Word)
     c.program.name = "$name, 4 bits at a time"
     c
 }
@@ -234,7 +238,7 @@ pub fn planes_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, g: ic
 /// The same with large groups, and those next to each other doing other rows for the same vectors.
 pub fn turned_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8) -> CudaCase {
     let c = weigh_case(rows, cols, count, rounds, .Some(.Read(ichor.LARGE)))
-    c.program = ichor.read_program(cols, rounds, ichor.LARGE, true)
+    c.program = ichor.read_program(cols, rounds, ichor.LARGE, true, .None, false, .Word)
     c.program.name = "$rows by $cols weights, $count tokens, the same vectors side by side"
     std.mem.swap(mut c.x, mut c.y)
     c
@@ -253,6 +257,8 @@ pub fn weigh_cases() -> Vec<CudaCase> {
     let all: Vec<CudaCase> = []
     for rounds in [ichor.Bytes8.Blocks(1), .Token] {
         for count: u64 in [1u64, 16, 32, 40] { all.push(weigh_case(40, 768, count, rounds)) }
+        // The same with scales as two floats, for files whose scales don't fit in a word.
+        for count: u64 in [1u64, 40, 200] { all.push(weigh_case(300, 768, count, rounds, .None, .Floats)) }
         for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] { all.push(weigh_case(g.rows() + 10, 768, g.vectors() + 3, rounds, .Some(.Read(g)))) }
         for g in [ichor.SMALL, ichor.LARGE] { all.push(gated_case(g.rows() + 32, 768, g.vectors() + 3, rounds, g)) }
         for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] { for gated in [false, true] { all.push(planes_case(g.rows() + 32, 768, g.vectors() + 3, rounds, g, gated)) } }
@@ -264,7 +270,7 @@ pub fn weigh_cases() -> Vec<CudaCase> {
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 43
+pub const WEIGH_TIMINGS: u64 = 47
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
@@ -301,6 +307,9 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         37 => planes_case(rows, cols, 2048, one, ichor.LARGE), 38 => planes_case(rows, cols, 2048, one, ichor.MIDDLE),
         39 => planes_case(rows, cols, 2048, one, ichor.LARGE, true), 40 => planes_case(rows, cols, 2048, one, ichor.MIDDLE, true),
         41 => planes_case(rows, cols, 1024, one, ichor.MIDDLE), 42 => planes_case(rows, cols, 128, one, ichor.MIDDLE),
+        // What scales in one word instead of two floats gain: compare with cases 9, 11, 19 and 20.
+        43 => weigh_case(rows, cols, 1, one, .None, .Floats), 44 => weigh_case(rows, cols, 16, one, .None, .Floats),
+        45 => weigh_case(rows, cols, 1024, one, .None, .Floats), 46 => weigh_case(rows, cols, 1024, one, .Some(.Read(ichor.SMALL)), .Floats),
         // One token in other shapes. Compare with case 9.
         _ => weigh_case(rows, cols, 1, one, .Some(.Few(one_token_sheets()[nth - 31]))),
     }

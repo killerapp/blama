@@ -6,16 +6,16 @@ namespace ichor
 // memory. It changes no result, for nothing is loaded into a register.
 
 /// How many bytes each thread asks for: 16 pieces of weights, and one of the scales that go with them, which take a
-/// sixteenth of the room.
+/// sixteenth of the room, or half of that with a `.Word` plane.
 pub const AHEAD_PIECE: u64 = 128
 priv const PIECES: u64 = 16
 
-/// Weights to ask for: where they and their scales begin, and how many threads that takes.
+/// Weights to ask for: where they and their scales begin, how many threads that takes, and how many bytes of scales go with each.
 @derive(Copy, Eq)
-pub struct Ahead { pub weights: u64, pub scales: u64, pub threads: u64 }
+pub struct Ahead { pub weights: u64, pub scales: u64, pub threads: u64, pub apiece: u64 }
 
 /// Nothing to ask for.
-pub fn Ahead.none() -> Ahead { Ahead { weights: 0, scales: 0, threads: 0 } }
+pub fn Ahead.none() -> Ahead { Ahead { weights: 0, scales: 0, threads: 0, apiece: AHEAD_PIECE } }
 
 /// The first weights of `j` after `from` bytes of them, up to `most` bytes. Both are multiples of 2,048.
 pub fn Joined.ahead(j: Joined, from: u64, most: u64) -> Ahead {
@@ -23,17 +23,17 @@ pub fn Joined.ahead(j: Joined, from: u64, most: u64) -> Ahead {
     assert from % each == 0 && most % each == 0
     let size = j.rows * (j.cols / 2)
     if from >= size { return Ahead.none() }
-    Ahead { weights: j.weights() + from, scales: j.scales() + from / PIECES, threads: std.num.min(most, size - from) / each }
+    Ahead { weights: j.weights() + from, scales: j.scales() + from / 128 * j.plane.size(), threads: std.num.min(most, size - from) / each, apiece: PIECES * j.plane.size() }
 }
 
 /// How many more groups across a step of `y` groups down with `threads` threads each needs for this.
 pub fn Ahead.groups(a: Ahead, threads: u64, y: u64) -> u64 { (a.threads + threads * y - 1) / (threads * y) }
-/// The two addresses and the two counts that `Ptx.ask_ahead` takes. `x` is how many groups across do the step itself.
+/// The two addresses and the three counts that `Ptx.ask_ahead` takes. `x` is how many groups across do the step itself.
 pub fn Ahead.addresses(a: Ahead) -> [u64; 2] { [a.weights, a.scales] }
-pub fn Ahead.counts(a: Ahead, x: u64) -> [u32; 2] { [x.to_u32(), a.threads.to_u32()] }
+pub fn Ahead.counts(a: Ahead, x: u64) -> [u32; 3] { [x.to_u32(), a.threads.to_u32(), a.apiece.to_u32()] }
 
 /// The beginning of a program whose groups across from the `x`th on ask for weights and do nothing else. Address `address` and the
-/// next, and count `count` and the next, are what `Ahead` has. A group has `threads` threads. Call it before anything else.
+/// next, and count `count` and the next two, are what `Ahead` has. A group has `threads` threads. Call it before anything else.
 pub fn Ptx.ask_ahead(mut k: Ptx, address: u64, count: u64, threads: u64) {
     let (gx, own) = (k.given("%ctaid.x"), k.count(count))
     let mine = k.leap(k.asks("setp.ge.u32", [gx, own]), true)
@@ -43,7 +43,10 @@ pub fn Ptx.ask_ahead(mut k: Ptx, address: u64, count: u64, threads: u64) {
     let idle = k.leap(k.asks("setp.ge.u32", [nth, k.count(count + 1)]), false)
     let at = k.reach(k.address(address), nth, (PIECES * AHEAD_PIECE).to_i64())
     for i in 0..PIECES { k.line("prefetch.global.L2 ${spot_text(at, (i * AHEAD_PIECE).to_i64())}") }
-    k.line("prefetch.global.L2 ${spot_text(k.reach(k.address(address + 1), nth, AHEAD_PIECE.to_i64()), 0)}")
+    // With half as many scales, every other thread asks for a piece of them.
+    let on = k.words("mul.lo.s32", [nth, k.count(count + 2)])
+    let begins = k.asks("setp.eq.u32", [k.words("and.b32", [on, .Num(AHEAD_PIECE.to_i64() - 1)]), .Num(0)])
+    k.only(begins, "prefetch.global.L2 ${spot_text(k.reach(k.address(address + 1), on, 1), 0)}")
     k.land(idle)
     k.line("ret")
     k.land(mine)

@@ -59,7 +59,7 @@ pub struct CudaModel {
 /// Puts `m` on the card, with room for `room` remembered tokens at first. It reads up to `batch` tokens at once. With `whole`,
 /// layers with a window remember everything too. `rounds` is how
 /// vectors are rounded to 8 bits. If it fails, the card is given back.
-pub fn CudaModel.open(move c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, whole: bool, rounds: ichor.Bytes8) -> CudaModel needs { ichor.Cudas } fails { ichor.GpuFailure } {
+pub fn CudaModel.open(move c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, whole: bool, rounds: ichor.Bytes8) -> CudaModel needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
     let g = settle_in(mut c, m, d, batch, room, whole, rounds) catch { ichor.GpuFailure { what } => {
         c.close()?
         fail ichor.GpuFailure { what }
@@ -68,7 +68,7 @@ pub fn CudaModel.open(move c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u
     g
 }
 /// Everything of `open` that may fail. The model has a paper card, which `open` replaces.
-priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, whole: bool, rounds: ichor.Bytes8) -> CudaModel needs { ichor.Cudas } fails { ichor.GpuFailure } {
+priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, whole: bool, rounds: ichor.Bytes8) -> CudaModel needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
     if not_for_cuda(m, d) is .Some(why) { fail ichor.GpuFailure { what: why } }
     // Rounded vectors come in 128 at least.
     assert batch >= 128
@@ -94,13 +94,13 @@ priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, w
     for i in 0..m.layers.len() {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }
-        layers.push(store(mut c, by, d, y)?)
+        layers.push(store(mut c, mut by, d, y)?)
         sliding.push(y.sliding)
     }
-    let out = join(mut c, by, d, [m.out])?
-    drop_splitter(mut c, by)?
+    let out = join(mut c, mut by, d, [m.out])?
+    drop_splitter(mut c, move by)?
     let talks: Vec<CudaTalk> = [new_talk(mut c, s, sliding, batch, room, whole)?]
-    let weighers = c.weighers(sizes_of(s), s.hidden, rounds, pair_of(s))?
+    let weighers = c.weighers(sizes_of(layers, out, false), s.hidden, rounds, sizes_of(layers, out, true))?
     let lookers = c.lookers(ichor.Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: true, asks: 0, branching: false })?
     c.lookers_ready(mut lookers, rounds)?
     let h = ichor.Heading { head: s.head, keep: false, scaled: true, turned: false, apart: false, eps: s.eps }
@@ -133,19 +133,20 @@ priv fn few_enough(n: u64) -> bool { n <= ichor.READIED }
 priv fn CudaModel.ahead_of(g: CudaModel, j: ichor.Joined, n: u64, most: u64) -> ichor.Ahead { if g.weighers.early && few_enough(n) { j.ahead(0, most) } else { ichor.Ahead.none() } }
 priv fn asked_for(n: u64, most: u64) -> u64 { if few_enough(n) { most } else { 0 } }
 
-/// The columns and rows of every matrix the weight step works on, but for those of `pair_of`.
-priv fn sizes_of(s: Shape) -> Vec<(u64, u64)> {
-    let all = [(s.width, (s.heads + s.kv_heads) * s.head * 2), (s.heads * s.head, s.width), (s.hidden, s.width), (s.width, s.words)]
-    if !pairs_up(s.hidden) { all.push((s.width, s.hidden * 2)) }
+/// The columns, rows and planes of every matrix the weight step works on, each once: those that are `paired`, or the others.
+priv fn sizes_of(layers: Vec<Stored>, out: ichor.Joined, paired: bool) -> Vec<(u64, u64, ichor.Plane)> {
+    let all: Vec<(u64, u64, ichor.Plane)> = []
+    for y in layers { for j in [y.looks.clone(), y.o.clone(), y.feeds.clone(), y.down.clone()] {
+        if j.paired == paired && !all.contains((j.cols, j.rows, j.plane)) { all.push((j.cols, j.rows, j.plane)) }
+    } }
+    if out.paired == paired && !all.contains((out.cols, out.rows, out.plane)) { all.push((out.cols, out.rows, out.plane)) }
     all
 }
-/// Those of the two halves of the feed-forward step's first part, if their rows take turns.
-priv fn pair_of(s: Shape) -> Option<(u64, u64)> { if pairs_up(s.hidden) { .Some((s.width, s.hidden * 2)) } else { .None } }
 
 /// Has the weight step round vectors by `rounds` from now on.
 pub fn CudaModel.round_by(mut g: CudaModel, rounds: ichor.Bytes8) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
-    g.weighers = g.c.weighers(sizes_of(g.shape), g.shape.hidden, rounds, pair_of(g.shape))?
+    g.weighers = g.c.weighers(sizes_of(g.layers, g.out, false), g.shape.hidden, rounds, sizes_of(g.layers, g.out, true))?
 }
 /// The programs of the weight step, for `use_weighers` to go back to.
 pub fn CudaModel.its_weighers(g: CudaModel) -> ichor.Weighers { g.weighers.clone() }
@@ -282,7 +283,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
             if together {
                 let (own, next) = (s.heads + s.kv_heads, if last && more { ichor.Ahead.none() } else { g.ahead_of(on.o, n, WHILE_LOOKING) })
                 let (there, counts) = (next.addresses(), next.counts(own))
-                g.c.run(k.both[turned], [looked, f.q, at + p.angles * 4, keys, f.k, values, own_keys.at + off, own_values.at + off, there[0], there[1]], [row.to_u32(), s.heads.to_u32(), s.kv_heads.to_u32(), counts[0], counts[1]], own + next.groups(s.head / 4, n), n)?
+                g.c.run(k.both[turned], [looked, f.q, at + p.angles * 4, keys, f.k, values, own_keys.at + off, own_values.at + off, there[0], there[1]], [row.to_u32(), s.heads.to_u32(), s.kv_heads.to_u32(), counts[0], counts[1], counts[2]], own + next.groups(s.head / 4, n), n)?
             } else {
                 g.c.run(k.keys[turned], [keys, f.k, turns, values, own_keys.at + off, own_values.at + off], [row.to_u32()], s.kv_heads, a.n)?
             }
@@ -379,7 +380,7 @@ priv fn CudaModel.join(mut g: CudaModel, made: u64, x: u64, to: u64, after: u64,
     let (there, threads) = (next.addresses(), ichor.even_threads(g.shape.width / 4))
     let r = g.weighers.places(g.shape.width, g.work.at + g.spots.packed * 4, n)
     if ready && n == 1 && g.steady.join_ready is .Some(k) {
-        g.c.run(k, [made, x, to, after, before, r.vectors, r.about, r.apart, r.columns, there[0], there[1]], next.counts(1), 1 + next.groups(threads, 1), 1)?
+        g.c.run(k, [made, x, to, after, before, r.vectors, r.about, r.apart, r.columns, there[0], there[1]], next.counts(1), 1 + next.groups(ichor.join_ready_threads(g.shape.width), 1), 1)?
         return true
     }
     if ready && n > 1 && g.steady.join_many is .Some(three) {

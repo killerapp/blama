@@ -148,26 +148,36 @@ pub fn join_program(width: u64, scaled: bool, after_eps: f32, before_eps: f32, a
     let (made, x, dst, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
     let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
     k.join_up(width, scaled, after_eps, before_eps, [made, x, dst, after, before], me, t)
-    k.done("adding and norms", threads, 64, if ahead { 7 } else { 5 }, if ahead { 2 } else { 0 })
+    k.done("adding and norms", threads, 64, if ahead { 7 } else { 5 }, if ahead { 3 } else { 0 })
 }
+
+/// Most warps in a group of `join_ready_program`. The 26 blocks of Glimmer's vectors make two turns for each, and a core has 157 registers for
+/// each of 416 threads.
+const JOIN_WARPS: u64 = 13
+/// The threads in one.
+pub fn join_ready_threads(width: u64) -> u64 { std.num.max(even_threads(width / 4), std.num.min(width / 256, JOIN_WARPS) * 32) }
 
 /// `join_program` with `scaled` for one token, whose new vector is rounded right away as `ready_program` would: one start
 /// for two. `width` is a multiple of 256. Takes what `join_program` takes and then where `vectors`, `about`, `apart` and
-/// `columns` go. One group. `ahead` is as for `join_program`.
+/// `columns` go. One group. Its first threads add up just as `join_program` does, to the last digit, and the others wait for them.
+/// Then all share the rounding, a warp for one or two blocks: four warps alone had seven each, one after the other. `ahead` is as for `join_program`,
+/// with groups of `join_ready_threads`.
 pub fn join_ready_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8, ahead: bool = false) -> Program {
     assert width % 256 == 0
     let threads = even_threads(width / 4)
     let k = Ptx.new()
-    if ahead { k.ask_ahead(9, 11, threads) }
+    let warps = join_ready_threads(width) / 32
+    if ahead { k.ask_ahead(9, 11, warps * 32) }
     let (made, x, dst, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
     let (vectors, about, apart, columns) = (k.address(5), k.address(6), k.address(7), k.address(8))
     let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    k.set_aside(k.asks("setp.ge.u32", [me, .Num(threads.to_i64())]))
     k.join_up(width, true, after_eps, before_eps, [made, x, dst, after, before], me, t)
+    k.all_back()
     // Every warp is about to read what others wrote.
     k.meet()
-    let warps = threads / 32
     k.ready_one(rounds, dst, vectors, about, apart, columns, me, k.words("shr.u32", [me, .Num(5)]), width / 256, warps)
-    k.done("adding, norms and rounding", threads, 64, if ahead { 11 } else { 9 }, if ahead { 2 } else { 0 })
+    k.done("adding, norms and rounding", warps * 32, 64, if ahead { 11 } else { 9 }, if ahead { 3 } else { 0 })
 }
 
 /// The most tokens whose largest numbers are asked for which columns to keep apart. See `vote_program`.
@@ -292,7 +302,7 @@ pub fn both_heads_program(s: Heading, ahead: bool = false) -> Program {
     k.land(of_keys)
     k.head_of(Heading { keep: true, ..s }, keys, by_k, angles, stride, me, k.words("sub.s32", [h, heads]), t, kept, kv)
     k.land(done)
-    k.done("queries and keys together", threads, 32, 8 + more, 3 + more)
+    k.done("queries and keys together", threads, 32, 8 + more, if ahead { 6 } else { 3 })
 }
 
 /// What a group does with head `h` of token `t`. With `s.keep`, `kept` are the values and where keys and values go,

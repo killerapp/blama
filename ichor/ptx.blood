@@ -23,9 +23,9 @@ priv fn hex(bits: u32) -> str {
 }
 
 /// A program being written. The registers are as many as it takes. The driver finds room for them.
-pub struct Ptx { priv code: str, priv words: u64, priv longs: u64, priv reals: u64, priv halves: u64, priv flags: u64, priv labels: u64 }
+pub struct Ptx { priv code: str, priv words: u64, priv longs: u64, priv reals: u64, priv halves: u64, priv flags: u64, priv labels: u64, priv aside: Vec<(Val, u64)> }
 
-pub fn Ptx.new() -> Ptx { Ptx { code: "", words: 0, longs: 0, reals: 0, halves: 0, flags: 0, labels: 0 } }
+pub fn Ptx.new() -> Ptx { Ptx { code: "", words: 0, longs: 0, reals: 0, halves: 0, flags: 0, labels: 0, aside: [] } }
 
 /// Registers with nothing in them yet.
 pub fn Ptx.word(mut k: Ptx) -> Val { k.words += 1; .Word(k.words - 1) }
@@ -95,8 +95,17 @@ pub fn Ptx.near8(mut k: Ptx, base: Val, off: i64) -> [Val; 2] {
 pub fn Ptx.fetch16(mut k: Ptx, to: Val, off: i64, from: Val, on: i64) { k.line("cp.async.cg.shared.global ${spot_text(to, off)}, ${spot_text(from, on)}, 16") }
 pub fn Ptx.fetch8(mut k: Ptx, to: Val, off: i64, from: Val, on: i64) { k.line("cp.async.ca.shared.global ${spot_text(to, off)}, ${spot_text(from, on)}, 8") }
 pub fn Ptx.fetched(mut k: Ptx) { k.line("cp.async.commit_group"); k.line("cp.async.wait_group 0") }
-/// Waits until the whole group is here.
-pub fn Ptx.meet(mut k: Ptx) { k.line("bar.sync 0") }
+/// Waits until the whole group is here, those included that `set_aside` has skip the work.
+pub fn Ptx.meet(mut k: Ptx) {
+    if k.aside.len() == 0 { k.line("bar.sync 0"); return }
+    let (idle, place) = k.aside[0]
+    k.land(place)
+    k.line("bar.sync 0")
+    k.aside[0] = (idle, k.leap(idle, false))
+}
+/// From here on, warps whose threads all say yes to `idle` do nothing but `meet` the others, until `all_back`.
+pub fn Ptx.set_aside(mut k: Ptx, idle: Val) { k.aside = [(idle, k.leap(idle, false))] }
+pub fn Ptx.all_back(mut k: Ptx) { let (_, place) = k.aside[0]; k.land(place); k.aside = [] }
 
 /// The tensor cores: `to` = a * b + c for 16 rows by 8 columns of whole numbers of 8 bits, 32 deep. A warp of 32
 /// threads does it together. Thread t brings eight numbers of rows t / 4 and t / 4 + 8 of `a`, eight of

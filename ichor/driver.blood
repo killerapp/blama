@@ -39,7 +39,8 @@ priv struct CudaCalls {
 /// An NVIDIA card opened for work. Everything it is told to do happens in that order, so steps need no
 /// waits between them. It belongs to the thread that opened it, until another calls `use_here`.
 pub struct Cuda {
-    priv nest: Nest, priv call: CudaCalls, priv context: u64, priv dev: i32
+    /// The nest is `pinned` where the driver gave room that the card reaches by itself.
+    priv nest: Nest, priv pinned: bool, priv call: CudaCalls, priv context: u64, priv dev: i32
     pub name: str
     /// What the graphics driver can do at most, such as 13050 for CUDA 13.5.
     pub version: u64
@@ -77,7 +78,7 @@ pub fn Cuda.on_paper() -> Cuda {
         unload: 0, pin: 0, unpin: 0, put_later: 0, take_later: 0, wait: 0, let_go: 0,
     }
     Cuda {
-        nest: Nest { base: 0, used: 0 }, call: none, context: 0, dev: 0, name: "paper", version: 0, memory: 24 << 30, held: 0, spare: 24 << 30, cores: 128, shared: 101376, kind: 89,
+        nest: Nest { base: 0, used: 0 }, pinned: false, call: none, context: 0, dev: 0, name: "paper", version: 0, memory: 24 << 30, held: 0, spare: 24 << 30, cores: 128, shared: 101376, kind: 89,
         events: [], names: [], timing: false, spent: [], paper: [Jotter { programs: [], did: [], next: 1 << 20 }],
     }
 }
@@ -162,12 +163,23 @@ pub fn Cuda.open(nth: u64) -> Cuda needs { Cudas } fails { GpuFailure } {
     }
     cuda_check(CudaCall.of_device(cuda_fun(lib, c"cuDevicePrimaryCtxRetain")?, out, dev), "opening the card")?
     let c = Cuda {
-        nest, call, context: peek<u64>(out), dev, name: std.text.from_utf8_lossy(name), version, memory, held: 0, spare: 0, cores: facts[0], shared: facts[1], kind: facts[2] * 10 + facts[3],
+        nest, pinned: false, call, context: peek<u64>(out), dev, name: std.text.from_utf8_lossy(name), version, memory, held: 0, spare: 0, cores: facts[0], shared: facts[1], kind: facts[2] * 10 + facts[3],
         events: [], names: [], timing: false, spent: [], paper: [],
     }
     c.use_here()?
+    c.pin_nest()
     c.spare = c.free()?
     c
+}
+/// Moves the nest to memory that the card reaches by itself, so that what is read back after each round skips the driver's own
+/// copy. The driver's calls must be done with the old one. It stays where it is if there is no such memory.
+priv fn Cuda.pin_nest(mut c: Cuda) needs { Cudas } {
+    let out = c.nest.put<u64>(0)
+    if CudaCall.c2(c.call.pin, out, NEST) != 0 { return }
+    let base = peek<u64>(out)
+    Sys.free(c.nest.base)
+    c.nest = Nest { base, used: 0 }
+    c.pinned = true
 }
 
 /// How many bytes of the card nobody uses right now.
@@ -185,8 +197,9 @@ pub fn Cuda.use_here(c: Cuda) needs { Cudas } fails { GpuFailure } { if c.paper.
 pub fn Cuda.close(move c: Cuda) needs { Cudas } fails { GpuFailure } {
     if c.paper.len() > 0 { return }
     c.finish()?
+    if c.pinned { cuda_check(CudaCall.c1(c.call.unpin, c.nest.base), "giving memory back")? }
     cuda_check(CudaCall.let_go(c.call.let_go, c.dev), "closing the card")?
-    Sys.free(c.nest.base)
+    if !c.pinned { Sys.free(c.nest.base) }
 }
 
 pub fn Cuda.span(mut c: Cuda, size: u64) -> Span_ needs { Cudas } fails { GpuFailure } {

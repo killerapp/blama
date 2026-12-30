@@ -21,6 +21,37 @@ test "the small steps' texts" {
     }
 }
 
+test "adding, norms and rounding in one step give the same bits as one after the other" {
+    // Glimmer's width, for which more warps round than add up, and one where the same do.
+    for width: u64 in [6656u64, 512] { for rounds in [ichor.Bytes8.Blocks(1), .Blocks(2)] {
+        let seed: u64 = 31
+        let numbers = [mixed_up(mut seed, width, 3.0), mixed_up(mut seed, width, 5.0), mixed_up(mut seed, width, 2.0), mixed_up(mut seed, width, 2.0)]
+        let blocks = width / 256
+        let all: Vec<Vec<u32>> = []
+        for one in [true, false] {
+            let program = if one { ichor.join_ready_program(width, 1e-8, 1e-5, rounds) } else { ichor.join_program(width, true, 1e-8, 1e-5) }
+            let c = PtxCard.new(program.text.clone())?
+            let (made, x, after, before) = (c.give_floats(numbers[0]), c.give_floats(numbers[1]), c.give_floats(numbers[2]), c.give_floats(numbers[3]))
+            let (to, vectors, about, apart, columns) = (c.room(width * 4), c.room(width), c.room(blocks * 8), c.room(blocks * 4), c.room(blocks * 8))
+            let given: Vec<u64> = [made, x, to, after, before]
+            if one { for at in [vectors, about, apart, columns] { given.push(at) } }
+            c.launch((1, 1, 1), (program.threads, 1, 1), program.shared, given)?
+            let out: Vec<u32> = c.words(x, width)?
+            out.append_copy(c.words(to, width)?)
+            if !one {
+                let next = c.floats(to, width)?
+                let program = ichor.ready_program(width, rounds, false, 16)
+                let c = PtxCard.new(program.text.clone())?
+                let (from, vectors, about, apart, columns) = (c.give_floats(next), c.room(width), c.room(blocks * 8), c.room(blocks * 4), c.room(blocks * 8))
+                c.launch((blocks, 1, 1), (program.threads, 1, 1), program.shared, [from, vectors, about, apart, columns, 1, width])?
+                for (at, n) in [(vectors, width / 4), (about, blocks * 2), (apart, blocks), (columns, blocks * rounds.kept())] { out.append_copy(c.words(at, n)?) }
+            } else { for (at, n) in [(vectors, width / 4), (about, blocks * 2), (apart, blocks), (columns, blocks * rounds.kept())] { out.append_copy(c.words(at, n)?) } }
+            all.push(move out)
+        }
+        assert all[0] == all[1]
+    } }
+}
+
 /// Runs every fourth case from `first` on, on the paper card, and says which went wrong.
 pub fn cases_right(cases: Vec<CudaCase>, first: u64) -> bool {
     let right = true
@@ -105,6 +136,14 @@ test "steps that ask for weights ask for each piece once, and are right" {
         }
         for n in seen { assert n == 1 }
     }
+    // With scales in words there are half as many bytes of them, and each piece is still asked for once.
+    let t = asking_too(join_ready_case(6656, .Blocks(1), false), ichor.join_ready_program(6656, 1e-8, 1e-5, .Blocks(1), true), 300 * 2048, true)
+    t.on_paper()?
+    let (card, at) = t.run_on_paper()?
+    let scales = at[at.len() - 1]
+    let seen: Vec<u64> = Vec.filled(150, 0)
+    for a in card.asked { if a >= scales && a < scales + 300 * 64 { seen[(a - scales) / 128] += 1 } else { assert a >= at[at.len() - 2] && a < at[at.len() - 2] + 300 * 2048 } }
+    for n in seen { assert n == 1 }
     // Without any to ask for, no group does.
     let c = join_case(6656, 1, true, true)
     let t = asking_too(move c, ichor.join_program(6656, true, 1e-8, 1e-5, true), 0)
@@ -120,5 +159,7 @@ test "weights to ask for end where a matrix does" {
     assert a.weights == 4096 && a.scales == 4096 + all && a.threads * 2048 == all
     let b = j.ahead(8 << 20, 3 << 20)
     assert b.weights == 4096 + (8 << 20) && b.scales == 4096 + all + (512 << 10) && b.threads == 1536
+    let w = ichor.Joined { plane: .Word, ..j.clone() }
+    assert w.ahead(8 << 20, 3 << 20).scales == 4096 + all + (256 << 10) && w.ahead(0, 4096).apiece == 64
     assert j.ahead(16 << 20, 3 << 20) == ichor.Ahead.none() && j.ahead(all - 2048, 3 << 20).threads == 1
 }

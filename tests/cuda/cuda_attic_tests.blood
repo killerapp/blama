@@ -19,7 +19,7 @@ priv struct Desk_ { priv c: ichor.Cuda, priv f: Follower, priv t: CudaTalk, priv
     priv system: u64 = 0
 }
 
-priv fn Desk_.new(limit: u64, whole: bool) -> Desk_ needs { ichor.Cudas } fails { ichor.GpuFailure, Fault } {
+priv fn Desk_.new(limit: u64, whole: bool) -> Desk_ needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure, Fault } {
     let c = ichor.Cuda.on_paper()
     let shape = Shape { family: .MuseGlimmer, layers: 5, width: 256, hidden: 512, heads: 4, kv_heads: 1, head: KEYS / 2, words: 512, train_ctx: 8192, eps: 1e-5, window: WINDOW, logit_scale: 0.5, logit_cap: 30.0 }
     let t = new_talk(mut c, shape, [true, false, true, false, true], 24, 700, whole)?
@@ -28,7 +28,7 @@ priv fn Desk_.new(limit: u64, whole: bool) -> Desk_ needs { ichor.Cudas } fails 
 }
 
 /// Reads the tokens `more`: checks that all they look at is there, and writes what is remembered of them.
-priv fn Desk_.read(mut k: Desk_, more: Vec<u32>) needs { ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
+priv fn Desk_.read(mut k: Desk_, more: Vec<u32>) needs { std.tasks.Tasks, ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
     let (start, n) = (k.ids.len(), more.len())
     k.ids.append_copy(more)
     if k.t.stowed is .Some((id, same)) { k.t.stowed = .Some((id, std.num.min(same, start))) }
@@ -57,7 +57,7 @@ priv fn Desk_.read(mut k: Desk_, more: Vec<u32>) needs { ichor.Cudas, std.test.A
 }
 
 /// Does for a prompt what `Memory.turn_up` and `Memory.rewind` do. Answers how many of its tokens needn't be read.
-priv fn Desk_.ask(mut k: Desk_, prompt: Vec<u32>, reply: u64) -> u64 needs { ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
+priv fn Desk_.ask(mut k: Desk_, prompt: Vec<u32>, reply: u64) -> u64 needs { std.tasks.Tasks, ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
     let same = std.num.min(same_start(k.ids, prompt), prompt.len() - 1)
     let (len, asked) = (k.ids.len(), k.asked)
     let (cuda, ids) = (k.t.past.forget.clone(), k.ids.clone())
@@ -117,7 +117,7 @@ priv fn Desk_.check(k: Desk_) needs { std.test.Asserts } {
 
 /// Many prompts in `people` conversations, in any order: most go on, with the last reply or without its first part, and some change
 /// earlier text or start like another's.
-priv fn mixed_talk(limit: u64, whole: bool, people: u64, turns: u64) -> Desk_ needs { ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
+priv fn mixed_talk(limit: u64, whole: bool, people: u64, turns: u64) -> Desk_ needs { std.tasks.Tasks, ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
     let k = Desk_.new(limit, whole)?
     let texts: Vec<Vec<u32>> = Vec.filled(people, [])
     let seed: u64 = 5
@@ -138,7 +138,7 @@ priv fn mixed_talk(limit: u64, whole: bool, people: u64, turns: u64) -> Desk_ ne
 }
 
 test "conversations come back from the attic whole, on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, ichor.CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         // A page has 32 tokens of the two layers that remember everything: 2 KB.
         let k = mixed_talk(1 << 20, false, 4, 90)?
         dbg("${k.stowed} put away, ${k.fetched} brought back, ${k.s.talks.len()} there, ${k.early} early")
@@ -154,7 +154,7 @@ test "conversations come back from the attic whole, on the paper NVIDIA card" {
 }
 
 test "a conversation that goes on keeps its pages in the attic" {
-    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, ichor.CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let k = Desk_.new(1 << 20, false)?
         let first: Vec<u32> = [(i * 13 % 499).to_u32() for i in 0..200u64]
         let other: Vec<u32> = [(i * 17 % 491 + 1).to_u32() for i in 0..100u64]
@@ -183,7 +183,7 @@ priv fn chat_with(which: u64, n: u64, question: u64, more: u64) -> Vec<u32> {
 }
 
 test "chats that begin alike share their beginning, on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, ichor.CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         for whole in [false, true] {
             let k = Desk_.new(1 << 20, whole)?
             // It ends in the middle of a batch, and before what comes after it makes the layers with a window forget.
@@ -211,7 +211,7 @@ test "chats that begin alike share their beginning, on the paper NVIDIA card" {
 }
 
 test "beginnings that never come again don't push the others out, on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, ichor.CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let k = Desk_.new(4 << 20, false)?
         k.system = 200
         for i in 0..2u64 { let _ = k.ask(chat_with(1, 200, i, 30), 5)? }
@@ -416,7 +416,7 @@ priv fn remembered(g: CudaModel, f: Follower, n: u64) -> Vec<Vec<u32>> needs { s
 /// With `away`, another chat uses the card then, and the first comes back from the attic. It is taken up with `n` tokens left.
 /// Answers what is remembered then and a batch later, and that batch's scores. (What the drafter guesses only depends on what it
 /// remembers, and takes the paper card a minute.)
-priv fn interrupted(away: bool, n: u64) -> (Vec<Vec<u32>>, Vec<Vec<f32>>) needs { ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
+priv fn interrupted(away: bool, n: u64) -> (Vec<Vec<u32>>, Vec<Vec<f32>>) needs { std.tasks.Tasks, ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
     let (m, r, d) = draft_pair()
     let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 8, false, .Blocks(1))?
     g.attach(move r, d, m, d)?
@@ -460,7 +460,7 @@ priv fn interrupted(away: bool, n: u64) -> (Vec<Vec<u32>>, Vec<Vec<f32>>) needs 
 }
 
 test "with a drafter, a conversation comes back bit for bit where it stopped, on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, ichor.CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let ((kept, found), (was, right)) = (interrupted(true, 25)?, interrupted(false, 25)?)
         assert kept.len() == 20 && kept == was
         assert found == right
@@ -468,7 +468,7 @@ test "with a drafter, a conversation comes back bit for bit where it stopped, on
 }
 
 test "with a drafter, a conversation comes back bit for bit where its prompt ended, on the paper NVIDIA card" {
-    provide { std.Unsafe } { provide { std.sys.Host, ichor.Sys, ichor.CudaCall } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let ((kept, found), (was, right)) = (interrupted(true, 22)?, interrupted(false, 22)?)
         assert kept.len() == 20 && kept == was
         assert found == right
