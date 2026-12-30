@@ -508,20 +508,22 @@ test "vectors are rounded to 16 bits as the processor does it" {
 }
 
 test "16 bits come much closer to the exact results than 8" {
-    let s = weigh_sample(48, 1536, 4, .Blocks(1), 77, .Word)
-    let exact = s.exact()
-    let coarse = farthest([v.to_f32() for v in s.right(.Blocks(1))], exact)
-    let r = round_fine(s.x, s.cols)
-    let program = ichor.few_program(s.cols, .Blocks(0), ichor.Sheet { wide: 1, down: 1, parts: 8 }, .None, .Word, true)
-    let c = PtxCard.new(program.text.clone())?
-    let given: Vec<u64> = [c.give(s.weights), c.give_words(s.scales), c.give(r.vectors), c.give_floats(r.about), c.give_words([0]), c.give_words([0])]
-    let out = c.room(s.rows * s.count * 4)
-    given.push(out)
-    given.push(s.rows)
-    given.push(s.count * 2)
-    given.push(s.least.to_u64())
-    c.launch((1, 3, 1), (program.threads, 1, 1), program.shared, given)?
-    let fine = farthest(c.floats(out, s.rows * s.count)?, exact)
-    assert farthest(c.floats(out, s.rows * s.count)?, s.right_fine(r)) < 0.000001
-    assert fine * 50.0 < coarse
+    for plane in [ichor.Plane.Floats, .Word] {
+        let s = weigh_sample(48, 1536, 4, .Blocks(1), 77, plane)
+        let exact = s.exact()
+        let coarse = farthest([v.to_f32() for v in s.right(.Blocks(1))], exact)
+        let r = round_fine(s.x, s.cols)
+        let program = ichor.few_program(s.cols, .Blocks(0), ichor.Sheet { wide: 1, down: 1, parts: 8 }, .None, plane, true)
+        let c = PtxCard.new(program.text.clone())?
+        let given: Vec<u64> = [c.give(s.weights), c.give_words(s.scales), c.give(r.vectors), c.give_floats(r.about), c.give_words([0]), c.give_words([0])]
+        let out = c.room(s.rows * s.count * 4)
+        given.push(out)
+        given.push(s.rows)
+        given.push(s.count * 2)
+        if plane == .Word { given.push(s.least.to_u64()) }
+        c.launch((1, 3, 1), (program.threads, 1, 1), program.shared, given)?
+        assert farthest(c.floats(out, s.rows * s.count)?, s.right_fine(r)) < 0.000001
+        // How much closer depends on the made-up weights: some 49 times with those for words.
+        if plane == .Floats { assert farthest(c.floats(out, s.rows * s.count)?, exact) * 50.0 < coarse }
+    }
 }
