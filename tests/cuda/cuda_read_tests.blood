@@ -58,7 +58,7 @@ test "reading multiplies right for any number of blocks" {
 
 test "a few vectors are multiplied right in every shape, with every rounding" {
     for rounds in ALL_ROUNDS {
-        for (sheet, count) in [(ichor.Sheet { wide: 1, down: 1, parts: 16 }, 1u64), (ichor.Sheet { wide: 1, down: 1, parts: 8 }, 8), (ichor.Sheet { wide: 2, down: 1, parts: 8 }, 16), (ichor.Sheet { wide: 4, down: 1, parts: 4 }, 21), (ichor.Sheet { wide: 4, down: 8, parts: 1 }, 40), (ichor.Sheet { wide: 4, down: 4, parts: 1 }, 33), (ichor.Sheet { wide: 2, down: 8, parts: 1 }, 20)] {
+        for (sheet, count) in [(ichor.Sheet { wide: 1, down: 1, parts: 16, lone: true }, 1u64), (ichor.Sheet { wide: 1, down: 1, parts: 16 }, 1), (ichor.Sheet { wide: 1, down: 1, parts: 8 }, 8), (ichor.Sheet { wide: 2, down: 1, parts: 8 }, 16), (ichor.Sheet { wide: 4, down: 1, parts: 4 }, 21), (ichor.Sheet { wide: 4, down: 8, parts: 1 }, 40), (ichor.Sheet { wide: 4, down: 4, parts: 1 }, 33), (ichor.Sheet { wide: 2, down: 8, parts: 1 }, 20)] {
             // Of 11 blocks, some warps have two and some one. Of 3, some have none.
             for blocks: u64 in [3u64, 11] {
                 let s = weigh_sample(40, blocks * 256, count, rounds, blocks + count)
@@ -67,6 +67,27 @@ test "a few vectors are multiplied right in every shape, with every rounding" {
             }
         }
     }
+}
+
+/// The same results to the last bit, though the seven vectors that only fill up hold numbers nobody wrote.
+test "one vector alone gives the same bits as among eight" {
+    for rounds in ALL_ROUNDS { for cols: u64 in [768u64, 6656, 19968] {
+        let s = weigh_sample(26, cols, 1, rounds, cols)
+        let bits: Vec<Vec<u32>> = []
+        for lone in [false, true] {
+            let run = ichor.launch_of(.Few(ichor.Sheet { wide: 1, down: 1, parts: 16, lone }), 26, 1)
+            let program = run.weigh.program(cols, rounds)
+            let c = PtxCard.new(program.text.clone())?
+            let (weights, scales) = (c.give(s.weights), c.give_floats(s.scales))
+            let vectors = if lone { let one = c.room(ichor.padded_vectors(1) * cols); c.put(one, words_in(s.rounded.vectors[0..cols]))?; one } else { c.give(s.rounded.vectors) }
+            let out = c.room(26 * 4)
+            let given: Vec<u64> = [weights, scales, vectors, c.give_floats(s.rounded.about), c.give_words(some(s.rounded.apart)), c.give_words(some(s.rounded.columns)), out]
+            for n in run.counts(26, 1) { given.push(n.to_u64()) }
+            c.launch((run.x, run.y, 1), (program.threads, 1, 1), program.shared, given)?
+            bits.push(c.words(out, 26)?)
+        }
+        assert bits[0] == bits[1]
+    } }
 }
 
 test "getting vectors ready for --bench-cuda is right" { for i: u64 in 0..4 { assert cases_right(round_cases(), i) } }
