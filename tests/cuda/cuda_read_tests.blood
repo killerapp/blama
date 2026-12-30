@@ -80,7 +80,7 @@ test "large groups are right with rows and vectors the other way round" {
 }
 
 test "a plan does every row once" {
-    for rows: u64 in [16u64, 64, 100, 128, 256, 4096, 6656, 8704, 39936, 202048] { for count: u64 in [1u64, 8, 9, 16, 32, 33, 199, 200, 512, 1000, 2048] { for shared: u64 in [101376u64, 98304] {
+    for rows: u64 in [16u64, 64, 100, 128, 256, 4096, 6656, 8704, 39936, 202048] { for count: u64 in [1u64, 8, 9, 16, 32, 33, 97, 128, 129, 160, 199, 200, 512, 1000, 2048] { for shared: u64 in [101376u64, 98304] {
         let next: u64 = 0
         for p in ichor.weigh_plan(rows, count, 128, shared, .Blocks(1)) {
             assert p.from == next && p.to > p.from && p.x > 0 && p.y > 0
@@ -220,4 +220,28 @@ test "write the programs down for NVIDIA's assembler" {
         }
         std.sys.write_text("$to/split.ptx", ichor.split_program().text)?
     } }
+}
+
+/// The results of all rows in groups of `w`, as they lie in memory.
+priv fn Sample.bits(s: Sample, w: ichor.Weigh) -> Vec<u32> fails { Fault } {
+    let p = ichor.launch_of(w, s.rows, s.count)
+    let program = p.weigh.program(s.cols, .Blocks(1))
+    let c = PtxCard.new(program.text.clone())?
+    let given: Vec<u64> = [c.give(s.weights), c.give_floats(s.scales), c.give(s.rounded.vectors), c.give_floats(s.rounded.about), c.give_words(some(s.rounded.apart)), c.give_words(some(s.rounded.columns))]
+    let out = c.room(s.rows * s.count * 4)
+    given.push(out)
+    for n in p.counts(s.rows, s.count) { given.push(n.to_u64()) }
+    c.launch((p.x, p.y, 1), (program.threads, 1, 1), program.shared, given)?
+    c.words(out, s.rows * s.count)?
+}
+
+test "sheets and groups give the same bits, so a plan may pick the quicker one" {
+    for count: u64 in [97u64, 128, 195] {
+        let s = weigh_sample(144, 768, count, .Blocks(1), count)
+        let few = s.bits(.Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }))?
+        for g in [ichor.SMALL, ichor.LARGE] { assert s.bits(.Read(g))? == few }
+    }
+    for (count, is_few) in [(96u64, true), (97, false), (128, false), (129, true), (160, true), (161, false), (199, false)] {
+        assert (ichor.weigh_plan(39936, count, 128, 101376, .Blocks(1))[0].weigh is .Few(_)) == is_few
+    }
 }

@@ -42,10 +42,13 @@ fn launch_of(w: Weigh, rows: u64, count: u64) -> Launch {
 
 /// What to start, one after the other, to multiply `rows` rows, at least 16, by `count` vectors, on a card with so many `cores`
 /// whose groups can share `shared` bytes. The shapes and where they change are those ninfer's authors timed on an
-/// RTX 4090 (docs/maintainer/muse-int4-linear.md there). `--bench-cuda` times blama's programs in these shapes.
+/// RTX 4090 (docs/maintainer/muse-int4-linear.md there), but large groups begin earlier than the 200 vectors there. `--bench-cuda` times blama's programs in these shapes.
 pub fn weigh_plan(rows: u64, count: u64, cores: u64, shared: u64, rounds: Bytes8) -> Vec<Launch> {
     assert rows >= 16 && count > 0
-    if count < 200 || rows < 64 {
+    // By the timings of larger batches, large groups are quicker from here on, though not for a second one that is mostly
+    // empty. Both ways add up alike, to the last bit.
+    let few = count < 97 || (count > 128 && count < 161)
+    if few || rows < 64 {
         // For one vector, 16 parts were faster than 8 on the largest matrix on an RTX 4090.
         let s = if count == 1 { Sheet { wide: 1, down: 1, parts: 16 } } else if count <= 8 { Sheet { wide: 1, down: 1, parts: 8 } } else if count <= 16 { Sheet { wide: 2, down: 1, parts: 8 } }
             else if count <= 32 { Sheet { wide: 4, down: 1, parts: 4 } } else if rows >= 2048 { Sheet { wide: 4, down: 8, parts: 1 } } else { Sheet { wide: 4, down: 4, parts: 1 } }

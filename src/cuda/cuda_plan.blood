@@ -220,7 +220,7 @@ pub fn weigh_cases() -> Vec<CudaCase> {
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 28
+pub const WEIGH_TIMINGS: u64 = 33
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
@@ -235,7 +235,7 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         8 => weigh_case(rows, cols, 512, one, .Some(.Read(ichor.MIDDLE))),
         // One token, rounds of guesses, and the ends of prompts.
         9 => weigh_case(rows, cols, 1, one), 10 => weigh_case(rows, cols, 1, .Token), 11 => weigh_case(rows, cols, 16, one), 12 => weigh_case(rows, cols, 16, .Token),
-        13 => weigh_case(rows, cols, 32, one), 14 => weigh_case(rows, cols, 32, .Token), 15 => weigh_case(rows, cols, 64, one), 16 => weigh_case(rows, cols, 128, one),
+        13 => weigh_case(rows, cols, 32, one), 14 => weigh_case(rows, cols, 32, .Token), 15 => weigh_case(rows, cols, 64, one), 16 => weigh_case(rows, cols, 128, one, .Some(.Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }))),
         // The last kinds run out of registers a little with a column apart. Groups of half as many tokens don't, but read
         // the weights twice as often.
         17 => weigh_case(rows, cols, 32, one, .Some(.Few(ichor.Sheet { wide: 2, down: 1, parts: 8 }))), 18 => weigh_case(rows, cols, 128, one, .Some(.Few(ichor.Sheet { wide: 2, down: 8, parts: 1 }))),
@@ -246,7 +246,10 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         21 => turned_case(rows, cols, 2048, one), 22 => weigh_case(8192, cols, 2048, one),
         // The rows that small groups do at the end of a prompt's batch, which the cases above leave out.
         23 => weigh_case(64, cols, 1024, one),
+        // Where large groups take over from sheets: compare with case 16, and with each other.
+        24 => weigh_case(rows, cols, 128, one, .Some(.Read(ichor.LARGE))), 25 => weigh_case(rows, cols, 160, one), 26 => weigh_case(rows, cols, 160, one, .Some(.Read(ichor.LARGE))),
+        27 => weigh_case(rows, cols, 195, one, .Some(.Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }))), 28 => weigh_case(rows, cols, 195, one),
         // One token in other shapes. Compare with case 9.
-        _ => weigh_case(rows, cols, 1, one, .Some(.Few(one_token_sheets()[nth - 24]))),
+        _ => weigh_case(rows, cols, 1, one, .Some(.Few(one_token_sheets()[nth - 29]))),
     }
 }

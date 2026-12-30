@@ -1,7 +1,7 @@
 namespace ichor
 
 // The weight step of read.blood for a few vectors, such as one new token or a round of guesses, and for up to
-// some 200. The weights are the same and so are the results. With few vectors, the card can multiply
+// some 160. The weights are the same and so are the results. With few vectors, the card can multiply
 // faster than its memory brings the weights, so what counts is to keep asking for them: every warp loads the next block
 // while it multiplies this one, straight into its registers. This too follows ninfer's fq4_gemm.cu (Apache
 // License 2.0, see LICENSE-ninfer).
