@@ -87,6 +87,12 @@ pub fn rounding_too(move c: CudaCase, program: ichor.Program, made: [f32], round
     c
 }
 
+/// One gated vector of `cols` numbers, while `bytes` of weights are asked for. See `asking_cases`.
+pub fn asking_round_case(cols: u64, bytes: u64) -> CudaCase {
+    let r = Readying { cols, n: 1, rounds: .Blocks(1), gated: true }
+    asking_too(r.round_case(true), ichor.ready_program(cols, r.rounds, true, 16, true), bytes)
+}
+
 /// Small ones, for the paper card too.
 pub fn round_cases() -> Vec<CudaCase> {
     let r = Readying { cols: 2560, n: 5, rounds: .Blocks(1), gated: true }

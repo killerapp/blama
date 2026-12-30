@@ -5,6 +5,9 @@ pub struct Follower { pub memory: PtxCard, cards: Vec<PtxCard>, pub runs: u64 }
 
 pub fn Follower.new() -> Follower fails { Fault } { Follower { memory: PtxCard.new(ichor.sum_program().text)?, cards: [], runs: 0 } }
 
+/// How often programs asked for weights early.
+pub fn Follower.asked(f: Follower) -> u64 { let n: u64 = 0; for c in f.cards { n += c.asked.len() }; n }
+
 /// Catches up with what `c` was told since the last time.
 pub fn Follower.follow(mut f: Follower, mut c: ichor.Cuda) fails { Fault } {
     while f.cards.len() < c.paper[0].programs.len() { f.cards.push(PtxCard.new(c.paper[0].programs[f.cards.len()].text)?) }
@@ -450,5 +453,28 @@ test "a prompt's large batch leaves the same bits whether its small steps go tog
             found.push(all)
         }
         assert found[0].len() == 25600 && found[0] == found[1]
+    } }
+}
+
+test "asking for weights early changes nothing in a pass" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let (one, two) = (Pair.new(false)?, Pair.new(false)?)
+        two.g.weighers.early = false
+        // Room for a batch of more tokens than weights are asked for early with.
+        one.g.talks[0].past.forget.most = 128
+        two.g.talks[0].past.forget.most = 128
+        let start: u64 = 0
+        for (n, all) in [(20u64, false), (1, false), (4, false), (70, false), (6, true), (1, true), (1, false)] {
+            let before = one.f.asked()
+            let ids = some_words(start, n)
+            let (got, want) = (one.on_card(ids, start, all, false)?, two.on_card(ids, start, all, false)?)
+            assert got.len() == want.len()
+            for i in 0..got.len() { assert got[i].to_bits() == want[i].to_bits() }
+            // With 70 tokens only the last layer's end, which is for one token, asks early.
+            assert one.f.asked() > before
+            start += n
+        }
+        // The same steps, some with more groups.
+        assert one.f.runs == two.f.runs && two.f.asked() == 0
     } }
 }
