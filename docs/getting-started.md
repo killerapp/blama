@@ -13,12 +13,12 @@ Blood's support for Windows is experimental. blama has been run on a real card o
 
 ## Download it
 
-[Release 0.1.4](https://github.com/killerapp/blama/releases/tag/v0.1.4) has the program ready to run:
+[Release 0.1.5](https://github.com/killerapp/blama/releases/tag/v0.1.5) has the program ready to run:
 
 | File | What it needs |
 |---|---|
-| `blama-0.1.4-windows-x64.zip` | Windows 10 or 11 and the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) |
-| `blama-0.1.4-linux-x64.tar.gz` | Linux with glibc 2.34 or later |
+| `blama-0.1.5-windows-x64.zip` | Windows 10 or 11 and the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) |
+| `blama-0.1.5-linux-x64.tar.gz` | Linux with glibc 2.34 or later |
 
 Check your download against `SHA256SUMS`, unpack it, and go on to [Get a model](#get-a-model). The programs aren't signed, so Windows may warn before it runs blama. To build it yourself instead, read on.
 
