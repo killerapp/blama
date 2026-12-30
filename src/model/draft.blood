@@ -120,8 +120,8 @@ pub fn Drafter.choose_branches(r: Drafter, found: Vec<f32>, last: u32, many: u64
             for c in 0..r.top {
                 let sum = found[place * r.top * 2 + r.top + c]
                 for j in 0..rank { sum += way[j] * found[PLACES * r.top * 2 + place * rank + j] * rows[place][c * rank + j] }
-                scores.push(sum)
-                high = std.num.max(high, sum)
+                scores.push(sum / DOUBT)
+                high = std.num.max(high, sum / DOUBT)
             }
             if seeds.len() > 0 {
                 let ids: Vec<u32> = []
@@ -279,6 +279,10 @@ priv const DEARER: f32 = 0.08
 /// How much `favour` trusts the drafter's chances. More bets more on the one that would win. The paper takes 0.25; made-up drafters of
 /// several qualities did best around 0.5. Not compared with Glimmer yet.
 priv const BOLD: f64 = 0.5
+
+/// What the drafter's scores are divided by before they become chances. It is too sure of itself further ahead: guesses 5 to 7 deep came
+/// true 37% of the time where it expected 50%. Of several tried on notes of four texts by Glimmer, this one checked the most right guesses.
+pub const DOUBT: f32 = 1.35
 
 /// Tokens the drafter remembers before the older ones are dropped, without the block being guessed.
 priv const DRAFT_ROOM: u64 = 5120
