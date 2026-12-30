@@ -50,13 +50,13 @@ test "matrices become one on the card, in order" {
         let d = even_weights(1208 * 288, mut seed)
         for t in parts { assert joins(d, t) }
         let by = splitter(mut c)?
-        let j = join(mut c, mut by, d, parts)?
+        let j = join(mut c, by, d, parts)?
         assert j.rows == 1208 && j.first == [0, 5, 8]
         let back = c.read_f32(j.span, 0, 1208 * 68)?
         let (weights, scales) = split_weights(d, ichor.Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 1208 })
         for i in 0..weights.len() / 4 { assert back[i].to_bits() == word(weights, i * 4) }
         for i in 0..scales.len() { assert back[weights.len() / 4 + i].to_bits() == scales[i] }
-        drop_splitter(mut c, move by)?
+        drop_splitter(mut c, by)?
         c.drop_span(j.span)?
     } }
 }
