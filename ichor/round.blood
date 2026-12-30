@@ -382,8 +382,8 @@ pub fn vote_program(cols: u64, rounds: Bytes8, gated: bool) -> Program {
 
 /// Takes weights apart as they are in a model file into the two planes the weight steps read. A thread does one block.
 /// It takes the addresses of the blocks, of `weights` and of `scales`, and which block goes to the start of what
-/// there is and how many there are.
-pub fn split_program() -> Program {
+/// there is and how many there are. With `pair`, the blocks of a row and the rows of each of two matrices, theirs take turns (see `Pairs`).
+pub fn split_program(pair: Option<(u64, u64)> = .None) -> Program {
     let k = Ptx.new()
     let (from, weights, scales) = (k.address(0), k.address(1), k.address(2))
     let (first, count) = (k.count(3), k.count(4))
@@ -392,6 +392,12 @@ pub fn split_program() -> Program {
     k.only(past, "bra done")
     let at = k.reach(from, nth, 144)
     let on = k.add(nth, first)
+    if pair is .Some((blocks, rows)) {
+        let (row, block) = (k.words("div.u32", [on, .Num(blocks.to_i64())]), k.words("rem.u32", [on, .Num(blocks.to_i64())]))
+        let (second, own) = (k.words("div.u32", [row, .Num(rows.to_i64())]), k.words("rem.u32", [row, .Num(rows.to_i64())]))
+        let to = k.times(k.words("shr.u32", [own, .Num(4)]), 32, k.times(second, 16, k.words("and.b32", [own, .Num(15)])))
+        on = k.times(to, blocks.to_i64(), block)
+    }
     let head = four(mut k)
     k.line("ld.global.v4.b32 ${braced(head)}, ${spot_text(at, 0)}")
     // Two 16-bit floats, each to be multiplied by 6 bits. All eight parts of a block have the same.

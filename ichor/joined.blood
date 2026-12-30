@@ -5,8 +5,21 @@ namespace ichor
 
 /// Matrices that are multiplied by the same vectors, one below the other, as one. A result has the rows of the
 /// first, then those of the second and so on, so the card starts one step instead of up to four. The weights are in two
-/// planes, one after the other in `span`; see read.blood.
-pub struct Joined { pub span: Span_, pub cols: u64, pub rows: u64, pub first: Vec<u64> }
+/// planes, one after the other in `span`; see read.blood. With `paired`, there are two of equal size whose rows take turns there, 16 of the one and
+/// 16 of the other (see `Pairs`). Results are in the usual order all the same.
+pub struct Joined { pub span: Span_, pub cols: u64, pub rows: u64, pub first: Vec<u64>, pub paired: bool = false }
+
+/// What a weight step does about two matrices whose rows take turns, 16 at a time. The groups of read.blood then have both
+/// results of a feed-forward gate, and the card's memory needn't hold them.
+@derive(Copy, Eq)
+pub enum Pairs {
+    /// It is one matrix.
+    None
+    /// Writes the results of the first, and then those of the second.
+    Apart
+    /// Writes what the second, as a gate, lets through of the first, where the first's results would go.
+    Gated
+}
 
 /// The addresses of the two planes.
 pub fn Joined.weights(j: Joined) -> u64 { j.span.at }

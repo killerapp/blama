@@ -88,7 +88,7 @@ priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, w
     c.write_f32(norms, 0, numbers)?
     let fixed: Vec<Fixed> = []
     for p in places { fixed.push(Fixed { attn: norms.at + p[0] * 4, ffn: norms.at + p[1] * 4, attn_post: norms.at + p[2] * 4, ffn_post: norms.at + p[3] * 4, q: norms.at + p[4] * 4, k: norms.at + p[5] * 4 }) }
-    let by = splitter(mut c)?
+    let by = splitter(mut c, s.width / 256, s.hidden)?
     let layers: Vec<Stored> = []
     let sliding: Vec<bool> = []
     for i in 0..m.layers.len() {
@@ -100,7 +100,7 @@ priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, w
     let out = join(mut c, by, d, [m.out])?
     drop_splitter(mut c, by)?
     let talks: Vec<CudaTalk> = [new_talk(mut c, s, sliding, batch, room, whole)?]
-    let weighers = c.weighers(sizes_of(s), s.hidden, rounds)?
+    let weighers = c.weighers(sizes_of(s), s.hidden, rounds, pair_of(s))?
     let lookers = c.lookers(ichor.Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: true, asks: 0, branching: false })?
     c.lookers_ready(mut lookers, rounds)?
     let h = ichor.Heading { head: s.head, keep: false, scaled: true, turned: false, apart: false, eps: s.eps }
@@ -123,23 +123,27 @@ priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, w
     CudaModel { c: ichor.Cuda.on_paper(), shape: s, talks: move talks, now: 0, attic: Attic.new(0), whole, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, benders: benders(mut c, m, batch)?, merged: true }
 }
 
-/// The columns and rows of every matrix the weight step works on.
+/// The columns and rows of every matrix the weight step works on, but for those of `pair_of`.
 priv fn sizes_of(s: Shape) -> Vec<(u64, u64)> {
-    [(s.width, (s.heads + s.kv_heads) * s.head * 2), (s.heads * s.head, s.width), (s.width, s.hidden * 2), (s.hidden, s.width), (s.width, s.words)]
+    let all = [(s.width, (s.heads + s.kv_heads) * s.head * 2), (s.heads * s.head, s.width), (s.hidden, s.width), (s.width, s.words)]
+    if !pairs_up(s.hidden) { all.push((s.width, s.hidden * 2)) }
+    all
 }
+/// Those of the two halves of the feed-forward step's first part, if their rows take turns.
+priv fn pair_of(s: Shape) -> Option<(u64, u64)> { if pairs_up(s.hidden) { .Some((s.width, s.hidden * 2)) } else { .None } }
 
 /// Has the weight step round vectors by `rounds` from now on.
 pub fn CudaModel.round_by(mut g: CudaModel, rounds: ichor.Bytes8) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
-    g.weighers = g.c.weighers(sizes_of(g.shape), g.shape.hidden, rounds)?
+    g.weighers = g.c.weighers(sizes_of(g.shape), g.shape.hidden, rounds, pair_of(g.shape))?
 }
 /// The programs of the weight step, for `use_weighers` to go back to.
 pub fn CudaModel.its_weighers(g: CudaModel) -> ichor.Weighers { g.weighers.clone() }
 pub fn CudaModel.use_weighers(mut g: CudaModel, w: ichor.Weighers) { g.weighers = w.clone() }
 
 /// Multiplies `n` vectors at `x`, `stride` floats apart, by a matrix. `gated` is as for `Cuda.weigh`.
-priv fn CudaModel.weigh(mut g: CudaModel, j: ichor.Joined, x: u64, stride: u64, y: u64, n: u64, gated: bool = false, readied: bool = false) needs { ichor.Cudas } fails { ichor.GpuFailure } {
-    g.c.weigh(g.weighers, j, x, stride, y, n, g.work.at + g.spots.packed * 4, gated, readied)?
+priv fn CudaModel.weigh(mut g: CudaModel, j: ichor.Joined, x: u64, stride: u64, y: u64, n: u64, gated: bool = false, readied: bool = false, through: bool = false) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    g.c.weigh(g.weighers, j, x, stride, y, n, g.work.at + g.spots.packed * 4, gated, readied, through)?
 }
 
 /// Like `Gpu.read`: reads the `n` tokens in `x`, which follow `start` earlier ones, and answers scores for all of
@@ -294,7 +298,10 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
         bend(mut g.c, g.benders, y, [(.O, o)], at + (p.mixed + skip * wide) * 4, wide, s.width, many)?
         let fed_ready = g.join(o, x, a, f.attn_post, f.ffn, many, rounding && many == 1 || many_rounding && many == n)?
         g.c.mark("adding and norms")?
-        g.weigh(on.feeds, a, s.width, fed, many, false, fed_ready)?
+        // Many tokens go through the gate before anything is written, but a LoRA wants both halves.
+        let through = g.merged && g.c.gates(g.weighers, on.feeds, many)
+        for b in y.bends { if b.part == .Up || b.part == .Gate || b.part == .Down { through = false } }
+        g.weigh(on.feeds, a, s.width, fed, many, false, fed_ready, through)?
         g.c.mark("weights")?
         bend(mut g.c, g.benders, y, [(.Up, fed), (.Gate, fed + s.hidden * 4)], a, s.width, both, many)?
         // The gate goes together with rounding. Only a LoRA needs what it lets through in full size.
@@ -304,7 +311,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
             g.c.run(k.gate, [fed, fed + s.hidden * 4], [both.to_u32()], ichor.parts_of(s.hidden), many)?
             g.c.mark("feed-forward gate")?
         }
-        g.weigh(on.down, fed, both, o, many, !bent)?
+        g.weigh(on.down, fed, both, o, many, !bent && !through)?
         g.c.mark("weights")?
         bend(mut g.c, g.benders, y, [(.Down, o)], fed, both, s.width, many)?
         // What follows the last layer's is the final scores, which other vectors go into.
@@ -431,6 +438,7 @@ pub fn CudaModel.prove(mut g: CudaModel, m: Model, d: [u8]) needs { ichor.Cudas,
         g.check_weights(d, on.looks, [y.q, y.k, y.v, y.attn_gate ?? y.q], p.a, s.width, p.looked, n, mut seed)?
         g.check_weights(d, on.o, [y.o], p.mixed, s.heads * s.head, p.o, n, mut seed)?
         g.check_weights(d, on.feeds, [y.up, y.gate], p.a, s.width, p.fed, n, mut seed)?
+        if g.c.gates(g.weighers, on.feeds, n) { g.check_gate(on.feeds, n)? }
         g.check_weights(d, on.down, [y.down], p.fed, s.hidden * 2, p.o, n, mut seed)?
         if n <= ABREAST { g.check_weights(d, g.out.clone(), [m.out], p.a, s.width, p.scores, n, mut seed)? }
     }
@@ -441,6 +449,26 @@ pub fn CudaModel.prove(mut g: CudaModel, m: Model, d: [u8]) needs { ichor.Cudas,
 /// these tokens.
 pub fn CudaModel.warm(mut g: CudaModel, m: Model) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     for n in [std.num.min(g.batch, g.talks[g.now].room), 1u64] { let _ = g.read(m, Vec.filled(n * m.shape.width, 0.01), 0, n, false, false)? }
+}
+
+/// Whether the feed-forward step's first part gives the same with the gate in it as with the gate after it. Its `n` vectors and their results are
+/// those that `check_weights` left.
+priv fn CudaModel.check_gate(mut g: CudaModel, j: ichor.Joined, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let (at, p, rows) = (g.work.at, g.spots, g.shape.hidden)
+    let ends: [u64; 2] = [0, (n - 1) * rows * 2]
+    let want: Vec<f32> = []
+    for from in ends {
+        let (x, z) = (g.c.read_f32(g.work, (p.fed + from) * 4, rows)?, g.c.read_f32(g.work, (p.fed + from + rows) * 4, rows)?)
+        for i in 0..rows { want.push((x[i].to_f64() * z[i].to_f64() / (1.0 + std.f64.exp(-z[i].to_f64()))).to_f32()) }
+    }
+    g.weigh(j, at + p.a * 4, g.shape.width, at + p.fed * 4, n, false, false, true)?
+    for e: u64 in 0..2 {
+        let got = g.c.read_f32(g.work, (p.fed + ends[e]) * 4, rows)?
+        for i in 0..rows {
+            let w = want[e * rows + i]
+            if !((got[i] - w).abs() <= 1e-4 * (w.abs() + 1.0)) { fail ichor.GpuFailure { what: "the gate in the weight step for $n vectors is wrong on this card (row $i)" } }
+        }
+    }
 }
 
 /// Multiplies `j`, which is made of `parts`, by `n` made-up vectors, and compares the first and last rows of each part

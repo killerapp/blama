@@ -4,7 +4,7 @@ namespace ichor
 // round.blood.
 
 /// The weight step's programs on the card.
-pub struct Weighers { priv rounds: Bytes8, priv weigh: Vec<(u64, Weigh, Kernel)>, priv round: Vec<(Rounding, Kernel)> }
+pub struct Weighers { priv rounds: Bytes8, priv weigh: Vec<(u64, Pairs, Weigh, Kernel)>, priv round: Vec<(Rounding, Kernel)> }
 
 /// A program that gets vectors of `cols` numbers ready, and whether they go through the feed-forward gate on the way.
 @derive(Copy, Eq)
@@ -31,10 +31,15 @@ pub fn weighs_for(all: [(u64, u64)], cores: u64, shared: u64, rounds: Bytes8) ->
 }
 
 /// Has the programs compiled for matrices of these columns and rows, with vectors rounded by `rounds`. Vectors of `gated`
-/// numbers can go through the feed-forward gate on the way.
-pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64)>, gated: u64, rounds: Bytes8) -> Weighers needs { Cudas } fails { GpuFailure } {
+/// numbers can go through the feed-forward gate on the way. `pair` has the columns and rows of the two matrices whose rows take turns, if there are
+/// any.
+pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64)>, gated: u64, rounds: Bytes8, pair: Option<(u64, u64)> = .None) -> Weighers needs { Cudas } fails { GpuFailure } {
     let w = Weighers { rounds, weigh: [], round: [] }
-    for (cols, weigh) in weighs_for(all, c.cores, c.shared, w.rounds) { w.weigh.push((cols, weigh, c.load(weigh.program(cols, w.rounds))?)) }
+    for (cols, weigh) in weighs_for(all, c.cores, c.shared, w.rounds) { w.weigh.push((cols, .None, weigh, c.load(weigh.program(cols, w.rounds))?)) }
+    if pair is .Some(two) { for (cols, weigh) in weighs_for([two], c.cores, c.shared, w.rounds) {
+        w.weigh.push((cols, .Apart, weigh, c.load(weigh.program(cols, w.rounds, .Apart))?))
+        if weigh is .Read(_) { w.weigh.push((cols, .Gated, weigh, c.load(weigh.program(cols, w.rounds, .Gated))?)) }
+    } }
     let seen: Vec<(u64, bool)> = []
     for (cols, _) in all { for gate in [false, true] {
         if seen.contains((cols, gate)) || (gate && cols != gated) { continue }
@@ -73,11 +78,19 @@ pub fn Weighers.places(w: Weighers, cols: u64, packed: u64, n: u64 = 1) -> Place
     Places { vectors: p.vectors, about: p.about, apart: p.apart, columns: p.columns }
 }
 
+/// Whether `weigh` can gate the results of `j` for `n` vectors by itself.
+pub fn Cuda.gates(c: Cuda, w: Weighers, j: Joined, n: u64) -> bool {
+    if !j.paired { return false }
+    for p in weigh_plan(j.rows, n, c.cores, c.shared, w.rounds) { if p.weigh is .Few(_) { return false } }
+    true
+}
+
 /// Rounds the `n` vectors at `x`, which are `stride` floats apart, to 8 bits at `packed`, and multiplies `j` by them. The
 /// results go to `y`, all rows of the first vector and then of the next. All three are addresses on the card, and
 /// `packed` is a multiple of 16. With `gated`, each vector has its feed-forward gates right after it and goes through them first; the
-/// numbers at `x` stay as they are. With `readied`, the vectors are rounded already, at `Weighers.places`.
-pub fn Cuda.weigh(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, y: u64, n: u64, packed: u64, gated: bool = false, readied: bool = false) needs { Cudas } fails { GpuFailure } {
+/// numbers at `x` stay as they are. With `readied`, the vectors are rounded already, at `Weighers.places`. With `through`, where `gates` says so,
+/// `y` gets what the second half of the results lets through of the first, in place of that.
+pub fn Cuda.weigh(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, y: u64, n: u64, packed: u64, gated: bool = false, readied: bool = false, through: bool = false) needs { Cudas } fails { GpuFailure } {
     assert packed % 16 == 0 && x % 16 == 0 && stride % 4 == 0
     let to = Packed.at(packed, j.cols, n, w.rounds)
     let steps: Vec<Step8> = []
@@ -92,10 +105,11 @@ pub fn Cuda.weigh(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, y: u
             .Ready(_) => c.run(k, [x, to.vectors, to.about, to.apart, to.columns], [n.to_u32(), stride.to_u32()], j.cols / 256, 1)?,
         }
     }
+    let pairs: Pairs = if through { .Gated } else if j.paired { .Apart } else { .None }
     for p in weigh_plan(j.rows, n, c.cores, c.shared, w.rounds) {
         let found = false
-        for (cols, weigh, kernel) in w.weigh {
-            if cols != j.cols || weigh != p.weigh { continue }
+        for (cols, how, weigh, kernel) in w.weigh {
+            if cols != j.cols || weigh != p.weigh || how != pairs { continue }
             c.run(kernel, [j.weights(), j.scales(), to.vectors, to.about, to.apart, to.columns, y], p.counts(j.rows, n), p.x, p.y)?
             found = true
         }

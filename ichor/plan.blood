@@ -8,8 +8,8 @@ namespace ichor
 @derive(Copy, Eq)
 pub enum Weigh { Few(Sheet), Read(Group) }
 
-pub fn Weigh.program(w: Weigh, cols: u64, rounds: Bytes8) -> Program {
-    match w { .Few(s) => few_program(cols, rounds, s), .Read(g) => read_program(cols, rounds, g) }
+pub fn Weigh.program(w: Weigh, cols: u64, rounds: Bytes8, pairs: Pairs = .None) -> Program {
+    match w { .Few(s) => few_program(cols, rounds, s, pairs), .Read(g) => read_program(cols, rounds, g, false, pairs) }
 }
 
 /// `x` by `y` groups of a program, for rows `from` to `to`.
