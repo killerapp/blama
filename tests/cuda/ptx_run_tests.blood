@@ -36,17 +36,15 @@ priv const TU64: u64 = 14
 priv const TS64: u64 = 15
 priv const TF64: u64 = 16
 priv const TPRED: u64 = 17
-priv const TU4: u64 = 18
-priv const TS4: u64 = 19
 
 priv fn ptx_type(s: str) -> u64 {
     match s {
         "b8" => TB8, "u8" => TU8, "s8" => TS8, "b16" => TB16, "u16" => TU16, "s16" => TS16, "f16" => TF16, "bf16" => TBF16,
-        "b32" => TB32, "u32" => TU32, "s32" => TS32, "f32" => TF32, "b64" => TB64, "u64" => TU64, "s64" => TS64, "f64" => TF64, "pred" => TPRED, "u4" => TU4, "s4" => TS4, _ => 0,
+        "b32" => TB32, "u32" => TU32, "s32" => TS32, "f32" => TF32, "b64" => TB64, "u64" => TU64, "s64" => TS64, "f64" => TF64, "pred" => TPRED, _ => 0,
     }
 }
-priv fn bits_of_type(t: u64) -> u64 { if t <= TS8 { 8 } else if t <= TBF16 { 16 } else if t <= TF32 { 32 } else if t <= TF64 { 64 } else if t == TPRED { 1 } else { 4 } }
-priv fn has_sign(t: u64) -> bool { t == TS8 || t == TS16 || t == TS32 || t == TS64 || t == TS4 }
+priv fn bits_of_type(t: u64) -> u64 { if t <= TS8 { 8 } else if t <= TBF16 { 16 } else if t <= TF32 { 32 } else if t <= TF64 { 64 } else { 1 } }
+priv fn has_sign(t: u64) -> bool { t == TS8 || t == TS16 || t == TS32 || t == TS64 }
 priv fn is_real(t: u64) -> bool { t == TF16 || t == TBF16 || t == TF32 || t == TF64 }
 priv fn low_bits(v: u64, bits: u64) -> u64 { if bits >= 64 { v } else { v & ((1u64 << bits) - 1) } }
 /// The lowest `bits` of `v` as a number with a sign.
@@ -125,7 +123,6 @@ priv const M_FULL: u64 = 1 << 51
 priv const M_MIN: u64 = 1 << 52
 priv const M_MAX: u64 = 1 << 53
 priv const M_ADD: u64 = 1 << 54
-priv const M_K64: u64 = 1 << 55
 
 priv fn ptx_mod(s: str) -> u64 {
     match s {
@@ -134,7 +131,7 @@ priv fn ptx_mod(s: str) -> u64 {
         "sync" => M_SYNC, "aligned" => M_ALIGNED, "trans" => M_TRANS, "x1" => M_X1, "x2" => M_X2, "x4" => M_X4, "v2" => M_V2, "v4" => M_V4,
         "up" => M_UP, "down" => M_DOWN, "bfly" => M_BFLY, "idx" => M_IDX, "any" => M_ANY, "all" => M_ALL, "uni" => M_UNI, "ballot" => M_BALLOT,
         "ca" | "cg" => M_CACHE, "commit_group" => M_COMMIT, "wait_group" => M_WAIT, "wait_all" => M_WAITALL, "warp" | "cta" => if s == "warp" { M_WARP } else { M_HINT },
-        "m8n8" => M_M8N8, "m16n8k16" => M_K16, "m16n8k32" => M_K32, "m16n8k64" => M_K64, "row" => M_ROW, "col" => M_COL, "nc" | "to" | "L2" | "L1::no_allocate" => M_HINT,
+        "m8n8" => M_M8N8, "m16n8k16" => M_K16, "m16n8k32" => M_K32, "row" => M_ROW, "col" => M_COL, "nc" | "to" | "L2" | "L1::no_allocate" => M_HINT,
         "and" => M_AND, "or" => M_OR, "xor" => M_XOR, "async" => M_ASYNC, "min" => M_MIN, "max" => M_MAX, "add" => M_ADD, _ => 0,
     }
 }
@@ -160,7 +157,7 @@ priv fn ptx_op(s: str) -> Option<(PtxOp, u64)> {
         "ld" => (.Ld, M_GLOBAL | M_SHARED | M_PARAM | M_V2 | M_V4 | M_HINT), "st" => (.St, M_GLOBAL | M_SHARED | M_V2 | M_V4), "prefetch" => (.Prefetch, M_GLOBAL | M_HINT), "bra" => (.Bra, M_UNI), "ret" | "exit" => (.Ret, M_UNI),
         "bar" => (.Bar, M_SYNC | M_WARP), "shfl" => (.Shfl, M_SYNC | M_UP | M_DOWN | M_BFLY | M_IDX | M_PAIR), "vote" => (.Vote, M_SYNC | M_ANY | M_ALL | M_UNI | M_BALLOT),
         "redux" => (.Redux, M_SYNC | M_ADD | M_MIN | M_MAX | M_AND | M_OR | M_XOR), "ldmatrix" => (.Ldmatrix, M_SYNC | M_ALIGNED | M_M8N8 | M_TRANS | M_X1 | M_X2 | M_X4 | M_SHARED),
-        "mma" => (.Mma, M_SYNC | M_ALIGNED | M_K16 | M_K32 | M_K64 | M_ROW | M_COL), "cp" => (.Cp, M_ASYNC | M_CACHE | M_SHARED | M_GLOBAL | M_COMMIT | M_WAIT | M_WAITALL),
+        "mma" => (.Mma, M_SYNC | M_ALIGNED | M_K16 | M_K32 | M_ROW | M_COL), "cp" => (.Cp, M_ASYNC | M_CACHE | M_SHARED | M_GLOBAL | M_COMMIT | M_WAIT | M_WAITALL),
         _ => return .None,
     })
 }
@@ -183,7 +180,6 @@ priv struct PtxStep {
 }
 priv fn PtxStep.has(s: PtxStep, m: u64) -> bool { s.mods & m != 0 }
 priv fn is_small(k: u64) -> bool { k == TS8 || k == TU8 }
-priv fn is_tiny(k: u64) -> bool { k == TS4 || k == TU4 }
 /// A copy under way.
 @derive(Copy)
 priv struct Copying { who: u64, group: u64, to: u64, n: u64 }
@@ -558,7 +554,7 @@ priv fn PtxCard.check(c: PtxCard, s: PtxStep, name: str) fails { Fault } {
         .Bar | .Prefetch => 1,
         .Bra => 0,
         .Cp => if s.has(M_COMMIT | M_WAITALL) { 0 } else if s.has(M_WAIT) { 1 } else { if s.n == 4 { 4 } else { 3 } },
-        .Mma => if s.t == TS32 { if s.has(M_K32 | M_K64) { 14 } else { 11 } } else if s.t == TF32 { 14 } else { 10 },
+        .Mma => if s.t == TS32 { if s.has(M_K32) { 14 } else { 11 } } else if s.t == TF32 { 14 } else { 10 },
     }
     if s.n != n { broken<()>("line ${s.line}: $name with ${s.n} operands, not $n")? }
     let typed = !(s.op is .Ret | .Bar | .Bra | .Cp | .Prefetch)
@@ -583,7 +579,7 @@ priv fn PtxCard.check(c: PtxCard, s: PtxStep, name: str) fails { Fault } {
         .Prmt | .Lop3 | .Bfi => bits_of_type(s.t) < 32 || (s.op != .Bfi && s.t != TB32),
         .Ldmatrix => !s.has(M_SYNC) || !s.has(M_ALIGNED) || !s.has(M_M8N8) || !s.has(M_X1 | M_X2 | M_X4) || s.t != TB16,
         .Mma => {
-            !s.has(M_SYNC) || !s.has(M_ALIGNED) || !s.has(M_ROW) || !s.has(M_COL) || !(if s.t == TS32 { (s.has(M_K16 | M_K32) && is_small(s.t2) && is_small(s.t3)) || (s.has(M_K64) && is_tiny(s.t2) && is_tiny(s.t3)) } else if s.t == TF32 { s.has(M_K16) && s.t2 == s.t3 && (s.t2 == TF16 || s.t2 == TBF16) } else { s.has(M_K16) && s.t == TF16 && s.t2 == TF16 && s.t3 == TF16 })
+            !s.has(M_SYNC) || !s.has(M_ALIGNED) || !s.has(M_ROW) || !s.has(M_COL) || !(if s.t == TS32 { s.has(M_K16 | M_K32) && is_small(s.t2) && is_small(s.t3) } else if s.t == TF32 { s.has(M_K16) && s.t2 == s.t3 && (s.t2 == TF16 || s.t2 == TBF16) } else { s.has(M_K16) && s.t == TF16 && s.t2 == TF16 && s.t3 == TF16 })
         }
         .Cp => !s.has(M_ASYNC) || (!s.has(M_COMMIT | M_WAIT | M_WAITALL) && !(s.has(M_CACHE) && s.has(M_SHARED) && s.has(M_GLOBAL))),
         _ => false,
@@ -1246,28 +1242,28 @@ priv fn PtxCard.load_tiles(mut c: PtxCard, s: PtxStep, w: u64, first: u64) fails
     }
 }
 
-/// `mma`: 16 rows by 8 columns, 16, 32 or 64 deep. Every register holds 4 bytes of a row of `a` or of a column of `b`. Thread t has
+/// `mma`: 16 rows by 8 columns, 16 or 32 deep. Every register holds 4 bytes of a row of `a` or of a column of `b`. Thread t has
 /// rows t / 4 and t / 4 + 8 of `a`, column t / 4 of `b`, and places t % 4 on from each 16 bytes.
 priv fn PtxCard.multiply(mut c: PtxCard, s: PtxStep, first: u64) fails { Fault } {
     let real = s.t != TS32
-    let size = bits_of_type(s.t2)
-    let pieces: u64 = if real || s.has(M_K32 | M_K64) { 2 } else { 1 }
+    let size = bits_of_type(s.t2) / 8
+    let pieces: u64 = if real || s.has(M_K32) { 2 } else { 1 }
     let packed = s.t == TF16
     let out: u64 = if packed { 2 } else { 4 }
     let (a0, b0, c0) = (s.from + out, s.from + out + pieces * 2, s.from + out + pieces * 3)
-    let deep = pieces * 128 / size
+    let deep = pieces * 16 / size
     let left: Vec<f64> = Vec.filled(16 * deep, 0.0)
     let right: Vec<f64> = Vec.filled(8 * deep, 0.0)
-    let each = 32 / size
+    let each = 4 / size
     for t in 0..32 {
         for p in 0..pieces {
-            let at = p * 128 / size + t % 4 * each
+            let at = p * 16 / size + t % 4 * each
             for h in 0..2 {
                 let v = c.value(c.args[a0 + p * 2 + h], first + t, 32)?
-                for e in 0..each { left[(t / 4 + h * 8) * deep + at + e] = tile_number(v >> (e * size), s.t2) }
+                for e in 0..each { left[(t / 4 + h * 8) * deep + at + e] = tile_number(v >> (e * size * 8), s.t2) }
             }
             let v = c.value(c.args[b0 + p], first + t, 32)?
-            for e in 0..each { right[t / 4 * deep + at + e] = tile_number(v >> (e * size), s.t3) }
+            for e in 0..each { right[t / 4 * deep + at + e] = tile_number(v >> (e * size * 8), s.t3) }
         }
     }
     let wide = real && !packed
@@ -1315,7 +1311,7 @@ priv fn add_as_tensor_cores(c: f64, a: [f64], b: [f64]) -> f64 {
     }
     sum
 }
-priv fn tile_number(v: u64, t: u64) -> f64 { if is_real(t) { real_of(low_bits(v, 16), t) } else { whole_of(low_bits(v, bits_of_type(t)), t).to_f64() } }
+priv fn tile_number(v: u64, t: u64) -> f64 { if is_real(t) { real_of(low_bits(v, 16), t) } else { whole_of(low_bits(v, 8), t).to_f64() } }
 
 // ---- Whether the paper card itself is right ----
 
