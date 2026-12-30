@@ -7,8 +7,9 @@ namespace ichor
 // License 2.0, see LICENSE-ninfer).
 
 /// What a group makes: 16 * `down` rows by 8 * `wide` vectors. `parts` warps share the columns of each 16 rows.
+/// `lone` is for a single vector: the other seven that the tensor cores want are zeros instead of being loaded.
 @derive(Copy, Eq)
-pub struct Sheet { pub wide: u64, pub down: u64, pub parts: u64 }
+pub struct Sheet { pub wide: u64, pub down: u64, pub parts: u64, pub lone: bool = false }
 
 pub fn Sheet.rows(s: Sheet) -> u64 { s.down * 16 }
 pub fn Sheet.vectors(s: Sheet) -> u64 { s.wide * 8 }
@@ -32,6 +33,8 @@ priv struct Few {
     whole: Val, columns: Val
     /// The columns kept apart in the block that is loaded next.
     coming: Vec<Val>, f: Vec<[Val; 4]>, none: Val
+    /// Whether a thread brings numbers of the first vector.
+    first: Val
 }
 
 /// Asks for everything of block `block`, and for the columns kept apart in `after`, which is loaded next.
@@ -57,7 +60,12 @@ priv fn Few.load(mut r: Few, block: Val, after: Val) -> Held {
     let at_apart = if r.rounds.kept() > 0 { r.k.reach(r.apart, block, 4) } else { r.apart }
     for n in 0..r.s.wide {
         let to = [[four(mut r.k), four(mut r.k)], [four(mut r.k), four(mut r.k)]]
-        for half: u64 in 0..2 { for part: u64 in 0..2 { r.k.line("ld.global.nc.v4.b32 ${braced(to[half][part])}, ${spot_text(at_b, n.to_i64() * 2048 * r.blocks + (half * 128 + part * 16).to_i64())}") } }
+        for half: u64 in 0..2 { for part: u64 in 0..2 {
+            let what = "ld.global.nc.v4.b32 ${braced(to[half][part])}, ${spot_text(at_b, n.to_i64() * 2048 * r.blocks + (half * 128 + part * 16).to_i64())}"
+            if !r.s.lone { r.k.line(what); continue }
+            for e in to[half][part] { r.k.op("mov.b32", e, [.Num(0)]) }
+            r.k.only(r.first, what)
+        } }
         b.push(to)
         let e = About { scale: [.Num(0), .Num(0)], sum: [.Num(0), .Num(0)], lacks: [[.Num(0), .Num(0)], [.Num(0), .Num(0)]] }
         for v: u64 in 0..2 {
@@ -117,7 +125,7 @@ priv fn Few.sum(mut r: Few, h: Held) {
 /// The weight step for `cols` columns with groups that make `s`. It takes the same addresses as `read_program`, and
 /// two counts: rows, at least 16, and vectors. There has to be room for as many vectors as its groups make.
 pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet) -> Program {
-    assert cols % 256 == 0 && cols > 0 && rounds.kept() <= 2
+    assert cols % 256 == 0 && cols > 0 && rounds.kept() <= 2 && (!s.lone || s.wide == 1)
     let k = Ptx.new()
     let blocks = (cols / 256).to_i64()
     let parts = s.parts.to_i64()
@@ -141,7 +149,7 @@ pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet) -> Program {
     for _n in 0..s.wide { f.push([k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)])]) }
     let coming: Vec<Val> = []
     for _i in 0..rounds.kept() { coming.push(k.word()) }
-    let r = Few { s, rounds, blocks, a, scales: at_scales, b, about: at_about, apart: at_apart, whole, columns, coming, f, none: k.words("mov.b32", [.Num(0)]), k }
+    let r = Few { s, rounds, blocks, a, scales: at_scales, b, about: at_about, apart: at_apart, whole, columns, coming, f, first: k.asks("setp.eq.u32", [g, .Num(0)]), none: k.words("mov.b32", [.Num(0)]), k }
     let block = r.k.words("mov.b32", [part])
     let past = r.k.asks("setp.ge.u32", [block, .Num(blocks)])
     if blocks < parts { r.k.only(past, "bra summed") }
