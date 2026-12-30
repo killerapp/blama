@@ -58,16 +58,12 @@ test "reading multiplies right for any number of blocks" {
 
 test "a few vectors are multiplied right in every shape, with every rounding" {
     for rounds in ALL_ROUNDS {
-        for (sheet, count) in [(ichor.Sheet { wide: 1, down: 1, parts: 16, turns: 1 }, 1u64), (ichor.Sheet { wide: 1, down: 1, parts: 8, turns: 1 }, 8), (ichor.Sheet { wide: 2, down: 1, parts: 8, turns: 1 }, 16), (ichor.Sheet { wide: 4, down: 1, parts: 4, turns: 1 }, 21), (ichor.Sheet { wide: 4, down: 8, parts: 1, turns: 1 }, 40), (ichor.Sheet { wide: 4, down: 4, parts: 1, turns: 1 }, 33), (ichor.Sheet { wide: 2, down: 8, parts: 1, turns: 1 }, 20)] {
+        for (sheet, count) in [(ichor.Sheet { wide: 1, down: 1, parts: 16 }, 1u64), (ichor.Sheet { wide: 1, down: 1, parts: 8 }, 8), (ichor.Sheet { wide: 2, down: 1, parts: 8 }, 16), (ichor.Sheet { wide: 4, down: 1, parts: 4 }, 21), (ichor.Sheet { wide: 4, down: 8, parts: 1 }, 40), (ichor.Sheet { wide: 4, down: 4, parts: 1 }, 33), (ichor.Sheet { wide: 2, down: 8, parts: 1 }, 20)] {
             // Of 11 blocks, some warps have two and some one. Of 3, some have none.
             for blocks: u64 in [3u64, 11] {
                 let s = weigh_sample(40, blocks * 256, count, rounds, blocks + count)
-                // 40 rows are three lots of 16 rows. A group that takes two of them leaves one for the next, and one that
-                // takes eight finds fewer.
-                for turns: u64 in [1u64, 2, 8] {
-                    let off = s.tried([ichor.launch_of(.Few(ichor.Sheet { turns, ..sheet }), 40, count)], rounds)?
-                    assert off < 0.000001
-                }
+                let off = s.tried([ichor.Launch { weigh: .Few(sheet), from: 0, to: 40, x: (count + sheet.vectors() - 1) / sheet.vectors(), y: (40 + sheet.rows() - 1) / sheet.rows() }], rounds)?
+                assert off < 0.000001
             }
         }
     }
