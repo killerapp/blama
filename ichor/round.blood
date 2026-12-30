@@ -165,63 +165,6 @@ pub fn round_program(cols: u64, rounds: Bytes8, gated: bool) -> Program {
     move k.done("${if gated { "gating and " } else { "" }}rounding $cols numbers", 256, if rounds == .Token { 32 } else { 0 }, 5, 1)
 }
 
-/// The largest number with both bytes from -127 to 127.
-pub const FINEST: i64 = 32639
-
-/// Rounds vectors of `cols` numbers to 16 bits, for `few_program` with `fine`. Every 256 numbers have their own scale, whose steps are 257
-/// times as fine as those of 8 bits, so no column has to be kept apart. A number is 256 * high + low, with both from -128 to
-/// 127, and they are written as two vectors: the low bytes of vector n as vector 2 * n, and the high ones after it, whose scale is 256
-/// times as large. It takes the addresses of the numbers, as floats, and of what `read_program` calls `vectors` and `about`; then how
-/// many floats there are from one vector to the next. `gated` is as for `round_program`.
-pub fn fine_program(cols: u64, gated: bool) -> Program {
-    assert cols % 256 == 0 && cols > 0
-    let k = Ptx.new()
-    let blocks = (cols / 256).to_i64()
-    let gate = if gated { cols.to_i64() * 4 } else { 0 }
-    let (from, vectors, about) = (k.address(0), k.address(1), k.address(2))
-    let (me, nth) = (k.given("%tid.x"), k.given("%ctaid.x"))
-    let lane = k.words("and.b32", [me, .Num(31)])
-    let column = k.first_column(lane)
-    let x = k.reach(k.vector(from, nth, k.count(3)), column, 4)
-    let to = k.reach(k.reach(vectors, nth, blocks * 512), lane, 8)
-    let to_about = k.reach(about, nth, blocks * 16)
-    let is_first = k.asks("setp.eq.u32", [lane, .Num(0)])
-    let block = k.words("shr.u32", [me, .Num(5)])
-    k.only(k.asks("setp.ge.u32", [block, .Num(blocks)]), "bra done")
-    let turn = k.label()
-    let v = k.lane_of(k.reach(x, block, 1024), gate)
-    let top = k.reals("mov.f32", [.Float(0.0)])
-    for e: u64 in 0..8 { top = k.reals("max.f32", [top, k.reals("abs.f32", [v[e]])]) }
-    let step = k.reals("div.rn.f32", [k.all_of("max.f32", top), .Float(FINEST.to_f32())])
-    let by = k.reals("selp.f32", [.Float(1.0), step, k.asks("setp.eq.f32", [step, .Float(0.0)])])
-    let (low, high) = ([k.words("mov.b32", [.Num(0)]), k.words("mov.b32", [.Num(0)])], [k.words("mov.b32", [.Num(0)]), k.words("mov.b32", [.Num(0)])])
-    let sums = [k.words("mov.b32", [.Num(0)]), k.words("mov.b32", [.Num(0)])]
-    for e: u64 in 0..8 {
-        let n = k.words("cvt.rni.s32.f32", [k.reals("div.rn.f32", [v[e], by])])
-        n = k.words("max.s32", [k.words("min.s32", [n, .Num(FINEST)]), .Num(-FINEST)])
-        let less = k.words("bfe.s32", [n, .Num(0), .Num(8)])
-        let more = k.words("shr.s32", [k.words("sub.s32", [n, less]), .Num(8)])
-        k.op("add.s32", sums[0], [sums[0], less])
-        k.op("add.s32", sums[1], [sums[1], more])
-        let up: Val = .Num((e % 4 * 8).to_i64())
-        k.op("bfi.b32", low[e / 4], [less, low[e / 4], up, .Num(8)])
-        k.op("bfi.b32", high[e / 4], [more, high[e / 4], up, .Num(8)])
-    }
-    let at = k.reach(to, block, 256)
-    k.line("st.global.v2.b32 ${spot_text(at, 0)}, ${braced(low)}")
-    k.line("st.global.v2.b32 ${spot_text(at, blocks * 256)}, ${braced(high)}")
-    let at = k.reach(to_about, block, 8)
-    let steps = [step, k.reals("mul.rn.f32", [step, .Float(256.0)])]
-    for i: u64 in 0..2 {
-        let all = k.reals("cvt.rn.f32.s32", [k.all_of("add.s32", sums[i])])
-        k.only(is_first, "st.global.v2.f32 ${spot_text(at, i.to_i64() * blocks * 8)}, ${braced([steps[i], k.reals("mul.rn.f32", [all, steps[i]])])}")
-    }
-    k.op("add.s32", block, [block, .Num(8)])
-    k.again(turn, k.asks("setp.lt.u32", [block, .Num(blocks)]))
-    k.mark("done")
-    move k.done("${if gated { "gating and " } else { "" }}rounding $cols numbers to 16 bits", 256, 0, 3, 1)
-}
-
 /// The most vectors that `ready_program` takes.
 pub const READIED: u64 = 64
 

@@ -341,11 +341,6 @@ test "what doesn't fit in a word isn't put in one" {
 
 test "write the programs down for NVIDIA's assembler" {
     provide { std.sys.Host } { if std.sys.Env.var("BLAMA_PTX") is .Some(to) {
-        for (kind, gated) in [("", false), ("gated-", true)] { std.sys.write_text("$to/round-${kind}fine.ptx", ichor.fine_program(6656, gated).text)? }
-        for count: u64 in [2u64, 32, 64, 128] {
-            let .Few(s) = ichor.weigh_plan(6656, count, 128, 101376, .Blocks(0))[0].weigh else { continue }
-            for (kind, pairs) in [("", ichor.Pairs.None), ("-apart", .Apart)] { std.sys.write_text("$to/few$count-fine$kind.ptx", ichor.few_program(6656, .Blocks(0), s, pairs, .Word, true).text)? }
-        }
         for (name, rounds) in [("0", ichor.Bytes8.Blocks(0)), ("1", .Blocks(1)), ("2", .Blocks(2)), ("token", .Token)] {
             for (size, g) in [("large", ichor.LARGE), ("middle", ichor.MIDDLE), ("small", ichor.SMALL)] { for cols: u64 in [4096u64, 6656, 19968] {
                 std.sys.write_text("$to/$size-$name-$cols.ptx", ichor.read_program(cols, rounds, g, false, .None, .Word).text)?
@@ -416,51 +411,5 @@ test "sheets and groups give the same bits, so a plan may pick the quicker one" 
     }
     for (count, is_few) in [(96u64, true), (97, false), (128, false), (129, true), (160, true), (161, false), (199, false)] {
         assert (ichor.weigh_plan(39936, count, 128, 101376, .Blocks(1))[0].weigh is .Few(_)) == is_few
-    }
-}
-
-test "vectors are rounded to 16 bits as the processor does it" {
-    for (count, blocks) in [(1u64, 10u64), (3, 3), (17, 1)] { for gated in [false, true] {
-        let cols = blocks * 256
-        let x = weigh_sample(1, cols, count, .Blocks(0), count).x
-        // A block of nothing, and one with a single number.
-        if blocks > 3 { for c: u64 in 256..768 { x[c] = 0.0 }; x[600] = -3.0 }
-        let far: Vec<f32> = []
-        for v in 0..count {
-            far.append_copy(std.slice.to_vec(x[v * cols..(v + 1) * cols]))
-            // A gate as wide open as this multiplies by itself, to the last bit. Without a gate, nobody may read these.
-            for _c in 0..cols { far.push(if gated { 40.0 } else { 1000000.0 }) }
-        }
-        if gated { for c in 0..x.len() { x[c] = x[c] * 40.0 } }
-        let right = round_fine(x, cols)
-        let program = ichor.fine_program(cols, gated)
-        let c = PtxCard.new(program.text.clone())?
-        let (from, vectors, about) = (c.give_floats(far), c.room(right.vectors.len()), c.room(right.about.len() * 4))
-        c.launch((count, 1, 1), (program.threads, 1, 1), program.shared, [from, vectors, about, cols * 2])?
-        let words = c.words(vectors, right.vectors.len() / 4)?
-        for i in 0..words.len() { assert words[i] == word(right.vectors, i * 4) }
-        let got = c.floats(about, right.about.len())?
-        for i in 0..got.len() { assert got[i] == right.about[i] }
-    } }
-}
-
-test "16 bits come much closer to the exact results than 8" {
-    for plane in [ichor.Plane.Floats, .Word] {
-        let s = weigh_sample(48, 1536, 4, .Blocks(1), 77, plane)
-        let exact = s.exact()
-        let coarse = farthest([v.to_f32() for v in s.right(.Blocks(1))], exact)
-        let r = round_fine(s.x, s.cols)
-        let program = ichor.few_program(s.cols, .Blocks(0), ichor.Sheet { wide: 1, down: 1, parts: 8 }, .None, plane, true)
-        let c = PtxCard.new(program.text.clone())?
-        let given: Vec<u64> = [c.give(s.weights), c.give_words(s.scales), c.give(r.vectors), c.give_floats(r.about), c.give_words([0]), c.give_words([0])]
-        let out = c.room(s.rows * s.count * 4)
-        given.push(out)
-        given.push(s.rows)
-        given.push(s.count * 2)
-        if plane == .Word { given.push(s.least.to_u64()) }
-        c.launch((1, 3, 1), (program.threads, 1, 1), program.shared, given)?
-        assert farthest(c.floats(out, s.rows * s.count)?, s.right_fine(r)) < 0.000001
-        // How much closer depends on the made-up weights: some 49 times with those for words.
-        if plane == .Floats { assert farthest(c.floats(out, s.rows * s.count)?, exact) * 50.0 < coarse }
     }
 }
