@@ -430,3 +430,17 @@ test "starting small steps as one changes nothing in a pass" {
         }
     } }
 }
+
+test "a prompt's large batch gives the same bits whether its small steps go together or not" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let found: Vec<Vec<f32>> = []
+        for merged in [true, false] {
+            let p = Pair.new()?
+            p.g.talks[0].past.forget.most = 400
+            p.g.merged = merged
+            found.push(p.on_card(some_words(0, 66), 0, false, false)?)
+        }
+        for i in 0..found[0].len() { assert found[0][i].to_bits() == found[1][i].to_bits() }
+        assert found[0].len() == 512
+    } }
+}
