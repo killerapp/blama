@@ -2,9 +2,10 @@
 """Times how fast blama writes several kinds of text with different --guesses, to see which number to use.
 It starts blama's server once for each number, asks it for the same replies, and stops it again.
 
-usage: python tools/guess_race.py BLAMA MODEL.gguf DRAFTER.gguf [--guesses 15,31] [--tokens 500] [--times 2] [--save FILE] [-- more options for blama]
+usage: python tools/guess_race.py BLAMA MODEL.gguf DRAFTER.gguf [--guesses 15,31] [--tokens 500] [--times 2] [--temperature 0] [--seed 1] [--save FILE] [-- more options for blama]
 
-Without more options, blama gets --cuda --ctx 16384. Every reply is the likeliest one. Rounding to 8 bits depends on what is read
+Without more options, blama gets --cuda --ctx 16384. Every reply is the likeliest one, unless --temperature says to draw lots. Each time then gets
+its own seed, the same one for every number of guesses, and texts vary more, so ask for more --times. Rounding to 8 bits depends on what is read
 together, so the words can still differ from one number of guesses to the other, and from one time to the next. Some of
 the difference in speed is then luck, which is why there are several texts. --save writes all of them to a file.
 """
@@ -28,8 +29,8 @@ def asks():
     }
 
 
-def ask(port, text, tokens):
-    body = {'model': 'blama', 'messages': [{'role': 'user', 'content': text}], 'max_tokens': tokens, 'temperature': 0, 'seed': 1, 'reasoning_effort': 'low'}
+def ask(port, text, tokens, temperature=0, seed=1):
+    body = {'model': 'blama', 'messages': [{'role': 'user', 'content': text}], 'max_tokens': tokens, 'temperature': temperature, 'seed': seed, 'reasoning_effort': 'low'}
     request = urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions', json.dumps(body).encode(), {'Content-Type': 'application/json'})
     with urllib.request.urlopen(request, timeout=900) as r:
         answer = json.load(r)
@@ -54,6 +55,7 @@ def main():
     p.add_argument('blama'), p.add_argument('model'), p.add_argument('drafter')
     p.add_argument('--guesses', default='15,31'), p.add_argument('--tokens', type=int, default=500), p.add_argument('--times', type=int, default=2)
     p.add_argument('--port', type=int, default=18231), p.add_argument('--save')
+    p.add_argument('--temperature', type=float, default=0), p.add_argument('--seed', type=int, default=1, help='of the first time; the next has the next')
     mine, more = sys.argv[1:], ['--cuda', '--ctx', '16384']
     if '--' in mine:
         mine, more = mine[:mine.index('--')], mine[mine.index('--') + 1:]
@@ -71,7 +73,7 @@ def main():
                 ask(a.port, 'Say hello.', 16)
                 for turn in range(a.times):
                     for kind, text in asks().items():
-                        reply, t = ask(a.port, text, a.tokens)
+                        reply, t = ask(a.port, text, a.tokens, a.temperature, a.seed + turn)
                         # Every round writes one sure token and the guesses that came true.
                         rounds = max(t['predicted_n'] - t['draft_n_accepted'], 1)
                         rates.setdefault(kind, {}).setdefault(guesses, []).append((t['predicted_n'], t['predicted_ms']))
