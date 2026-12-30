@@ -40,7 +40,7 @@ pub struct CudaModel {
     pub brief: u64, pub before: Vec<u64>
     /// Whether small steps that follow each other are started as one, which changes no result. Only tests turn it off.
     pub merged: bool
-    /// Where the next read's conversation will be taken up again, if that is known to be further on. See `drafter_needs`.
+    /// Where the next read's conversation will be taken up again, if that is known to be further on. See `drafter_skips`.
     pub ends: Vec<u64> = []
     spots: Spots, work: ichor.Span_, layers: Vec<Stored>, sliding: Vec<bool>, fixed: Vec<Fixed>, out: ichor.Joined, out_norm: u64
     lookers: ichor.Lookers, weighers: ichor.Weighers, steady: Steady
@@ -231,6 +231,9 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
         g.c.set_moment(moment)?
     }
 
+    // How many of these tokens the drafter will never look at. It leaves out the first ones.
+    let unseen: u64 = 0
+    if g.draft.len() > 0 && shares.len() == 1 && shares[0].before.len() == 0 { unseen = drafter_skips(shares[0].start, n, ends, g.draft[0].reach()) }
     g.c.run(k.norm, [at + p.x * 4, at + p.a * 4, g.fixed[0].attn], [], n, 1)?
     g.c.mark("norms")?
     // Whether the step before has already rounded the one vector that the next weight step takes.
@@ -239,7 +242,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     // The programs that round a vector while they make it round as the model was opened to. See `round_by`.
     let rounding = g.merged && g.weighers.rounds() == k.rounds
     for l in 0..s.layers {
-        if g.draft.len() > 0 { tap(mut g.c, g.draft[0], l, at + p.x * 4, n)? }
+        if g.draft.len() > 0 && unseen < n { tap(mut g.c, g.draft[0], l, at + (p.x + unseen * s.width) * 4, n - unseen)? }
         let (on, f, sliding) = (g.layers[l].clone(), g.fixed[l], g.sliding[l])
         let (looked, last) = (at + p.looked * 4, l + 1 == s.layers)
         let y = m.layers.get_view(l)
@@ -305,7 +308,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
         g.c.mark("adding and norms")?
     }
     if more {
-        g.inform(shares, ends)?
+        g.inform(shares, unseen)?
         return []
     }
     let from: u64 = if all { 0 } else { n - 1 }
@@ -315,7 +318,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     let few = std.num.min(g.brief, s.words)
     if few == 0 {
         g.c.mark("final scores")?
-        g.inform(shares, ends)?
+        g.inform(shares, unseen)?
         return g.c.read_f32(g.work, p.scores * 4, count * s.words)?
     }
     assert few <= TOPS
@@ -323,7 +326,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     g.c.run(pair[0], [scores, at + p.lists * 4], [], (s.words + ichor.BEST_PART - 1) / ichor.BEST_PART, count)?
     g.c.run(pair[1], [at + p.lists * 4, at + p.tops * 4], [], 1, count)?
     g.c.mark("final scores")?
-    g.inform(shares, ends)?
+    g.inform(shares, unseen)?
     g.c.read_f32(g.work, p.tops * 4, count * asked * 2)?
 }
 
@@ -356,24 +359,26 @@ priv fn CudaModel.join(mut g: CudaModel, made: u64, x: u64, to: u64, after: u64,
     false
 }
 
-/// Lets the drafter remember what was just read. The card has the steps for the scores first, and nobody waits for these.
-priv fn CudaModel.inform(mut g: CudaModel, shares: Vec<Bunch>, ends: Vec<u64>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+/// Lets the drafter remember what was just read, but for the first `unseen` tokens. The card has the steps for the scores first, and
+/// nobody waits for these.
+priv fn CudaModel.inform(mut g: CudaModel, shares: Vec<Bunch>, unseen: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     if g.draft.len() == 0 { return }
-    if shares.len() == 1 && !drafter_needs(shares[0].start, shares[0].n, ends, g.draft[0].reach()) { return }
-    inform(mut g.c, mut g.draft[0], mut g.talks, shares)?
+    if unseen == 0 { inform(mut g.c, mut g.draft[0], mut g.talks, shares)?; return }
+    let b = shares[0].clone()
+    if unseen < b.n { inform(mut g.c, mut g.draft[0], mut g.talks, [Bunch { who: b.who, start: b.start + unseen, n: b.n - unseen, before: [] }])? }
 }
 
-/// Whether the drafter may ever look at one of the `n` tokens from `start` on. `ends` are the places further on where guessing or
-/// saving will take the conversation up, and it looks no further back from them than `reach`. With none known, it needs all.
-pub fn drafter_needs(start: u64, n: u64, ends: Vec<u64>, reach: u64) -> bool {
-    if ends.len() == 0 { return true }
+/// How many of the `n` tokens from `start` on the drafter will never look at before the first that it may. `ends` are the places
+/// further on where guessing or saving will take the conversation up, and it looks no further back from them than `reach`. With
+/// none known, it needs all.
+pub fn drafter_skips(start: u64, n: u64, ends: Vec<u64>, reach: u64) -> u64 {
     let past = start + n
     let last: u64 = 0
-    for e in ends {
-        if start < e && past + reach > e { return true }
-        last = std.num.max(last, e)
-    }
-    past >= last
+    for e in ends { last = std.num.max(last, e) }
+    // What comes after the last end that is known may all be looked at.
+    let first = if ends.len() == 0 || start >= last { start } else if past >= last { last } else { past }
+    for e in ends { if start < e && past + reach > e { first = std.num.min(first, std.num.max(start, e - std.num.min(e, reach))) } }
+    first - start
 }
 
 /// Notes that of the batch read at `start`, the tokens at `taken` came true, one after the other. The first

@@ -128,17 +128,19 @@ test "the drafter remembers two conversations read together as it does each alon
     } }
 }
 
-test "which tokens of a long read the drafter needs" {
-    // With nothing known about what comes, all of them.
-    assert drafter_needs(0, 100, [], 20)
-    // Only what is within reach of an end.
-    assert !drafter_needs(0, 100, [1000], 20) && !drafter_needs(880, 100, [1000], 20)
-    assert drafter_needs(881, 100, [1000], 20) && drafter_needs(980, 20, [1000], 20)
+test "which tokens of a long read the drafter leaves out" {
+    // With nothing known about what comes, none.
+    assert drafter_skips(0, 100, [], 20) == 0
+    // Only what is within reach of an end stays.
+    assert drafter_skips(0, 100, [1000], 20) == 100 && drafter_skips(880, 100, [1000], 20) == 100
+    assert drafter_skips(881, 100, [1000], 20) == 99 && drafter_skips(980, 20, [1000], 20) == 0 && drafter_skips(900, 100, [1000], 20) == 80
     // Reading past the last end that was known.
-    assert drafter_needs(1000, 10, [1000], 20)
+    assert drafter_skips(1000, 10, [1000], 20) == 0 && drafter_skips(900, 200, [1000], 20) == 80
     // A system message's end counts like the prompt's.
-    assert drafter_needs(200, 100, [300, 1000], 20) && drafter_needs(181, 100, [300, 1000], 20)
-    assert !drafter_needs(100, 100, [300, 1000], 20) && !drafter_needs(300, 100, [300, 1000], 20)
+    assert drafter_skips(200, 100, [300, 1000], 20) == 80 && drafter_skips(181, 100, [300, 1000], 20) == 99
+    assert drafter_skips(100, 100, [300, 1000], 20) == 100 && drafter_skips(300, 100, [300, 1000], 20) == 100
+    // A reach longer than all there is.
+    assert drafter_skips(0, 100, [100], 2000) == 0
 }
 
 /// What the drafter finds after a prompt of `n` tokens read 8 at a time, and where its memory of it begins.
@@ -169,8 +171,8 @@ test "the drafter leaves out the start of a long prompt and finds the same after
         let (all, all_from, all_held) = after_long_prompt(false)?
         let (few, few_from, few_held) = after_long_prompt(true)?
         assert all_from == 0 && all_held == 32
-        // 10 of window and 2 more: the batches that end at 8 and 16 are out of reach.
-        assert few_from == 16 && few_held == 16
+        // 10 of window and 2 more, so 20 tokens are out of reach: two batches and half of the third.
+        assert few_from == 20 && few_held == 12
         let far = apart(few, all)
         dbg("off by $far")
         assert few == all
