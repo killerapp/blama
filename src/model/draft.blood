@@ -249,7 +249,8 @@ priv fn setting(d: [u8], name: str) -> u64 { (gguf.get_u32(d, name) ?? 0).to_u64
 priv const DEARER: f32 = 0.08
 
 /// What the drafter's scores are divided by before they become chances. It is too sure of itself further ahead: guesses 5 to 7 deep came
-/// true 37% of the time where it expected 50%. Of several tried on notes of four texts by Glimmer, this one checked the most right guesses.
+/// true 37% of the time where it expected 50%. Of several tried on notes of four texts by Glimmer, this one checked
+/// the most right guesses. On an RTX 4090 it wrote 3.7% faster at temperature 1 (give or take 0.6%), with no clear difference at 0.
 pub const DOUBT: f32 = 1.35
 
 /// Tokens the drafter remembers before the older ones are dropped, without the block being guessed.
