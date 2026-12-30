@@ -171,15 +171,17 @@ pub const READIED: u64 = 64
 /// `vote_program` and `round_program` in one, for up to `most` vectors, 16 or `READIED`. With so few, starting a step and
 /// waiting for the card's memory take longer than the work itself. So one start does both, and no group has to go
 /// through a vector block by block. A group does one block of all vectors, and a warp every eighth of them. It takes the addresses that
-/// `round_program` takes, then how many vectors there are and the floats from one to the next.
-pub fn ready_program(cols: u64, rounds: Bytes8, gated: bool, most: u64) -> Program {
+/// `round_program` takes, then how many vectors there are and the floats from one to the next. `ahead` is as for `both_heads_program`.
+pub fn ready_program(cols: u64, rounds: Bytes8, gated: bool, most: u64, ahead: bool = false) -> Program {
     assert cols % 256 == 0 && cols > 0 && rounds != .Token && (most == 16 || most == READIED)
     let k = Ptx.new()
+    let more: u64 = if ahead { 2 } else { 0 }
+    if ahead { k.ask_ahead(5, 9, 256) }
     let blocks = (cols / 256).to_i64()
     let gate = if gated { cols.to_i64() * 4 } else { 0 }
     let kept = rounds.kept()
     let (from, vectors, about, apart, columns) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
-    let (count, stride) = (k.count(5), k.count(6))
+    let (count, stride) = (k.count(5 + more), k.count(6 + more))
     let (me, block) = (k.given("%tid.x"), k.given("%ctaid.x"))
     let (warp, lane) = (k.words("shr.u32", [me, .Num(5)]), k.words("and.b32", [me, .Num(31)]))
     let column = k.first_column(lane)
@@ -230,7 +232,7 @@ pub fn ready_program(cols: u64, rounds: Bytes8, gated: bool, most: u64) -> Progr
     k.op("add.s32", nth, [nth, .Num(8)])
     k.again(turn, k.asks("setp.lt.u32", [nth, count]))
     k.mark("done")
-    move k.done("${if gated { "gating, " } else { "" }}voting and rounding $cols numbers", 256, kept * most * 8, 5, 2)
+    move k.done("${if gated { "gating, " } else { "" }}voting and rounding $cols numbers", 256, kept * most * 8, 5 + more, 2 + more)
 }
 
 /// What `ready_program` does for one vector, as the end of another step: rounds its blocks from `first` to before `end`,

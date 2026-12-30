@@ -131,7 +131,7 @@ priv fn ptx_mod(s: str) -> u64 {
         "sync" => M_SYNC, "aligned" => M_ALIGNED, "trans" => M_TRANS, "x1" => M_X1, "x2" => M_X2, "x4" => M_X4, "v2" => M_V2, "v4" => M_V4,
         "up" => M_UP, "down" => M_DOWN, "bfly" => M_BFLY, "idx" => M_IDX, "any" => M_ANY, "all" => M_ALL, "uni" => M_UNI, "ballot" => M_BALLOT,
         "ca" | "cg" => M_CACHE, "commit_group" => M_COMMIT, "wait_group" => M_WAIT, "wait_all" => M_WAITALL, "warp" | "cta" => if s == "warp" { M_WARP } else { M_HINT },
-        "m8n8" => M_M8N8, "m16n8k16" => M_K16, "m16n8k32" => M_K32, "row" => M_ROW, "col" => M_COL, "nc" | "to" | "L1::no_allocate" => M_HINT,
+        "m8n8" => M_M8N8, "m16n8k16" => M_K16, "m16n8k32" => M_K32, "row" => M_ROW, "col" => M_COL, "nc" | "to" | "L2" | "L1::no_allocate" => M_HINT,
         "and" => M_AND, "or" => M_OR, "xor" => M_XOR, "async" => M_ASYNC, "min" => M_MIN, "max" => M_MAX, "add" => M_ADD, _ => 0,
     }
 }
@@ -141,7 +141,7 @@ priv const COMPARES: [str; 18] = ["eq", "ne", "lt", "le", "gt", "ge", "lo", "ls"
 priv enum PtxOp {
     Mov, Add, Sub, Mul, Mad, Mad24, Fma, Div, Rem, Abs, Neg, Min, Max, And, Or, Xor, Not, Shl, Shr, Shf, Setp, Selp, Cvt, Rcp, Sqrt, Rsqrt, Sin, Cos, Lg2, Ex2, Tanh
     Popc, Clz, Bfe, Bfi, Brev, Prmt, Lop3, Copysign
-    Ld, St, Bra, Ret, Bar, Shfl, Vote, Redux, Ldmatrix, Mma, Cp
+    Ld, St, Bra, Ret, Bar, Shfl, Vote, Redux, Ldmatrix, Mma, Cp, Prefetch
 }
 /// What an instruction is, and which modifiers it may carry.
 priv fn ptx_op(s: str) -> Option<(PtxOp, u64)> {
@@ -154,7 +154,7 @@ priv fn ptx_op(s: str) -> Option<(PtxOp, u64)> {
         "cvt" => (.Cvt, M_RN | M_RNI | M_RZI | M_RMI | M_RPI | M_FTZ | M_SAT), "rcp" => (.Rcp, float | M_APPROX), "sqrt" => (.Sqrt, float | M_APPROX), "rsqrt" => (.Rsqrt, float | M_APPROX),
         "sin" => (.Sin, M_FTZ | M_APPROX), "cos" => (.Cos, M_FTZ | M_APPROX), "lg2" => (.Lg2, M_FTZ | M_APPROX), "ex2" => (.Ex2, M_FTZ | M_APPROX), "tanh" => (.Tanh, M_FTZ | M_APPROX),
         "popc" => (.Popc, 0), "clz" => (.Clz, 0), "bfe" => (.Bfe, 0), "bfi" => (.Bfi, 0), "brev" => (.Brev, 0), "prmt" => (.Prmt, 0), "lop3" => (.Lop3, 0), "copysign" => (.Copysign, 0),
-        "ld" => (.Ld, M_GLOBAL | M_SHARED | M_PARAM | M_V2 | M_V4 | M_HINT), "st" => (.St, M_GLOBAL | M_SHARED | M_V2 | M_V4), "bra" => (.Bra, M_UNI), "ret" | "exit" => (.Ret, M_UNI),
+        "ld" => (.Ld, M_GLOBAL | M_SHARED | M_PARAM | M_V2 | M_V4 | M_HINT), "st" => (.St, M_GLOBAL | M_SHARED | M_V2 | M_V4), "prefetch" => (.Prefetch, M_GLOBAL | M_HINT), "bra" => (.Bra, M_UNI), "ret" | "exit" => (.Ret, M_UNI),
         "bar" => (.Bar, M_SYNC | M_WARP), "shfl" => (.Shfl, M_SYNC | M_UP | M_DOWN | M_BFLY | M_IDX | M_PAIR), "vote" => (.Vote, M_SYNC | M_ANY | M_ALL | M_UNI | M_BALLOT),
         "redux" => (.Redux, M_SYNC | M_ADD | M_MIN | M_MAX | M_AND | M_OR | M_XOR), "ldmatrix" => (.Ldmatrix, M_SYNC | M_ALIGNED | M_M8N8 | M_TRANS | M_X1 | M_X2 | M_X4 | M_SHARED),
         "mma" => (.Mma, M_SYNC | M_ALIGNED | M_K16 | M_K32 | M_ROW | M_COL), "cp" => (.Cp, M_ASYNC | M_CACHE | M_SHARED | M_GLOBAL | M_COMMIT | M_WAIT | M_WAITALL),
@@ -216,6 +216,8 @@ pub struct PtxCard {
     pub loud: bool
     /// How many times an instruction ran on a warp, by its place in the text.
     pub counts: Vec<u64>
+    /// The addresses that programs asked to have in the cache, in the order they did.
+    pub asked: Vec<u64>
 }
 
 // ---- Reading the text ----
@@ -337,7 +339,7 @@ priv fn PtxCard.read_text(move text: str) -> PtxCard fails { Fault } {
     let c = PtxCard {
         steps: [], args: [], lines, sizes: [], params: [], fixed: 0, open: false, most: 0, exact: false, name: "", areas: [], next: 0x100000,
         grid: (1, 1, 1), group: (1, 1, 1), at: (0, 0, 0), number: 0, threads: 0, handed: [], regs: [], known: [], pcs: [], shared: [], filled: [], pending: [],
-        writer: [], wrote: [], wrote_warp: [], reader: [], read: [], read_warp: [], epoch: 1, epochs: [], copies: [], batches: [], ran: 0, limit: 100_000_000, loud: false, counts: [],
+        writer: [], wrote: [], wrote_warp: [], reader: [], read: [], read_warp: [], epoch: 1, epochs: [], copies: [], batches: [], ran: 0, limit: 100_000_000, loud: false, counts: [], asked: [],
     }
     let names = PtxNames { regs: [], places: Map.new(), params: Map.new() }
     let version = false
@@ -549,13 +551,13 @@ priv fn PtxCard.check(c: PtxCard, s: PtxStep, name: str) fails { Fault } {
         .Shfl => 5 + pair,
         .Ld | .St | .Ldmatrix => wide + 1,
         .Ret => 0,
-        .Bar => 1,
+        .Bar | .Prefetch => 1,
         .Bra => 0,
         .Cp => if s.has(M_COMMIT | M_WAITALL) { 0 } else if s.has(M_WAIT) { 1 } else { if s.n == 4 { 4 } else { 3 } },
         .Mma => if s.t == TS32 { if s.has(M_K32) { 14 } else { 11 } } else if s.t == TF32 { 14 } else { 10 },
     }
     if s.n != n { broken<()>("line ${s.line}: $name with ${s.n} operands, not $n")? }
-    let typed = !(s.op is .Ret | .Bar | .Bra | .Cp)
+    let typed = !(s.op is .Ret | .Bar | .Bra | .Cp | .Prefetch)
     if typed && s.t == 0 { broken<()>("line ${s.line}: $name without a type")? }
     let whole = !is_real(s.t)
     let wrong = match s.op {
@@ -571,6 +573,7 @@ priv fn PtxCard.check(c: PtxCard, s: PtxStep, name: str) fails { Fault } {
         .Redux => !s.has(M_SYNC),
         .Ld => !s.has(M_GLOBAL | M_SHARED | M_PARAM),
         .St => !s.has(M_GLOBAL | M_SHARED),
+        .Prefetch => !s.has(M_GLOBAL),
         .Bar => !s.has(M_SYNC),
         .Shf => s.t != TB32 || !s.has(M_L | M_R) || !s.has(M_WRAP | M_CLAMP),
         .Prmt | .Lop3 | .Bfi => bits_of_type(s.t) < 32 || (s.op != .Bfi && s.t != TB32),
@@ -779,6 +782,8 @@ priv fn PtxCard.step(mut c: PtxCard, w: u64, pc: u64, s: PtxStep, here: u64, n: 
         match s.op {
             .Ld | .St => for i in 0..n { if on >> i & 1 == 1 { c.touch(s, w, first + i)? } },
             .Cp => for i in 0..n { if on >> i & 1 == 1 { c.copy_step(s, w, first + i)? } },
+            // It changes nothing a program can see. A real card lets addresses outside every buffer pass; here they are mistakes.
+            .Prefetch => for i in 0..n { if on >> i & 1 == 1 { let at = c.address(c.args[s.from], first + i)?; let _ = c.find(at, 1)?; c.asked.push(at) } },
             .Bar => {
                 for i in 0..n { if on >> i & 1 == 1 && c.value(c.args[s.from], first + i, 32)? & ~on & low_bits(~0, n) != 0 { broken<()>("not every thread it names is here")? } }
                 c.epochs[w] = c.epochs[w] + 1

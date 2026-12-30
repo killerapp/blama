@@ -186,7 +186,7 @@ pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, with: 
         v += if all || v + 1 == count { 1 } else { std.num.min(37, count - 1 - v) }
     }
     let program = run.weigh.program(cols, rounds)
-    program.name = "$rows by $cols weights, $count tokens, ${match rounds { .Token => "one scale a token", .Blocks(0) => "a scale for 256", .Blocks(n) => "a scale for 256 and $n apart" }}, ${match run.weigh { .Few(w) => "few ${w.wide},${w.down},${w.parts}", .Read(g) => "groups of ${g.rows()} by ${g.vectors()}" }}"
+    program.name = "$rows by $cols weights, $count tokens, ${match rounds { .Token => "one scale a token", .Blocks(0) => "a scale for 256", .Blocks(n) => "a scale for 256 and $n apart" }}, ${match run.weigh { .Few(w) => "few ${w.wide},${w.down},${w.parts}${if w.lone { " alone" } else { "" }}", .Read(g) => "groups of ${g.rows()} by ${g.vectors()}" }}"
     CudaCase { program, given, counts: run.counts(rows, count), x: run.x, y: run.y, out: 6, want, slack: 0.0001, weights: ((run.to - run.from) * cols * count).to_f64() / 1000000000.0 }
 }
 
@@ -225,11 +225,12 @@ pub fn turned_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8) -> Cu
     c
 }
 
-/// Other shapes of group for one token, to time beside the 1 by 16 that `weigh_plan` starts. One token waits for the card's memory
+/// Other shapes of group for one token, to time beside the 1 by 16 that `weigh_plan` starts, which loads
+/// the one vector alone. These load eight, as for more tokens. One token waits for the card's memory
 /// and not for arithmetic, and only a run on a card shows which shape asks for the weights fastest. Shapes with 1,024 threads
 /// are left out, since a thread then has too few registers.
 pub fn one_token_sheets() -> Vec<ichor.Sheet> {
-    [ichor.Sheet { wide: 1, down: down, parts: parts } for (down, parts) in [(1u64, 4u64), (1, 8), (2, 8), (4, 4)]]
+    [ichor.Sheet { wide: 1, down: down, parts: parts } for (down, parts) in [(1u64, 4u64), (1, 8), (1, 16), (2, 8), (4, 4)]]
 }
 
 /// Small weight steps, for the pretend card and to begin with on a real one.
@@ -247,7 +248,7 @@ pub fn weigh_cases() -> Vec<CudaCase> {
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 35
+pub const WEIGH_TIMINGS: u64 = 36
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
