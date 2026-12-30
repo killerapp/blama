@@ -8,7 +8,7 @@
 blood test --timeout 1500
 ```
 
-runs the tests written in Blood, more than 300, which are in `tests/`. They compare the fast arithmetic with plain sums, follow whole passes of the CUDA engine on a card made of Blood code, and prove some rules for every order of events in a small conversation.
+runs the tests written in Blood, more than 150, which are in `tests/`. They compare the fast arithmetic with plain sums, follow whole passes of the CUDA engine on a card made of Blood code, and prove some rules for every order of events in a small conversation.
 
 ```sh
 pip install gguf numpy pillow
