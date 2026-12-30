@@ -271,6 +271,39 @@ pub fn Ptx.ready_one(mut k: Ptx, rounds: Bytes8, x: Val, vectors: Val, about: Va
     k.land(out)
 }
 
+/// Rounds the vector of `cols` numbers at `near` in shared memory, which is the `nth` of all, as `round_program` does: a warp does
+/// every `warps`th block.
+pub fn Ptx.round_near(mut k: Ptx, cols: u64, rounds: Bytes8, near: Val, nth: Val, vectors: Val, about: Val, apart: Val, columns: Val, me: Val, warps: u64) {
+    assert rounds != .Token
+    let blocks = (cols / 256).to_i64()
+    let lane = k.words("and.b32", [me, .Num(31)])
+    let column = k.first_column(lane)
+    let x = k.times(column, 4, near)
+    let is_first = k.asks("setp.eq.u32", [lane, .Num(0)])
+    let block = k.words("shr.u32", [me, .Num(5)])
+    let out = k.leap(k.asks("setp.ge.u32", [block, .Num(blocks)]), false)
+    let turn = k.label()
+    let at = k.times(block, 1024, x)
+    let v: [Val; 8] = [.Num(0), .Num(0), .Num(0), .Num(0), .Num(0), .Num(0), .Num(0), .Num(0)]
+    for half: u64 in 0..2 {
+        let some = [k.real(), k.real(), k.real(), k.real()]
+        k.line("ld.shared.v4.f32 ${braced(some)}, ${spot_text(at, half.to_i64() * 128)}")
+        for e in 0..4 { v[half * 4 + e] = some[e] }
+    }
+    let won: Vec<Val> = []
+    for i in 0..rounds.kept() {
+        let c = k.word()
+        k.load("ld.global.nc.u32", c, k.reach(columns, block, rounds.kept().to_i64() * 4), i.to_i64() * 4)
+        won.push(c)
+    }
+    let on = k.times(nth, blocks, block)
+    let into = Into { bytes: k.reach(k.reach(vectors, on, 256), lane, 8), about: k.reach(about, on, 8), apart: k.reach(apart, on, 4) }
+    k.round_block(rounds, v, column, won, .Num(0), is_first, into)
+    k.op("add.s32", block, [block, .Num(warps.to_i64())])
+    k.again(turn, k.asks("setp.lt.u32", [block, .Num(blocks)]))
+    k.land(out)
+}
+
 /// Counts the `most` votes at `stage + off` for places up to 255, where 256 is none. The most wins, and of places with
 /// equally many the first. Uses as much room again behind them. Everyone answers it, with `seat` one of the votes, and those
 /// with `writes` have one each.
@@ -349,8 +382,8 @@ pub fn vote_program(cols: u64, rounds: Bytes8, gated: bool) -> Program {
 
 /// Takes weights apart as they are in a model file into the two planes the weight steps read. A thread does one block.
 /// It takes the addresses of the blocks, of `weights` and of `scales`, and which block goes to the start of what
-/// there is and how many there are.
-pub fn split_program() -> Program {
+/// there is and how many there are. With `pair`, the blocks of a row and the rows of each of two matrices, theirs take turns (see `Pairs`).
+pub fn split_program(pair: Option<(u64, u64)> = .None) -> Program {
     let k = Ptx.new()
     let (from, weights, scales) = (k.address(0), k.address(1), k.address(2))
     let (first, count) = (k.count(3), k.count(4))
@@ -359,6 +392,12 @@ pub fn split_program() -> Program {
     k.only(past, "bra done")
     let at = k.reach(from, nth, 144)
     let on = k.add(nth, first)
+    if pair is .Some((blocks, rows)) {
+        let (row, block) = (k.words("div.u32", [on, .Num(blocks.to_i64())]), k.words("rem.u32", [on, .Num(blocks.to_i64())]))
+        let (second, own) = (k.words("div.u32", [row, .Num(rows.to_i64())]), k.words("rem.u32", [row, .Num(rows.to_i64())]))
+        let to = k.times(k.words("shr.u32", [own, .Num(4)]), 32, k.times(second, 16, k.words("and.b32", [own, .Num(15)])))
+        on = k.times(to, blocks.to_i64(), block)
+    }
     let head = four(mut k)
     k.line("ld.global.v4.b32 ${braced(head)}, ${spot_text(at, 0)}")
     // Two 16-bit floats, each to be multiplied by 6 bits. All eight parts of a block have the same.

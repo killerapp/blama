@@ -1,7 +1,7 @@
 namespace ichor
 
 // The weight step of read.blood for a few vectors, such as one new token or a round of guesses, and for up to
-// some 200. The weights are the same and so are the results. With few vectors, the card can multiply
+// some 160. The weights are the same and so are the results. With few vectors, the card can multiply
 // faster than its memory brings the weights, so what counts is to keep asking for them: every warp loads the next block
 // while it multiplies this one, straight into its registers. This too follows ninfer's fq4_gemm.cu (Apache
 // License 2.0, see LICENSE-ninfer).
@@ -116,8 +116,9 @@ priv fn Few.sum(mut r: Few, h: Held) {
 
 /// The weight step for `cols` columns with groups that make `s`. It takes the same addresses as `read_program`, and
 /// two counts: rows, at least 16, and vectors. There has to be room for as many vectors as its groups make.
-pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet) -> Program {
-    assert cols % 256 == 0 && cols > 0 && rounds.kept() <= 2
+pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet, pairs: Pairs = .None) -> Program {
+    // A warp has only 16 rows, so it never has both sides of a gate.
+    assert pairs != .Gated && cols % 256 == 0 && cols > 0 && rounds.kept() <= 2
     let k = Ptx.new()
     let blocks = (cols / 256).to_i64()
     let parts = s.parts.to_i64()
@@ -179,7 +180,7 @@ pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet) -> Program {
             let on = r.k.asks("and.pred", [on, r.k.asks("setp.ge.u32", [to, row_want])])
             let x = r.f[n][i * 2 + v]
             if rounds == .Token { x = r.k.reals("mul.rn.f32", [x, scale]) }
-            let at = r.k.reach(base, to, 4)
+            let at = r.k.reach(base, if pairs == .None { to } else { r.k.unpaired(to, rows) }, 4)
             r.k.only(on, "st.global.f32 ${spot_text(at, 0)}, ${x.text()}")
         }
     } }
@@ -222,6 +223,13 @@ priv fn Few.gather(mut r: Few, warp: Val, lane: Val, first: Val) {
         for i: u64 in 0..4 { r.k.op("add.rn.f32", r.f[n][i], [r.f[n][i], x[i]]) }
     } }
     r.k.mark("gathered")
+}
+
+/// Where the result of row `row` goes, of `rows` rows of two matrices that take turns.
+pub fn Ptx.unpaired(mut k: Ptx, row: Val, rows: Val) -> Val {
+    let of_first = k.words("add.s32", [k.words("shl.b32", [k.words("shr.u32", [row, .Num(5)]), .Num(4)]), k.words("and.b32", [row, .Num(15)])])
+    let second = k.words("and.b32", [k.words("shr.u32", [row, .Num(4)]), .Num(1)])
+    k.words("mad.lo.s32", [second, k.words("shr.u32", [rows, .Num(1)]), of_first])
 }
 
 /// A place to jump to by name.

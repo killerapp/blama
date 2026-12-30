@@ -310,8 +310,9 @@ priv fn Reading.block(mut r: Reading, block: Val, half: i64, more: u64) {
 /// there are, the first row to do and the one after the last, and how many vectors. It takes at least as many
 /// rows as a group makes, and room for as many vectors in `vectors`, `about` and `apart`. Row r of vector v
 /// goes to float v * rows + r of the results. Groups next to each other in x do the same rows for other vectors, so those that run at once
-/// fetch the same weights, most of them from the card's own cache. `turned` has them the other way round, to time that.
-pub fn read_program(cols: u64, rounds: Bytes8, t: Group, turned: bool = false) -> Program {
+/// fetch the same weights, most of them from the card's own cache. `turned` has them the other way round, to time that. For
+/// `pairs`, the first row and the one after the last are multiples of 32.
+pub fn read_program(cols: u64, rounds: Bytes8, t: Group, turned: bool = false, pairs: Pairs = .None) -> Program {
     assert cols % 256 == 0 && cols > 0 && rounds.kept() <= 2
     let k = Ptx.new()
     let threads = t.threads().to_i64()
@@ -408,12 +409,12 @@ pub fn read_program(cols: u64, rounds: Bytes8, t: Group, turned: bool = false) -
         let (less, apart) = (r.less(), r.weights_apart(m))
         for n in 0..t.wide { let about = r.load_about((blocks - 1) % 2, n); r.add_up(m, n, about, less, apart) }
     }
-    r.store(out, rows, count, row, row_want, my_row, vec, vec_want, my_vec)
+    r.store(out, rows, count, row, row_want, my_row, vec, vec_want, my_vec, pairs)
     move r.k.done("reading $cols columns", t.threads(), t.shares(rounds), 7, 4)
 }
 
 /// Writes a thread's results, but none before the row and vector its group was meant for.
-priv fn Reading.store(mut r: Reading, out: Val, rows: Val, count: Val, row: Val, row_want: Val, my_row: Val, vec: Val, vec_want: Val, my_vec: Val) {
+priv fn Reading.store(mut r: Reading, out: Val, rows: Val, count: Val, row: Val, row_want: Val, my_row: Val, vec: Val, vec_want: Val, my_vec: Val, pairs: Pairs) {
     let first = r.k.add(row, my_row)
     for n in 0..r.t.wide { for v: u64 in 0..2 {
         let nth = r.k.add(r.k.add(vec, my_vec), .Num((n * 8 + v).to_i64()))
@@ -426,11 +427,19 @@ priv fn Reading.store(mut r: Reading, out: Val, rows: Val, count: Val, row: Val,
             r.k.only(on, "ld.global.nc.f32 ${scale.text()}, ${spot_text(at, 0)}")
         }
         for m in 0..r.t.tall { for i: u64 in 0..2 {
+            // The tile after has the gate's results for the same places.
+            if pairs == .Gated && m % 2 == 1 { continue }
             let to = r.k.add(first, .Num((m * 16 + i * 8).to_i64()))
             let on = r.k.asks("and.pred", [on, r.k.asks("setp.ge.u32", [to, row_want])])
             let x = r.f[m * r.t.wide + n][i * 2 + v]
             if r.rounds == .Token { x = r.k.reals("mul.rn.f32", [x, scale]) }
-            let at = r.k.reach(base, to, 4)
+            if pairs == .Gated {
+                let z = r.f[(m + 1) * r.t.wide + n][i * 2 + v]
+                if r.rounds == .Token { z = r.k.reals("mul.rn.f32", [z, scale]) }
+                // In the order in which `gated4` does it, for the same bits.
+                x = r.k.reals("mul.rn.f32", [x, r.k.reals("mul.rn.f32", [z, r.k.sigmoid(z)])])
+            }
+            let at = r.k.reach(base, if pairs == .None { to } else { r.k.unpaired(to, rows) }, 4)
             r.k.only(on, "st.global.f32 ${spot_text(at, 0)}, ${x.text()}")
         } }
     } }

@@ -143,6 +143,34 @@ pub fn join_ready_case(width: u64, rounds: ichor.Bytes8, about: bool) -> CudaCas
     rounding_too(move c, ichor.join_ready_program(width, 1e-8, 1e-5, rounds), next, rounds, about)
 }
 
+/// `join_round_program` for `n` tokens. Checks the rounded vectors' scales and sums.
+pub fn join_round_case(width: u64, n: u64, rounds: ichor.Bytes8) -> CudaCase {
+    let seed: u64 = 6
+    let (made, x) = (mixed_up(mut seed, width * n, 3.0), mixed_up(mut seed, width * n, 5.0))
+    let (after, before) = (mixed_up(mut seed, width, 2.0), mixed_up(mut seed, width, 2.0))
+    let next: Vec<f32> = []
+    for t in 0..n {
+        let k = unit_of(made[t * width..(t + 1) * width], 1e-8)
+        let sums: Vec<f32> = [(x[t * width + i].to_f64() + made[t * width + i].to_f64() * k * after[i].to_f64()).to_f32() for i in 0..width]
+        let k = unit_of(sums, 1e-5)
+        for i in 0..width { next.push((sums[i].to_f64() * k * before[i].to_f64()).to_f32()) }
+    }
+    let right = round_vectors(next, width, rounds)
+    let (want, bounds): (Vec<(u64, f32)>, Vec<f64>) = ([], [])
+    for b in 0..width / 256 * n {
+        let step = right.about[b * 2].to_f64()
+        want.push((b * 2, right.about[b * 2]))
+        bounds.push(step * 1e-4)
+        // As in `rounding_too`.
+        want.push((b * 2 + 1, right.about[b * 2 + 1]))
+        bounds.push(step * 4.0 + right.about[b * 2 + 1].abs().to_f64() * 1e-4)
+    }
+    CudaCase {
+        program: ichor.join_round_program(width, 1e-8, 1e-5, rounds), given: [.Words(bits_of(made)), .Words(bits_of(x)), .Words(bits_of(after)), .Words(bits_of(before)), .Room(width * n / 4), .Room(width / 128 * n), .Room(width / 256 * n), .Words(right.columns.clone())],
+        counts: [], x: n, y: 1, out: 5, want, slack: 0.0, bounds,
+    }
+}
+
 /// `both_heads_program`. Checks the queries, or with `keys` the keys.
 pub fn both_case(s: ichor.Heading, heads: u64, kv: u64, n: u64, keys: bool) -> CudaCase {
     let seed: u64 = 19
@@ -285,7 +313,7 @@ pub fn step_cases() -> Vec<CudaCase> {
         norm_case(6656, 2), norm_case(96, 3), rows_case(6656, 2), rows_case(512, 3), join_case(6656, 1, true, true), join_case(6656, 1, true, false), join_case(128, 3, false, true),
         heads_case(h, 3, 2), heads_case(ichor.Heading { apart: true, ..h }, 2, 2), heads_case(ichor.Heading { turned: false, ..h }, 2, 1), heads_case(ichor.Heading { head: 32, scaled: false, ..h }, 2, 2),
         keep_case(ichor.Heading { keep: true, ..h }, 2, 3, false), keep_case(ichor.Heading { keep: true, ..h }, 2, 3, true),
-        join_ready_case(6656, .Blocks(1), false), join_ready_case(6656, .Blocks(1), true), join_ready_case(512, .Blocks(2), true),
+        join_ready_case(6656, .Blocks(1), false), join_ready_case(6656, .Blocks(1), true), join_ready_case(512, .Blocks(2), true), join_round_case(6656, 2, .Blocks(1)), join_round_case(512, 3, .Blocks(2)),
         both_case(h, 4, 2, 2, false), both_case(h, 4, 2, 2, true),
         swish_case(1248, 2), finals_case(1184, 2),
         lists_case(9000, 1), lists_case(5000, TOPS), choose_case(9000, 1), choose_case(9000, TOPS),

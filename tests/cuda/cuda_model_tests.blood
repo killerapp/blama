@@ -49,7 +49,7 @@ test "matrices become one on the card, in order" {
         let parts = [ichor.Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 5 }, ichor.Tensor { kind: .Q4_K, at: 5 * 288, cols: 512, rows: 3 }, ichor.Tensor { kind: .Q4_K, at: 8 * 288, cols: 512, rows: 1200 }]
         let d = even_weights(1208 * 288, mut seed)
         for t in parts { assert joins(d, t) }
-        let by = splitter(mut c)?
+        let by = splitter(mut c, 2, 64)?
         let j = join(mut c, by, d, parts)?
         assert j.rows == 1208 && j.first == [0, 5, 8]
         let back = c.read_f32(j.span, 0, 1208 * 68)?
