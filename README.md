@@ -24,10 +24,10 @@
 
 You need Windows or Linux on x86-64, and for Ichor an NVIDIA RTX 30 or newer with 24 GB or more.
 
-**Download** the program from [release 0.1.3](https://github.com/killerapp/blama/releases/tag/v0.1.3) ([what changed](CHANGELOG.md)) and unpack it:
+**Download** the program from [release 0.1.4](https://github.com/killerapp/blama/releases/tag/v0.1.4) ([what changed](CHANGELOG.md)) and unpack it:
 
-- Windows: `blama-0.1.3-windows-x64.zip`. It needs the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
-- Linux: `blama-0.1.3-linux-x64.tar.gz`, for glibc 2.34 or later.
+- Windows: `blama-0.1.4-windows-x64.zip`. It needs the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+- Linux: `blama-0.1.4-linux-x64.tar.gz`, for glibc 2.34 or later.
 
 Or [build it yourself](docs/getting-started.md#build-it-on-linux) with Blood 0.0.25.
 

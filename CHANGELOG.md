@@ -4,9 +4,9 @@
 
 Speeds here were measured on one RTX 4090 with Muse Glimmer 1.5, each on the build named. They are comparisons of blama with an earlier blama, not with llama.cpp.
 
-## Not released yet
+## 0.1.4, 30 December 2026
 
-Timed on 30 December 2026 on build `325e1bf` against `5ef0a52` (0.1.3), in one session with the builds taking turns. `325e1bf` also had a trial that only `--bench-cuda` used, which has been taken out since.
+Timed on 30 December 2026 on build `325e1bf` against `5ef0a52` (0.1.3), in one session with the builds taking turns. `325e1bf` also had a trial that only `--bench-cuda` used, which has been taken out since. **The exact 0.1.4 files have not been run on a graphics card.**
 
 ### Faster
 
