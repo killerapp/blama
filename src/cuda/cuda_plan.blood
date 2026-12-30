@@ -295,12 +295,12 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         27 => weigh_case(rows, cols, 195, one, .Some(.Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }))), 28 => weigh_case(rows, cols, 195, one),
         // With the gate in the same step. Compare with cases 0 and 19.
         29 => gated_case(rows, cols, 2048, one, ichor.LARGE), 30 => gated_case(rows, cols, 1024, one, ichor.LARGE),
-        // Four bits at a time. The large groups run out of registers a little. Compare 36 with 0, 37 with 6, 38 with
-        // 29, 39 with 35, 40 with 19, and 41 with 24.
-        35 => gated_case(rows, cols, 2048, one, ichor.MIDDLE),
-        36 => planes_case(rows, cols, 2048, one, ichor.LARGE), 37 => planes_case(rows, cols, 2048, one, ichor.MIDDLE),
-        38 => planes_case(rows, cols, 2048, one, ichor.LARGE, true), 39 => planes_case(rows, cols, 2048, one, ichor.MIDDLE, true),
-        40 => planes_case(rows, cols, 1024, one, ichor.MIDDLE), 41 => planes_case(rows, cols, 128, one, ichor.MIDDLE),
+        // Four bits at a time. The large groups run out of registers a little. Compare 37 with 0, 38 with 6, 39 with
+        // 29, 40 with 36, 41 with 19, and 42 with 24.
+        36 => gated_case(rows, cols, 2048, one, ichor.MIDDLE),
+        37 => planes_case(rows, cols, 2048, one, ichor.LARGE), 38 => planes_case(rows, cols, 2048, one, ichor.MIDDLE),
+        39 => planes_case(rows, cols, 2048, one, ichor.LARGE, true), 40 => planes_case(rows, cols, 2048, one, ichor.MIDDLE, true),
+        41 => planes_case(rows, cols, 1024, one, ichor.MIDDLE), 42 => planes_case(rows, cols, 128, one, ichor.MIDDLE),
         // One token in other shapes. Compare with case 9.
         _ => weigh_case(rows, cols, 1, one, .Some(.Few(one_token_sheets()[nth - 31]))),
     }
