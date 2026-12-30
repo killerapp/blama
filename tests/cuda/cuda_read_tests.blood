@@ -58,7 +58,7 @@ test "reading multiplies right for any number of blocks" {
 
 test "a few vectors are multiplied right in every shape, with every rounding" {
     for rounds in ALL_ROUNDS {
-        for (sheet, count) in [(ichor.Sheet { wide: 1, down: 1, parts: 8 }, 1u64), (ichor.Sheet { wide: 2, down: 1, parts: 8 }, 16), (ichor.Sheet { wide: 4, down: 1, parts: 4 }, 21), (ichor.Sheet { wide: 4, down: 8, parts: 1 }, 40), (ichor.Sheet { wide: 4, down: 4, parts: 1 }, 33), (ichor.Sheet { wide: 2, down: 8, parts: 1 }, 20)] {
+        for (sheet, count) in [(ichor.Sheet { wide: 1, down: 1, parts: 16 }, 1u64), (ichor.Sheet { wide: 1, down: 1, parts: 8 }, 8), (ichor.Sheet { wide: 2, down: 1, parts: 8 }, 16), (ichor.Sheet { wide: 4, down: 1, parts: 4 }, 21), (ichor.Sheet { wide: 4, down: 8, parts: 1 }, 40), (ichor.Sheet { wide: 4, down: 4, parts: 1 }, 33), (ichor.Sheet { wide: 2, down: 8, parts: 1 }, 20)] {
             // Of 11 blocks, some warps have two and some one. Of 3, some have none.
             for blocks: u64 in [3u64, 11] {
                 let s = weigh_sample(40, blocks * 256, count, rounds, blocks + count)
@@ -169,7 +169,7 @@ test "vectors are rounded as the processor does it, alone and with the gate befo
 test "all sizes of batches have their programs, and rounded vectors fit where the pass puts them" {
     for rounds in ALL_ROUNDS { for rows: u64 in [6656u64, 8704, 39936, 202048] {
         let have = ichor.weighs_for([(6656, rows)], 128, 101376, rounds)
-        assert have.len() <= 6
+        assert have.len() <= 7
         for count: u64 in [1u64, 100, 512, 777, 2048] { for p in ichor.weigh_plan(rows, count, 128, 101376, rounds) { assert have.contains((6656, p.weigh)) } }
     } }
     for cols: u64 in [4096u64, 6656, 19968] { for batch: u64 in [512u64, 2048] { for n: u64 in [1u64, 129, batch] {

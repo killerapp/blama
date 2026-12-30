@@ -61,14 +61,29 @@ pub fn Packed.at(from: u64, cols: u64, n: u64, rounds: Bytes8) -> Packed {
     Packed { vectors: from, about, apart, columns, end: columns + blocks * 4 * rounds.kept() }
 }
 
+/// Where `weigh` keeps the rounded vector of a single one, and what goes with it, for a step that rounds it itself.
+@derive(Copy)
+pub struct Places { pub vectors: u64, pub about: u64, pub apart: u64, pub columns: u64 }
+
+/// How these round vectors.
+pub fn Weighers.rounds(w: Weighers) -> Bytes8 { w.rounds }
+
+pub fn Weighers.places(w: Weighers, cols: u64, packed: u64) -> Places {
+    let p = Packed.at(packed, cols, 1, w.rounds)
+    Places { vectors: p.vectors, about: p.about, apart: p.apart, columns: p.columns }
+}
+
 /// Rounds the `n` vectors at `x`, which are `stride` floats apart, to 8 bits at `packed`, and multiplies `j` by them. The
 /// results go to `y`, all rows of the first vector and then of the next. All three are addresses on the card, and
 /// `packed` is a multiple of 16. With `gated`, each vector has its feed-forward gates right after it and goes through them first; the
-/// numbers at `x` stay as they are.
-pub fn Cuda.weigh(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, y: u64, n: u64, packed: u64, gated: bool = false) needs { Cudas } fails { GpuFailure } {
+/// numbers at `x` stay as they are. With `readied`, the one vector is rounded already, at `Weighers.places`.
+pub fn Cuda.weigh(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, y: u64, n: u64, packed: u64, gated: bool = false, readied: bool = false) needs { Cudas } fails { GpuFailure } {
     assert packed % 16 == 0 && x % 16 == 0 && stride % 4 == 0
     let to = Packed.at(packed, j.cols, n, w.rounds)
-    for how in steps8(n, w.rounds) {
+    assert !readied || n == 1
+    let steps: Vec<Step8> = []
+    if !readied { steps = steps8(n, w.rounds) }
+    for how in steps {
         let k: Option<Kernel> = .None
         for (r, kernel) in w.round { if r == (Rounding { cols: j.cols, gated, how }) { k = .Some(kernel) } }
         let .Some(k) = k else { fail GpuFailure { what: "no program to round ${j.cols} columns" } }

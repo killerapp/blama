@@ -145,6 +145,31 @@ pub fn join_program(width: u64, scaled: bool, after_eps: f32, before_eps: f32) -
     let k = Ptx.new()
     let (made, x, dst, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
     let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    k.join_up(width, scaled, after_eps, before_eps, [made, x, dst, after, before], me, t)
+    k.done("adding and norms", threads, 64, 5, 0)
+}
+
+/// `join_program` with `scaled` for one token, whose new vector is rounded right away as `ready_program` would: one start
+/// for two. `width` is a multiple of 256. Takes what `join_program` takes and then where `vectors`, `about`, `apart` and
+/// `columns` go. One group.
+pub fn join_ready_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8) -> Program {
+    assert width % 256 == 0
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (made, x, dst, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
+    let (vectors, about, apart, columns) = (k.address(5), k.address(6), k.address(7), k.address(8))
+    let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    k.join_up(width, true, after_eps, before_eps, [made, x, dst, after, before], me, t)
+    // Every warp is about to read what others wrote.
+    k.meet()
+    let warps = threads / 32
+    k.ready_one(rounds, dst, vectors, about, apart, columns, me, k.words("shr.u32", [me, .Num(5)]), width / 256, warps)
+    k.done("adding, norms and rounding", threads, 64, 9, 0)
+}
+
+priv fn Ptx.join_up(mut k: Ptx, width: u64, scaled: bool, after_eps: f32, before_eps: f32, at_: [Val; 5], me: Val, t: Val) {
+    let threads = even_threads(width / 4)
+    let (made, x, dst, after, before) = (at_[0], at_[1], at_[2], at_[3], at_[4])
     let stage = k.stage()
     let at = k.times(t, width.to_i64(), k.times(me, 4, .Num(0)))
     let (from, running, to) = (k.reach(made, at, 4), k.reach(x, at, 4), k.reach(dst, at, 4))
@@ -179,7 +204,6 @@ pub fn join_program(width: u64, scaled: bool, after_eps: f32, before_eps: f32) -
         for e in 0..4 { w[e] = k.reals("mul.rn.f32", [k.reals("mul.rn.f32", [sums[i][e], scale]), w[e]]) }
         k.store4(to, off, w)
     }
-    k.done("adding and norms", threads, 64, 5, 0)
 }
 
 /// What heads.comp is told when it is built. `keep` is for keys, which go to what a layer remembers, with their values;
@@ -199,6 +223,39 @@ pub fn heads_program(s: Heading) -> Program {
     let many: u64 = if s.keep { 6 } else { 3 }
     let stride = k.count(many)
     let (me, h, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    // What is remembered has as many heads side by side as there are groups across.
+    let (kept, across): ([Val; 3], Val) = if s.keep { ([k.address(3), k.address(4), k.address(5)], k.given("%nctaid.x")) } else { ([.Num(0), .Num(0), .Num(0)], .Num(0)) }
+    k.head_of(s, src, by, angles, stride, me, h, t, kept, across)
+    k.done("queries and keys", threads, 32, many, 1)
+}
+
+/// `heads_program` for all queries and, in the same start, for the keys and values of one conversation: the first groups
+/// across do the queries' heads and the rest the keys'. `s.keep` doesn't matter. Takes the queries, their fixed numbers,
+/// the angles, the keys, their fixed numbers, the values, where keys and values go, then floats from one token's heads
+/// to the next one's, the queries' heads and the keys' heads.
+pub fn both_heads_program(s: Heading) -> Program {
+    assert s.head % 8 == 0 && s.head / 4 <= 256
+    let threads = s.head / 4
+    let k = Ptx.new()
+    let (queries, by_q, angles, keys, by_k) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
+    let kept: [Val; 3] = [k.address(5), k.address(6), k.address(7)]
+    let (stride, heads, kv) = (k.count(8), k.count(9), k.count(10))
+    let (me, h, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let of_keys = k.leap(k.asks("setp.ge.u32", [h, heads]), false)
+    k.head_of(Heading { keep: false, ..s }, queries, by_q, angles, stride, me, h, t, [.Num(0), .Num(0), .Num(0)], .Num(0))
+    k.labels += 1
+    let done = k.labels
+    k.line("bra past$done")
+    k.land(of_keys)
+    k.head_of(Heading { keep: true, ..s }, keys, by_k, angles, stride, me, k.words("sub.s32", [h, heads]), t, kept, kv)
+    k.land(done)
+    k.done("queries and keys together", threads, 32, 8, 3)
+}
+
+/// What a group does with head `h` of token `t`. With `s.keep`, `kept` are the values and where keys and values go,
+/// and `across` is how many heads those have side by side.
+priv fn Ptx.head_of(mut k: Ptx, s: Heading, src: Val, by: Val, angles: Val, stride: Val, me: Val, h: Val, t: Val, kept: [Val; 3], across: Val) {
+    let threads = s.head / 4
     let stage = k.stage()
     let start = k.words("mad.lo.s32", [t, stride, k.times(h, s.head.to_i64(), .Num(0))])
     // Every thread has two whole pairs, so that nobody needs another's numbers: four in a row, or two and the two
@@ -227,9 +284,8 @@ pub fn heads_program(s: Heading) -> Program {
         }
     }
     if s.keep {
-        let (values, keys_to, values_to) = (k.address(3), k.address(4), k.address(5))
-        // What is remembered lies side by side: as many heads as there are groups across.
-        let across = k.given("%nctaid.x")
+        // What is remembered lies side by side.
+        let (values, keys_to, values_to) = (kept[0], kept[1], kept[2])
         let place = k.add(k.times(k.words("mad.lo.s32", [t, across, h]), s.head.to_i64(), .Num(0)), mine)
         let w = k.pairs(k.reach(values, k.add(start, mine), 4), further)
         for (what, to) in [(v, keys_to), (w, values_to)] {
@@ -242,7 +298,6 @@ pub fn heads_program(s: Heading) -> Program {
         k.line("st.global.v2.f32 ${spot_text(from, 0)}, ${braced(v[0..2])}")
         k.line("st.global.v2.f32 ${spot_text(from, further * 4)}, ${braced(v[2..4])}")
     }
-    k.done("queries and keys", threads, 32, many, 1)
 }
 /// Two floats at `base` and two `further` floats on.
 priv fn Ptx.pairs(mut k: Ptx, base: Val, further: i64) -> [Val; 4] {

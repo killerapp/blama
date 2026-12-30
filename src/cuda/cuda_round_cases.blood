@@ -58,6 +58,35 @@ priv fn Readying.round_case(r: Readying, joint: bool) -> CudaCase {
     CudaCase { program, given: [.Words(bits_of(x)), .Room(r.n * r.cols / 4), .Room(r.n * blocks * 2), .Room(r.n * blocks), columns], counts, x: if joint { blocks } else { r.n }, y: 1, out: 2, want, slack: 0.0, bounds }
 }
 
+/// `c`, whose program does one more step than what it was made for: rounds `made`, the one vector that the first step
+/// answers, right after it. Takes where that goes behind the first step's addresses. With `about`, checks what goes with
+/// the rounded blocks and not the first step's answers.
+pub fn rounding_too(move c: CudaCase, program: ichor.Program, made: [f32], rounds: ichor.Bytes8, about: bool) -> CudaCase {
+    let (cols, kept) = (made.len(), rounds.kept())
+    let blocks = cols / 256
+    let at = c.given.len()
+    c.given.push(.Room(cols / 4))
+    c.given.push(.Room(blocks * 2))
+    c.given.push(.Room(blocks))
+    c.given.push(.Room(blocks * kept))
+    c.program = program.clone()
+    if !about { return c }
+    let right = round_vectors(made, cols, rounds)
+    let (want, bounds): (Vec<(u64, f32)>, Vec<f64>) = ([], [])
+    for b in 0..blocks {
+        let step = right.about[b * 2].to_f64()
+        want.push((b * 2, right.about[b * 2]))
+        bounds.push(step * 1e-4)
+        // The first step's last digits may tip a few of the 256 numbers to the next step.
+        want.push((b * 2 + 1, right.about[b * 2 + 1]))
+        bounds.push(step * 4.0 + right.about[b * 2 + 1].abs().to_f64() * 1e-4)
+    }
+    c.out = at + 1
+    c.want = want
+    c.bounds = bounds
+    c
+}
+
 /// Small ones, for the paper card too.
 pub fn round_cases() -> Vec<CudaCase> {
     let r = Readying { cols: 2560, n: 5, rounds: .Blocks(1), gated: true }
@@ -70,6 +99,8 @@ pub fn round_cases() -> Vec<CudaCase> {
 /// `long_step_cases` has the gate alone.
 pub fn long_round_cases() -> Vec<CudaCase> {
     let all: Vec<CudaCase> = []
+    // A new token's two other weight steps: what goes into the queries, and into the feed-forward step.
+    for cols: u64 in [6656u64, 4096] { all.push(Readying { cols, n: 1, rounds: .Blocks(1), gated: false }.round_case(true)) }
     for n: u64 in [1u64, 16, 32, 512] { for gated in [false, true] {
         let r = Readying { cols: 19968, n, rounds: .Blocks(1), gated }
         all.push(r.vote_case())
