@@ -72,7 +72,7 @@ priv fn two_with_drafter(together: bool) -> Vec<Vec<f32>> needs { ichor.Cudas, s
 
 /// What conversation 0 and its drafter remember after a round in which guesses that branch came true. With `between`, another conversation
 /// reads before those are moved side by side, is put away in the attic, reads something else and is brought back.
-priv fn left_untidy(between: bool) -> Vec<Vec<u32>> needs { ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
+priv fn left_untidy(between: bool) -> Vec<Vec<u32>> needs { std.tasks.Tasks, ichor.Cudas, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
     let (m, r, d) = draft_pair()
     let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 64, false, .Token)?
     g.attach(move r, d, m, d)?

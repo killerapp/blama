@@ -224,8 +224,17 @@ test "a scale and what to take off fit in a word, and come out as they were" {
     let rows: u64 = 700
     let d = even_weights(rows * 144, mut seed, true)
     let t = ichor.Tensor { kind: .Q4_K, at: 0, cols: 256, rows }
-    assert joins(d, t)
-    let .Some(least) = least_for(d, [t]) else { assert false; return }
+    provide { std.tasks.PoolTasks } {
+        assert joins(d, t)
+        assert least_for(d, [t]) == least_of([scales_between(d, t)])
+        // Two matrices that share a word's start.
+        assert least_for(d, [ichor.Tensor { rows: 300, ..t }, ichor.Tensor { at: 300 * 144, rows: 400, ..t }]) == least_for(d, [t])
+        // One uneven block, the last.
+        let odd = d.clone()
+        odd[699 * 144 + 5] = odd[699 * 144 + 5] ^ 1
+        assert !joins(odd, t)
+    }
+    let .Some(least) = least_of([scales_between(d, t)]) else { assert false; return }
     let (weights, words) = split_weights(d, t, .Word, least)
     // The card takes them apart as the processor does.
     let program = ichor.split_program(.Word)
@@ -274,7 +283,11 @@ test "what doesn't fit in a word isn't put in one" {
     // Scales as in the other sample don't all fit, and then two floats are used.
     let seed: u64 = 9
     let d = even_weights(300 * 144, mut seed)
-    assert least_for(d, [ichor.Tensor { kind: .Q4_K, at: 0, cols: 256, rows: 300 }]) is .None
+    assert least_of([scales_between(d, ichor.Tensor { kind: .Q4_K, at: 0, cols: 256, rows: 300 })]) is .None
+    // Of several shares, one may not fit, their last digits may differ, or they may lie too far apart.
+    assert least_of([.Some((one, one + 8192)), .Some((one - 8192, one))]) == .Some(one - 8192)
+    assert least_of([.Some((one, one)), .None]) is .None && least_of([.Some((one, one)), .Some((one + 4096, one + 4096))]) is .None
+    assert least_of([.Some((one, one)), .Some((one + 10921 * 8192, one + 10921 * 8192))]) == .Some(one) && least_of([.Some((one, one)), .Some((one + 10922 * 8192, one + 10922 * 8192))]) is .None
 }
 
 test "write the programs down for NVIDIA's assembler" {

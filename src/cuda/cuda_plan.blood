@@ -90,7 +90,7 @@ pub fn weigh_sample(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, seed
     rounded.about.append_copy(filler.about)
     rounded.apart.append_copy(filler.apart)
     let t = ichor.Tensor { kind: .Q4_K, at: 0, cols, rows }
-    let least = if plane == .Word { least_for(file, [t]) ?? 0 } else { 0 }
+    let least = if plane == .Word { least_of([scales_between(file, t)]) ?? 0 } else { 0 }
     let (weights, scales) = split_weights(file, t, plane, least)
     Sample { rows, cols, count, padded, file, x, weights, scales, plane, least, rounded }
 }

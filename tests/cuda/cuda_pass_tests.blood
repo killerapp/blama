@@ -88,7 +88,7 @@ priv fn Model.bend_all(mut m: Model) {
 
 /// Glimmer on the paper card beside one on the processor.
 pub struct Pair { pub m: Model, pub d: Vec<u8>, pub g: CudaModel, pub f: Follower, pub mem: Memory }
-pub fn Pair.new(bent: bool = false, floats: bool = false) -> Pair needs { ichor.Cudas, std.test.Asserts } fails { Fault, ichor.GpuFailure } {
+pub fn Pair.new(bent: bool = false, floats: bool = false) -> Pair needs { std.tasks.Tasks, ichor.Cudas, std.test.Asserts } fails { Fault, ichor.GpuFailure } {
     let (m, d) = small_glimmer(floats)
     if bent { m.bend_all() }
     assert not_for_cuda(m, d) is .None
@@ -103,7 +103,7 @@ pub fn Pair.new(bent: bool = false, floats: bool = false) -> Pair needs { ichor.
     let mem = Memory.new(m)
     Pair { m: move m, d: move d, g: move g, f: move f, mem: move mem }
 }
-pub fn Pair.on_card(mut p: Pair, ids: Vec<u32>, start: u64, all: bool, more: bool) -> Vec<f32> needs { ichor.Cudas, std.test.Asserts } fails { Fault, ichor.GpuFailure } {
+pub fn Pair.on_card(mut p: Pair, ids: Vec<u32>, start: u64, all: bool, more: bool) -> Vec<f32> needs { std.tasks.Tasks, ichor.Cudas, std.test.Asserts } fails { Fault, ichor.GpuFailure } {
     // Both ways of handing over the tokens take turns.
     if start % 2 == 0 {
         assert p.g.knows(p.m, ids)
@@ -397,7 +397,7 @@ test "scores of a large batch come in parts on the paper NVIDIA card" {
 }
 
 /// Reads the last 3 tokens of a prompt and a round with guesses that branch. Answers all their scores.
-priv fn Pair.finish(mut p: Pair, from: u64) -> Vec<f32> needs { ichor.Cudas, std.test.Asserts } fails { Fault, ichor.GpuFailure } {
+priv fn Pair.finish(mut p: Pair, from: u64) -> Vec<f32> needs { std.tasks.Tasks, ichor.Cudas, std.test.Asserts } fails { Fault, ichor.GpuFailure } {
     let scores = p.on_card(some_words(from, 3), from, false, false)?
     p.g.talks[0].past.forget.mark(from + 3)
     p.g.before = [0, 0, 0, 1, 3]
