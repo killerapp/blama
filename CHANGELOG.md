@@ -4,6 +4,20 @@
 
 Speeds here were measured on one RTX 4090 with Muse Glimmer 1.5, each on the build named. They are comparisons of blama with an earlier blama, not with llama.cpp.
 
+## 0.1.5, 30 December 2026
+
+Brings blama closer to llama.cpp's behaviour and builds with Blood 0.0.28. No speeds were measured. **The exact 0.1.5 files have not been run on a graphics card.**
+
+### Changed
+
+- **`-t` is now the number of threads, as in llama.cpp, and no longer the temperature.** It changes nothing, and blama says so. A command that used `-t 0.8` for the temperature needs `--temp 0.8`. A `-t` that isn't a number is an error.
+
+### Fixed
+
+- Every chat completion has an id of its own, instead of all being `chatcmpl-blama`.
+- A video or picture that turns out bad partway through a prompt fails only that request, with llama-server's `server_error`. It was reported as a failure of the graphics card, and the conversation was forgotten.
+- A picture or video that can't be opened gets 500, as from llama-server, and not 400. One that was sent before is opened again before the answer begins.
+
 ## 0.1.4, 30 December 2026
 
 Timed on 30 December 2026 on build `325e1bf` against `5ef0a52` (0.1.3), in one session with the builds taking turns. `325e1bf` also had a trial that only `--bench-cuda` used, which has been taken out since. **The exact 0.1.4 files have not been run on a graphics card.**

@@ -223,6 +223,8 @@ pub struct Reply {
     priv usage: bool
     /// How many other tokens to tell the likelihood of with each token of the answer, if anyone asked, and what there is to tell so far.
     priv odds: Option<u64> = .None, priv weighed: Vec<Odds> = []
+    /// Why it can't go on, or nothing: a picture or video that turned out bad after the reply began.
+    priv lost: str = ""
 }
 
 /// A picture or video of a request: a `data:` address, or bare base64.
@@ -423,7 +425,8 @@ priv fn Seat.take_in(mut s: Seat, q: Request) -> (Vec<u32>, Vec<Framed>, Vec<Sce
         for u in q.sent {
             let what = if u.film { "video" } else { "image" }
             let file = if u.bare { unpack_base64(u.text, what)? } else { unpack_url(u.text, what)? }
-            scenes.push(if u.film { e.film(mut s.model, move file)? } else { e.still(mut s.model.pictures, move file)? })
+            let scene = try { if u.film { e.film(mut s.model, move file)? } else { e.still(mut s.model.pictures, move file)? } } catch { BadChat { why } => fail BadChat { why, broken: true } }
+            scenes.push(move scene)
         }
     }
     let (ids, looks) = s.model.encode(q.prompt, scenes)?
@@ -435,6 +438,14 @@ priv fn Seat.take_in(mut s: Seat, q: Request) -> (Vec<u32>, Vec<Framed>, Vec<Sce
 priv fn Reply.new(mut s: Seat, ask: Ask, how: Manner, odds: Option<u64>, move q: Request, now: u64, stamp: u64) -> Reply needs { std.sys.Process, std.sys.Fs } fails { BadChat } {
     let taste = how.taste(s.taste, s.lucky, random_step(now))?
     let (ids, looks, scenes) = s.take_in(q)?
+    // A file that was seen before comes without its pixels. Those that will be looked at are unpacked now, so that a bad one
+    // fails before the answer has begun.
+    if s.eyes is .Some(e) {
+        for l in looks {
+            if s.model.pictures.has(l.page) || scenes[l.scene].shown[l.nth].rgb.len() > 0 { continue }
+            scenes[l.scene].unpack(e) catch { BadChat { why } => fail BadChat { why, broken: true } }
+        }
+    }
     let usage = if ask.stream_options is .Some(o) { o.include_usage ?? false } else { false }
     let names: Vec<str> = []
     for t in q.tools { names.push(t.name.clone()) }
@@ -554,7 +565,7 @@ priv fn Reply.read_on(mut r: Reply, mut s: Seat, d: [u8], sight: [u8], most: u64
         if g.at >= to + stride || g.at + g.tokens <= r.at || s.model.pictures.has(g.page) { continue }
         let .Some(e) = s.eyes else { break }
         let now = e.gather(mut s.model.pictures, r.looks, i, r.scenes)
-        s.model.look_at(mut s.mem, e, sight, now, mut r.scenes) catch { BadChat { why } => fail ichor.GpuFailure { what: why }, _ => ? }
+        s.model.look_at(mut s.mem, e, sight, now, mut r.scenes) catch { BadChat { why } => r.lost = why, _ => ? }
         return
     }
     // The system message's memory may be saved for other chats to begin with.
@@ -788,8 +799,10 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, name: 
                     tx.push_bytes(std.bytes.of_str(BEGINNING))
                     return .StartSse { config: http.SseConfig { max_queue_bytes: 1 << 26 } }
                 }
-                .Err(BadChat { why }) => {
-                    http.write_response(mut tx, if voice == .Claude { returned(400, "invalid_request_error", why) } else { refusal(400, "invalid_request", why) }, date, close, .Full)
+                .Err(BadChat { why, broken }) => {
+                    let code: u16 = if broken { 500 } else { 400 }
+                    let refused = if voice == .Claude { returned(code, if broken { "api_error" } else { "invalid_request_error" }, why) } else { refusal(code, if broken { "server_error" } else { "invalid_request" }, why) }
+                    http.write_response(mut tx, refused, date, close, .Full)
                     return .Respond
                 }
             }
@@ -883,7 +896,7 @@ priv fn whole_reply(o: Open, v: Vocab, model: str, now: u64) -> http.Response {
     let r = o.reply.calls.clone()
     let odds = if o.reply.odds is .Some(_) { std.json.decode<std.json.Value>("{\"content\":${told_odds(v, o.reply.weighed)}}") ?? std.json.Value.Null } else { std.json.Value.Null }
     http.Response.json(200, Answer {
-        id: "chatcmpl-blama", object: "chat.completion", created: o.reply.stamp, model: model.clone(),
+        id: o.chat_id(), object: "chat.completion", created: o.reply.stamp, model: model.clone(),
         choices: [Choice { index: 0, message: Said { role: "assistant", content: if o.answer == "" && r.len() > 0 { .None } else { .Some(o.answer.clone()) }, reasoning_content: o.thought.clone(), tool_calls: r }, logprobs: odds, finish_reason: o.reply.why.clone() }],
         usage: o.reply.usage_of(), timings: o.reply.timings(now),
     })
@@ -909,14 +922,14 @@ priv fn returned(code: u16, kind: str, why: str) -> http.Response { http.Respons
 priv fn seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000000).to_u64() }
 
 /// One event of a streamed reply. `rest` is JSON that goes after the choices.
-priv fn event(stamp: u64, model: str, choices: str, rest: str) -> str {
-    "data: {\"id\":\"chatcmpl-blama\",\"object\":\"chat.completion.chunk\",\"created\":$stamp,\"model\":${std.json.encode(model)},\"choices\":$choices$rest}\n\n"
+priv fn event(id: str, stamp: u64, model: str, choices: str, rest: str) -> str {
+    "data: {\"id\":\"$id\",\"object\":\"chat.completion.chunk\",\"created\":$stamp,\"model\":${std.json.encode(model)},\"choices\":$choices$rest}\n\n"
 }
 
-/// The last event of a streamed reply that the card broke off, as llama-server sends it. No [DONE] follows,
+/// The last event of a streamed reply that broke off, as llama-server sends it. No [DONE] follows,
 /// since the reply isn't.
-priv fn failure(what: str) -> str {
-    "data: ${std.json.encode(Refusal { error: Trouble { code: 500, message: what.clone(), kind: "gpu" } })}\n\n"
+priv fn failure(what: str, kind: str) -> str {
+    "data: ${std.json.encode(Refusal { error: Trouble { code: 500, message: what.clone(), kind: kind.clone() } })}\n\n"
 }
 
 /// Most tokens of a prompt to read at once while other replies are being written, so that those don't stop for long. The
@@ -955,6 +968,14 @@ pub fn Desk.work(mut k: Desk, d: [u8], sight: [u8], model: str) -> Vec<Sending> 
         for i in prompts { if k.open[i].reply.left() < k.open[next].reply.left() { next = i } }
         k.busy = [k.open[next].id]
         k.open[next].reply.read_on(mut k.seat, d, sight, if rounds.len() > 0 { BESIDE } else { std.u64.MAX })?
+        // As in llama-server, only this request fails, and what was read of its conversation stays.
+        let why = k.open[next].reply.lost.clone()
+        if why != "" {
+            std.sys.Stdio.eprintln("blama: $why")
+            let o = k.open.get_view(next)
+            let .Some(o) = o else { return out }
+            out.push(Sending { id: o.id, live: o.live, bytes: sorry(o, why, "server_error"), last: true })
+        }
         return out
     }
     k.prompted = false
@@ -1014,25 +1035,25 @@ priv fn Open.write(mut o: Open, m: Model, model: str) -> Sending needs { std.sys
         let bytes = match o.voice { .Claude => o.write_letter(model, part, bit, now), .Native => o.write_native(m, model, bit, now), _ => o.write_text(m.vocab, model, bit, now) }
         return Sending { id: o.id, live: true, bytes, last }
     }
-    let stamp = o.reply.stamp
+    let (id, stamp) = (o.chat_id(), o.reply.stamp)
     let out = ""
-    if !o.greeted { out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]", "")) }
+    if !o.greeted { out.push(event(id, stamp, model, "[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]", "")) }
     o.greeted = true
     if bit != "" {
         let name = if part == .Thought { "reasoning_content" } else { "content" }
-        out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"$name\":${std.json.encode(bit)}}${o.fresh_odds(m.vocab)},\"finish_reason\":null}]", ""))
+        out.push(event(id, stamp, model, "[{\"index\":0,\"delta\":{\"$name\":${std.json.encode(bit)}}${o.fresh_odds(m.vocab)},\"finish_reason\":null}]", ""))
     }
     // A call is sent whole, because its arguments are JSON only once all of them are there.
     while o.reply.told < o.reply.calls.len() {
         let n = o.reply.told
         let call = std.json.encode(o.reply.calls[n])
-        out.push(event(stamp, model, "[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":$n,${call[1..call.len()]}]},\"finish_reason\":null}]", ""))
+        out.push(event(id, stamp, model, "[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":$n,${call[1..call.len()]}]},\"finish_reason\":null}]", ""))
         o.reply.told = n + 1
     }
     if last {
         let timings = std.json.encode(o.reply.timings(now))
-        out.push(event(stamp, model, "[{\"index\":0,\"delta\":{}${o.fresh_odds(m.vocab)},\"finish_reason\":\"${o.reply.why}\"}]", ",\"timings\":$timings"))
-        if o.reply.usage { out.push(event(stamp, model, "[]", ",\"usage\":${std.json.encode(o.reply.usage_of())}")) }
+        out.push(event(id, stamp, model, "[{\"index\":0,\"delta\":{}${o.fresh_odds(m.vocab)},\"finish_reason\":\"${o.reply.why}\"}]", ",\"timings\":$timings"))
+        if o.reply.usage { out.push(event(id, stamp, model, "[]", ",\"usage\":${std.json.encode(o.reply.usage_of())}")) }
         out.push("data: [DONE]\n\n")
     }
     Sending { id: o.id, live: true, bytes: out, last }
@@ -1058,12 +1079,12 @@ priv fn Reply.trim_odds(mut r: Reply, v: Vocab, bytes: u64, kept: u64) {
     }
 }
 
-/// Tells whoever waits for `o` that the card has failed.
-priv fn sorry(o: Open, what: str) -> str needs { std.sys.Clock } {
+/// Tells whoever waits for `o` that there is no more of the reply. `kind` is the name OpenAI's clients get for the failure.
+priv fn sorry(o: Open, what: str, kind: str) -> str needs { std.sys.Clock } {
     let claude = o.voice == .Claude
-    if !o.live { return ending(if claude { returned(500, "api_error", what) } else { refusal(500, "gpu", what) }) }
+    if !o.live { return ending(if claude { returned(500, "api_error", what) } else { refusal(500, kind, what) }) }
     if o.voice == .Response { return o.failed_response(what) }
-    if claude { posted("error", ",\"error\":${std.json.encode(Trouble { code: 500, message: what.clone(), kind: "api_error" })}") } else { failure(what) }
+    if claude { posted("error", ",\"error\":${std.json.encode(Trouble { code: 500, message: what.clone(), kind: "api_error" })}") } else { failure(what, kind) }
 }
 
 /// What to send to those whom the card has failed. Nobody knows what is left of their conversations, so those are forgotten.
@@ -1073,7 +1094,7 @@ pub fn Desk.give_up(mut k: Desk, what: str) -> Vec<Sending> needs { std.sys.Cloc
         if !k.busy.contains(k.open[i].id) { continue }
         let o = k.open.get_view(i)
         let .Some(o) = o else { break }
-        out.push(Sending { id: o.id, live: o.live, bytes: sorry(o, what), last: true })
+        out.push(Sending { id: o.id, live: o.live, bytes: sorry(o, what, "gpu"), last: true })
         let .Some(p) = o.reply.place else { continue }
         k.seat.places[p].seen = []
         k.seat.mem.turn_to(p)
