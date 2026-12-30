@@ -3,7 +3,7 @@ namespace blama
 test "attention's text" {
     provide { std.sys.Host } {
         let .Some(to) = std.sys.Env.var("BLAMA_PTX") else { return }
-        for (name, near, asks) in [("32-near", true, 32u64), ("64-near", true, 64)] {
+        for (name, near, asks) in [("32-near", true, 32u64), ("64-near", true, 64), ("128-near", true, 128)] {
             std.sys.write_text("$to/look-$name.ptx", ichor.look_program(ichor.Looks { head: 128, kv_heads: 2, share: 16, asks, branching: false, gated: true, near }).text)?
         }
         for asks in [16u64, 32] {
@@ -80,9 +80,10 @@ test "attention for more queries at once, or with queries in shared memory, on t
     let many = Case { heads: 4, n: 70, start: 90, window: 50, ..cuda_case() }
     assert cuda_off_by(many, 64)? <= 0.01
     assert cuda_off_by(many, 32, true)? <= 0.01
+    assert cuda_off_by(many, 128)? <= 0.01
     // By itself, a large batch goes that way.
     let s = ichor.Looks { head: 128, kv_heads: 2, share: 16, asks: 0, branching: false, gated: true }
-    for (n, asks) in [(1u64, 16u64), (16, 32), (511, 32), (512, 64), (1024, 64)] { assert ichor.looking(s, 100, 0, n, .None, 4096, 4096, 16777216).asks == asks }
+    for (n, asks) in [(1u64, 16u64), (16, 32), (511, 32), (512, 64), (768, 64), (800, 128), (1024, 128)] { assert ichor.looking(s, 100, 0, n, .None, 4096, 4096, 16777216).asks == asks }
 }
 
 test "one token's attention on the paper NVIDIA card is that of the plain sums" {

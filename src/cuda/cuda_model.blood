@@ -1,18 +1,19 @@
 namespace blama
 
-/// What takes weights apart into those planes: a program, and room on the card for `WEIGHTS_AT_ONCE` blocks.
+/// What takes weights apart into those planes: a program, another for the two matrices of `Joined.paired`, and room on the card for `WEIGHTS_AT_ONCE` blocks.
 @derive(Copy)
-pub struct Splitter { pub kernel: ichor.Kernel, pub room: ichor.Span_ }
+pub struct Splitter { pub kernel: ichor.Kernel, pub pair: ichor.Kernel, pub room: ichor.Span_ }
 priv const WEIGHTS_AT_ONCE: u64 = 262144
-pub fn splitter(mut c: ichor.Cuda) -> Splitter needs { ichor.Cudas } fails { ichor.GpuFailure } { Splitter { kernel: c.load(ichor.split_program())?, room: c.span(WEIGHTS_AT_ONCE * 144)? } }
+/// `blocks` and `rows` are those of each matrix of a pair.
+pub fn splitter(mut c: ichor.Cuda, blocks: u64, rows: u64) -> Splitter needs { ichor.Cudas } fails { ichor.GpuFailure } { Splitter { kernel: c.load(ichor.split_program())?, pair: c.load(ichor.split_program(.Some((blocks, rows))))?, room: c.span(WEIGHTS_AT_ONCE * 144)? } }
 /// Gives the room back once all weights are there.
-pub fn drop_splitter(mut c: ichor.Cuda, s: Splitter) needs { ichor.Cudas } fails { ichor.GpuFailure } { c.unload(s.kernel)?; c.drop_span(s.room)? }
+pub fn drop_splitter(mut c: ichor.Cuda, s: Splitter) needs { ichor.Cudas } fails { ichor.GpuFailure } { c.unload(s.kernel)?; c.unload(s.pair)?; c.drop_span(s.room)? }
 
 /// Whether a matrix can be used there: Q4_K, with a scale and an offset for whole blocks.
 pub fn joins(d: [u8], t: ichor.Tensor) -> bool { t.kind == .Q4_K && t.cols % 256 == 0 && flat(d, t) }
 
-/// Copies `parts` to the card as one matrix.
-pub fn join(mut c: ichor.Cuda, s: Splitter, d: [u8], parts: [ichor.Tensor]) -> ichor.Joined needs { ichor.Cudas } fails { ichor.GpuFailure } {
+/// Copies `parts` to the card as one matrix. With `paired`, they are the two that `s` was made for.
+pub fn join(mut c: ichor.Cuda, s: Splitter, d: [u8], parts: [ichor.Tensor], paired: bool = false) -> ichor.Joined needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let (cols, rows, first): (u64, u64, Vec<u64>) = (parts[0].cols, 0, [])
     for t in parts {
         assert t.kind == .Q4_K && t.cols == cols
@@ -20,13 +21,13 @@ pub fn join(mut c: ichor.Cuda, s: Splitter, d: [u8], parts: [ichor.Tensor]) -> i
         rows += t.rows
     }
     let blocks = cols / 256
-    let j = ichor.Joined { span: c.span(rows * blocks * 136)?, cols, rows, first }
+    let j = ichor.Joined { span: c.span(rows * blocks * 136)?, cols, rows, first, paired }
     for i in 0..parts.len() {
         let (t, done) = (parts[i], 0u64)
         while done < t.rows * blocks {
             let n = std.num.min(t.rows * blocks - done, WEIGHTS_AT_ONCE)
             c.write(s.room, 0, d[t.at + done * 144..t.at + (done + n) * 144])?
-            c.run(s.kernel, [s.room.at, j.weights(), j.scales()], [(j.first[i] * blocks + done).to_u32(), n.to_u32()], (n + 255) / 256, 1)?
+            c.run(if paired { s.pair } else { s.kernel }, [s.room.at, j.weights(), j.scales()], [(j.first[i] * blocks + done).to_u32(), n.to_u32()], (n + 255) / 256, 1)?
             done += n
         }
     }
@@ -80,8 +81,8 @@ pub fn spots(s: Shape, batch: u64, room: u64) -> (Spots, u64) {
     let tops = next; next += ABREAST * TOPS * 2
     let lists = next; next += ABREAST * lists_size(s.words, TOPS)
     // What `Cuda.look` finds in its first step: a head and four more numbers for every query of every piece. A prompt
-    // has one piece. Fewer queries have as many as make `CROWD` groups, of up to 64 queries each.
-    let look = next; next += std.num.max(batch * s.heads + s.kv_heads * 64, ichor.CROWD * 64) * (s.head + 4)
+    // has one piece. Fewer queries have as many as make `CROWD` groups, of up to 64 queries each, or half as many of 128.
+    let look = next; next += std.num.max(batch * s.heads + s.kv_heads * 128, ichor.CROWD * 64) * (s.head + 4)
     (Spots { x, a, looked, mixed, fed, o, angles, scores, packed, tops, lists, look }, next)
 }
 
@@ -115,8 +116,11 @@ pub fn cuda_size(m: Model, batch: u64, room: u64, most: u64) -> u64 {
     sum
 }
 
+/// Whether the two halves of the feed-forward step's first part, of `hidden` rows each, can take turns.
+pub fn pairs_up(hidden: u64) -> bool { hidden % 32 == 0 && hidden >= 64 }
+
 /// Puts layer `y` on the card.
 pub fn store(mut c: ichor.Cuda, by: Splitter, d: [u8], y: Layer) -> Stored needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let .Some(gate) = y.attn_gate else { fail ichor.GpuFailure { what: "a layer without an attention gate" } }
-    Stored { looks: join(mut c, by, d, [y.q, y.k, y.v, gate])?, o: join(mut c, by, d, [y.o])?, feeds: join(mut c, by, d, [y.up, y.gate])?, down: join(mut c, by, d, [y.down])? }
+    Stored { looks: join(mut c, by, d, [y.q, y.k, y.v, gate])?, o: join(mut c, by, d, [y.o])?, feeds: join(mut c, by, d, [y.up, y.gate], pairs_up(y.up.rows))?, down: join(mut c, by, d, [y.down])? }
 }

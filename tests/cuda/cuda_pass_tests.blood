@@ -434,6 +434,28 @@ test "starting small steps as one changes nothing in a pass" {
     } }
 }
 
+test "a prompt's large batch leaves the same bits whether its small steps go together or not" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let found: Vec<Vec<u32>> = []
+        for merged in [true, false] {
+            let p = Pair.new()?
+            // One whole layer, and the keys and values of the next, which depend on all of it.
+            p.g.shape.layers = 2
+            p.g.talks[0].past.forget.most = 400
+            p.g.merged = merged
+            // Enough for large groups, which do the gate themselves.
+            let n: u64 = 100
+            assert p.g.c.gates(p.g.weighers, p.g.layers[0].feeds, n)
+            let _ = p.on_card(some_words(0, n), 0, false, true)?
+            let (keys, values) = p.g.talks[0].layers[1]
+            let all = p.f.memory.words(keys.at, n * 128)?
+            all.append_copy(p.f.memory.words(values.at, n * 128)?)
+            found.push(all)
+        }
+        assert found[0].len() == 25600 && found[0] == found[1]
+    } }
+}
+
 test "asking for weights early changes nothing in a pass" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let (one, two) = (Pair.new(false)?, Pair.new(false)?)

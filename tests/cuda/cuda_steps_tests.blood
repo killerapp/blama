@@ -10,6 +10,7 @@ test "the small steps' texts" {
             ichor.rows_program(6656, 1e-5), ichor.norm_program(6656, 1e-5), ichor.join_program(6656, true, 1e-8, 1e-5), ichor.join_program(6656, false, 1e-8, 1e-5), ichor.heads_program(h), ichor.heads_program(ichor.Heading { keep: true, ..h }), ichor.heads_program(ichor.Heading { keep: true, apart: true, ..h }),
             ichor.swish_program(19968), ichor.finals_program(202048, 0.196, 20.0), ichor.best_program(202048, 1, false), ichor.best_program(202048, TOPS, false), ichor.best_program(202048, TOPS, true),
             ichor.lower_program(6656, 16), ichor.lower_program(6656, 4), ichor.raise_program(16, 4096), ichor.raise_program(4, 256),
+            ichor.join_some_program(6656, 1e-8, 1e-5), ichor.join_round_program(6656, 1e-8, 1e-5, .Blocks(1)),
             // Those that also ask for weights, and what they are without that.
             ichor.join_program(6656, true, 1e-8, 1e-5, true), ichor.join_ready_program(6656, 1e-8, 1e-5, .Blocks(1)), ichor.join_ready_program(6656, 1e-8, 1e-5, .Blocks(1), true),
             ichor.both_heads_program(h), ichor.both_heads_program(h, true), ichor.ready_program(19968, .Blocks(1), true, 16), ichor.ready_program(19968, .Blocks(1), true, 16, true), ichor.ready_program(19968, .Blocks(1), true, ichor.READIED, true),

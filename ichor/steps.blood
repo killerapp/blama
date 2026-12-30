@@ -170,12 +170,50 @@ pub fn join_ready_program(width: u64, after_eps: f32, before_eps: f32, rounds: B
     k.done("adding, norms and rounding", threads, 64, if ahead { 11 } else { 9 }, if ahead { 2 } else { 0 })
 }
 
-priv fn Ptx.join_up(mut k: Ptx, width: u64, scaled: bool, after_eps: f32, before_eps: f32, at_: [Val; 5], me: Val, t: Val) {
+/// The most tokens whose largest numbers are asked for which columns to keep apart. See `vote_program`.
+pub const VOTERS: u64 = 64
+
+/// The new vectors that `vote_program` would look at, side by side, before `join_round_program` makes all of them: up to `VOTERS`
+/// tokens, evenly spread. Takes what `join_program` takes, and how many tokens there are. x is one of those looked at. The running
+/// vectors stay as they are.
+pub fn join_some_program(width: u64, after_eps: f32, before_eps: f32) -> Program {
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (made, x, dst, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
+    let count = k.count(5)
+    let (me, i) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    let spread = k.words("shr.u32", [k.words("mul.lo.u32", [i, count]), .Num(6)])
+    let t = k.words("selp.b32", [i, spread, k.asks("setp.le.u32", [count, .Num(VOTERS.to_i64())])])
+    k.join_up(width, true, after_eps, before_eps, [made, x, dst, after, before], me, t, .Some(i))
+    k.done("adding and norms of some", threads, 64, 5, 1)
+}
+
+/// `join_program` with `scaled`, whose new vectors go only to the group's shared memory and are rounded from there. So the card's
+/// memory never sees them in full size. `columns` has the columns to keep apart. x is the token. Takes what was made, the running
+/// vectors, the two lots of fixed numbers, and then where `vectors`, `about`, `apart` and `columns` are.
+pub fn join_round_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8) -> Program {
+    assert width % 256 == 0 && rounds != .Token
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (made, x, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3))
+    let (vectors, about, apart, columns) = (k.address(4), k.address(5), k.address(6), k.address(7))
+    let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    let near = k.words("add.s32", [k.stage(), .Num(64)])
+    k.join_up(width, true, after_eps, before_eps, [made, x, near, after, before], me, t, .None, true)
+    k.meet()
+    k.round_near(width, rounds, near, t, vectors, about, apart, columns, me, threads / 32)
+    k.done("adding, norms and rounding of many", threads, 64 + width * 4, 8, 0)
+}
+
+/// With `some`, the running vectors aren't changed, and the new one goes to that place among the others. With `near`, it goes to
+/// shared memory, where `at_[2]` is.
+priv fn Ptx.join_up(mut k: Ptx, width: u64, scaled: bool, after_eps: f32, before_eps: f32, at_: [Val; 5], me: Val, t: Val, some: Option<Val> = .None, near: bool = false) {
     let threads = even_threads(width / 4)
     let (made, x, dst, after, before) = (at_[0], at_[1], at_[2], at_[3], at_[4])
     let stage = k.stage()
     let at = k.times(t, width.to_i64(), k.times(me, 4, .Num(0)))
-    let (from, running, to) = (k.reach(made, at, 4), k.reach(x, at, 4), k.reach(dst, at, 4))
+    let (from, running) = (k.reach(made, at, 4), k.reach(x, at, 4))
+    let to = if near { k.times(me, 16, dst) } else if some is .Some(i) { k.reach(dst, k.times(i, width.to_i64(), k.times(me, 4, .Num(0))), 4) } else { k.reach(dst, at, 4) }
     let count = width / 4 / threads
     let (adds, sums): (Vec<[Val; 4]>, Vec<[Val; 4]>) = ([], [])
     for i in 0..count {
@@ -196,7 +234,7 @@ priv fn Ptx.join_up(mut k: Ptx, width: u64, scaled: bool, after_eps: f32, before
     let sum = k.reals("mov.f32", [.Float(0.0)])
     for i in 0..count {
         for e in 0..4 { sums[i][e] = k.reals("add.rn.f32", [sums[i][e], adds[i][e]]) }
-        k.store4(running, (i * threads * 16).to_i64(), sums[i])
+        if some is .None { k.store4(running, (i * threads * 16).to_i64(), sums[i]) }
         k.squares(sum, sums[i])
     }
     let scale = k.unit(k.total(sum, me, stage, threads, 32), width, before_eps)
@@ -205,7 +243,7 @@ priv fn Ptx.join_up(mut k: Ptx, width: u64, scaled: bool, after_eps: f32, before
         let off = (i * threads * 16).to_i64()
         let w = k.load4(weights, off)
         for e in 0..4 { w[e] = k.reals("mul.rn.f32", [k.reals("mul.rn.f32", [sums[i][e], scale]), w[e]]) }
-        k.store4(to, off, w)
+        if near { k.line("st.shared.v4.f32 ${spot_text(to, off)}, ${braced(w)}") } else { k.store4(to, off, w) }
     }
 }
 
