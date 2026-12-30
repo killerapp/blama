@@ -14,7 +14,7 @@ Not chosen:
 
 ## What is known
 
-Checked on Linux, first with Blood 0.0.22 and `main` at `5732121`, then again with Blood 0.0.25, which blama now uses, and `main` at `8b8ff98`. All but `tools/works.py` were repeated, with the same results:
+Checked on Linux, first with Blood 0.0.22 and `main` at `5732121`, then again with Blood 0.0.25, which blama used then, and `main` at `8b8ff98`. All but `tools/works.py` were repeated, with the same results:
 
 | Check | Result |
 |---|---|
