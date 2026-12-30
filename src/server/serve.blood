@@ -572,7 +572,6 @@ priv fn Reply.sift(mut r: Reply, mut s: Seat) needs { ichor.Native, ichor.CudaCa
 /// Finds out what follows its last token, by itself. Costs nothing if that was guessed.
 priv fn Reply.go_on(mut r: Reply, mut s: Seat, d: [u8]) needs { std.tasks.Tasks, std.sys.Clock, ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     s.mem.turn_to(r.place ?? 0)
-    r.ahead.taste = r.taste
     r.next = r.ahead.read(s.model, d, mut s.mem, r.ids, r.wants())?
     r.sift(mut s)?
     r.has_read(mut s, r.ids.len())
@@ -583,7 +582,6 @@ priv fn Reply.go_on(mut r: Reply, mut s: Seat, d: [u8]) needs { std.tasks.Tasks,
 priv fn Reply.guess(mut r: Reply, mut s: Seat, d: [u8], most: u64) -> (Vec<u32>, Bunch) needs { ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let who = r.place ?? 0
     s.mem.turn_to(who)
-    r.ahead.taste = r.taste
     let batch = r.ahead.prepare(s.model, d, mut s.mem, r.ids, most)?
     let bunch = Bunch { who, start: r.at, n: batch.len(), before: r.ahead.before.clone() }
     (batch, bunch)

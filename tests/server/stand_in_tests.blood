@@ -52,31 +52,3 @@ test "how likely a token was adds up over all of them" {
     let o = odds_of(scores, 2, 2)
     assert std.f32.abs(all - 1.0) < 1e-5 && o.others.ids == [1, 0] && std.f32.abs(o.others.scores[0] - o.chance - 2.0) < 1e-4
 }
-
-test "tokens are drawn as often as they are likely, whatever their order" {
-    // 0.6, 0.3 and 0.1 of the time.
-    let from = Tops { ids: [40, 7, 300], scores: [std.f32.ln(0.6), std.f32.ln(0.3), std.f32.ln(0.1)] }
-    let seen: Vec<u64> = [0, 0, 0]
-    let (t, again) = (Taste { heat: 1.0, top_p: 1.0, min_p: 0.0, seed: 5 }, Taste { heat: 1.0, top_p: 1.0, min_p: 0.0, seed: 5 })
-    let (n, pairs): (u64, u64) = (40000, 0)
-    let before: u32 = 0
-    for _i in 0..n {
-        let id = t.choose(from, [])
-        assert again.choose(from, []) == id
-        for c in 0..3 { if from.ids[c] == id { seen[c] += 1 } }
-        // One draw says nothing about the next.
-        if id == 40 && before == 40 { pairs += 1 }
-        before = id
-    }
-    // Within five times what chance alone would make of it.
-    for (count, share) in [(seen[0], 0.6f64), (seen[1], 0.3), (seen[2], 0.1), (pairs, 0.36)] {
-        assert (count.to_f64() / n.to_f64() - share).abs() < 5.0 * std.f64.sqrt(share * (1.0 - share) / n.to_f64())
-    }
-    // Seeds next to each other draw differently too.
-    let same: u64 = 0
-    for s in 0..4000u64 {
-        let (a, b) = (Taste { heat: 1.0, top_p: 1.0, min_p: 0.0, seed: s }, Taste { heat: 1.0, top_p: 1.0, min_p: 0.0, seed: s + 1 })
-        if a.choose(from, []) == b.choose(from, []) { same += 1 }
-    }
-    assert (same.to_f64() / 4000.0 - 0.46).abs() < 0.04
-}

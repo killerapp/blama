@@ -147,7 +147,7 @@ test "more guesses than places are taken only where they are worth it" {
             found[i * r.top * 2 + c] = f32.from_bits((i * r.top + c).to_u32())
             found[i * r.top * 2 + r.top + c] = if c < good { 0.0 } else { -20.0 }
         } }
-        let (ids, before) = r.choose_branches(found, 4, 15, 31, Taste {})
+        let (ids, before) = r.choose_branches(found, 4, 15, 31)
         assert ids.len() == count && before.len() == count + 1
         for d in ichor.depths_of(before, count + 1) { assert d <= 15 }
         for i in 1..count + 1 { assert before[i] < i }
@@ -168,7 +168,7 @@ test "branches are the likeliest guesses, each after the one it follows" {
             found[i * r.top * 2 + r.top + c] = -(c.to_f32()) * ((seed >> 20) % 100).to_f32() / 50.0
         } }
         for j in 0..PLACES * r.gate.rows { seed = random_step(seed); found[PLACES * r.top * 2 + j] = (seed >> 40).to_f32() / 8388608.0 - 1.0 }
-        let (ids, before) = r.choose_branches(found, 4, 15, 15, Taste {})
+        let (ids, before) = r.choose_branches(found, 4, 15, 15)
         assert ids.len() == 15 && before.len() == 16
         for i in 1..16 { assert before[i] < i }
         // The likeliest chain comes first, and is as `choose` has it for as long as it goes.
@@ -275,43 +275,3 @@ pub fn small_pair(width: u64 = 512, head: u64 = 64) -> (Model, Drafter, Vec<u8>)
 
 /// Q4_K weights from the block `at` on.
 priv fn four_bit(at: u64, rows: u64, cols: u64) -> ichor.Tensor { ichor.Tensor { kind: .Q4_K, at: at * 144, cols, rows } }
-
-test "a drafter that is right about the chances guesses the very tokens that are drawn" {
-    let (_, r, _) = small_pair()
-    let taste = Taste { heat: 0.8, top_p: 1.0, min_p: 0.0, top_k: 64, seed: 3 }
-    let (hits, plain): (u64, u64) = (0, 0)
-    for _try in 0..200u64 {
-        let found: Vec<f32> = Vec.filled(PLACES * (r.top * 2 + r.gate.rows), 0.0)
-        // Four tokens at every place, not equally likely.
-        for i in 0..PLACES { for c in 0..r.top {
-            found[i * r.top * 2 + c] = f32.from_bits((i * r.top + c).to_u32())
-            found[i * r.top * 2 + r.top + c] = DOUBT * if c < 4 { -(c.to_f32()) * 0.3 } else { -20.0 }
-        } }
-        let (one, two) = (r.choose_branches(found, 4, 15, 15, taste), r.choose_branches(found, 4, 15, 15, Taste {}))
-        // What the model draws if it thinks the same, once the drafter's scores are divided.
-        let drawn: Vec<u32> = []
-        for i in 0..15 {
-            let from = Tops { ids: [], scores: [] }
-            for c in 0..r.top { from.ids.push((i * r.top + c).to_u32()); from.scores.push(found[i * r.top * 2 + r.top + c] / DOUBT) }
-            drawn.push(taste.choose(from, []))
-        }
-        // The likeliest path, which comes first, is exactly what is drawn.
-        for i in 0..one.0.len() {
-            if one.1[i + 1] != i { break }
-            assert one.0[i] == drawn[i]
-        }
-        for (which, (ids, before)) in [(0u64, one), (1, two)] {
-            let (at, right): (u64, u64) = (0, 0)
-            while right < 15 {
-                let next: Option<u64> = .None
-                for i in 0..ids.len() { if before[i + 1] == at && ids[i] == drawn[right] { next = .Some(i + 1) } }
-                let .Some(i) = next else { break }
-                at = i
-                right += 1
-            }
-            if which == 0 { hits += right } else { plain += right }
-        }
-    }
-    // Other guesses share the round with that path, so it isn't 15 long.
-    assert hits > plain * 3 / 2
-}

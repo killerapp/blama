@@ -91,8 +91,7 @@ pub fn Drafter.choose(r: Drafter, found: Vec<f32>, last: u32, many: u64) -> Vec<
 /// chances the usual way. A guess is never likelier than the one it follows, so that one is always taken too.
 /// The likeliest chain comes first, so that nothing needs tidying up when it is right. `many` is also how many places
 /// the drafter looked at. With a larger `most`, it takes up to that many if the ones past `many` are worth it.
-/// `taste` is what the next token will be chosen with. If that draws lots, the lots are the same here, so what they favour counts more.
-pub fn Drafter.choose_branches(r: Drafter, found: Vec<f32>, last: u32, many: u64, most: u64, taste: Taste) -> (Vec<u32>, Vec<u64>) {
+pub fn Drafter.choose_branches(r: Drafter, found: Vec<f32>, last: u32, many: u64, most: u64) -> (Vec<u32>, Vec<u64>) {
     let rank = r.gate.rows
     let taken: Vec<Twig> = []
     let open: Vec<Twig> = []
@@ -100,8 +99,6 @@ pub fn Drafter.choose_branches(r: Drafter, found: Vec<f32>, last: u32, many: u64
     let rows: Vec<Vec<f32>> = []
     let way: Vec<f32> = []
     let tip: Option<u64> = .None
-    let seeds: Vec<u64> = []
-    if taste.heat > 0.0 { let s = taste.seed; for _i in 0..many { s = random_step(s); seeds.push(s) } }
     while true {
         let (place, before, so_far): (u64, u32, f32) = match tip {
             .Some(i) => (taken[i].place + 1, found[taken[i].place * r.top * 2 + taken[i].which].to_bits(), taken[i].chance),
@@ -122,11 +119,6 @@ pub fn Drafter.choose_branches(r: Drafter, found: Vec<f32>, last: u32, many: u64
                 for j in 0..rank { sum += way[j] * found[PLACES * r.top * 2 + place * rank + j] * rows[place][c * rank + j] }
                 scores.push(sum / DOUBT)
                 high = std.num.max(high, sum / DOUBT)
-            }
-            if seeds.len() > 0 {
-                let ids: Vec<u32> = []
-                for c in 0..r.top { ids.push(found[place * r.top * 2 + c].to_bits()) }
-                high = favour(mut scores, ids, seeds[place], taste.heat)
             }
             let all: f32 = 0.0
             for s in scores { all += std.f32.exp(s - high) }
@@ -179,26 +171,6 @@ pub fn Kept.take(mut k: Kept, start: u64, n: u64, window: u64, room: u64) -> Ber
     }
     k.held = at + n
     Berth { at, moved }
-}
-
-/// Turns the drafter's `scores` for tokens `ids` into how much to bet on each, once the lots for the place with this `seed` are known: one
-/// that would win by a lot if the drafter were right about the chances gets most. Answers the highest. The weights are those of Zero
-/// Entropy Speculative Decoding (arXiv 2612.25280).
-pub fn favour(mut scores: Vec<f32>, ids: Vec<u32>, seed: u64, heat: f32) -> f32 {
-    let high = std.f32.NEG_INFINITY
-    for s in scores { high = std.num.max(high, s) }
-    let all: f64 = 0.0
-    for s in scores { all += std.f64.exp(((s - high) / heat).to_f64()) }
-    let best = std.f64.NEG_INFINITY
-    let bets: Vec<f64> = []
-    for c in 0..scores.len() {
-        // Kept above 0, so that one without a chance only gets a very low score.
-        let chance = std.num.max(std.f64.exp(((scores[c] - high) / heat).to_f64()) / all, 1e-30)
-        bets.push(-BOLD * lap(seed, ids[c]) / chance)
-        best = std.num.max(best, bets[c])
-    }
-    for c in 0..scores.len() { scores[c] = (bets[c] - best).to_f32() }
-    0.0
 }
 
 /// The drafter in the GGUF file `d`, for the model `m`.
@@ -275,10 +247,6 @@ priv fn setting(d: [u8], name: str) -> u64 { (gguf.get_u32(d, name) ?? 0).to_u64
 /// How much longer a round takes with 32 tokens than with 16, as a part of it. For the card's largest weight step it was 5% on an RTX
 /// 4090 (197 us against 187), and attention and the small steps have twice as much to do. An estimate until whole rounds are timed.
 priv const DEARER: f32 = 0.08
-
-/// How much `favour` trusts the drafter's chances. More bets more on the one that would win. The paper takes 0.25; made-up drafters of
-/// several qualities did best around 0.5. Not compared with Glimmer yet.
-priv const BOLD: f64 = 0.5
 
 /// What the drafter's scores are divided by before they become chances. It is too sure of itself further ahead: guesses 5 to 7 deep came
 /// true 37% of the time where it expected 50%. Of several tried on notes of four texts by Glimmer, this one checked the most right guesses.

@@ -63,7 +63,7 @@ priv fn two_with_drafter(together: bool) -> Vec<Vec<f32>> needs { ichor.Cudas, s
         g.now = who
         // The first and third guess came true.
         if who == 0 { g.keep(11, [1, 3]) }
-        let _ = g.branch(m, d, 9, next, 3, Taste {})?
+        let _ = g.branch(m, d, 9, next, 3)?
         f.follow(mut g.c)?
         found.push(f.memory.floats(g.draft[0].found_at().0, 3 * 32)?)
     }
@@ -161,7 +161,7 @@ priv fn after_long_prompt(foreseen: bool) -> (Vec<f32>, u64, u64) needs { ichor.
         let _ = g.read(m, prompt, at, 8, false, at + 8 < n)?
         at += 8
     }
-    let _ = g.branch(m, d, 9, n, 3, Taste {})?
+    let _ = g.branch(m, d, 9, n, 3)?
     f.follow(mut g.c)?
     (f.memory.floats(g.draft[0].found_at().0, 3 * 32)?, g.talks[0].draft[0].kept.from, g.talks[0].draft[0].kept.held)
 }

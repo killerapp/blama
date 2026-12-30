@@ -292,10 +292,10 @@ pub fn guess(mut c: ichor.Cuda, mut a: CudaDraft, past: DraftPast, m: Model, who
 
 /// The same, but where the drafter isn't sure, some of the guesses are other choices for the same place. See `Gpu.branch`. With a
 /// `count` above 15 it takes that many where they are worth it (see `DEARER`).
-pub fn branch(mut c: ichor.Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: ichor.Weighers, out: ichor.Joined, packed: u64, last: u32, start: u64, count: u64, taste: Taste) -> (Vec<u32>, Vec<u64>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+pub fn branch(mut c: ichor.Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: ichor.Weighers, out: ichor.Joined, packed: u64, last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let many = consider(mut c, mut a, past, m, whole, weighers, out, packed, last, start, count)?
     if many == 0 { return ([], []) }
-    a.r.choose_branches(considered(mut c, a)?, last, many, if count >= PLACES { count } else { many }, taste)
+    a.r.choose_branches(considered(mut c, a)?, last, many, if count >= PLACES { count } else { many })
 }
 
 /// Waits for what `consider` found, as `Drafter.choose` takes it.
@@ -394,8 +394,8 @@ pub fn CudaModel.guess(mut g: CudaModel, m: Model, whole: [u8], last: u32, start
     g.tidy_up(g.now)?
     guess(mut g.c, mut g.draft[0], g.talks[g.now].draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
 }
-pub fn CudaModel.branch(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64, taste: Taste) -> (Vec<u32>, Vec<u64>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+pub fn CudaModel.branch(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
     g.tidy_up(g.now)?
-    branch(mut g.c, mut g.draft[0], g.talks[g.now].draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count, taste)?
+    branch(mut g.c, mut g.draft[0], g.talks[g.now].draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
 }
