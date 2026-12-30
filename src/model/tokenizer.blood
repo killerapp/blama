@@ -223,6 +223,7 @@ priv fn Vocab.merge_piece(v: Vocab, b: [u8], mut out: Vec<u32>) {
     if v.whole_words { if v.find(b) is .Some(id) { out.push(id); return } }
     let ids: Vec<u32> = []
     for i in 0..b.len() { if v.find(b[i..i + 1]) is .Some(id) { ids.push(id) } }
+    if ids.len() > LONG { v.merge_long(mut ids, mut out); return }
     while ids.len() > 1 {
         let best: u64 = std.u64.MAX
         let spot: u64 = 0
@@ -237,11 +238,90 @@ priv fn Vocab.merge_piece(v: Vocab, b: [u8], mut out: Vec<u32>) {
     for id in ids { out.push(id) }
 }
 
+/// Pieces with more parts than this are joined with a heap. Going over all of them for every join takes time that
+/// grows with the square of their number, which shows in long unbroken runs.
+priv const LONG: u64 = 64
+
+/// What is left of a row of parts while neighbours are being joined: which is before and after each.
+priv struct Row { after: Vec<u64>, before: Vec<u64>, gone: Vec<bool> }
+priv fn Row.of(n: u64) -> Row { Row { after: [i + 1 for i in 0..n], before: [if i == 0 { n } else { i - 1 } for i in 0..n], gone: Vec.filled(n, false) } }
+/// Takes `j` out, whose left neighbour is `i`.
+priv fn Row.drop(mut r: Row, i: u64, j: u64) {
+    r.gone[j] = true
+    let k = r.after[j]
+    r.after[i] = k
+    if k < r.after.len() { r.before[k] = i }
+}
+
+/// The joins of `merge_piece`, in the same order: the lowest merge first, and of equal ones the leftmost.
+priv fn Vocab.merge_long(v: Vocab, mut ids: Vec<u32>, mut out: Vec<u32>) {
+    let n = ids.len()
+    let row = Row.of(n)
+    // The heap gives the greatest, so merge and place are both turned around. Then the pair of ids it was for.
+    let next: std.BinaryHeap<(u64, u64, u64)> = std.BinaryHeap.new()
+    for i in 0..n - 1 { v.offer(ids, row, i, mut next) }
+    while next.pop() is .Some((_, at, pair)) {
+        let i = std.u64.MAX - at
+        let j = row.after[i]
+        // One of the two may have been joined with something else since.
+        if row.gone[i] || j >= n || (ids[i].to_u64() << 32 | ids[j].to_u64()) != pair { continue }
+        let .Some(m) = v.merges.get_cloned(pair) else { continue }
+        ids[i] = (m & 0xffff_ffff).to_u32()
+        row.drop(i, j)
+        v.offer(ids, row, i, mut next)
+        if row.before[i] < n { v.offer(ids, row, row.before[i], mut next) }
+    }
+    let i: u64 = 0
+    while i < n { out.push(ids[i]); i = row.after[i] }
+}
+priv fn Vocab.offer(v: Vocab, ids: Vec<u32>, row: Row, i: u64, mut next: std.BinaryHeap<(u64, u64, u64)>) {
+    let j = row.after[i]
+    if j >= ids.len() { return }
+    let pair = ids[i].to_u64() << 32 | ids[j].to_u64()
+    if v.merges.get_cloned(pair) is .Some(m) { next.push((std.u64.MAX - m, std.u64.MAX - i, pair)) }
+}
+
+/// The joins of `join_scored`, in the same order: the best score first, and of equal ones the leftmost. `cuts` are
+/// where the parts begin and end, and what is left of them comes back.
+priv fn Vocab.join_long(v: Vocab, b: [u8], move cuts: Vec<u64>) -> Vec<u64> {
+    let n = cuts.len() - 1
+    let row = Row.of(n)
+    // The score as a number in the same order, the place turned around, and where the two parts end.
+    let next: std.BinaryHeap<(u32, u64, u64)> = std.BinaryHeap.new()
+    for i in 0..n - 1 { v.offer_scored(b, cuts, row, i, mut next) }
+    while next.pop() is .Some((_, at, end)) {
+        let i = std.u64.MAX - at
+        let j = row.after[i]
+        if row.gone[i] || j >= n || cuts[row.after[j]] != end { continue }
+        row.drop(i, j)
+        v.offer_scored(b, cuts, row, i, mut next)
+        if row.before[i] < n { v.offer_scored(b, cuts, row, row.before[i], mut next) }
+    }
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < n { out.push(cuts[i]); i = row.after[i] }
+    out.push(cuts[n])
+    out
+}
+priv fn Vocab.offer_scored(v: Vocab, b: [u8], cuts: Vec<u64>, row: Row, i: u64, mut next: std.BinaryHeap<(u32, u64, u64)>) {
+    let j = row.after[i]
+    if j >= cuts.len() - 1 { return }
+    let end = cuts[row.after[j]]
+    let .Some(id) = v.find(b[cuts[i]..end]) else { return }
+    let score = v.score[id.to_u64()]
+    if !(score > std.f32.NEG_INFINITY) { return }
+    // Both zeros count as equal.
+    let bits = if score == 0.0 { 0u32 } else { score.to_bits() }
+    let order = if bits >> 31 == 1 { bits ^ 0xffff_ffff } else { bits | 0x8000_0000 }
+    next.push((order, std.u64.MAX - i, end))
+}
+
 /// SentencePiece: keep joining the neighbours whose joined token scores highest.
 priv fn Vocab.join_scored(v: Vocab, b: [u8], mut out: Vec<u32>) {
     let cuts: Vec<u64> = []
     for g in glyphs(b) { cuts.push(g.at) }
     cuts.push(b.len())
+    if cuts.len() > LONG { cuts = v.join_long(b, cuts) }
     loop {
         let best: f32 = std.f32.NEG_INFINITY
         let spot: u64 = 0
