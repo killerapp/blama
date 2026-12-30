@@ -1,0 +1,123 @@
+# blama
+
+A small language-model engine written in [Blood](https://github.com/anomalyco/blood). It reads the same GGUF files as llama.cpp and runs them on the CPU, on a graphics card through Vulkan, or on both.
+
+It is a new, much smaller program that follows llama.cpp's file format, tokenizer rules and arithmetic. It is not a full port.
+
+## What works
+
+| | |
+|---|---|
+| Model families | `llama` (Llama-style models such as SmolLM2), `muse-glimmer` (Muse Glimmer 1.0 and 1.5, text only) |
+| Number formats | F32, F16, Q8_0, Q4_0, Q5_0, Q4_K, Q5_K, Q6_K |
+| Tokenizers | SentencePiece, GPT-2, SmolLM, and the o200k-style splitter Glimmer uses |
+| Graphics cards | any with Vulkan 1.1 and 16-bit storage, for every number format above. Layers that don't fit stay on the CPU |
+| LoRA | one GGUF LoRA on top of the model, on the CPU or a card |
+| Running | several threads, conversation memory, temperature / top-k / top-p |
+| Serving | `GET /v1/models`, `POST /v1/chat/completions` with or without streaming, `POST /apply-template`, and `GET /health`, on this machine only |
+| Tool calls | with Muse Glimmer 1.5, several at once, in the shape llama-server returns them |
+
+## What doesn't
+
+Images and video, JSON-only replies (`response_format`), mixture-of-experts models, stretched context (rope scaling, so no Llama 3.1 or later), and most of the model families llama.cpp knows. Chat formatting is built in for Glimmer and ChatML; the model's own Jinja template is not run. For Glimmer 1.5 the result is the same as its template's.
+
+## Use
+
+```sh
+blood build blama.main -o blama
+./blama model.gguf -p "Why is the sky blue?"
+./blama model.gguf -p "Once upon a time" --raw -n 100 -t 0.8
+./blama model.gguf --serve 8000
+```
+
+On a CPU with AVX-512 VNNI (Intel Ice Lake, AMD Zen 4, or newer), build with `BLOOD_CPU=icelake-server` for more speed. That build won't run on older CPUs.
+
+### On a graphics card
+
+```sh
+./blama --gpus                              # what Vulkan offers
+./blama model.gguf -p "Hello" --gpu         # as many layers as should fit
+./blama model.gguf -p "Hello" --gpu-layers 20
+```
+
+`--card N` picks a card from the list. `--ctx N` sets aside room for a conversation of N tokens when deciding how many layers fit; without it that is 2,048, and the room doubles when a conversation outgrows it. Keys and values are kept as 32-bit floats, so long conversations need a lot of memory.
+
+The GPU multiplies by full-precision vectors, where the CPU first rounds them to 8 bits. Scores from the two therefore differ slightly for packed formats, and the GPU's are the closer ones.
+
+NVIDIA cards with tensor cores (RTX 20 and later) read prompts of 5 tokens or more on those, through `VK_KHR_cooperative_matrix`. They round weights and vectors to 16-bit floats, as llama.cpp does. Other cards, and older drivers, use ordinary shaders; `--gpus` says "matrix hardware" where it is used.
+
+On a GPU, blama guesses the next tokens when the text repeats something from earlier in the conversation, and checks up to 15 guesses in one go. Only guesses the model would have written itself are kept. `--no-guess` turns this off. With a temperature above 0, matrix hardware's rounding to 16 bits can very occasionally tip a choice the other way.
+
+Which shader checks a handful of Q4_K guesses fastest depends on the card, so blama tries each on the model's own weights when it starts on a real card, drops any whose answers are off, and keeps the fastest. `--profile` prints what it found, `--layout N` picks one by hand, and `--bench N` lists their numbers. The card also looks for the likeliest tokens itself, so that only those have to be copied back.
+
+`--round WAY,SUBGROUPS,TILES` rounds vectors to 8 bits while checking guesses, as llama.cpp and blama do on the CPU, and multiplies them on 8-bit matrix hardware. It is off unless asked for: the first version skipped half the rows on an RTX 4090. There are eight ways to do it, and `--bench N` says which ones card N gets right, and how fast they are. `bytes_tests.blood` runs the compiled shader on a card made of Blood code, with the 4090's matrix sizes and unknown weights, and finds all eight right for the sizes it tries. That says nothing about the driver, so the benchmark still decides. On an RTX 4090 only ways 4, 6 and 7 came out right; there `--round 6,8,2` made the drafter write code at 92.7 tokens a second instead of 33.5, in slightly different words. It only works for Q4_K weights where each block of 256 has a single scale and offset, as in all the blocks sampled from Meta's Glimmer file; blama checks every block while loading and does the others the usual way.
+
+Two more steps, for reading prompts, are off unless asked for. With both, an RTX 4090 read a prompt of 790 tokens at 1,606 a second instead of 729, and one of 3,959 at 2,270 instead of 590. `--bulk GROUP,ROWS,VECTORS` multiplies Q4_K weights by batches of 17 tokens or more on 8-bit matrix hardware, with that many invocations, rows and vectors in a workgroup, such as `256,128,128`, the fastest there. Batches of up to 128 tokens use `128,64,64`. It needs the same kind of weights as `--round`, and rounds vectors the same way. `--together` lets 32 tokens of a prompt look back at earlier ones in one go, on 16-bit matrix hardware. `--bench-prompts N` times both on card N next to the steps they replace, and says whether their answers are right. `bulk_tests.blood` and `together_tests.blood` run the compiled shaders with the 4090's matrix sizes on the card made of Blood code.
+
+With `--drafter FILE.gguf`, blama takes its guesses from Glimmer's DFlash 2 drafter instead, the file llama.cpp takes with `--spec-type draft-dflash`. It runs on the card next to the model, so the whole model has to fit there, and needs about 2 GB more. `--guesses N` sets how many tokens it guesses at once: 7 unless you say otherwise, 15 at most. On small random models its guesses are identical to llama.cpp's, except where llama.cpp rounds and two tokens are nearly tied (`tools/drafter.py` writes such models).
+
+`--bench N` times card N's matrix steps by themselves on random weights, for tuning the shaders. `--profile` times every step on the card's own clock while it answers a prompt, and prints where the time went.
+
+### With a LoRA
+
+```sh
+./blama model.gguf --lora adapter.gguf -p "Hello" --gpu
+```
+
+`--lora-scale X` applies more or less of it. The LoRA is added while running, so the model file stays as it is. It must be a GGUF LoRA for the model's own family, and may adjust the attention and feed-forward matrices only; anything else is refused.
+
+### Behind llama-swap
+
+```yaml
+models:
+  glimmer:
+    cmd: C:\path\to\blama.exe C:\path\to\model.gguf --serve ${PORT} --gpu
+```
+
+`/health` answers once the model is loaded, which is what llama-swap waits for. Replies are written one at a time. A request that starts like the last one only reads the part that differs.
+
+### Tool calls
+
+Send `tools`, and optionally `tool_choice` and `parallel_tool_calls`, to `/v1/chat/completions`, then send each result back as a `tool` message. The model can only address tools that were offered. Its arguments are not forced to fit their schema, so check them as you would any input. A streamed call arrives whole, in one event. If the model writes a call that can't be read, its text is returned as the answer.
+
+### Thinking
+
+Glimmer thinks before it answers. `--effort low`, `medium`, `high` or `xhigh` sets how much, and a request can choose for itself with `reasoning_effort`. blama starts at `low`, while Glimmer 1.5's own template starts at `xhigh`. A reply ends after 8,192 tokens unless the request sets `max_tokens`.
+
+## Windows
+
+`.github/workflows/windows.yml` builds and tests `blama.exe` on GitHub and keeps it with the run. To build it yourself, see Blood's [Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md).
+
+## Tests
+
+```sh
+blood test
+```
+
+`dot_tests.blood` fills weight rows with random bytes and checks each fast kernel against plain unpacking and multiplying. `gpu_tests.blood` does the same on the first card Vulkan offers, and passes without checking anything when there is none.
+
+`order_tests.blood` proves that the GPU may start and finish the steps of a token in any order its waits allow without changing what a step reads, and that no wait can go. It runs the real code for all of Muse Glimmer on a device that only takes notes, so it needs no card, and lets Blood's `verify` package try every order. The proof rests on a table of what each shader reads and writes, which a last test checks on a card. The same is proved for rounds of 1 to 15 guesses with Glimmer's drafter.
+
+`rollback_tests.blood` proves that wrong guesses leave no trace in a small conversation: `verify` walks through every order of rounds, right and wrong guesses, and edits to earlier text, with memories of a few tokens. Another test runs the shaders on a small random model after different wrong guesses, and wants the same bits as without any.
+
+Mesa's software driver has matrix hardware too, in 8 by 8 tiles (checked with 26.3), so that shader can be checked without a card.
+
+`tools/compare.py` writes small random models in every format, then compares whole-model scores with the same weights unpacked, and a LoRA with the same LoRA already added to the weights: `pip install gguf numpy`, then `python tools/compare.py ./blama --card 0`.
+
+`tools/calls.py` makes tiny models that each recite a fixed reply, and checks what the server makes of it: thinking, tool calls, streaming and refusals. With `--template`, it also compares blama's prompts with those of Glimmer's template (needs `jinja2`).
+
+## Files
+
+- `quant.blood`: number formats and matrix multiplication
+- `tokenizer.blood`, `unicode_table.blood`: text to tokens and back
+- `model.blood`: loading, the transformer itself, choosing tokens
+- `gpu.blood`: the transformer on a graphics card
+- `guess.blood`: guessing tokens ahead
+- `draft.blood`: Glimmer's drafter, on the GPU
+- `layout.blood`: the ways to check a few guesses at once, and choosing the fastest
+- `vulkan.blood`: calling the Vulkan driver
+- `shaders/`: the GPU programs. After changing one, run `shaders/build.sh` to remake `spirv.blood`
+- `chat.blood`: conversation formats
+- `serve.blood`, `main.blood`: the API and the command line
+
+llama.cpp is MIT licensed. The number formats and Glimmer's structure were worked out from its source.
