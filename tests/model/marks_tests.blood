@@ -1,0 +1,52 @@
+/// Special tokens are found in one look through the text. It has to cut a text exactly as looking for one after the
+/// other did, which is written out here.
+namespace blama
+
+priv fn one_by_one(text: Vec<Vec<u8>>, special: Vec<u32>, b: [u8]) -> Vec<(u64, u64, u32)> {
+    let parts: Vec<(u64, u64, u32)> = []
+    if b.len() > 0 { parts.push((0, b.len(), std.u32.MAX)) }
+    for id in special {
+        let name = text[id.to_u64()].view_of()
+        if name.len() == 0 { continue }
+        let next: Vec<(u64, u64, u32)> = []
+        for p in parts {
+            if p.2 != std.u32.MAX { next.push(p); continue }
+            let from = p.0
+            let i = p.0
+            while i + name.len() <= p.1 {
+                if b[i] == name[0] && b[i..i + name.len()] == name {
+                    if i > from { next.push((from, i, std.u32.MAX)) }
+                    next.push((i, i + name.len(), id))
+                    i += name.len()
+                    from = i
+                } else { i += 1 }
+            }
+            if from < p.1 { next.push((from, p.1, std.u32.MAX)) }
+        }
+        parts = next
+    }
+    parts
+}
+
+test "one look through a text finds the same special tokens as one look for each" {
+    // Spellings that overlap, lie inside each other, repeat themselves, come twice or are empty.
+    let names: [str; 12] = ["<|a|>", "<|ab|>", "|><|", "aa", "aaa", "a|", "<", "", "b<|a", "<|a|>", " ", "</s>"]
+    let text: Vec<Vec<u8>> = []
+    for n in names { text.push(std.slice.to_vec(std.bytes.of_str(n).view_of())) }
+    let letters: [str; 8] = ["<", "|", ">", "a", "b", " ", "s", "/"]
+    let seed: u64 = 7
+    for round in 0..3000u64 {
+        // In some order or other, and not always all of them.
+        let special: Vec<u32> = []
+        for k in 0..12u64 { seed = random_step(seed); let id = ((k + round) % 12).to_u32(); if (seed >> 9) % 4 != 0 { special.push(id) } }
+        let s = ""
+        seed = random_step(seed)
+        let long = (seed >> 11) % 40
+        for _i in 0..long {
+            seed = random_step(seed)
+            let pick = (seed >> 13) % 12
+            if pick < 8 { s.push(letters[pick]) } else { s.push(names[(seed >> 29) % 12]) }
+        }
+        assert Marks.of(text, special).cut(special, s) == one_by_one(text, special, s)
+    }
+}
