@@ -21,36 +21,53 @@ test "groups fit in the memory they share" {
 priv fn some(words: [u32]) -> Vec<u32> { if words.len() > 0 { std.slice.to_vec(words) } else { [0] } }
 
 /// Runs what `parts` say on sample `s`, and answers how far off the results are.
-priv fn Sample.tried(s: Sample, parts: [ichor.Launch], rounds: ichor.Bytes8) -> f64 fails { Fault } {
+priv fn Sample.tried(s: Sample, parts: [ichor.Launch], rounds: ichor.Bytes8) -> f64 fails { Fault } { farthest(s.made(parts, rounds)?, s.right(rounds)) }
+/// The results themselves.
+priv fn Sample.made(s: Sample, parts: [ichor.Launch], rounds: ichor.Bytes8) -> Vec<f32> fails { Fault } {
     let all: Vec<f32> = Vec.filled(s.rows * s.count, 0.0)
     for p in parts {
-        let program = p.weigh.program(s.cols, rounds)
+        let program = p.weigh.program(s.cols, rounds, .None, s.plane)
         let c = PtxCard.new(program.text.clone())?
-        let given: Vec<u64> = [c.give(s.weights), c.give_floats(s.scales), c.give(s.rounded.vectors), c.give_floats(s.rounded.about), c.give_words(some(s.rounded.apart)), c.give_words(some(s.rounded.columns))]
+        let given: Vec<u64> = [c.give(s.weights), c.give_words(s.scales), c.give(s.rounded.vectors), c.give_floats(s.rounded.about), c.give_words(some(s.rounded.apart)), c.give_words(some(s.rounded.columns))]
         let out = c.room(s.rows * s.count * 4)
         given.push(out)
-        for n in p.counts(s.rows, s.count) { given.push(n.to_u64()) }
+        for n in p.counts(s.rows, s.count, s.plane, s.least) { given.push(n.to_u64()) }
         c.launch((p.x, p.y, 1), (program.threads, 1, 1), program.shared, given)?
         for v in 0..s.count {
             let some = c.floats(out + (v * s.rows + p.from) * 4, p.to - p.from)?
             for r in p.from..p.to { all[v * s.rows + r] = some[r - p.from] }
         }
     }
-    farthest(all, s.right(rounds))
+    all
 }
 
 test "reading multiplies right in every shape, with every rounding" {
     for rounds in ALL_ROUNDS { for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] {
         // Neither rows nor vectors fill their groups.
-        let s = weigh_sample(g.rows() + 10, 768, g.vectors() + 3, rounds, 7)
+        let s = weigh_sample(g.rows() + 10, 768, g.vectors() + 3, rounds, 7, .Word)
         let off = s.tried([ichor.reading(g, 0, s.rows, s.count)], rounds)?
         assert off < 0.000001
     } }
 }
 
+test "scales in one word give the same bits as in two floats" {
+    for (weigh, count) in [(ichor.Weigh.Few(ichor.Sheet { wide: 1, down: 1, parts: 16 }), 1u64), (.Few(ichor.Sheet { wide: 2, down: 1, parts: 8 }), 16), (.Few(ichor.Sheet { wide: 4, down: 4, parts: 1 }), 33), (.Read(ichor.SMALL), 70), (.Read(ichor.LARGE), 130)] {
+        let s = weigh_sample(140, 5 * 256, count, .Blocks(1), count, .Word)
+        assert s.least > 0
+        let all: Vec<Vec<f32>> = []
+        for plane in [ichor.Plane.Word, .Floats] {
+            let t = s.clone()
+            t.scales = split_weights(s.file, ichor.Tensor { kind: .Q4_K, at: 0, cols: s.cols, rows: s.rows }, plane, s.least).1
+            t.plane = plane
+            all.push(t.made([ichor.launch_of(weigh, s.rows, count)], .Blocks(1))?)
+        }
+        for i in 0..all[0].len() { assert all[0][i].to_bits() == all[1][i].to_bits() }
+    }
+}
+
 test "reading multiplies right for any number of blocks" {
     for blocks: u64 in [1u64, 2, 4, 5, 6, 7] {
-        let s = weigh_sample(64, blocks * 256, 70, .Blocks(1), blocks)
+        let s = weigh_sample(64, blocks * 256, 70, .Blocks(1), blocks, if blocks % 2 == 0 { .Floats } else { .Word })
         let off = s.tried([ichor.reading(ichor.SMALL, 0, 64, 70)], .Blocks(1))?
         assert off < 0.000001
     }
@@ -61,7 +78,7 @@ test "a few vectors are multiplied right in every shape, with every rounding" {
         for (sheet, count) in [(ichor.Sheet { wide: 1, down: 1, parts: 16, lone: true }, 1u64), (ichor.Sheet { wide: 1, down: 1, parts: 16 }, 1), (ichor.Sheet { wide: 1, down: 1, parts: 8 }, 8), (ichor.Sheet { wide: 2, down: 1, parts: 8 }, 16), (ichor.Sheet { wide: 4, down: 1, parts: 4 }, 21), (ichor.Sheet { wide: 4, down: 8, parts: 1 }, 40), (ichor.Sheet { wide: 4, down: 4, parts: 1 }, 33), (ichor.Sheet { wide: 2, down: 8, parts: 1 }, 20)] {
             // Of 11 blocks, some warps have two and some one. Of 3, some have none.
             for blocks: u64 in [3u64, 11] {
-                let s = weigh_sample(40, blocks * 256, count, rounds, blocks + count)
+                let s = weigh_sample(40, blocks * 256, count, rounds, blocks + count, if blocks == 3 { .Floats } else { .Word })
                 let off = s.tried([ichor.Launch { weigh: .Few(sheet), from: 0, to: 40, x: (count + sheet.vectors() - 1) / sheet.vectors(), y: (40 + sheet.rows() - 1) / sheet.rows() }], rounds)?
                 assert off < 0.000001
             }
@@ -72,17 +89,17 @@ test "a few vectors are multiplied right in every shape, with every rounding" {
 /// The same results to the last bit, though the seven vectors that only fill up hold numbers nobody wrote.
 test "one vector alone gives the same bits as among eight" {
     for rounds in ALL_ROUNDS { for cols: u64 in [768u64, 6656, 19968] {
-        let s = weigh_sample(26, cols, 1, rounds, cols)
+        let s = weigh_sample(26, cols, 1, rounds, cols, if cols == 768 { .Floats } else { .Word })
         let bits: Vec<Vec<u32>> = []
         for lone in [false, true] {
             let run = ichor.launch_of(.Few(ichor.Sheet { wide: 1, down: 1, parts: 16, lone }), 26, 1)
-            let program = run.weigh.program(cols, rounds)
+            let program = run.weigh.program(cols, rounds, .None, s.plane)
             let c = PtxCard.new(program.text.clone())?
-            let (weights, scales) = (c.give(s.weights), c.give_floats(s.scales))
+            let (weights, scales) = (c.give(s.weights), c.give_words(s.scales))
             let vectors = if lone { let one = c.room(ichor.padded_vectors(1) * cols); c.put(one, words_in(s.rounded.vectors[0..cols]))?; one } else { c.give(s.rounded.vectors) }
             let out = c.room(26 * 4)
             let given: Vec<u64> = [weights, scales, vectors, c.give_floats(s.rounded.about), c.give_words(some(s.rounded.apart)), c.give_words(some(s.rounded.columns)), out]
-            for n in run.counts(26, 1) { given.push(n.to_u64()) }
+            for n in run.counts(26, 1, s.plane, s.least) { given.push(n.to_u64()) }
             c.launch((run.x, run.y, 1), (program.threads, 1, 1), program.shared, given)?
             bits.push(c.words(out, 26)?)
         }
@@ -189,9 +206,9 @@ test "vectors are rounded as the processor does it, alone and with the gate befo
 
 test "all sizes of batches have their programs, and rounded vectors fit where the pass puts them" {
     for rounds in ALL_ROUNDS { for rows: u64 in [6656u64, 8704, 39936, 202048] {
-        let have = ichor.weighs_for([(6656, rows)], 128, 101376, rounds)
+        let have = ichor.weighs_for([(6656, rows, .Word)], 128, 101376, rounds)
         assert have.len() <= 7
-        for count: u64 in [1u64, 100, 512, 777, 2048] { for p in ichor.weigh_plan(rows, count, 128, 101376, rounds) { assert have.contains((6656, p.weigh)) } }
+        for count: u64 in [1u64, 100, 512, 777, 2048] { for p in ichor.weigh_plan(rows, count, 128, 101376, rounds) { assert have.contains((6656, .Word, p.weigh)) } }
     } }
     for cols: u64 in [4096u64, 6656, 19968] { for batch: u64 in [512u64, 2048] { for n: u64 in [1u64, 129, batch] {
         let p = ichor.Packed.at(0, cols, n, .Blocks(2))
@@ -212,14 +229,14 @@ test "weights are taken apart as the processor does it" {
     let words = c.words(to + 5 * 128, 300 * 32)?
     for i in 0..words.len() { assert words[i] == word(weights, i * 4) }
     let got = c.floats(near + 40, 600)?
-    for i in 0..600 { assert got[i].to_bits() == scales[i].to_bits() }
+    for i in 0..600 { assert got[i].to_bits() == scales[i] }
     // Together they are what blama's processor path unpacks.
     let row: Vec<f32> = []
     read_row(d, ichor.Tensor { kind: .Q4_K, at: 0, cols: 256, rows: 300 }, 123, mut row)
     for c: u64 in 0..256 {
         let byte = weights[123 * 128 + c / 64 * 32 + c % 32]
         let n = if c / 32 % 2 == 0 { byte & 15 } else { byte >> 4 }
-        assert row[c].to_bits() == (scales[246] * n.to_f32() - scales[247]).to_bits()
+        assert row[c].to_bits() == (std.f32.from_bits(scales[246]) * n.to_f32() - std.f32.from_bits(scales[247])).to_bits()
     }
 }
 
@@ -236,21 +253,104 @@ test "two matrices are put on the card with their rows taking turns" {
     for row in 0..128u64 {
         let on = row % 64 / 16 * 32 + row / 64 * 16 + row % 16
         for i in 0..64u64 { assert words[on * 64 + i] == word(weights, (row * 64 + i) * 4) }
-        for i in 0..4u64 { assert got[on * 4 + i].to_bits() == scales[row * 4 + i].to_bits() }
+        for i in 0..4u64 { assert got[on * 4 + i].to_bits() == scales[row * 4 + i] }
     }
+    // With their scales in words.
+    let (t, seed) = (ichor.Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 128 }, 10u64)
+    let d = even_weights(256 * 144, mut seed, true)
+    let .Some(least) = least_of([scales_between(d, t)]) else { assert false; return }
+    let (_, scales) = split_weights(d, t, .Word, least)
+    let program = ichor.split_program(.Some((2, 64)), .Word)
+    let c = PtxCard.new(program.text.clone())?
+    let (from, to, near) = (c.give(d), c.room(256 * 128), c.room(256 * 4))
+    for (first, n) in [(0u64, 128u64), (128, 128)] { c.launch((1, 1, 1), (program.threads, 1, 1), program.shared, [from + first * 144, to, near, first, n, least.to_u64()])? }
+    let got = c.words(near, 256)?
+    for row in 0..128u64 { for i in 0..2u64 { assert got[(row % 64 / 16 * 32 + row / 64 * 16 + row % 16) * 2 + i] == scales[row * 2 + i] } }
+}
+
+test "a scale and what to take off fit in a word, and come out as they were" {
+    let seed: u64 = 21
+    let rows: u64 = 700
+    let d = even_weights(rows * 144, mut seed, true)
+    let t = ichor.Tensor { kind: .Q4_K, at: 0, cols: 256, rows }
+    provide { std.tasks.PoolTasks } {
+        assert joins(d, t)
+        assert least_for(d, [t]) == least_of([scales_between(d, t)])
+        // Two matrices that share a word's start.
+        assert least_for(d, [ichor.Tensor { rows: 300, ..t }, ichor.Tensor { at: 300 * 144, rows: 400, ..t }]) == least_for(d, [t])
+        // One uneven block, the last.
+        let odd = d.clone()
+        odd[699 * 144 + 5] = odd[699 * 144 + 5] ^ 1
+        assert !joins(odd, t)
+    }
+    let .Some(least) = least_of([scales_between(d, t)]) else { assert false; return }
+    let (weights, words) = split_weights(d, t, .Word, least)
+    // The card takes them apart as the processor does.
+    let program = ichor.split_program(.None, .Word)
+    let c = PtxCard.new(program.text.clone())?
+    let (from, to, near) = (c.give(d), c.room(rows * 128), c.room(rows * 4))
+    c.launch(((rows + 255) / 256, 1, 1), (program.threads, 1, 1), program.shared, [from, to, near, 0, rows, least.to_u64()])?
+    assert c.words(near, rows)? == words
+    assert c.words(to, rows * 32)? == [word(weights, i * 4) for i in 0..rows * 32]
+    // And what the weight steps make of a word is what was in the file, to the bit.
+    let k = ichor.Ptx.new()
+    let (words_at, out, base) = (k.address(0), k.address(1), k.count(2))
+    let nth = k.times(k.given("%ctaid.x"), 100, k.given("%tid.x"))
+    let w = k.word()
+    k.load("ld.global.b32", w, k.reach(words_at, nth, 4), 0)
+    let (scale, less) = k.unpack(w, base, k.lesser(base))
+    k.line("st.global.v2.f32 ${ichor.spot_text(k.reach(out, nth, 8), 0)}, ${ichor.braced([scale, less])}")
+    let program = k.done("unpacking scales", 100, 0, 2, 1)
+    let c = PtxCard.new(program.text.clone())?
+    let (at, got_at) = (c.give_words(words), c.room(rows * 8))
+    c.launch((rows / 100, 1, 1), (100, 1, 1), 0, [at, got_at, least.to_u64()])?
+    let got = c.words(got_at, rows * 2)?
+    let (low, high): (u32, u32) = (0xffffffff, 0)
+    for i in 0..rows {
+        let (scale, less) = scales_of(d, i * 144)
+        assert got[i * 2] == scale && got[i * 2 + 1] == less ^ 0x80000000
+        low = std.num.min(low, scale)
+        high = std.num.max(high, scale)
+    }
+    // The sample goes as far as Glimmer's widest matrix, whose scales span 8.3 doublings.
+    assert (high - low).to_f64() > 8.4 * 8388608.0
+}
+
+priv fn ok(scale: u32, less: u32, least: u32) -> bool { ichor.word_of(scale, less, least) is .Some(_) }
+
+test "what doesn't fit in a word isn't put in one" {
+    let one = (1.0f32 / 256.0).to_bits()
+    assert ok(one, one, one)
+    // A quarter of the scale is the least there may be to take off, and 16 times it is too much.
+    assert ok(one, (1.0f32 / 1024.0).to_bits(), one) && !ok(one, (1.0f32 / 1024.0).to_bits() - 128, one)
+    assert ok(one, (1.0f32 / 16.0).to_bits() - 128, one) && !ok(one, (1.0f32 / 16.0).to_bits(), one)
+    // The largest scale.
+    assert ok(one + 10921 * 8192, one + 10921 * 8192, one) && !ok(one + 10922 * 8192, one + 10922 * 8192, one)
+    assert ichor.word_of(one + 10921 * 8192, (16.0f32).to_bits() - (1.0f32).to_bits() + one + 10921 * 8192 - 128, one) == .Some(4294705151)
+    // Digits that would be lost, nothing, less than nothing, and what is no number.
+    assert !ok(one + 1, one, one) && !ok(one, one + 1, one) && !ok(one, 0, one) && !ok(0, 0, 0) && !ok(one, one | 0x80000000, one) && !ok(0x7f800000, 0x7f800000, 0x7f000000)
+    // Scales as in the other sample don't all fit, and then two floats are used.
+    let seed: u64 = 9
+    let d = even_weights(300 * 144, mut seed)
+    assert least_of([scales_between(d, ichor.Tensor { kind: .Q4_K, at: 0, cols: 256, rows: 300 })]) is .None
+    // Of several shares, one may not fit, their last digits may differ, or they may lie too far apart.
+    assert least_of([.Some((one, one + 8192)), .Some((one - 8192, one))]) == .Some(one - 8192)
+    assert least_of([.Some((one, one)), .None]) is .None && least_of([.Some((one, one)), .Some((one + 4096, one + 4096))]) is .None
+    assert least_of([.Some((one, one)), .Some((one + 10921 * 8192, one + 10921 * 8192))]) == .Some(one) && least_of([.Some((one, one)), .Some((one + 10922 * 8192, one + 10922 * 8192))]) is .None
 }
 
 test "write the programs down for NVIDIA's assembler" {
     provide { std.sys.Host } { if std.sys.Env.var("BLAMA_PTX") is .Some(to) {
         for (name, rounds) in [("0", ichor.Bytes8.Blocks(0)), ("1", .Blocks(1)), ("2", .Blocks(2)), ("token", .Token)] {
             for (size, g) in [("large", ichor.LARGE), ("middle", ichor.MIDDLE), ("small", ichor.SMALL)] { for cols: u64 in [4096u64, 6656, 19968] {
-                std.sys.write_text("$to/$size-$name-$cols.ptx", ichor.read_program(cols, rounds, g).text)?
-                if cols == 6656 { for (kind, pairs) in [("apart", ichor.Pairs.Apart), ("gated", .Gated)] { std.sys.write_text("$to/$size-$name-$kind.ptx", ichor.read_program(cols, rounds, g, false, pairs).text)? } }
+                std.sys.write_text("$to/$size-$name-$cols.ptx", ichor.read_program(cols, rounds, g, false, .None, .Word).text)?
+                if cols == 6656 { for (kind, pairs) in [("apart", ichor.Pairs.Apart), ("gated", .Gated)] { std.sys.write_text("$to/$size-$name-$kind.ptx", ichor.read_program(cols, rounds, g, false, pairs, .Word).text)? } }
             } }
             for count: u64 in [1u64, 16, 32, 64] {
                 let part = ichor.weigh_plan(6656, count, 128, 101376, rounds)[0]
-                std.sys.write_text("$to/few$count-$name.ptx", part.weigh.program(6656, rounds).text)?
-                std.sys.write_text("$to/few$count-$name-apart.ptx", part.weigh.program(6656, rounds, .Apart).text)?
+                std.sys.write_text("$to/few$count-$name.ptx", part.weigh.program(6656, rounds, .None, .Word).text)?
+                std.sys.write_text("$to/few$count-$name-apart.ptx", part.weigh.program(6656, rounds, .Apart, .Word).text)?
+                std.sys.write_text("$to/few$count-floats-$name.ptx", part.weigh.program(6656, rounds).text)?
             }
             for (kind, gated) in [("", false), ("gated-", true)] {
                 std.sys.write_text("$to/round-$kind$name.ptx", ichor.round_program(6656, rounds, gated).text)?
@@ -259,18 +359,19 @@ test "write the programs down for NVIDIA's assembler" {
             }
         }
         std.sys.write_text("$to/split.ptx", ichor.split_program().text)?
+        std.sys.write_text("$to/split-word.ptx", ichor.split_program(.None, .Word).text)?
     } }
 }
 
 /// The results of all rows in groups of `w`, as they lie in memory.
 priv fn Sample.bits(s: Sample, w: ichor.Weigh, rounds: ichor.Bytes8 = .Blocks(1), pairs: ichor.Pairs = .None) -> Vec<u32> fails { Fault } {
     let p = ichor.launch_of(w, s.rows, s.count)
-    let program = p.weigh.program(s.cols, rounds, pairs)
+    let program = p.weigh.program(s.cols, rounds, pairs, s.plane)
     let c = PtxCard.new(program.text.clone())?
-    let given: Vec<u64> = [c.give(s.weights), c.give_floats(s.scales), c.give(s.rounded.vectors), c.give_floats(s.rounded.about), c.give_words(some(s.rounded.apart)), c.give_words(some(s.rounded.columns))]
+    let given: Vec<u64> = [c.give(s.weights), c.give_words(s.scales), c.give(s.rounded.vectors), c.give_floats(s.rounded.about), c.give_words(some(s.rounded.apart)), c.give_words(some(s.rounded.columns))]
     let out = c.room(s.rows * s.count * 4)
     given.push(out)
-    for n in p.counts(s.rows, s.count) { given.push(n.to_u64()) }
+    for n in p.counts(s.rows, s.count, s.plane, s.least) { given.push(n.to_u64()) }
     c.launch((p.x, p.y, 1), (program.threads, 1, 1), program.shared, given)?
     // Results that go through a gate fill only the first half of each vector's.
     if pairs != .Gated { return c.words(out, s.rows * s.count)? }
@@ -283,7 +384,7 @@ test "two matrices whose rows take turns give the results of each, and what the 
     // Neither fills its groups.
     let (rows, count) = (160u64, 131u64)
     for rounds in [ichor.Bytes8.Blocks(1), .Token] {
-        let s = weigh_sample(rows, 512, count, rounds, 31)
+        let s = weigh_sample(rows, 512, count, rounds, 31, if rounds == .Token { .Floats } else { .Word })
         for w in [ichor.Weigh.Read(ichor.SMALL), .Read(ichor.MIDDLE), .Read(ichor.LARGE), .Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }), .Few(ichor.Sheet { wide: 1, down: 1, parts: 8 })] {
             let one = s.bits(w, rounds)?
             let apart = s.bits(w, rounds, .Apart)?
@@ -304,7 +405,7 @@ test "two matrices whose rows take turns give the results of each, and what the 
 
 test "sheets and groups give the same bits, so a plan may pick the quicker one" {
     for count: u64 in [97u64, 128, 195] {
-        let s = weigh_sample(144, 768, count, .Blocks(1), count)
+        let s = weigh_sample(144, 768, count, .Blocks(1), count, if count == 128 { .Floats } else { .Word })
         let few = s.bits(.Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }))?
         for g in [ichor.SMALL, ichor.LARGE] { assert s.bits(.Read(g))? == few }
     }

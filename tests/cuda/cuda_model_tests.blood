@@ -43,7 +43,7 @@ test "more tokens at once only where the card has free memory for that" {
 }
 
 test "matrices become one on the card, in order" {
-    provide { std.Unsafe } { provide { ichor.Sys, ichor.CudaCall } {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let c = ichor.Cuda.open(0) catch { ichor.GpuFailure { .. } => return }
         let seed: u64 = 11
         let parts = [ichor.Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 5 }, ichor.Tensor { kind: .Q4_K, at: 5 * 288, cols: 512, rows: 3 }, ichor.Tensor { kind: .Q4_K, at: 8 * 288, cols: 512, rows: 1200 }]
@@ -55,7 +55,7 @@ test "matrices become one on the card, in order" {
         let back = c.read_f32(j.span, 0, 1208 * 68)?
         let (weights, scales) = split_weights(d, ichor.Tensor { kind: .Q4_K, at: 0, cols: 512, rows: 1208 })
         for i in 0..weights.len() / 4 { assert back[i].to_bits() == word(weights, i * 4) }
-        for i in 0..scales.len() { assert back[weights.len() / 4 + i].to_bits() == scales[i].to_bits() }
+        for i in 0..scales.len() { assert back[weights.len() / 4 + i].to_bits() == scales[i] }
         drop_splitter(mut c, by)?
         c.drop_span(j.span)?
     } }

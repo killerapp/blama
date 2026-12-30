@@ -15,7 +15,7 @@ test "a new request goes where it shares most, then to the place free the longes
 }
 
 /// A server with the small Glimmer on a paper card, which `Follower` does the work of. `most` is how many conversations it may have.
-pub fn paper_desk(most: u64) -> (Desk, Vec<u8>, Follower) needs { ichor.Cudas } fails { Fault, ichor.GpuFailure } {
+pub fn paper_desk(most: u64) -> (Desk, Vec<u8>, Follower) needs { std.tasks.Tasks, ichor.Cudas } fails { Fault, ichor.GpuFailure } {
     let (m, d) = small_glimmer()
     for i: u64 in 0..512 { m.vocab.text.push(std.slice.to_vec(std.bytes.of_str("$i ").view_of())); m.vocab.kind.push(1) }
     let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 64, false, .Token)?

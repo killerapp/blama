@@ -4,6 +4,24 @@
 
 Speeds here were measured on one RTX 4090 with Muse Glimmer 1.5, each on the build named. They are comparisons of blama with an earlier blama, not with llama.cpp.
 
+## Not released yet
+
+Timed on 30 December 2026 on build `325e1bf` against `5ef0a52` (0.1.3), in one session with the builds taking turns. `325e1bf` also had a trial that only `--bench-cuda` used, which has been taken out since.
+
+### Faster
+
+- Writing with the drafter at temperature 1, Glimmer's own setting: 131 tokens a second instead of 119, or 10% faster (give or take 1.7), over eight kinds of text with four seeds each. blama now trusts the drafter's later guesses less.
+- Writing without the drafter: 48.5 tokens a second instead of 45.9 after a short prompt, and 48.1 instead of 45.6 after 3,959 tokens. The step for one token loads only that token, the next weights are asked for early, a block's scale and offset take 4 bytes instead of 8, and one step uses 13 warps instead of 4.
+- Reading with the drafter: about 6% faster at 3,959, 11,694 and 60,063 tokens (6,029 instead of 5,673 a second at 3,959), 5% at 790, and 21% at 195, which used to be read in groups meant for few tokens.
+- Starting and writing one token takes 6.5 s instead of 8.6 (median of three runs of the whole program). All of the processor's threads now check the weights.
+
+It also takes less of the card's memory: at most 19,717 MiB instead of 20,086 with 60,063 tokens.
+
+### Changed
+
+- **Replies can be worded differently from 0.1.3, even at temperature 0**, because some sums are taken in another order. After the short prompt they were the same; after 3,959 and 11,694 tokens they were not. On 100 GSM8K questions 99 were answered right, and 97 by 0.1.3.
+- With other words, the drafter also guesses better or worse. At temperature 0 and with the drafter, blama wrote 7% slower than 0.1.3 after the prompt of 3,959 tokens, and 30% faster after the one of 11,694.
+
 ## 0.1.3, 30 December 2026
 
 Timed on the build just before the version number changed (`74cffdd`) against `cbbdf66`, the code of 0.1.2. **The exact 0.1.3 files have not been run on a graphics card.**

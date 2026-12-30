@@ -232,7 +232,7 @@ pub fn ready_program(cols: u64, rounds: Bytes8, gated: bool, most: u64, ahead: b
     k.op("add.s32", nth, [nth, .Num(8)])
     k.again(turn, k.asks("setp.lt.u32", [nth, count]))
     k.mark("done")
-    move k.done("${if gated { "gating, " } else { "" }}voting and rounding $cols numbers", 256, kept * most * 8, 5 + more, 2 + more)
+    move k.done("${if gated { "gating, " } else { "" }}voting and rounding $cols numbers", 256, kept * most * 8, 5 + more, if ahead { 5 } else { 2 })
 }
 
 /// What `ready_program` does for one vector, as the end of another step: rounds its blocks from `first` to before `end`,
@@ -385,7 +385,8 @@ pub fn vote_program(cols: u64, rounds: Bytes8, gated: bool) -> Program {
 /// Takes weights apart as they are in a model file into the two planes the weight steps read. A thread does one block.
 /// It takes the addresses of the blocks, of `weights` and of `scales`, and which block goes to the start of what
 /// there is and how many there are. With `pair`, the blocks of a row and the rows of each of two matrices, theirs take turns (see `Pairs`).
-pub fn split_program(pair: Option<(u64, u64)> = .None) -> Program {
+/// For a `.Word` plane it then takes its `least`, and the blocks have to fit; see `word_of`.
+pub fn split_program(pair: Option<(u64, u64)> = .None, plane: Plane = .Floats) -> Program {
     let k = Ptx.new()
     let (from, weights, scales) = (k.address(0), k.address(1), k.address(2))
     let (first, count) = (k.count(3), k.count(4))
@@ -409,7 +410,12 @@ pub fn split_program(pair: Option<(u64, u64)> = .None) -> Program {
         k.load("ld.global.u16", h, at, i.to_i64() * 2)
         two[i] = k.reals("mul.rn.f32", [k.reals("cvt.f32.f16", [h]), k.reals("cvt.rn.f32.u32", [k.words("and.b32", [head[i + 1], .Num(63)])])])
     }
-    k.line("st.global.v2.f32 ${spot_text(k.reach(scales, on, 8), 0)}, ${braced(two)}")
+    if plane == .Word {
+        let (scale, less) = (k.words("mov.b32", [two[0]]), k.words("mov.b32", [two[1]]))
+        let up = k.words("shr.u32", [k.words("sub.s32", [scale, k.count(5)]), .Num(13)])
+        let off = k.words("shr.u32", [k.words("add.s32", [k.words("sub.s32", [less, scale]), .Num(QUARTER.to_i64())]), .Num(7)])
+        k.store("st.global.b32", k.reach(scales, on, 4), 0, k.words("mad.lo.s32", [up, .Num(RATIOS.to_i64()), off]))
+    } else { k.line("st.global.v2.f32 ${spot_text(k.reach(scales, on, 8), 0)}, ${braced(two)}") }
     let to = k.reach(weights, on, 128)
     for i: i64 in 0..8 {
         let v = four(mut k)
@@ -417,5 +423,5 @@ pub fn split_program(pair: Option<(u64, u64)> = .None) -> Program {
         k.line("st.global.v4.b32 ${spot_text(to, i * 16)}, ${braced(v)}")
     }
     k.mark("done")
-    move k.done("taking weights apart", 256, 0, 3, 2)
+    move k.done("taking weights apart", 256, 0, 3, if plane == .Word { 3 } else { 2 })
 }
