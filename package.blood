@@ -1,7 +1,7 @@
 /// `blama`: runs GGUF language models (Llama family and Muse Glimmer text) on the CPU.
 Package {
     name: "blama"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "blama.main"
     // The GPU driver is looked up while running, so blama also starts on computers without one.
     ffi: .Some { value: Ffi { symbols: ["dlopen", "dlsym", "LoadLibraryExA", "GetProcAddress", "calloc", "free", "memcpy", "memmove", "@indirect"] } }
