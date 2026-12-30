@@ -10,6 +10,9 @@ test "the small steps' texts" {
             ichor.rows_program(6656, 1e-5), ichor.norm_program(6656, 1e-5), ichor.join_program(6656, true, 1e-8, 1e-5), ichor.join_program(6656, false, 1e-8, 1e-5), ichor.heads_program(h), ichor.heads_program(ichor.Heading { keep: true, ..h }), ichor.heads_program(ichor.Heading { keep: true, apart: true, ..h }),
             ichor.swish_program(19968), ichor.finals_program(202048, 0.196, 20.0), ichor.best_program(202048, 1, false), ichor.best_program(202048, TOPS, false), ichor.best_program(202048, TOPS, true),
             ichor.lower_program(6656, 16), ichor.lower_program(6656, 4), ichor.raise_program(16, 4096), ichor.raise_program(4, 256),
+            // Those that also ask for weights, and what they are without that.
+            ichor.join_program(6656, true, 1e-8, 1e-5, true), ichor.join_ready_program(6656, 1e-8, 1e-5, .Blocks(1)), ichor.join_ready_program(6656, 1e-8, 1e-5, .Blocks(1), true),
+            ichor.both_heads_program(h), ichor.both_heads_program(h, true), ichor.ready_program(19968, .Blocks(1), true, 16), ichor.ready_program(19968, .Blocks(1), true, 16, true), ichor.ready_program(19968, .Blocks(1), true, ichor.READIED, true),
         ] {
             std.sys.write_text("$to/steps-$n.ptx", p.text)?
             n += 1
@@ -86,4 +89,35 @@ test "keys and values go to memory in 16 bits on the paper NVIDIA card" {
             assert std.f16.from_bits((v[i / 2] >> part & 0xffff).to_u16()) == x[t * stride + heads * s.head + i].to_f16()
         }
     }
+}
+
+test "steps that ask for weights ask for each piece once, and are right" {
+    for t in asking_cases(true) {
+        t.on_paper()?
+        let (card, at) = t.run_on_paper()?
+        let (weights, scales) = (at[at.len() - 2], at[at.len() - 1])
+        // Every 128 bytes of both, and nothing else.
+        let seen: Vec<u64> = Vec.filled(300 * 17, 0)
+        for a in card.asked {
+            assert a % 128 == 0
+            if a >= scales && a < scales + 300 * 128 { seen[300 * 16 + (a - scales) / 128] += 1 } else { assert a >= weights && a < weights + 300 * 2048; seen[(a - weights) / 128] += 1 }
+        }
+        for n in seen { assert n == 1 }
+    }
+    // Without any to ask for, no group does.
+    let c = join_case(6656, 1, true, true)
+    let t = asking_too(move c, ichor.join_program(6656, true, 1e-8, 1e-5, true), 0)
+    t.on_paper()?
+    let (card, _) = t.run_on_paper()?
+    assert card.asked.len() == 0 && t.x == 1
+}
+
+test "weights to ask for end where a matrix does" {
+    let j = ichor.Joined { span: ichor.Span_ { at: 4096, size: 0 }, cols: 6656, rows: 4096, first: [] }
+    let all = j.rows * j.cols / 2
+    let a = j.ahead(0, 16 << 20)
+    assert a.weights == 4096 && a.scales == 4096 + all && a.threads * 2048 == all
+    let b = j.ahead(8 << 20, 3 << 20)
+    assert b.weights == 4096 + (8 << 20) && b.scales == 4096 + all + (512 << 10) && b.threads == 1536
+    assert j.ahead(16 << 20, 3 << 20) == ichor.Ahead.none() && j.ahead(all - 2048, 3 << 20).threads == 1
 }

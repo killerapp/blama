@@ -166,6 +166,33 @@ pub fn both_case(s: ichor.Heading, heads: u64, kv: u64, n: u64, keys: bool) -> C
     }
 }
 
+/// `c`, whose groups are joined by some that ask for `bytes` of weights, a multiple of 2,048 (see ichor/ahead.blood). `program` is the same
+/// program with `ahead`.
+pub fn asking_too(move c: CudaCase, program: ichor.Program, bytes: u64) -> CudaCase {
+    let a = ichor.Ahead { weights: 0, scales: 0, threads: bytes / 2048 }
+    c.given.push(.Room(bytes / 4))
+    c.given.push(.Room(bytes / 64))
+    for v in a.counts(c.x) { c.counts.push(v) }
+    c.x += a.groups(program.threads, c.y)
+    c.program = program.clone()
+    c.program.name = "${program.name}, asking for ${bytes / 1024} KB of weights"
+    c
+}
+/// Every step that asks for the next one's weights, with what a pass has it ask for or with a little.
+pub fn asking_cases(little: bool) -> Vec<CudaCase> {
+    let h = ichor.Heading { keep: false, ..a_heading() }
+    // More than one group's, and not a whole number of groups.
+    let (small, large, whole): (u64, u64, u64) = if little { (300 * 2048, 300 * 2048, 300 * 2048) } else { (3 << 20, 8 << 20, 14 << 20) }
+    [
+        asking_too(join_case(6656, 1, true, true), ichor.join_program(6656, true, 1e-8, 1e-5, true), large),
+        asking_too(join_case(6656, 3, true, false), ichor.join_program(6656, true, 1e-8, 1e-5, true), large),
+        asking_too(join_ready_case(6656, .Blocks(1), false), ichor.join_ready_program(6656, 1e-8, 1e-5, .Blocks(1), true), large),
+        asking_too(both_case(h, 32, 2, 1, false), ichor.both_heads_program(h, true), whole),
+        asking_too(both_case(h, 4, 2, 3, true), ichor.both_heads_program(h, true), whole),
+        asking_round_case(if little { 2560 } else { 19968 }, small),
+    ]
+}
+
 pub fn swish_case(width: u64, n: u64) -> CudaCase {
     let seed: u64 = 8
     let stride = width * 2

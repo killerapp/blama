@@ -138,24 +138,27 @@ pub fn rows_program(width: u64, eps: f32) -> Program {
 
 /// join.comp: adds what a step made to the running vectors, `scaled` first if so, and writes the new ones, scaled for the
 /// next step. x is the vector. Takes what was made, the running vectors, where the scaled ones go, the fixed numbers
-/// for what is added (not used unless `scaled`) and those for the next step.
-pub fn join_program(width: u64, scaled: bool, after_eps: f32, before_eps: f32) -> Program {
+/// for what is added (not used unless `scaled`) and those for the next step. With `ahead`, then what `Ahead` has,
+/// whose groups come after the vectors'.
+pub fn join_program(width: u64, scaled: bool, after_eps: f32, before_eps: f32, ahead: bool = false) -> Program {
     assert width % 4 == 0
     let threads = even_threads(width / 4)
     let k = Ptx.new()
+    if ahead { k.ask_ahead(5, 7, threads) }
     let (made, x, dst, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
     let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
     k.join_up(width, scaled, after_eps, before_eps, [made, x, dst, after, before], me, t)
-    k.done("adding and norms", threads, 64, 5, 0)
+    k.done("adding and norms", threads, 64, if ahead { 7 } else { 5 }, if ahead { 2 } else { 0 })
 }
 
 /// `join_program` with `scaled` for one token, whose new vector is rounded right away as `ready_program` would: one start
 /// for two. `width` is a multiple of 256. Takes what `join_program` takes and then where `vectors`, `about`, `apart` and
-/// `columns` go. One group.
-pub fn join_ready_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8) -> Program {
+/// `columns` go. One group. `ahead` is as for `join_program`.
+pub fn join_ready_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8, ahead: bool = false) -> Program {
     assert width % 256 == 0
     let threads = even_threads(width / 4)
     let k = Ptx.new()
+    if ahead { k.ask_ahead(9, 11, threads) }
     let (made, x, dst, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
     let (vectors, about, apart, columns) = (k.address(5), k.address(6), k.address(7), k.address(8))
     let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
@@ -164,7 +167,7 @@ pub fn join_ready_program(width: u64, after_eps: f32, before_eps: f32, rounds: B
     k.meet()
     let warps = threads / 32
     k.ready_one(rounds, dst, vectors, about, apart, columns, me, k.words("shr.u32", [me, .Num(5)]), width / 256, warps)
-    k.done("adding, norms and rounding", threads, 64, 9, 0)
+    k.done("adding, norms and rounding", threads, 64, if ahead { 11 } else { 9 }, if ahead { 2 } else { 0 })
 }
 
 priv fn Ptx.join_up(mut k: Ptx, width: u64, scaled: bool, after_eps: f32, before_eps: f32, at_: [Val; 5], me: Val, t: Val) {
@@ -232,14 +235,16 @@ pub fn heads_program(s: Heading) -> Program {
 /// `heads_program` for all queries and, in the same start, for the keys and values of one conversation: the first groups
 /// across do the queries' heads and the rest the keys'. `s.keep` doesn't matter. Takes the queries, their fixed numbers,
 /// the angles, the keys, their fixed numbers, the values, where keys and values go, then floats from one token's heads
-/// to the next one's, the queries' heads and the keys' heads.
-pub fn both_heads_program(s: Heading) -> Program {
+/// to the next one's, the queries' heads and the keys' heads. With `ahead`, what `Ahead` has comes behind the addresses and behind the counts.
+pub fn both_heads_program(s: Heading, ahead: bool = false) -> Program {
     assert s.head % 8 == 0 && s.head / 4 <= 256
     let threads = s.head / 4
     let k = Ptx.new()
+    let more: u64 = if ahead { 2 } else { 0 }
+    if ahead { k.ask_ahead(8, 13, threads) }
     let (queries, by_q, angles, keys, by_k) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
     let kept: [Val; 3] = [k.address(5), k.address(6), k.address(7)]
-    let (stride, heads, kv) = (k.count(8), k.count(9), k.count(10))
+    let (stride, heads, kv) = (k.count(8 + more), k.count(9 + more), k.count(10 + more))
     let (me, h, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
     let of_keys = k.leap(k.asks("setp.ge.u32", [h, heads]), false)
     k.head_of(Heading { keep: false, ..s }, queries, by_q, angles, stride, me, h, t, [.Num(0), .Num(0), .Num(0)], .Num(0))
@@ -249,7 +254,7 @@ pub fn both_heads_program(s: Heading) -> Program {
     k.land(of_keys)
     k.head_of(Heading { keep: true, ..s }, keys, by_k, angles, stride, me, k.words("sub.s32", [h, heads]), t, kept, kv)
     k.land(done)
-    k.done("queries and keys together", threads, 32, 8, 3)
+    k.done("queries and keys together", threads, 32, 8 + more, 3 + more)
 }
 
 /// What a group does with head `h` of token `t`. With `s.keep`, `kept` are the values and where keys and values go,
