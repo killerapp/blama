@@ -9,12 +9,43 @@ test "the small steps' texts" {
         for p in [
             ichor.rows_program(6656, 1e-5), ichor.norm_program(6656, 1e-5), ichor.join_program(6656, true, 1e-8, 1e-5), ichor.join_program(6656, false, 1e-8, 1e-5), ichor.heads_program(h), ichor.heads_program(ichor.Heading { keep: true, ..h }), ichor.heads_program(ichor.Heading { keep: true, apart: true, ..h }),
             ichor.swish_program(19968), ichor.finals_program(202048, 0.196, 20.0), ichor.best_program(202048, 1, false), ichor.best_program(202048, TOPS, false), ichor.best_program(202048, TOPS, true),
-            ichor.lower_program(6656, 16), ichor.lower_program(6656, 4), ichor.raise_program(16, 4096), ichor.raise_program(4, 256),
+            ichor.join_ready_program(6656, 1e-8, 1e-5, .Blocks(1)), ichor.lower_program(6656, 16), ichor.lower_program(6656, 4), ichor.raise_program(16, 4096), ichor.raise_program(4, 256),
         ] {
             std.sys.write_text("$to/steps-$n.ptx", p.text)?
             n += 1
         }
     }
+}
+
+test "adding, norms and rounding in one step give the same bits as one after the other" {
+    // Glimmer's width, for which more warps round than add up, and one where the same do.
+    for width: u64 in [6656u64, 512] { for rounds in [ichor.Bytes8.Blocks(1), .Blocks(2)] {
+        let seed: u64 = 31
+        let numbers = [mixed_up(mut seed, width, 3.0), mixed_up(mut seed, width, 5.0), mixed_up(mut seed, width, 2.0), mixed_up(mut seed, width, 2.0)]
+        let blocks = width / 256
+        let all: Vec<Vec<u32>> = []
+        for one in [true, false] {
+            let program = if one { ichor.join_ready_program(width, 1e-8, 1e-5, rounds) } else { ichor.join_program(width, true, 1e-8, 1e-5) }
+            let c = PtxCard.new(program.text.clone())?
+            let (made, x, after, before) = (c.give_floats(numbers[0]), c.give_floats(numbers[1]), c.give_floats(numbers[2]), c.give_floats(numbers[3]))
+            let (to, vectors, about, apart, columns) = (c.room(width * 4), c.room(width), c.room(blocks * 8), c.room(blocks * 4), c.room(blocks * 8))
+            let given: Vec<u64> = [made, x, to, after, before]
+            if one { for at in [vectors, about, apart, columns] { given.push(at) } }
+            c.launch((1, 1, 1), (program.threads, 1, 1), program.shared, given)?
+            let out: Vec<u32> = c.words(x, width)?
+            out.append_copy(c.words(to, width)?)
+            if !one {
+                let next = c.floats(to, width)?
+                let program = ichor.ready_program(width, rounds, false, 16)
+                let c = PtxCard.new(program.text.clone())?
+                let (from, vectors, about, apart, columns) = (c.give_floats(next), c.room(width), c.room(blocks * 8), c.room(blocks * 4), c.room(blocks * 8))
+                c.launch((blocks, 1, 1), (program.threads, 1, 1), program.shared, [from, vectors, about, apart, columns, 1, width])?
+                for (at, n) in [(vectors, width / 4), (about, blocks * 2), (apart, blocks), (columns, blocks * rounds.kept())] { out.append_copy(c.words(at, n)?) }
+            } else { for (at, n) in [(vectors, width / 4), (about, blocks * 2), (apart, blocks), (columns, blocks * rounds.kept())] { out.append_copy(c.words(at, n)?) } }
+            all.push(move out)
+        }
+        assert all[0] == all[1]
+    } }
 }
 
 /// Runs every fourth case from `first` on, on the paper card, and says which went wrong.
