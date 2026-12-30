@@ -138,6 +138,7 @@ From the comparison on the RTX 4090 on 27 December 2026, unless another card is 
 
 - On the RTX 4090, pictures are hardly faster than with llama.cpp. The first token for a new picture of 224, 448 and 896 pixels square came after 0.18, 0.26 and 0.64 s, against 0.22, 0.28 and 0.69. The middle one is too close to call.
 - Small print shows no lead either way. blama answered 24 of 24 questions about a page of it and llama.cpp 22, but that was the same question missed twice.
+- Without the drafter, llama.cpp wrote 7 to 12% faster on 29 December 2026 (about 48 tokens a second against 44; blama build `3101209`, llama.cpp b13678). blama 0.1.2 writes this way [5 to 6% faster than before](../CHANGELOG.md), and hasn't been compared with llama.cpp since.
 - At Glimmer's own temperature of 1.0, single tries of writing code and tables overlapped.
 - With four people asking at once, the wait for a first token was no shorter.
 - blama runs far fewer models than llama.cpp, and Ichor only Glimmer in Q4_K.

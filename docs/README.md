@@ -12,6 +12,7 @@
 | [Blood for agents](blood.md) | the language, and what a coding agent should know before it changes this code |
 | [Testing](testing.md) | which checks there are and what each one shows |
 | [Plan for Macs](mac-plan.md) | how an engine for Apple silicon could be built, and what is known so far |
+| [Changelog](../CHANGELOG.md) | what changed in each release |
 | [Checked](checked.md) | the last results of the checks that need no graphics card |
 
 The [reference](reference.md) explains every option and how it was measured. The [website](https://killerapp.github.io/blama/) is one file, `site/index.html`.
