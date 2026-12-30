@@ -561,9 +561,22 @@ pub fn Taste.choose(mut t: Taste, from: Tops, said: [u32]) -> u32 {
     p = [s / t.heat for s in from.scores[0..kept]]
     softmax(mut p)
     t.seed = random_step(t.seed)
-    let aim = (t.seed >> 11).to_f64().to_f32() / 9007199254740992.0
-    for i in 0..kept { aim -= p[i]; if aim <= 0.0 { return from.ids[i] } }
-    from.ids[kept - 1]
+    // Every token runs a race that it wins as often as it is likely. How each one runs only depends on the seed, so a drafter can
+    // work it out before the model has been asked (see `Drafter.choose_branches`).
+    let best: u64 = 0
+    let first = std.f64.INFINITY
+    for i in 0..kept {
+        let time = lap(t.seed, from.ids[i]) / p[i].to_f64()
+        if time < first { first = time; best = i }
+    }
+    from.ids[best]
+}
+
+/// How long token `id` takes in the race for the place with this `seed`, before its chance shortens that. Spread as the time until
+/// something happens that happens once in a while: whoever is divided by its share then comes first in that share of all races.
+pub fn lap(seed: u64, id: u32) -> f64 {
+    let bits = random_step(seed ^ random_step(id.to_u64()))
+    -std.f64.ln(((bits >> 11).to_f64() + 0.5) / 9007199254740992.0)
 }
 
 /// How likely a token was before anything was ruled out, as a natural logarithm, and the likeliest ones in its place.

@@ -27,6 +27,8 @@ pub struct Ahead {
     base: u64
     /// Whether guesses may branch.
     pub branch: bool = true
+    /// What the next token will be chosen with, for the drafter to bet on the same lots. Set before each `read` or `prepare`.
+    pub taste: Taste = Taste {}
     pub tried: u64, pub right: u64
 }
 
@@ -87,7 +89,7 @@ pub fn Ahead.prepare(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<
                 []
             } else if copy_of(ids, count) is .Some(same) { same }
             else if a.branch && mem.can_branch() {
-                let (guess, before) = mem.branch(m, d, next, ids.len() - 1, count)?
+                let (guess, before) = mem.branch(m, d, next, ids.len() - 1, count, a.taste)?
                 a.before = before
                 guess
             } else { mem.guess(m, d, next, ids.len() - 1, count)? }
@@ -112,8 +114,8 @@ priv fn Memory.can_branch(mem: Memory) -> bool { mem.cuda.len() > 0 }
 priv fn Memory.guess(mut mem: Memory, m: Model, d: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     mem.cuda[0].guess(m, d, last, start, count)?
 }
-priv fn Memory.branch(mut mem: Memory, m: Model, d: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
-    mem.cuda[0].branch(m, d, last, start, count)?
+priv fn Memory.branch(mut mem: Memory, m: Model, d: [u8], last: u32, start: u64, count: u64, taste: Taste) -> (Vec<u32>, Vec<u64>) needs { ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
+    mem.cuda[0].branch(m, d, last, start, count, taste)?
 }
 /// Starts to note what the drafter weighs, for `--log-guesses`.
 pub fn Memory.note_guesses(mut mem: Memory) { mem.cuda[0].draft[0].noting = true }
