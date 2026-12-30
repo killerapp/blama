@@ -140,8 +140,11 @@ priv fn Few.sum(mut r: Few, h: Held) {
 }
 
 /// The weight step for `cols` columns with groups that make `s`. It takes the same addresses as `read_program`, and
-/// two counts: rows, at least 16, and vectors, and with a `.Word` plane its `least`. There has to be room for as many vectors as its groups make.
-pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet, pairs: Pairs = .None, plane: Plane = .Floats) -> Program {
+/// two counts: rows, at least 16, and vectors, and with a `.Word` plane its `least`. There has to be room for as many vectors as its groups make. With `fine`, vectors
+/// 2 * n and 2 * n + 1 are the low and high bytes that `fine_program` makes of one, and the results are those of vector n, so half as
+/// many. A tensor core takes eight vectors at once, so for up to four this costs no more than for one with 8 bits.
+pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet, pairs: Pairs = .None, plane: Plane = .Floats, fine: bool = false) -> Program {
+    assert !fine || rounds == .Blocks(0)
     // A warp has only 16 rows, so it never has both sides of a gate.
     assert pairs != .Gated && cols % 256 == 0 && cols > 0 && rounds.kept() <= 2 && (!s.lone || s.wide == 1)
     let k = Ptx.new()
@@ -197,8 +200,11 @@ pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet, pairs: Pairs = .None, pl
     let first = r.k.asks("setp.eq.u32", [part, .Num(0)])
     if s.parts > 1 { r.gather(warp, lane, first) }
     for n in 0..s.wide { for v: u64 in 0..2 {
+        // A thread has both bytes of a vector.
+        if fine && v == 1 { continue }
         let nth = r.k.add(nth, .Num((n * 8 + v).to_i64()))
         let on = r.k.asks("and.pred", [first, r.k.asks("setp.lt.u32", [nth, count])])
+        if fine { nth = r.k.words("shr.u32", [nth, .Num(1)]) }
         let base = r.k.longs("add.s64", [out, r.k.longs("shl.b64", [r.k.longs("mul.wide.u32", [nth, rows]), .Num(2)])])
         let scale = r.k.real()
         if rounds == .Token { r.k.load("ld.global.nc.f32", scale, r.apart, ((n * 8 + v) * 4).to_i64()) }
@@ -206,12 +212,13 @@ pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet, pairs: Pairs = .None, pl
             let to = r.k.add(row, .Num(i.to_i64() * 8))
             let on = r.k.asks("and.pred", [on, r.k.asks("setp.ge.u32", [to, row_want])])
             let x = r.f[n][i * 2 + v]
+            if fine { x = r.k.reals("add.rn.f32", [x, r.f[n][i * 2 + 1]]) }
             if rounds == .Token { x = r.k.reals("mul.rn.f32", [x, scale]) }
             let at = r.k.reach(base, if pairs == .None { to } else { r.k.unpaired(to, rows) }, 4)
             r.k.only(on, "st.global.f32 ${spot_text(at, 0)}, ${x.text()}")
         }
     } }
-    move r.k.done("a few vectors by $cols columns", s.threads(), s.shares(), 7, if plane == .Word { 3 } else { 2 })
+    move r.k.done("a few vectors ${if fine { "of 16 bits " } else { "" }}by $cols columns", s.threads(), s.shares(), 7, if plane == .Word { 3 } else { 2 })
 }
 
 /// Loads block `block` into the registers of `to`.
