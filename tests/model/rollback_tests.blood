@@ -208,8 +208,9 @@ priv fn shares_after(r: Drafter, found: Vec<f32>, place: u64, last: u32) -> Vec<
         read_row(r.pairs, r.after, id.to_u64(), mut to)
         let sum = found[place * r.top * 2 + r.top + c].to_f64()
         for j in 0..rank { sum += (way[j] * found[PLACES * r.top * 2 + place * rank + j] * to[j]).to_f64() }
-        out.push((id, std.f64.exp(sum)))
-        all += std.f64.exp(sum)
+        let e = std.f64.exp(sum / DOUBT.to_f64())
+        out.push((id, e))
+        all += e
     }
     for i in 0..out.len() { out[i] = (out[i].0, out[i].1 / all) }
     out
