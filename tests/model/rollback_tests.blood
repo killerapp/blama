@@ -251,7 +251,7 @@ pub fn small_pair(width: u64 = 512, head: u64 = 64) -> (Model, Drafter, Vec<u8>)
             q_norm: Vec.filled(head, 1.0), k_norm: Vec.filled(head, 1.0), sliding: i != 1,
         })
     }
-    let vocab = Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], stops: Set.new(), bos: .None, space_first: false, whole_words: false }
+    let vocab = Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], marks: Marks.of([], []), stops: Set.new(), bos: .None, space_first: false, whole_words: false }
     let m = Model { shape, vocab, embed: four_bit(9, 300, width), out: four_bit(11, 300, width), out_norm: Vec.filled(width, 1.0), layers, turn: turns(10000.0, head), calls_tools: false, extra: [] }
     let mine: Vec<DraftLayer> = []
     for i in 0..2u64 {

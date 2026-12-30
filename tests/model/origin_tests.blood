@@ -74,6 +74,6 @@ priv fn hollow(s: Shape, lora: bool) -> Model {
     }
     Model {
         shape: s, embed: mat(s.words, s.width), out: mat(s.words, s.width), out_norm: [], layers, turn: Vec.filled(s.head / 2, 0.5), calls_tools: false, extra: [],
-        vocab: Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], stops: Set.new(), bos: .None, space_first: false, whole_words: false },
+        vocab: Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], marks: Marks.of([], []), stops: Set.new(), bos: .None, space_first: false, whole_words: false },
     }
 }

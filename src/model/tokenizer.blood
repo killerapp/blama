@@ -14,10 +14,70 @@ pub struct Vocab {
     /// left id and right id, to rank and joined id.
     pub merges: Map<u64, u64>
     pub special: Vec<u32>
+    /// The same, by how they are spelled.
+    pub marks: Marks
     pub stops: Set<u32>
     pub bos: Option<u32>
     pub space_first: bool
     pub whole_words: bool
+}
+
+/// Special tokens by how they are spelled, so that one look through a text finds all of them. A model may have thousands.
+pub struct Marks {
+    /// The spelling of each, and how early it comes among the special tokens.
+    priv ranks: Map<Vec<u8>, u32>
+    /// For each byte, how long the spellings are that begin with it.
+    priv lengths: Vec<Vec<u64>>
+}
+
+/// `special` are the ids of the special tokens, those that go first in front, and `text` is every token.
+pub fn Marks.of(text: Vec<Vec<u8>>, special: Vec<u32>) -> Marks {
+    let m = Marks { ranks: Map.with_capacity(special.len()), lengths: [] }
+    for _i in 0..256u64 { m.lengths.push([]) }
+    for rank in 0..special.len() {
+        let name = text[special[rank].to_u64()].view_of()
+        if name.len() == 0 || m.ranks.index_of_slice_opt(name) is .Some(_) { continue }
+        m.ranks.insert(std.slice.to_vec(name), rank.to_u32())
+        let first = name[0].to_u64()
+        if !m.lengths[first].contains(name.len()) { m.lengths[first].push(name.len()) }
+    }
+    m
+}
+
+/// Cuts `b` into the special tokens spelled out in it and what lies between them: where each part begins and ends, and the
+/// token it is, or `std.u32.MAX` for text. Where two overlap, the one that comes first in `special` wins, and then the one
+/// further left.
+pub fn Marks.cut(m: Marks, special: Vec<u32>, b: [u8]) -> Vec<(u64, u64, u32)> {
+    let found: Vec<(u32, u64, u64)> = []
+    for i in 0..b.len() {
+        let first = b[i].to_u64()
+        for n in 0..m.lengths[first].len() {
+            let end = i + m.lengths[first][n]
+            if end > b.len() { continue }
+            if m.ranks.index_of_slice_opt(b[i..end]) is .Some(at) { found.push((m.ranks.values_view()[at], i, end)) }
+        }
+    }
+    found.sort()
+    let taken: Vec<bool> = if found.len() > 0 { Vec.filled(b.len(), false) } else { [] }
+    let kept: Vec<(u64, u64, u32)> = []
+    for f in found {
+        // A shorter one that was taken may lie inside this one, so every byte counts.
+        let free = true
+        for i in f.1..f.2 { if taken[i] { free = false; break } }
+        if !free { continue }
+        for i in f.1..f.2 { taken[i] = true }
+        kept.push((f.1, f.2, special[f.0.to_u64()]))
+    }
+    kept.sort()
+    let parts: Vec<(u64, u64, u32)> = []
+    let from: u64 = 0
+    for k in kept {
+        if k.0 > from { parts.push((from, k.0, std.u32.MAX)) }
+        parts.push(k)
+        from = k.1
+    }
+    if from < b.len() { parts.push((from, b.len(), std.u32.MAX)) }
+    parts
 }
 
 /// 0 other, 1 upper or title, 2 lower, 3 other letter, 4 mark, 5 number, 6 space.
@@ -208,28 +268,7 @@ priv fn Vocab.join_scored(v: Vocab, b: [u8], mut out: Vec<u32>) {
 pub fn Vocab.encode(v: Vocab, s: str, first: bool, special: bool = true) -> Vec<u32> {
     let b: [u8] = s
     let parts: Vec<(u64, u64, u32)> = []
-    if b.len() > 0 { parts.push((0, b.len(), std.u32.MAX)) }
-    for id in v.special {
-        if !special { break }
-        let name = v.text[id.to_u64()].view_of()
-        if name.len() == 0 { continue }
-        let next: Vec<(u64, u64, u32)> = []
-        for p in parts {
-            if p.2 != std.u32.MAX { next.push(p); continue }
-            let from = p.0
-            let i = p.0
-            while i + name.len() <= p.1 {
-                if b[i] == name[0] && b[i..i + name.len()] == name {
-                    if i > from { next.push((from, i, std.u32.MAX)) }
-                    next.push((i, i + name.len(), id))
-                    i += name.len()
-                    from = i
-                } else { i += 1 }
-            }
-            if from < p.1 { next.push((from, p.1, std.u32.MAX)) }
-        }
-        parts = next
-    }
+    if special { parts = v.marks.cut(v.special, b) } else if b.len() > 0 { parts.push((0, b.len(), std.u32.MAX)) }
     let out: Vec<u32> = []
     if first { if v.bos is .Some(id) { out.push(id) } }
     let space = v.space_first
@@ -300,7 +339,7 @@ pub fn Vocab.load(d: [u8]) -> Vocab fails { Unsupported } {
     let .Some(list) = entry.as_array_info(d) else { fail Unsupported { what: "vocabulary layout" } }
     let v = Vocab {
         cut, text: Vec.with_capacity(list.count), score: [], kind: [], ids: Map.with_capacity(list.count), merges: Map.new(),
-        special: [], stops: Set.new(), bos: .None, space_first: cut == .Spm && (gguf.get_bool(d, "tokenizer.ggml.add_space_prefix") ?? true),
+        special: [], stops: Set.new(), bos: .None, marks: Marks { ranks: Map.new(), lengths: [] }, space_first: cut == .Spm && (gguf.get_bool(d, "tokenizer.ggml.add_space_prefix") ?? true),
         whole_words: pre == "inkling2",
     }
     let kinds = array_at(d, "tokenizer.ggml.token_type")
@@ -326,6 +365,7 @@ pub fn Vocab.load(d: [u8]) -> Vocab fails { Unsupported } {
     order.sort()
     v.special.clear()
     for o in order { v.special.push(o.1) }
+    v.marks = Marks.of(v.text, v.special)
     for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
         if gguf.get_u32(d, key) is .Some(id) { let _ = v.stops.insert(id) }
     }
