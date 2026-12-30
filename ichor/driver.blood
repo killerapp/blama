@@ -57,7 +57,14 @@ pub struct Cuda {
     pub spent: Vec<(str, u64)>
     /// Holds one list instead of a card, for `Cuda.on_paper`, or none.
     pub paper: Vec<Jotter>
+    /// Two pieces of this computer's memory that large writes cross in, taking turns. None before the first one.
+    priv stages: Vec<Stage>, priv turn: u64
 }
+/// One of them, and when the card has taken what is in it.
+@derive(Copy)
+priv struct Stage { at: u64, taken: Moment_ }
+/// Bytes in one.
+priv const STAGE: u64 = 8 << 20
 
 /// One thing a card was told to do, in order. Addresses are those `Cuda.on_paper` gave out.
 pub enum Did {
@@ -78,7 +85,7 @@ pub fn Cuda.on_paper() -> Cuda {
     }
     Cuda {
         nest: Nest { base: 0, used: 0 }, call: none, context: 0, dev: 0, name: "paper", version: 0, memory: 24 << 30, held: 0, spare: 24 << 30, cores: 128, shared: 101376, kind: 89,
-        events: [], names: [], timing: false, spent: [], paper: [Jotter { programs: [], did: [], next: 1 << 20 }],
+        events: [], names: [], timing: false, spent: [], paper: [Jotter { programs: [], did: [], next: 1 << 20 }], stages: [], turn: 0,
     }
 }
 priv fn Cuda.noted(mut c: Cuda, move what: Did) -> bool {
@@ -163,7 +170,7 @@ pub fn Cuda.open(nth: u64) -> Cuda needs { Cudas } fails { GpuFailure } {
     cuda_check(CudaCall.of_device(cuda_fun(lib, c"cuDevicePrimaryCtxRetain")?, out, dev), "opening the card")?
     let c = Cuda {
         nest, call, context: peek<u64>(out), dev, name: std.text.from_utf8_lossy(name), version, memory, held: 0, spare: 0, cores: facts[0], shared: facts[1], kind: facts[2] * 10 + facts[3],
-        events: [], names: [], timing: false, spent: [], paper: [],
+        events: [], names: [], timing: false, spent: [], paper: [], stages: [], turn: 0,
     }
     c.use_here()?
     c.spare = c.free()?
@@ -185,6 +192,7 @@ pub fn Cuda.use_here(c: Cuda) needs { Cudas } fails { GpuFailure } { if c.paper.
 pub fn Cuda.close(move c: Cuda) needs { Cudas } fails { GpuFailure } {
     if c.paper.len() > 0 { return }
     c.finish()?
+    for s in c.stages { cuda_check(CudaCall.c1(c.call.unpin, s.at), "giving memory back")? }
     cuda_check(CudaCall.let_go(c.call.let_go, c.dev), "closing the card")?
     Sys.free(c.nest.base)
 }
@@ -213,6 +221,7 @@ pub fn Cuda.write(mut c: Cuda, s: Span_, at: u64, bytes: [u8]) needs { Cudas } f
         let _ = c.noted(.Give { at: s.at + at, words: [word_at(bytes, i * 4) for i in 0..bytes.len() / 4] })
         return
     }
+    if bytes.len() > NEST / 2 && c.has_stages()? { c.write_staged(s.at + at, bytes)?; return }
     let i: u64 = 0
     // Through the nest, which has a fixed address.
     while i < bytes.len() {
@@ -220,6 +229,34 @@ pub fn Cuda.write(mut c: Cuda, s: Span_, at: u64, bytes: [u8]) needs { Cudas } f
         let room = c.nest.room(n)
         let _ = Sys.give(room, bytes[i..i + n], std.ffi.CSize.from_u64(n))
         cuda_check(CudaCall.c3(c.call.put, s.at + at + i, room, n), "copying to the card")?
+        i += n
+    }
+}
+/// Sets the two pieces aside, once. False if the driver has no memory to give for them.
+priv fn Cuda.has_stages(mut c: Cuda) -> bool needs { Cudas } fails { GpuFailure } {
+    while c.stages.len() < 2 {
+        let out = c.nest.put<u64>(0)
+        if CudaCall.c2(c.call.pin, out, STAGE) != 0 { return false }
+        let at = peek<u64>(out)
+        let taken = c.moment()?
+        c.stages.push(Stage { at, taken })
+    }
+    true
+}
+/// Large writes, such as weights. A piece is filled while the card takes the other one, so reading a file and copying
+/// to the card overlap, and the driver doesn't have to copy each lot once more. All of `bytes` is out of the caller's
+/// memory on return, and the card does what it is told next only after it has them.
+priv fn Cuda.write_staged(mut c: Cuda, to: u64, bytes: [u8]) needs { Cudas } fails { GpuFailure } {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let n = std.num.min(bytes.len() - i, STAGE)
+        let turn = c.turn
+        let s = c.stages[turn]
+        c.wait_for(s.taken)?
+        let _ = Sys.give(s.at, bytes[i..i + n], std.ffi.CSize.from_u64(n))
+        cuda_check(CudaCall.c4(c.call.put_later, to + i, s.at, n, 0), "copying to the card")?
+        c.set_moment(s.taken)?
+        c.turn = 1 - turn
         i += n
     }
 }

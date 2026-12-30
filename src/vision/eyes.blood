@@ -418,10 +418,16 @@ pub const PICTURED: u32 = 0x80000000
 /// How many numbers of pictures to keep, 512 MB of them. Older pictures are looked at again when needed.
 priv const KEPT_NUMBERS: u64 = 134217728
 
+/// What is known of a picture file that came before: the size it was brought to, and its mark. So one that comes back with the next
+/// request needn't be decoded and brought to size again.
+pub struct Still { pub file: [u8; 32], pub wide: u64, pub high: u64, pub mark: [u8; 32] }
+/// How many picture files to know.
+priv const STILLS: u64 = 256
+
 /// What is known of one picture. `vectors` is empty until it was looked at, and again once it's too old.
 pub struct Page { pub mark: [u8; 32], pub vectors: Vec<f32> = [], pub used: u64 = 0 }
 /// The pictures seen so far, and what is known of the last videos. `most` is how many numbers it keeps.
-pub struct Album { pub pages: Vec<Page> = [], pub films: Vec<Known> = [], pub clock: u64 = 0, pub most: u64 = KEPT_NUMBERS }
+pub struct Album { pub pages: Vec<Page> = [], pub films: Vec<Known> = [], pub stills: Vec<Still> = [], pub clock: u64 = 0, pub most: u64 = KEPT_NUMBERS }
 
 /// The number of a picture, the same one each time.
 pub fn Album.page(mut a: Album, p: Shown) -> u64 fails { BadChat } {
@@ -465,8 +471,19 @@ pub fn Album.piece(a: Album, id: u32, width: u64, mut x: Vec<f32>) {
 }
 
 /// Something of a request to look at: a picture, or a video with all its pairs of frames. `times` says for each
-/// pair when it is, and is empty for a picture. `film` is the video's file.
-pub struct Scene { pub shown: Vec<Shown>, pub times: Vec<str> = [], pub film: Vec<u8> = [] }
+/// pair when it is, and is empty for a picture. `film` is the video's file, and `still` the picture's, if `Eyes.still` made this.
+pub struct Scene { pub shown: Vec<Shown>, pub times: Vec<str> = [], pub film: Vec<u8> = [], pub still: Vec<u8> = [] }
+
+/// The same as `show`, unless this file was seen before. Then its pixels stay out, and `Scene.unpack` gets them if they are needed
+/// after all.
+pub fn Eyes.still(e: Eyes, mut a: Album, move file: Vec<u8>) -> Scene fails { BadChat } {
+    let of = std.crypto.sha256(file)
+    for k in a.stills { if k.file == of { return Scene { shown: [Shown { wide: k.wide, high: k.high, rgb: [], mark: k.mark }], still: move file } } }
+    let shown = e.show(file)?
+    if a.stills.len() >= STILLS { a.stills = a.stills.slice(1, a.stills.len()) }
+    a.stills.push(Still { file: of, wide: shown.wide, high: shown.high, mark: shown.mark })
+    Scene { shown: [move shown], still: move file }
+}
 
 /// Stands for picture or video `n` of a request in the text of a prompt. Unicode has set this character aside
 /// for a program's own use.

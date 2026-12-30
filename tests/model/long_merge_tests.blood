@@ -1,0 +1,91 @@
+/// Long pieces are joined with a heap. It has to give exactly the tokens that going over all parts for every join
+/// gave, which is written out here.
+namespace blama
+
+priv fn merged(v: Vocab, b: [u8]) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for i in 0..b.len() { if v.find(b[i..i + 1]) is .Some(id) { ids.push(id) } }
+    while ids.len() > 1 {
+        let best: u64 = std.u64.MAX
+        let spot: u64 = 0
+        for i in 0..ids.len() - 1 {
+            let key = (ids[i].to_u64() << 32) | ids[i + 1].to_u64()
+            if v.merges.get_cloned(key) is .Some(m) { if m < best { best = m; spot = i } }
+        }
+        if best == std.u64.MAX { break }
+        ids[spot] = (best & 0xffff_ffff).to_u32()
+        let _ = ids.remove(spot + 1) ?? 0
+    }
+    ids
+}
+
+priv fn scored(v: Vocab, b: [u8]) -> Vec<u32> {
+    let cuts: Vec<u64> = [i for i in 0..b.len() + 1]
+    loop {
+        let best: f32 = std.f32.NEG_INFINITY
+        let spot: u64 = 0
+        let i: u64 = 0
+        while i + 2 < cuts.len() {
+            if v.find(b[cuts[i]..cuts[i + 2]]) is .Some(id) {
+                if v.score[id.to_u64()] > best { best = v.score[id.to_u64()]; spot = i + 1 }
+            }
+            i += 1
+        }
+        if spot == 0 { break }
+        let _ = cuts.remove(spot) ?? 0
+    }
+    let out: Vec<u32> = []
+    for i in 0..cuts.len() - 1 {
+        let part = b[cuts[i]..cuts[i + 1]]
+        match v.find(part) {
+            .Some(id) => out.push(id),
+            .None => for byte in part { if v.find([0u8, byte]) is .Some(id) { out.push(id) } },
+        }
+    }
+    out
+}
+
+priv fn empty(cut: Cut) -> Vocab {
+    Vocab { cut, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], marks: Marks.of([], []), stops: Set.new(), bos: .None, space_first: false, whole_words: false }
+}
+
+priv fn letters_of(mut seed: u64, long: u64, kinds: u64) -> str {
+    let s = ""
+    for _i in 0..long { seed = random_step(seed); s.push(["a", "b", "c"][(seed >> 13) % kinds]) }
+    s
+}
+
+test "a long run is merged as it was when every join went over all of it" {
+    let seed: u64 = 11
+    for round in 0..300u64 {
+        let v = empty(.Gpt2)
+        for (i, c) in [(0u32, "a"), (1u32, "b"), (2u32, "c")] { let _ = v.ids.insert(std.slice.to_vec(std.bytes.of_str(c).view_of()), i) }
+        // Some pairs of up to twelve ids, with ranks that often tie.
+        for _k in 0..60 {
+            seed = random_step(seed)
+            let (a, b, id, rank) = ((seed >> 7) % 12, (seed >> 17) % 12, (seed >> 27) % 12, (seed >> 37) % 6)
+            let _ = v.merges.insert(a << 32 | b, rank << 32 | id)
+        }
+        seed = random_step(seed)
+        let s = letters_of(mut seed, 60 + (seed >> 11) % 300, 1 + round % 3)
+        assert v.encode(s, false) == merged(v, s)
+    }
+}
+
+test "a long text is joined by score as it was when every join went over all of it" {
+    let seed: u64 = 23
+    for round in 0..300u64 {
+        let v = empty(.Spm)
+        let words: Vec<Vec<u8>> = [std.slice.to_vec(std.bytes.of_str(w).view_of()) for w in ["a", "b", "c", "aa", "ab", "ba", "bb", "ca", "aaa", "aab", "aba", "abab", "bcb", "aaaa", "ccc", "abca"]]
+        // Few scores, so that many tie, and the odd ones: both zeros and what can never win.
+        let scores: [f32; 8] = [0.0, -0.0, -1.5, -2.5, -2.5, 3.0, std.f32.NEG_INFINITY, -100.0]
+        for i in 0..words.len() {
+            seed = random_step(seed)
+            v.score.push(scores[(seed >> 19) % 8])
+            if i < 3 || (seed >> 31) % 4 != 0 { let _ = v.ids.insert(words[i].clone(), i.to_u32()) }
+        }
+        seed = random_step(seed)
+        let s = letters_of(mut seed, 60 + (seed >> 11) % 300, 1 + round % 3)
+        assert v.encode(s, false) == scored(v, s)
+    }
+}
