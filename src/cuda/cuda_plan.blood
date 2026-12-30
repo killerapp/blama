@@ -216,6 +216,21 @@ pub fn gated_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, g: ich
     c
 }
 
+/// The same with groups of `g` that take the vectors apart into halves of 4 bits. The right answers are the same.
+pub fn planes_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, g: ichor.Group, gated: bool = false) -> CudaCase {
+    let c = if gated { gated_case(rows, cols, count, rounds, g) } else { weigh_case(rows, cols, count, rounds, .Some(.Read(g))) }
+    let taken: Vec<u8> = []
+    // `weigh_case` repeats up to 8 vectors, so only those are taken apart.
+    let all = if c.given[2] is .Words(w) { w } else { [] }
+    let few = std.num.min(all.len(), 8 * cols / 4)
+    for i in 0..few { for up: u32 in 0..4 { taken.push((all[i] >> (up * 8)).to_u8()) } }
+    c.given[2] = .Words(repeated(words_in(ichor.planes_of(taken)), (all.len() + few - 1) / few))
+    let name = c.program.name.clone()
+    c.program = ichor.read_program(cols, rounds, g, false, if gated { .Gated } else { .None }, true)
+    c.program.name = "$name, 4 bits at a time"
+    c
+}
+
 /// The same with large groups, and those next to each other doing other rows for the same vectors.
 pub fn turned_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8) -> CudaCase {
     let c = weigh_case(rows, cols, count, rounds, .Some(.Read(ichor.LARGE)))
@@ -239,6 +254,7 @@ pub fn weigh_cases() -> Vec<CudaCase> {
         for count: u64 in [1u64, 16, 32, 40] { all.push(weigh_case(40, 768, count, rounds)) }
         for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] { all.push(weigh_case(g.rows() + 10, 768, g.vectors() + 3, rounds, .Some(.Read(g)))) }
         for g in [ichor.SMALL, ichor.LARGE] { all.push(gated_case(g.rows() + 32, 768, g.vectors() + 3, rounds, g)) }
+        for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] { for gated in [false, true] { all.push(planes_case(g.rows() + 32, 768, g.vectors() + 3, rounds, g, gated)) } }
         // More columns than the most parts, so that every warp takes several turns.
         for s in one_token_sheets() { all.push(weigh_case(s.rows() + 10, 8448, 1, rounds, .Some(.Few(s)))) }
     }
@@ -247,7 +263,7 @@ pub fn weigh_cases() -> Vec<CudaCase> {
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 35
+pub const WEIGH_TIMINGS: u64 = 42
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
@@ -278,6 +294,12 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         27 => weigh_case(rows, cols, 195, one, .Some(.Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }))), 28 => weigh_case(rows, cols, 195, one),
         // With the gate in the same step. Compare with cases 0 and 19.
         29 => gated_case(rows, cols, 2048, one, ichor.LARGE), 30 => gated_case(rows, cols, 1024, one, ichor.LARGE),
+        // Four bits at a time. The large groups run out of registers a little. Compare 36 with 0, 37 with 6, 38 with
+        // 29, 39 with 35, 40 with 19, and 41 with 24.
+        35 => gated_case(rows, cols, 2048, one, ichor.MIDDLE),
+        36 => planes_case(rows, cols, 2048, one, ichor.LARGE), 37 => planes_case(rows, cols, 2048, one, ichor.MIDDLE),
+        38 => planes_case(rows, cols, 2048, one, ichor.LARGE, true), 39 => planes_case(rows, cols, 2048, one, ichor.MIDDLE, true),
+        40 => planes_case(rows, cols, 1024, one, ichor.MIDDLE), 41 => planes_case(rows, cols, 128, one, ichor.MIDDLE),
         // One token in other shapes. Compare with case 9.
         _ => weigh_case(rows, cols, 1, one, .Some(.Few(one_token_sheets()[nth - 31]))),
     }

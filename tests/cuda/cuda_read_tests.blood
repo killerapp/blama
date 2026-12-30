@@ -224,6 +224,8 @@ test "write the programs down for NVIDIA's assembler" {
         for (name, rounds) in [("0", ichor.Bytes8.Blocks(0)), ("1", .Blocks(1)), ("2", .Blocks(2)), ("token", .Token)] {
             for (size, g) in [("large", ichor.LARGE), ("middle", ichor.MIDDLE), ("small", ichor.SMALL)] { for cols: u64 in [4096u64, 6656, 19968] {
                 std.sys.write_text("$to/$size-$name-$cols.ptx", ichor.read_program(cols, rounds, g).text)?
+                std.sys.write_text("$to/$size-$name-$cols-planes.ptx", ichor.read_program(cols, rounds, g, false, .None, true).text)?
+                if cols == 6656 { for (kind, pairs) in [("apart", ichor.Pairs.Apart), ("gated", .Gated)] { std.sys.write_text("$to/$size-$name-$kind-planes.ptx", ichor.read_program(cols, rounds, g, false, pairs, true).text)? } }
                 if cols == 6656 { for (kind, pairs) in [("apart", ichor.Pairs.Apart), ("gated", .Gated)] { std.sys.write_text("$to/$size-$name-$kind.ptx", ichor.read_program(cols, rounds, g, false, pairs).text)? } }
             } }
             for count: u64 in [1u64, 16, 32, 64] {
@@ -242,11 +244,11 @@ test "write the programs down for NVIDIA's assembler" {
 }
 
 /// The results of all rows in groups of `w`, as they lie in memory.
-priv fn Sample.bits(s: Sample, w: ichor.Weigh, rounds: ichor.Bytes8 = .Blocks(1), pairs: ichor.Pairs = .None) -> Vec<u32> fails { Fault } {
+priv fn Sample.bits(s: Sample, w: ichor.Weigh, rounds: ichor.Bytes8 = .Blocks(1), pairs: ichor.Pairs = .None, planes: bool = false) -> Vec<u32> fails { Fault } {
     let p = ichor.launch_of(w, s.rows, s.count)
-    let program = p.weigh.program(s.cols, rounds, pairs)
+    let program = if planes && w is .Read(g) { ichor.read_program(s.cols, rounds, g, false, pairs, true) } else { p.weigh.program(s.cols, rounds, pairs) }
     let c = PtxCard.new(program.text.clone())?
-    let given: Vec<u64> = [c.give(s.weights), c.give_floats(s.scales), c.give(s.rounded.vectors), c.give_floats(s.rounded.about), c.give_words(some(s.rounded.apart)), c.give_words(some(s.rounded.columns))]
+    let given: Vec<u64> = [c.give(s.weights), c.give_floats(s.scales), c.give(if planes { ichor.planes_of(s.rounded.vectors) } else { s.rounded.vectors.clone() }), c.give_floats(s.rounded.about), c.give_words(some(s.rounded.apart)), c.give_words(some(s.rounded.columns))]
     let out = c.room(s.rows * s.count * 4)
     given.push(out)
     for n in p.counts(s.rows, s.count) { given.push(n.to_u64()) }
@@ -289,5 +291,66 @@ test "sheets and groups give the same bits, so a plan may pick the quicker one" 
     }
     for (count, is_few) in [(96u64, true), (97, false), (128, false), (129, true), (160, true), (161, false), (199, false)] {
         assert (ichor.weigh_plan(39936, count, 128, 101376, .Blocks(1))[0].weigh is .Few(_)) == is_few
+    }
+}
+
+test "a vector taken apart is still the same numbers" {
+    let bytes: Vec<u8> = []
+    for i: u64 in 0..512 { bytes.push(((i * 7 + i / 256 * 3) % 256).to_u8()) }
+    let planes = ichor.planes_of(bytes)
+    let seen: Vec<bool> = Vec.filled(256, false)
+    for block: u64 in 0..2 { for c: u64 in 0..256 {
+        let (at, up) = ichor.nibble_of(c)
+        seen[at * 2 + up / 4] = true
+        let (high, low) = (planes[block * 256 + at].to_u64() >> up & 15, planes[block * 256 + 128 + at].to_u64() >> up & 15)
+        assert high * 16 + low == bytes[block * 256 + ichor.place_of(c)].to_u64()
+    } }
+    for x in seen { assert x }
+}
+
+test "four bits at a time give the same bits as eight" {
+    for rounds in ALL_ROUNDS { for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] { for pairs in [ichor.Pairs.None, .Apart, .Gated] {
+        // Neither rows nor vectors fill their groups.
+        let s = weigh_sample(g.rows() + 32, 768, g.vectors() + 3, rounds, 41)
+        assert s.bits(.Read(g), rounds, pairs, true)? == s.bits(.Read(g), rounds, pairs)?
+    } } }
+}
+
+test "four bits at a time give the same bits for any number of blocks" {
+    for blocks: u64 in [1u64, 2, 4, 5, 6, 7] {
+        let s = weigh_sample(64, blocks * 256, 70, .Blocks(1), blocks)
+        assert s.bits(.Read(ichor.SMALL), .Blocks(1), .None, true)? == s.bits(.Read(ichor.SMALL))?
+    }
+}
+
+test "four bits at a time give the same bits for 97 vectors" {
+    let s = weigh_sample(160, 512, 97, .Blocks(1), 97)
+    for pairs in [ichor.Pairs.None, .Apart, .Gated] {
+        let want = s.bits(.Read(ichor.LARGE), .Blocks(1), pairs)?
+        for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] { assert s.bits(.Read(g), .Blocks(1), pairs, true)? == want }
+    }
+}
+
+test "four bits at a time give the same bits for 128 vectors" {
+    let s = weigh_sample(160, 512, 128, .Blocks(1), 128)
+    for pairs in [ichor.Pairs.None, .Apart, .Gated] {
+        let want = s.bits(.Read(ichor.LARGE), .Blocks(1), pairs)?
+        for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] { assert s.bits(.Read(g), .Blocks(1), pairs, true)? == want }
+    }
+}
+
+test "four bits at a time give the same bits for 195 vectors" {
+    let s = weigh_sample(160, 512, 195, .Blocks(1), 195)
+    for pairs in [ichor.Pairs.None, .Apart, .Gated] {
+        let want = s.bits(.Read(ichor.LARGE), .Blocks(1), pairs)?
+        for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] { assert s.bits(.Read(g), .Blocks(1), pairs, true)? == want }
+    }
+}
+
+test "four bits at a time give the same bits for 1024 vectors" {
+    let s = weigh_sample(160, 512, 1024, .Blocks(1), 1024)
+    for pairs in [ichor.Pairs.None, .Apart, .Gated] {
+        let want = s.bits(.Read(ichor.LARGE), .Blocks(1), pairs)?
+        for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] { assert s.bits(.Read(g), .Blocks(1), pairs, true)? == want }
     }
 }
