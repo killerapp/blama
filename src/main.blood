@@ -118,7 +118,13 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, ichor.Native, ich
         else if a == "-p" { prompt = v }
         else if a == "-f" { prompt = std.sys.Fs.read_text(v)? }
         else if a == "-n" || a == "--predict" || a == "--n-predict" { if !v.starts_with("-") { limit = .Some(std.num.parse_u64(v)?) } else if v != "-1" { fail BadUse { why: "$a needs a number, or -1 for as many as usual" } } }
-        else if a == "-t" { threads = v }
+        else if a == "-t" {
+            // llama.cpp takes what begins with a number, and stops at anything else.
+            let n = v.trim()
+            let from: u64 = if n.starts_with("-") || n.starts_with("+") { 1 } else { 0 }
+            if n.len() <= from || n.byte(from) < '0' || n.byte(from) > '9' { fail BadUse { why: "-t needs a number of threads; --temp is the temperature" } }
+            threads = v
+        }
         else if a == "--temp" || a == "--temperature" { how.temperature = .Some(std.num.parse_f64(v)?) }
         else if a == "--top-k" { how.top_k = .Some(std.num.parse_i64(v)?) }
         else if a == "--min-p" { how.min_p = .Some(std.num.parse_f64(v)?) }

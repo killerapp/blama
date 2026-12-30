@@ -167,7 +167,7 @@ if __name__ == '__main__':
         one, again, other, broken, far, two, odd, claude = served([blama, at('text.gguf'), *see, *options, '--serve'], talk)
         check('API: the same picture is read once', one[0] == 200 and one[:2] == again[:2] and one[2] == 0 and again[2] > 4)
         check('API: another picture is read anew', other[0] == 200 and other[2] < again[2])
-        check('API: refuses damaged and distant pictures', broken[0] == far[0] == 400, f' ({broken[1]}; {far[1]})')
+        check('API: refuses damaged and distant pictures', broken[0] == 500 and far[0] == 400, f' ({broken[1]}; {far[1]})')
         # The first picture has 4 pieces, the second 30, and each a token before and after.
         check('API: two pictures in one message', two[0] == 200 and one[3] - 6 == other[3] - 32 == two[3] - 38)
         check('API: a mark in the text is no picture', odd[0] == 200 and odd[3] < one[3] + 20)
@@ -175,7 +175,7 @@ if __name__ == '__main__':
         first, _, back, both, broken, _ = served([blama, at('text.gguf'), *see, *options, '--serve'], watch)
         check('API: a video gives the same reply when it comes back', first[0] == 200 and first[:2] == back[:2])
         check('API: a video and a picture in one message', both[0] == 200 and both[3] == first[3] + 6)
-        check('API: refuses a damaged video', broken[0] == 400, f' ({broken[1]})')
+        check('API: refuses a damaged video', broken[0] == 500, f' ({broken[1]})')
         blind = served([blama, at('text.gguf'), *options, '--serve'], lambda port: ask(port, url(0)))
         check('API: says how to see', blind[0] == 400 and '--mmproj' in blind[1])
         if llama:

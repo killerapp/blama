@@ -8,12 +8,13 @@ Speeds here were measured on one RTX 4090 with Muse Glimmer 1.5, each on the bui
 
 ### Changed
 
-- **`-t` is now the number of threads, as in llama.cpp, and no longer the temperature.** It changes nothing, and blama says so. A command that used `-t 0.8` for the temperature needs `--temp 0.8`.
+- **`-t` is now the number of threads, as in llama.cpp, and no longer the temperature.** It changes nothing, and blama says so. A command that used `-t 0.8` for the temperature needs `--temp 0.8`. A `-t` that isn't a number is an error.
 
 ### Fixed
 
 - Every chat completion has an id of its own, instead of all being `chatcmpl-blama`.
 - A video or picture that turns out bad partway through a prompt fails only that request, with llama-server's `server_error`. It was reported as a failure of the graphics card, and the conversation was forgotten.
+- A picture or video that can't be opened gets 500, as from llama-server, and not 400. One that was sent before is opened again before the answer begins.
 
 ## 0.1.4, 30 December 2026
 

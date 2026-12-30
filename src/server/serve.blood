@@ -425,7 +425,8 @@ priv fn Seat.take_in(mut s: Seat, q: Request) -> (Vec<u32>, Vec<Framed>, Vec<Sce
         for u in q.sent {
             let what = if u.film { "video" } else { "image" }
             let file = if u.bare { unpack_base64(u.text, what)? } else { unpack_url(u.text, what)? }
-            scenes.push(if u.film { e.film(mut s.model, move file)? } else { e.still(mut s.model.pictures, move file)? })
+            let scene = try { if u.film { e.film(mut s.model, move file)? } else { e.still(mut s.model.pictures, move file)? } } catch { BadChat { why } => fail BadChat { why, broken: true } }
+            scenes.push(move scene)
         }
     }
     let (ids, looks) = s.model.encode(q.prompt, scenes)?
@@ -437,6 +438,14 @@ priv fn Seat.take_in(mut s: Seat, q: Request) -> (Vec<u32>, Vec<Framed>, Vec<Sce
 priv fn Reply.new(mut s: Seat, ask: Ask, how: Manner, odds: Option<u64>, move q: Request, now: u64, stamp: u64) -> Reply needs { std.sys.Process, std.sys.Fs } fails { BadChat } {
     let taste = how.taste(s.taste, s.lucky, random_step(now))?
     let (ids, looks, scenes) = s.take_in(q)?
+    // A file that was seen before comes without its pixels. Those that will be looked at are unpacked now, so that a bad one
+    // fails before the answer has begun.
+    if s.eyes is .Some(e) {
+        for l in looks {
+            if s.model.pictures.has(l.page) || scenes[l.scene].shown[l.nth].rgb.len() > 0 { continue }
+            scenes[l.scene].unpack(e) catch { BadChat { why } => fail BadChat { why, broken: true } }
+        }
+    }
     let usage = if ask.stream_options is .Some(o) { o.include_usage ?? false } else { false }
     let names: Vec<str> = []
     for t in q.tools { names.push(t.name.clone()) }
@@ -790,8 +799,10 @@ pub layer ChatApp(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, name: 
                     tx.push_bytes(std.bytes.of_str(BEGINNING))
                     return .StartSse { config: http.SseConfig { max_queue_bytes: 1 << 26 } }
                 }
-                .Err(BadChat { why }) => {
-                    http.write_response(mut tx, if voice == .Claude { returned(400, "invalid_request_error", why) } else { refusal(400, "invalid_request", why) }, date, close, .Full)
+                .Err(BadChat { why, broken }) => {
+                    let code: u16 = if broken { 500 } else { 400 }
+                    let refused = if voice == .Claude { returned(code, if broken { "api_error" } else { "invalid_request_error" }, why) } else { refusal(code, if broken { "server_error" } else { "invalid_request" }, why) }
+                    http.write_response(mut tx, refused, date, close, .Full)
                     return .Respond
                 }
             }

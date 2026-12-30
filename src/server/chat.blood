@@ -1,7 +1,8 @@
 namespace blama
 
 /// The conversation can't be laid out for this model.
-pub struct BadChat { pub why: str }
+/// `broken` is for a picture or video that arrived and then couldn't be opened, which llama-server calls its own failure (500) and not the request's (400).
+pub struct BadChat { pub why: str, pub broken: bool = false }
 
 /// One message of a conversation.
 pub struct Turn {
