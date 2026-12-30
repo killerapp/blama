@@ -4,7 +4,7 @@ namespace ichor
 // round.blood.
 
 /// The weight step's programs on the card.
-pub struct Weighers { priv rounds: Bytes8, priv weigh: Vec<(u64, Weigh, Kernel)>, priv round: Vec<(Rounding, Kernel)> }
+pub struct Weighers { priv rounds: Bytes8, priv weigh: Vec<(u64, Plane, Weigh, Kernel)>, priv round: Vec<(Rounding, Kernel)> }
 
 /// A program that gets vectors of `cols` numbers ready, and whether they go through the feed-forward gate on the way.
 @derive(Copy, Eq)
@@ -20,23 +20,23 @@ priv fn steps8(n: u64, rounds: Bytes8) -> Vec<Step8> {
     if rounds != .Token && n <= READIED { [.Ready(if n <= 16 { 16 } else { READIED })] } else if rounds.kept() > 0 { [.Vote, .Round] } else { [.Round] }
 }
 
-/// The programs that `weigh_plan` asks for with matrices of these columns and rows and any number of vectors up to
-/// 2,048, each with its columns.
-pub fn weighs_for(all: [(u64, u64)], cores: u64, shared: u64, rounds: Bytes8) -> Vec<(u64, Weigh)> {
-    let have: Vec<(u64, Weigh)> = []
-    for (cols, rows) in all { for n: u64 in 1..2049 {
-        for p in weigh_plan(rows, n, cores, shared, rounds) { if !have.contains((cols, p.weigh)) { have.push((cols, p.weigh)) } }
+/// The programs that `weigh_plan` asks for with matrices of these columns, rows and planes and any number of vectors up to
+/// 2,048, each with its columns and plane.
+pub fn weighs_for(all: [(u64, u64, Plane)], cores: u64, shared: u64, rounds: Bytes8) -> Vec<(u64, Plane, Weigh)> {
+    let have: Vec<(u64, Plane, Weigh)> = []
+    for (cols, rows, plane) in all { for n: u64 in 1..2049 {
+        for p in weigh_plan(rows, n, cores, shared, rounds) { if !have.contains((cols, plane, p.weigh)) { have.push((cols, plane, p.weigh)) } }
     } }
     have
 }
 
-/// Has the programs compiled for matrices of these columns and rows, with vectors rounded by `rounds`. Vectors of `gated`
+/// Has the programs compiled for matrices of these columns, rows and planes, with vectors rounded by `rounds`. Vectors of `gated`
 /// numbers can go through the feed-forward gate on the way.
-pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64)>, gated: u64, rounds: Bytes8) -> Weighers needs { Cudas } fails { GpuFailure } {
+pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64, Plane)>, gated: u64, rounds: Bytes8) -> Weighers needs { Cudas } fails { GpuFailure } {
     let w = Weighers { rounds, weigh: [], round: [] }
-    for (cols, weigh) in weighs_for(all, c.cores, c.shared, w.rounds) { w.weigh.push((cols, weigh, c.load(weigh.program(cols, w.rounds))?)) }
+    for (cols, plane, weigh) in weighs_for(all, c.cores, c.shared, w.rounds) { w.weigh.push((cols, plane, weigh, c.load(weigh.program(cols, w.rounds, plane))?)) }
     let seen: Vec<(u64, bool)> = []
-    for (cols, _) in all { for gate in [false, true] {
+    for (cols, _, _) in all { for gate in [false, true] {
         if seen.contains((cols, gate)) || (gate && cols != gated) { continue }
         seen.push((cols, gate))
         let steps: Vec<Step8> = []
@@ -95,9 +95,9 @@ pub fn Cuda.weigh(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, y: u
     }
     for p in weigh_plan(j.rows, n, c.cores, c.shared, w.rounds) {
         let found = false
-        for (cols, weigh, kernel) in w.weigh {
-            if cols != j.cols || weigh != p.weigh { continue }
-            c.run(kernel, [j.weights(), j.scales(), to.vectors, to.about, to.apart, to.columns, y], p.counts(j.rows, n), p.x, p.y)?
+        for (cols, plane, weigh, kernel) in w.weigh {
+            if cols != j.cols || plane != j.plane || weigh != p.weigh { continue }
+            c.run(kernel, [j.weights(), j.scales(), to.vectors, to.about, to.apart, to.columns, y], p.counts(j.rows, n, j.plane, j.least), p.x, p.y)?
             found = true
         }
         if !found { fail GpuFailure { what: "no program for ${j.cols} columns and $n vectors" } }

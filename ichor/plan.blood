@@ -8,17 +8,20 @@ namespace ichor
 @derive(Copy, Eq)
 pub enum Weigh { Few(Sheet), Read(Group) }
 
-pub fn Weigh.program(w: Weigh, cols: u64, rounds: Bytes8) -> Program {
-    match w { .Few(s) => few_program(cols, rounds, s), .Read(g) => read_program(cols, rounds, g) }
+pub fn Weigh.program(w: Weigh, cols: u64, rounds: Bytes8, plane: Plane = .Floats) -> Program {
+    match w { .Few(s) => few_program(cols, rounds, s, plane), .Read(g) => read_program(cols, rounds, g, false, plane) }
 }
 
 /// `x` by `y` groups of a program, for rows `from` to `to`.
 @derive(Copy)
 pub struct Launch { pub weigh: Weigh, pub from: u64, pub to: u64, pub x: u64, pub y: u64 }
 
-/// The counts that a program takes. All take the same addresses: weights, scales, vectors, about, apart, columns, results.
-pub fn Launch.counts(p: Launch, rows: u64, count: u64) -> Vec<u32> {
-    match p.weigh { .Few(_) => [rows.to_u32(), count.to_u32()], .Read(_) => [rows.to_u32(), p.from.to_u32(), p.to.to_u32(), count.to_u32()] }
+/// The counts that a program takes. All take the same addresses: weights, scales, vectors, about, apart, columns, results. The last count is
+/// `least`, for programs that take a `.Word` plane.
+pub fn Launch.counts(p: Launch, rows: u64, count: u64, plane: Plane = .Floats, least: u32 = 0) -> Vec<u32> {
+    let all: Vec<u32> = match p.weigh { .Few(_) => [rows.to_u32(), count.to_u32()], .Read(_) => [rows.to_u32(), p.from.to_u32(), p.to.to_u32(), count.to_u32()] }
+    if plane == .Word { all.push(least) }
+    all
 }
 
 /// How many vectors there has to be room for in a batch of `count`. A group reads all it could make results of, though

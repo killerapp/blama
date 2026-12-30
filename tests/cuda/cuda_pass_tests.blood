@@ -36,10 +36,11 @@ priv fn next(mut at: u64, rows: u64, cols: u64) -> ichor.Tensor {
     t
 }
 
-/// A Glimmer of three layers with random weights, and a window of 9 tokens in the first and last.
-pub fn small_glimmer() -> (Model, Vec<u8>) {
+/// A Glimmer of three layers with random weights, and a window of 9 tokens in the first and last. Its scales fit in words on the card, as those
+/// of Meta's file do, unless `floats`.
+pub fn small_glimmer(floats: bool = false) -> (Model, Vec<u8>) {
     let (width, hidden, words, seed): (u64, u64, u64, u64) = (256, 512, 512, 21)
-    let d = even_weights(8192 * 144, mut seed)
+    let d = even_weights(8192 * 144, mut seed, !floats)
     seed = 21
     let at: u64 = 0
     let shape = Shape { family: .MuseGlimmer, layers: 3, width, hidden, heads: 4, kv_heads: 2, head: 128, words, train_ctx: 8192, eps: 1e-5, window: 9, logit_scale: 0.5, logit_cap: 30.0 }
@@ -87,11 +88,12 @@ priv fn Model.bend_all(mut m: Model) {
 
 /// Glimmer on the paper card beside one on the processor.
 pub struct Pair { pub m: Model, pub d: Vec<u8>, pub g: CudaModel, pub f: Follower, pub mem: Memory }
-pub fn Pair.new(bent: bool = false) -> Pair needs { ichor.Cudas, std.test.Asserts } fails { Fault, ichor.GpuFailure } {
-    let (m, d) = small_glimmer()
+pub fn Pair.new(bent: bool = false, floats: bool = false) -> Pair needs { ichor.Cudas, std.test.Asserts } fails { Fault, ichor.GpuFailure } {
+    let (m, d) = small_glimmer(floats)
     if bent { m.bend_all() }
     assert not_for_cuda(m, d) is .None
     let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 32, false, .Blocks(1))?
+    for y in g.layers { assert y.feeds.plane == if floats { .Floats } else { .Word } }
     // Little enough room in layers with a window that what they remember has to move.
     g.talks[0].past.forget.most = 40
     let f = Follower.new()?
@@ -121,6 +123,17 @@ priv fn alike(got: Vec<f32>, want: Vec<f32>) needs { std.test.Asserts } {
     let off = off_on_average(got, want)
     dbg("off by $off")
     assert off < 0.06
+}
+
+test "a pass gives the processor's scores with weights whose scales take two floats" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let p = Pair.new(false, true)?
+        for (n, start) in [(20u64, 0u64), (1, 20)] {
+            let ids = some_words(start, n)
+            let got = p.on_card(ids, start, false, false)?
+            alike(got, p.m.read(p.d, mut p.mem, ids, false, [])?)
+        }
+    } }
 }
 
 test "a pass on the paper NVIDIA card gives the processor's scores" {

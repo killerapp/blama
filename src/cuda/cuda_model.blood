@@ -1,15 +1,32 @@
 namespace blama
 
-/// What takes weights apart into those planes: a program, and room on the card for `WEIGHTS_AT_ONCE` blocks.
+/// What takes weights apart into those planes: a program for each `Plane`, and room on the card for `WEIGHTS_AT_ONCE` blocks.
 @derive(Copy)
-pub struct Splitter { pub kernel: ichor.Kernel, pub room: ichor.Span_ }
+pub struct Splitter { pub floats: ichor.Kernel, pub words: ichor.Kernel, pub room: ichor.Span_ }
 priv const WEIGHTS_AT_ONCE: u64 = 262144
-pub fn splitter(mut c: ichor.Cuda) -> Splitter needs { ichor.Cudas } fails { ichor.GpuFailure } { Splitter { kernel: c.load(ichor.split_program())?, room: c.span(WEIGHTS_AT_ONCE * 144)? } }
+pub fn splitter(mut c: ichor.Cuda) -> Splitter needs { ichor.Cudas } fails { ichor.GpuFailure } { Splitter { floats: c.load(ichor.split_program())?, words: c.load(ichor.split_program(.Word))?, room: c.span(WEIGHTS_AT_ONCE * 144)? } }
 /// Gives the room back once all weights are there.
-pub fn drop_splitter(mut c: ichor.Cuda, s: Splitter) needs { ichor.Cudas } fails { ichor.GpuFailure } { c.unload(s.kernel)?; c.drop_span(s.room)? }
+pub fn drop_splitter(mut c: ichor.Cuda, s: Splitter) needs { ichor.Cudas } fails { ichor.GpuFailure } { c.unload(s.floats)?; c.unload(s.words)?; c.drop_span(s.room)? }
 
 /// Whether a matrix can be used there: Q4_K, with a scale and an offset for whole blocks.
 pub fn joins(d: [u8], t: ichor.Tensor) -> bool { t.kind == .Q4_K && t.cols % 256 == 0 && flat(d, t) }
+
+/// The scale of the block at `at` and what to take off, as the bits of floats.
+@inline pub fn scales_of(d: [u8], at: u64) -> (u32, u32) {
+    ((half(d, at) * (word(d, at + 4) & 63).to_f32()).to_bits(), (half(d, at + 2) * (word(d, at + 8) & 63).to_f32()).to_bits())
+}
+
+/// What the words of a `.Word` plane for `parts` count from, or nothing if a block wouldn't fit in a word. All matrices of Meta's INT4 Glimmer
+/// 1.5 fit.
+pub fn least_for(d: [u8], parts: [ichor.Tensor]) -> Option<u32> {
+    let least: u32 = 0xffffffff
+    for t in parts { for i in 0..t.size() / 144 { least = std.num.min(least, scales_of(d, t.at + i * 144).0) } }
+    for t in parts { for i in 0..t.size() / 144 {
+        let (scale, less) = scales_of(d, t.at + i * 144)
+        if ichor.word_of(scale, less, least) is .None { return .None }
+    } }
+    .Some(least)
+}
 
 /// Copies `parts` to the card as one matrix.
 pub fn join(mut c: ichor.Cuda, s: Splitter, d: [u8], parts: [ichor.Tensor]) -> ichor.Joined needs { ichor.Cudas } fails { ichor.GpuFailure } {
@@ -20,13 +37,16 @@ pub fn join(mut c: ichor.Cuda, s: Splitter, d: [u8], parts: [ichor.Tensor]) -> i
         rows += t.rows
     }
     let blocks = cols / 256
-    let j = ichor.Joined { span: c.span(rows * blocks * 136)?, cols, rows, first }
+    let (plane, least): (ichor.Plane, u32) = if least_for(d, parts) is .Some(least) { (.Word, least) } else { (.Floats, 0) }
+    let j = ichor.Joined { span: c.span(rows * blocks * (128 + plane.size()))?, cols, rows, first, plane, least }
     for i in 0..parts.len() {
         let (t, done) = (parts[i], 0u64)
         while done < t.rows * blocks {
             let n = std.num.min(t.rows * blocks - done, WEIGHTS_AT_ONCE)
             c.write(s.room, 0, d[t.at + done * 144..t.at + (done + n) * 144])?
-            c.run(s.kernel, [s.room.at, j.weights(), j.scales()], [(j.first[i] * blocks + done).to_u32(), n.to_u32()], (n + 255) / 256, 1)?
+            let counts: Vec<u32> = [(j.first[i] * blocks + done).to_u32(), n.to_u32()]
+            if plane == .Word { counts.push(least) }
+            c.run(if plane == .Word { s.words } else { s.floats }, [s.room.at, j.weights(), j.scales()], counts, (n + 255) / 256, 1)?
             done += n
         }
     }

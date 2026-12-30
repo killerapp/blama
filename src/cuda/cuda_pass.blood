@@ -100,7 +100,7 @@ priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, w
     let out = join(mut c, by, d, [m.out])?
     drop_splitter(mut c, by)?
     let talks: Vec<CudaTalk> = [new_talk(mut c, s, sliding, batch, room, whole)?]
-    let weighers = c.weighers(sizes_of(s), s.hidden, rounds)?
+    let weighers = c.weighers(sizes_of(layers, out), s.hidden, rounds)?
     let lookers = c.lookers(ichor.Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: true, asks: 0, branching: false })?
     c.lookers_ready(mut lookers, rounds)?
     let h = ichor.Heading { head: s.head, keep: false, scaled: true, turned: false, apart: false, eps: s.eps }
@@ -121,15 +121,20 @@ priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, w
     CudaModel { c: ichor.Cuda.on_paper(), shape: s, talks: move talks, now: 0, attic: Attic.new(0), whole, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy: c.load(tidy_program(kv * 2))?, benders: benders(mut c, m, batch)?, merged: true }
 }
 
-/// The columns and rows of every matrix the weight step works on.
-priv fn sizes_of(s: Shape) -> Vec<(u64, u64)> {
-    [(s.width, (s.heads + s.kv_heads) * s.head * 2), (s.heads * s.head, s.width), (s.width, s.hidden * 2), (s.hidden, s.width), (s.width, s.words)]
+/// The columns, rows and planes of every matrix the weight step works on, each once.
+priv fn sizes_of(layers: Vec<Stored>, out: ichor.Joined) -> Vec<(u64, u64, ichor.Plane)> {
+    let all: Vec<(u64, u64, ichor.Plane)> = []
+    for y in layers { for j in [y.looks.clone(), y.o.clone(), y.feeds.clone(), y.down.clone()] {
+        if !all.contains((j.cols, j.rows, j.plane)) { all.push((j.cols, j.rows, j.plane)) }
+    } }
+    if !all.contains((out.cols, out.rows, out.plane)) { all.push((out.cols, out.rows, out.plane)) }
+    all
 }
 
 /// Has the weight step round vectors by `rounds` from now on.
 pub fn CudaModel.round_by(mut g: CudaModel, rounds: ichor.Bytes8) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
-    g.weighers = g.c.weighers(sizes_of(g.shape), g.shape.hidden, rounds)?
+    g.weighers = g.c.weighers(sizes_of(g.layers, g.out), g.shape.hidden, rounds)?
 }
 /// The programs of the weight step, for `use_weighers` to go back to.
 pub fn CudaModel.its_weighers(g: CudaModel) -> ichor.Weighers { g.weighers.clone() }

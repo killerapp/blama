@@ -19,12 +19,16 @@ pub fn Sheet.shares(s: Sheet) -> u64 { if s.parts > 1 { s.down * s.parts * s.wid
 /// All that a warp needs of one block.
 priv struct Held {
     a: [[[Val; 4]; 2]; 2], b: Vec<[[[Val; 4]; 2]; 2]>, scale: [Val; 2], less: [Val; 2], about: Vec<About>
+    /// With a `.Word` plane, what those two are made from.
+    packed: [Val; 2]
     /// The bytes with its rows' weights in each column kept apart, and how far up in them those are.
     apart: [[Val; 2]; 2], up: [Val; 2]
 }
 
 priv struct Few {
-    k: Ptx, s: Sheet, rounds: Bytes8, blocks: i64
+    k: Ptx, s: Sheet, rounds: Bytes8, plane: Plane, blocks: i64
+    /// See `Ptx.unpack`.
+    least: Val, lesser: Val
     /// Where the first block is of the weights and scales of a thread's first row, of its vector in the first eight,
     /// and of what goes with its first vector. The others are at known distances.
     a: Val, scales: Val, b: Val, about: Val, apart: Val
@@ -38,10 +42,16 @@ priv struct Few {
 priv fn Few.load(mut r: Few, block: Val, after: Val) -> Held {
     let a = [[four(mut r.k), four(mut r.k)], [four(mut r.k), four(mut r.k)]]
     let (scale, less, apart): ([Val; 2], [Val; 2], [[Val; 2]; 2]) = ([.Num(0), .Num(0)], [.Num(0), .Num(0)], [[.Num(0), .Num(0)], [.Num(0), .Num(0)]])
-    let (at, at_scales, at_b, at_about) = (r.k.reach(r.a, block, 128), r.k.reach(r.scales, block, 8), r.k.reach(r.b, block, 256), r.k.reach(r.about, block, r.rounds.wide().to_i64()))
+    let packed: [Val; 2] = [.Num(0), .Num(0)]
+    let (at, at_scales, at_b, at_about) = (r.k.reach(r.a, block, 128), r.k.reach(r.scales, block, r.plane.size().to_i64()), r.k.reach(r.b, block, 256), r.k.reach(r.about, block, r.rounds.wide().to_i64()))
     for row: u64 in 0..2 {
         let down = row.to_i64() * 8 * r.blocks
         for half: u64 in 0..2 { r.k.line("ld.global.nc.v4.b32 ${braced(a[half][row])}, ${spot_text(at, down * 128 + half.to_i64() * 64)}") }
+        if r.plane == .Word {
+            packed[row] = r.k.word()
+            r.k.load("ld.global.nc.b32", packed[row], at_scales, down * 4)
+            continue
+        }
         let two = [r.k.real(), r.k.real()]
         r.k.line("ld.global.nc.v2.f32 ${braced(two)}, ${spot_text(at_scales, down * 8)}")
         scale[row] = two[0]
@@ -75,7 +85,7 @@ priv fn Few.load(mut r: Few, block: Val, after: Val) -> Held {
     for i in 0..r.rounds.kept() { up[i] = r.k.words("and.b32", [r.k.words("shr.u32", [r.coming[i], .Num(3)]), .Num(4)]) }
     r.load_columns(after)
     // Nothing here uses what was just asked for, which would make the warp wait.
-    Held { a, b, scale, less, about, apart, up }
+    Held { a, b, scale, less, about, packed, apart, up }
 }
 
 priv fn Few.load_columns(mut r: Few, block: Val) {
@@ -108,21 +118,30 @@ priv fn Few.sum(mut r: Few, h: Held) {
             r.k.tensor(sums[n], a, [b[j % 2 * 2], b[j % 2 * 2 + 1]], if half + j == 0 { was[n] } else { sums[n] })
         }
     } }
-    let less = [r.k.reals("neg.f32", [h.less[0]]), r.k.reals("neg.f32", [h.less[1]])]
+    let (scale, less) = (h.scale, h.less)
+    for row: u64 in 0..2 {
+        if r.plane == .Word {
+            let (up, down) = r.k.unpack(h.packed[row], r.least, r.lesser)
+            scale[row] = up
+            less[row] = down
+        } else { less[row] = r.k.reals("neg.f32", [h.less[row]]) }
+    }
     // Nothing is left to add for the columns kept apart, whose scales are those of their block.
     let rounds: Bytes8 = if r.rounds == .Token { .Token } else { .Blocks(0) }
-    for n in 0..r.s.wide { r.k.add_up(rounds, r.f[n], sums[n], h.about[n], h.scale, less, apart) }
+    for n in 0..r.s.wide { r.k.add_up(rounds, r.f[n], sums[n], h.about[n], scale, less, apart) }
 }
 
 /// The weight step for `cols` columns with groups that make `s`. It takes the same addresses as `read_program`, and
-/// two counts: rows, at least 16, and vectors. There has to be room for as many vectors as its groups make.
-pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet) -> Program {
+/// two counts: rows, at least 16, and vectors, and with a `.Word` plane its `least`. There has to be room for as many vectors as its groups make.
+pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet, plane: Plane = .Floats) -> Program {
     assert cols % 256 == 0 && cols > 0 && rounds.kept() <= 2
     let k = Ptx.new()
     let blocks = (cols / 256).to_i64()
     let parts = s.parts.to_i64()
     let (weights, scales, vectors, about, apart, columns, out) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4), k.address(5), k.address(6))
     let (rows, count) = (k.count(7), k.count(8))
+    let least: Val = if plane == .Word { k.count(9) } else { .Num(0) }
+    let lesser: Val = if plane == .Word { k.lesser(least) } else { .Num(0) }
     let (me, gx, gy) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
     let (warp, lane) = (k.words("shr.u32", [me, .Num(5)]), k.words("and.b32", [me, .Num(31)]))
     let part = k.words("rem.u32", [warp, .Num(parts)])
@@ -134,14 +153,14 @@ pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet) -> Program {
     let whole = k.reach(weights, row, blocks * 128)
     let tile = k.times(gx, s.wide.to_i64() * 8, .Num(0))
     let nth = k.times(q, 2, tile)
-    let (a, at_scales) = (k.reach(whole, q, 16), k.reach(scales, row, blocks * 8))
+    let (a, at_scales) = (k.reach(whole, q, 16), k.reach(scales, row, blocks * plane.size().to_i64()))
     let b = k.reach(k.reach(vectors, k.add(tile, g), blocks * 256), q, 32)
     let (at_about, at_apart) = (k.reach(about, nth, blocks * rounds.wide().to_i64()), k.reach(apart, nth, if rounds == .Token { 4 } else { blocks * 4 }))
     let f: Vec<[Val; 4]> = []
     for _n in 0..s.wide { f.push([k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)])]) }
     let coming: Vec<Val> = []
     for _i in 0..rounds.kept() { coming.push(k.word()) }
-    let r = Few { s, rounds, blocks, a, scales: at_scales, b, about: at_about, apart: at_apart, whole, columns, coming, f, none: k.words("mov.b32", [.Num(0)]), k }
+    let r = Few { s, rounds, plane, blocks, least, lesser, a, scales: at_scales, b, about: at_about, apart: at_apart, whole, columns, coming, f, none: k.words("mov.b32", [.Num(0)]), k }
     let block = r.k.words("mov.b32", [part])
     let past = r.k.asks("setp.ge.u32", [block, .Num(blocks)])
     if blocks < parts { r.k.only(past, "bra summed") }
@@ -183,7 +202,7 @@ pub fn few_program(cols: u64, rounds: Bytes8, s: Sheet) -> Program {
             r.k.only(on, "st.global.f32 ${spot_text(at, 0)}, ${x.text()}")
         }
     } }
-    move r.k.done("a few vectors by $cols columns", s.threads(), s.shares(), 7, 2)
+    move r.k.done("a few vectors by $cols columns", s.threads(), s.shares(), 7, if plane == .Word { 3 } else { 2 })
 }
 
 /// Loads block `block` into the registers of `to`.
@@ -195,8 +214,10 @@ priv fn Few.reload(mut r: Few, to: Held, block: Val) {
         for n in 0..r.s.wide { moves.push((to.b[n][half][i][j], new.b[n][half][i][j])) }
     } } }
     for i: u64 in 0..2 {
-        moves.push((to.scale[i], new.scale[i]))
-        moves.push((to.less[i], new.less[i]))
+        if r.plane == .Word { moves.push((to.packed[i], new.packed[i])) } else {
+            moves.push((to.scale[i], new.scale[i]))
+            moves.push((to.less[i], new.less[i]))
+        }
         for c in 0..r.rounds.kept() { moves.push((to.apart[c][i], new.apart[c][i])) }
         for n in 0..r.s.wide {
             moves.push((to.about[n].sum[i], new.about[n].sum[i]))

@@ -3,13 +3,59 @@ namespace ichor
 // A Glimmer on an NVIDIA card through CUDA: which models can go there, their weights and what they remember, and
 // where a pass keeps its numbers.
 
+/// How the second plane of a matrix keeps the scale of a block and what to take off. See read.blood.
+@derive(Copy, Eq)
+pub enum Plane {
+    /// As two floats.
+    Floats
+    /// As one word, without losing anything, where a matrix lets itself be packed like that. Then a weight takes 4.125 bits of the
+    /// card's memory instead of 4.25, and for a few tokens the time goes into fetching them.
+    ///
+    /// In a file, a scale is a 16-bit float, and what to take off is another times 6 bits. As 32-bit floats their last 13 and 7 bits
+    /// are 0. The bits of a float count up with its size, so how far one is from another is a whole number too. A word
+    /// is `RATIOS` times how far the scale is from the smallest in the matrix, in steps of 2 to the 13, plus how far what to take off is
+    /// from a quarter of the scale, in steps of 2 to the 7.
+    Word
+}
+
+/// Bytes for each row and block.
+pub fn Plane.size(p: Plane) -> u64 { match p { .Floats => 8, .Word => 4 } }
+
+/// What to take off may be anything from a quarter of the scale to 16 times as much: six doublings of 2 to the 16 steps each.
+pub const RATIOS: u32 = 393216
+/// So many steps are left for the scales, which is ten doublings.
+pub const SCALES: u32 = 10922
+/// As far below a float's bits as the bits of a quarter of it are.
+pub const QUARTER: u32 = 16777216
+
+/// The word for a block with these two, or nothing if it doesn't fit. `least` is the bits of the smallest scale.
+@inline pub fn word_of(scale: u32, less: u32, least: u32) -> Option<u32> {
+    if scale < least || scale < QUARTER * 2 || scale >= 0x7f800000 || less >= 0x7f800000 || (scale - least) & 8191 != 0 || less & 127 != 0 || scale & 127 != 0 { return .None }
+    let (up, from) = ((scale - least) >> 13, scale - QUARTER)
+    if up >= SCALES || less < from || (less - from) >> 7 >= RATIOS { return .None }
+    .Some(up * RATIOS + ((less - from) >> 7))
+}
+
 /// Matrices that are multiplied by the same vectors, one below the other, as one. A result has the rows of the
 /// first, then those of the second and so on, so the card starts one step instead of up to four. The weights are in two
-/// planes, one after the other in `span`; see read.blood.
-pub struct Joined { pub span: Span_, pub cols: u64, pub rows: u64, pub first: Vec<u64> }
+/// planes, one after the other in `span`; see read.blood. `least` is what the words of a `.Word` plane count from.
+pub struct Joined { pub span: Span_, pub cols: u64, pub rows: u64, pub first: Vec<u64>, pub plane: Plane = .Floats, pub least: u32 = 0 }
 
 /// The addresses of the two planes.
 pub fn Joined.weights(j: Joined) -> u64 { j.span.at }
 pub fn Joined.scales(j: Joined) -> u64 { j.span.at + j.rows * (j.cols / 2) }
-/// Bytes that both take for `t`.
+/// Bytes that both take for `t` at most.
 pub fn planes(t: Tensor) -> u64 { t.rows * (t.cols / 256) * 136 }
+
+/// Takes the scale and what to add, which is less than nothing, out of a word of a `.Word` plane. `least` is as in `Joined`, and `lesser` what
+/// `Ptx.lesser` made of it.
+pub fn Ptx.unpack(mut k: Ptx, word: Val, least: Val, lesser: Val) -> (Val, Val) {
+    // word / RATIOS: a shift by 17 and a division by 3, which this does right for 15 bits.
+    let up = k.words("shr.u32", [k.words("mul.lo.u32", [k.words("shr.u32", [word, .Num(17)]), .Num(21846)]), .Num(16)])
+    let scale = k.words("mad.lo.s32", [up, .Num(8192), least])
+    // 128 * (word - up * RATIOS) + scale - QUARTER, with the sign turned round.
+    let less = k.words("add.s32", [k.words("shl.b32", [word, .Num(7)]), k.words("mad.lo.s32", [up, .Num(8192 - RATIOS.to_i64() * 128), lesser])])
+    (k.as_real(scale), k.as_real(less))
+}
+pub fn Ptx.lesser(mut k: Ptx, least: Val) -> Val { k.words("add.s32", [least, .Num(2147483648 - QUARTER.to_i64())]) }
+priv fn Ptx.as_real(mut k: Ptx, word: Val) -> Val { k.reals("mov.b32", [word]) }
