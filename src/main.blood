@@ -337,6 +337,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, ichor.Native, ich
         }
         made += 1
         ids.push(next)
+        ahead.taste = taste
         after = ahead.read(m, d, mut mem, ids, if ear.guides() { 0 } else { taste.needs_top() })?
     }
     let t2 = std.sys.Clock.now()
