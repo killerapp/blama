@@ -1,0 +1,177 @@
+namespace blama
+
+// The feed-forward step split over two cards (cuda_both.blood), on two paper cards that share memory. What no paper
+// card shows is whether the driver's own calls for two cards are right.
+
+/// `Pair`, with a second card. It has other cores than the first, so that the two plan their steps differently.
+priv fn two_cards(order: [u64; 3], rounds: ichor.Bytes8 = .Blocks(1)) -> Pair needs { std.tasks.Tasks, ichor.Cudas, std.test.Asserts } fails { Fault, ichor.GpuFailure } {
+    let (m, d) = small_glimmer()
+    assert not_for_both(m) is .None
+    let other = ichor.Cuda.on_paper_at(1 << 40)
+    other.cores = 16
+    let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 32, false, rounds, [move other])?
+    assert g.both.len() == 1
+    g.talks[0].past.forget.most = 400
+    let f = Follower.new()?
+    f.order = order
+    f.catch_up(mut g)?
+    f.memory.put(g.work.at + g.spots.packed * 4, Vec.filled(g.spots.tops - g.spots.packed, 0x5a5a5a5au32))?
+    let mem = Memory.new(m)
+    Pair { m: move m, d: move d, g: move g, f: move f, mem: move mem }
+}
+
+/// Prompts, single tokens and a round, large and small.
+priv fn some_passes(mut p: Pair) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, ichor.Cudas, std.test.Asserts } fails { Fault, ichor.GpuFailure } {
+    let seen: Vec<f32> = []
+    let start: u64 = 0
+    for (n, all) in [(20u64, false), (1, false), (1, true), (13, false), (100, false), (1, false), (6, true)] {
+        let ids = some_words(start, n)
+        let got = p.on_card(ids, start, all, false)?
+        let want = p.m.read(p.d, mut p.mem, ids, all)?
+        assert off_on_average(got, want) < 0.06
+        seen.append_copy(got)
+        start += n
+    }
+    seen
+}
+
+test "two paper cards give the processor's scores, whichever of them is ahead" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let found: Vec<Vec<f32>> = []
+        for order in [[0u64, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let p = two_cards(order)?
+            found.push(some_passes(mut p)?)
+        }
+        assert found[0] == found[1] && found[0] == found[2]
+    } }
+}
+
+/// `did` without the waits of one card for the other.
+priv fn without_waits(mut c: ichor.Cuda) {
+    let did: Vec<ichor.Did> = []
+    std.mem.swap(mut did, mut c.paper[0].did)
+    for what in did {
+        match what {
+            .After(_) | .SideAfter(_) => {},
+            _ => c.paper[0].did.push(what.clone()),
+        }
+    }
+}
+
+test "without their waits two paper cards go wrong, so the test of them would tell" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let wrong: u64 = 0
+        for order in [[0u64, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let p = two_cards(order)?
+            let ids = some_words(0, 20)
+            let _ = p.g.read_tokens(p.m, p.d, ids, 0, false, false)?
+            without_waits(mut p.g.c)
+            without_waits(mut p.g.both[0].c)
+            let went = try {
+                p.f.catch_up(mut p.g)?
+                let got = p.f.memory.floats(p.g.work.at + p.g.spots.scores * 4, 512)?
+                off_on_average(got, p.m.read(p.d, mut p.mem, ids, false)?) < 0.06
+            } catch { Fault { .. } => false, _ => ? }
+            if !went { wrong += 1 }
+        }
+        assert wrong > 0
+    } }
+}
+
+test "the check of two cards at the start agrees with what two paper cards make" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let p = two_cards([0, 1, 2])?
+        let y = p.m.layers[0].clone()
+        let (s, at) = (p.g.shape, p.g.spots)
+        let seed: u64 = 17
+        for n in [1u64, 16, 40, 64, 128] {
+            let some = mixed_up(mut seed, s.width * std.num.min(n, 8), 2.0)
+            for v in 0..n { p.g.c.write_f32(p.g.work, (at.a + v * s.width) * 4, some[v % 8 * s.width..(v % 8 + 1) * s.width])? }
+            p.g.feed_both(0, p.g.work.at + at.a * 4, p.g.work.at + at.o * 4, n, false)?
+            p.f.catch_up(mut p.g)?
+            for v in [0u64, n - 1] {
+                let got = p.f.memory.floats(p.g.work.at + (at.o + v * s.width) * 4, s.width)?
+                let x = some[v % 8 * s.width..(v % 8 + 1) * s.width]
+                assert near_fed_through(got, p.d, y.up, y.gate, y.down, x)
+                // Half a result, as one card alone would leave it, doesn't pass.
+                assert !near_fed_through([v * 0.5 for v in got], p.d, y.up, y.gate, y.down, x)
+            }
+        }
+    } }
+}
+
+test "both cards round alike, also after the way of rounding changes and back" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        // What --judge does: it goes through the ways of rounding, and switches between their programs.
+        let p = two_cards([0, 1, 2])?
+        let ids = some_words(0, 12)
+        let want = p.m.read(p.d, mut p.mem, ids, true)?
+        let ways: Vec<Ways> = []
+        let seen: Vec<Vec<f32>> = []
+        for r in [ichor.Bytes8.Blocks(2), .Blocks(1), .Token] {
+            p.g.round_by(r)?
+            ways.push(p.g.its_weighers())
+            assert p.g.weighers.rounds() == r && p.g.both[0].weighers.rounds() == r
+            seen.push(p.on_card(ids, 0, true, false)?)
+            assert off_on_average(seen[seen.len() - 1], want) < 0.06
+        }
+        for i in 0..ways.len() {
+            p.g.use_weighers(ways[i])
+            assert p.g.weighers.rounds() == p.g.both[0].weighers.rounds()
+            assert p.on_card(ids, 0, true, false)? == seen[i]
+        }
+    } }
+}
+
+test "the first of two cards keeps only its half of the feed-forward step" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let (one, two) = (Pair.new()?, two_cards([0, 1, 2])?)
+        let hidden = one.g.shape.hidden
+        for i in 0..two.g.layers.len() {
+            assert one.g.layers[i].feeds.rows == hidden * 2 && two.g.layers[i].feeds.rows == hidden
+            assert one.g.layers[i].down.cols == hidden && two.g.layers[i].down.cols == hidden / 2
+        }
+        assert two.g.c.held < one.g.c.held
+    } }
+}
+
+test "a LoRA keeps the second card out" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let (m, d) = small_glimmer()
+        m.layers[0].bends.push(Bend { part: .Q, a: m.layers[0].q, b: m.layers[0].q })
+        assert not_for_both(m) is .Some(_)
+        let refused = try {
+            let _ = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 32, false, .Blocks(1), [ichor.Cuda.on_paper_at(1 << 40)])?
+            false
+        } catch { ichor.GpuFailure { .. } => true }
+        assert refused
+    } }
+}
+
+/// What the drafter finds after a prompt, with one card or two.
+priv fn drafted(two: bool, rounds: ichor.Bytes8) -> Vec<f32> needs { ichor.Cudas, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
+    let (m, r, d) = draft_pair()
+    let other: Vec<ichor.Cuda> = []
+    if two { other.push(ichor.Cuda.on_paper_at(1 << 40)) }
+    let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 64, false, rounds, move other)?
+    g.attach(move r, d, m, d)?
+    g.c.fill(g.work, g.spots.packed * 4, 0x5a5a5a5a, g.spots.tops - g.spots.packed)?
+    let f = Follower.new()?
+    let prompt: Vec<f32> = []
+    for i: u64 in 0..11 { read_row(d, m.embed, i * 37 % 300, mut prompt) }
+    let _ = g.read(m, prompt, 0, 11, false, false)?
+    let _ = g.branch(m, d, 9, 11, 3)?
+    f.catch_up(mut g)?
+    f.memory.floats(g.draft[0].found_at().0, 3 * 32)?
+}
+
+test "the drafter runs on the first of two paper cards" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let one = drafted(false, .Token)?
+        let (other_way, two) = (apart(drafted(false, .Blocks(1))?, one), apart(drafted(true, .Token)?, one))
+        dbg("one card with another rounding: off by $other_way; two cards: off by $two")
+        // The two halves round their columns apart from each other, so the drafter's input differs a little. No more than
+        // when one card rounds in another way.
+        assert two < other_way * 1.5 && two < 0.12
+    } }
+}

@@ -377,6 +377,21 @@ pub fn swish_program(width: u64) -> Program {
     k.done("feed-forward gate", threads, 0, 2, 1)
 }
 
+/// Adds `n` floats to those at the first address, from the second.
+pub fn add_program() -> Program {
+    let k = Ptx.new()
+    let (into, from, n) = (k.address(0), k.address(1), k.count(2))
+    let i = k.words("mad.lo.s32", [k.given("%ctaid.x"), .Num(256), k.given("%tid.x")])
+    let past = k.asks("setp.ge.u32", [i, n])
+    k.only(past, "bra done")
+    let (to, a, b) = (k.reach(into, i, 4), k.real(), k.real())
+    k.load("ld.global.f32", a, to, 0)
+    k.load("ld.global.f32", b, k.reach(from, i, 4), 0)
+    k.store("st.global.f32", to, 0, k.reals("add.rn.f32", [a, b]))
+    k.mark("done")
+    move k.done("adding", 256, 0, 2, 1)
+}
+
 /// How many groups a vector of `width` numbers takes in steps that do four numbers a thread.
 pub fn parts_of(width: u64) -> u64 { width / 4 / even_threads(width / 4) }
 

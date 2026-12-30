@@ -79,6 +79,9 @@ pub const WHILE_ROUNDING: u64 = 3 << 20
 /// How these round vectors.
 pub fn Weighers.rounds(w: Weighers) -> Bytes8 { w.rounds }
 
+/// How many bytes `ready` writes at `packed` for `n` vectors of `cols` numbers.
+pub fn Weighers.packed_bytes(w: Weighers, cols: u64, n: u64) -> u64 { Packed.at(0, cols, n, w.rounds).end }
+
 pub fn Weighers.places(w: Weighers, cols: u64, packed: u64, n: u64 = 1) -> Places {
     let p = Packed.at(packed, cols, n, w.rounds)
     Places { vectors: p.vectors, about: p.about, apart: p.apart, columns: p.columns }
@@ -98,11 +101,16 @@ pub fn Cuda.gates(c: Cuda, w: Weighers, j: Joined, n: u64) -> bool {
 /// `y` gets what the second half of the results lets through of the first, in place of that. `asked` is how many bytes of the weights
 /// an earlier step has asked for (see ahead.blood).
 pub fn Cuda.weigh(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, y: u64, n: u64, packed: u64, gated: bool = false, readied: bool = false, through: bool = false, asked: u64 = 0) needs { Cudas } fails { GpuFailure } {
+    if !readied { c.ready(w, j, x, stride, n, packed, gated, asked)? }
+    c.multiply(w, j, y, n, packed, through)?
+}
+
+/// The first half of `weigh`: rounds the vectors to `packed`. `j` is what they are multiplied by next, on this card
+/// or, with the same columns and rounding, on another that gets a copy.
+pub fn Cuda.ready(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, n: u64, packed: u64, gated: bool = false, asked: u64 = 0) needs { Cudas } fails { GpuFailure } {
     assert packed % 16 == 0 && x % 16 == 0 && stride % 4 == 0
     let to = Packed.at(packed, j.cols, n, w.rounds)
-    let steps: Vec<Step8> = []
-    if !readied { steps = steps8(n, w.rounds) }
-    for how in steps {
+    for how in steps8(n, w.rounds) {
         let k: Option<Kernel> = .None
         for (r, kernel) in w.round { if r == (Rounding { cols: j.cols, gated, how }) { k = .Some(kernel) } }
         let .Some(k) = k else { fail GpuFailure { what: "no program to round ${j.cols} columns" } }
@@ -116,6 +124,12 @@ pub fn Cuda.weigh(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, y: u
             }
         }
     }
+}
+
+/// The second half of `weigh`: multiplies `j` by vectors that are rounded at `packed` already.
+pub fn Cuda.multiply(mut c: Cuda, w: Weighers, j: Joined, y: u64, n: u64, packed: u64, through: bool = false) needs { Cudas } fails { GpuFailure } {
+    assert packed % 16 == 0
+    let to = Packed.at(packed, j.cols, n, w.rounds)
     let pairs: Pairs = if through { .Gated } else if j.paired { .Apart } else { .None }
     for p in weigh_plan(j.rows, n, c.cores, c.shared, w.rounds) {
         let found = false

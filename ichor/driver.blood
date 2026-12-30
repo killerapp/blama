@@ -17,6 +17,8 @@ pub shareable extern service CudaCall {
     @indirect priv fn about(fp: u64, out: u64, what: i32, dev: i32) -> i32;
     @indirect priv fn called(fp: u64, out: u64, n: i32, dev: i32) -> i32;
     @indirect priv fn of_device(fp: u64, out: u64, dev: i32) -> i32;
+    @indirect priv fn can_peer(fp: u64, out: u64, dev: i32, peer: i32) -> i32;
+    @indirect priv fn share_peer(fp: u64, context: u64, flags: u32) -> i32;
     @indirect priv fn let_go(fp: u64, dev: i32) -> i32;
     @indirect priv fn load(fp: u64, out: u64, text: u64, n: u32, options: u64, values: u64) -> i32;
     @indirect priv fn find(fp: u64, out: u64, module: u64, name: std.ffi.CStr) -> i32;
@@ -25,6 +27,7 @@ pub shareable extern service CudaCall {
     @indirect priv fn launch(fp: u64, func: u64, x: u32, y: u32, z: u32, tx: u32, ty: u32, tz: u32, shared: u32, stream: u64, args: u64, extra: u64) -> i32;
     @indirect priv fn event(fp: u64, out: u64, flags: u32) -> i32;
     @indirect priv fn fill(fp: u64, to: u64, what: u32, n: std.ffi.CSize) -> i32;
+    @indirect priv fn c6(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32;
 }
 
 /// What code for CUDA needs.
@@ -34,6 +37,7 @@ pub bundle Cudas = { Sys, CudaCall, std.Unsafe }
 priv struct CudaCalls {
     alloc: u64, free: u64, put: u64, take: u64, copy: u64, fill: u64, load: u64, find: u64, set: u64, ask: u64, launch: u64
     finish: u64, event: u64, note: u64, between: u64, current: u64, unload: u64, pin: u64, unpin: u64, put_later: u64, take_later: u64, wait: u64, let_go: u64
+    can_share: u64, share: u64, peer_later: u64, side: u64, wait_side: u64
 }
 
 /// An NVIDIA card opened for work. Everything it is told to do happens in that order, so steps need no
@@ -59,6 +63,8 @@ pub struct Cuda {
     pub paper: Vec<Jotter>
     /// Two pieces of this computer's memory that large writes cross in, taking turns. None before the first one.
     priv stages: Vec<Stage>, priv turn: u64
+    /// A second path beside the main one, so that a copy can run while the card multiplies. 0 until it is needed.
+    priv lane: u64 = 0
 }
 /// One of them, and when the card has taken what is in it.
 @derive(Copy)
@@ -73,19 +79,29 @@ pub enum Did {
     Give { at: u64, words: Vec<u32> }
     Copy { from: u64, to: u64, size: u64 }
     Run { program: u64, addresses: Vec<u64>, counts: Vec<u32>, x: u64, y: u64 }
+    /// `note_point`, `after`, `side_after` and `note_side`, with their point.
+    Note(u64)
+    After(u64)
+    SideAfter(u64)
+    SideNote(u64)
+    /// `copy_from`, on the side path.
+    Across { from: u64, to: u64, size: u64 }
 }
 pub struct Jotter { pub programs: Vec<Program>, pub did: Vec<Did>, priv next: u64 }
 
 /// No card, but something that notes what it is told, so that tests can follow a whole pass without one. Reading from
 /// it gives zeros.
-pub fn Cuda.on_paper() -> Cuda {
+pub fn Cuda.on_paper() -> Cuda { Cuda.on_paper_at(1 << 20) }
+/// The same with addresses from `base` on, so that two of these can have their memory side by side.
+pub fn Cuda.on_paper_at(base: u64) -> Cuda {
     let none = CudaCalls {
         alloc: 0, free: 0, put: 0, take: 0, copy: 0, fill: 0, load: 0, find: 0, set: 0, ask: 0, launch: 0, finish: 0, event: 0, note: 0, between: 0, current: 0,
         unload: 0, pin: 0, unpin: 0, put_later: 0, take_later: 0, wait: 0, let_go: 0,
+        can_share: 0, share: 0, peer_later: 0, side: 0, wait_side: 0,
     }
     Cuda {
         nest: Nest { base: 0, used: 0 }, call: none, context: 0, dev: 0, name: "paper", version: 0, memory: 24 << 30, held: 0, spare: 24 << 30, cores: 128, shared: 101376, kind: 89,
-        events: [], names: [], timing: false, spent: [], paper: [Jotter { programs: [], did: [], next: 1 << 20 }], stages: [], turn: 0,
+        events: [], names: [], timing: false, spent: [], paper: [Jotter { programs: [], did: [], next: base }], stages: [], turn: 0,
     }
 }
 priv fn Cuda.noted(mut c: Cuda, move what: Did) -> bool {
@@ -166,6 +182,8 @@ pub fn Cuda.open(nth: u64) -> Cuda needs { Cudas } fails { GpuFailure } {
         unload: cuda_fun(lib, c"cuModuleUnload")?, pin: cuda_fun(lib, c"cuMemAllocHost_v2")?, unpin: cuda_fun(lib, c"cuMemFreeHost")?,
         put_later: cuda_fun(lib, c"cuMemcpyHtoDAsync_v2")?, take_later: cuda_fun(lib, c"cuMemcpyDtoHAsync_v2")?,
         wait: cuda_fun(lib, c"cuEventSynchronize")?, let_go: cuda_fun(lib, c"cuDevicePrimaryCtxRelease_v2")?,
+        can_share: cuda_fun(lib, c"cuDeviceCanAccessPeer")?, share: cuda_fun(lib, c"cuCtxEnablePeerAccess")?,
+        peer_later: cuda_fun(lib, c"cuMemcpyPeerAsync")?, side: cuda_fun(lib, c"cuStreamCreate")?, wait_side: cuda_fun(lib, c"cuStreamWaitEvent")?,
     }
     cuda_check(CudaCall.of_device(cuda_fun(lib, c"cuDevicePrimaryCtxRetain")?, out, dev), "opening the card")?
     let c = Cuda {
@@ -175,6 +193,86 @@ pub fn Cuda.open(nth: u64) -> Cuda needs { Cudas } fails { GpuFailure } {
     c.use_here()?
     c.spare = c.free()?
     c
+}
+
+/// How many NVIDIA cards the driver sees.
+pub fn Cuda.cards() -> u64 needs { Cudas } fails { GpuFailure } {
+    let lib = cuda_library()
+    if lib == 0 { fail GpuFailure { what: "there is no NVIDIA driver with CUDA" } }
+    cuda_check(CudaCall.n1(cuda_fun(lib, c"cuInit")?, 0), "starting CUDA")?
+    let out = Sys.calloc(std.ffi.CSize.from_u64(4), std.ffi.CSize.from_u64(1))
+    if out == 0 { fail GpuFailure { what: "out of memory" } }
+    let code = CudaCall.c1(cuda_fun(lib, c"cuDeviceGetCount")?, out)
+    let n = peek<u32>(out).to_u64()
+    Sys.free(out)
+    cuda_check(code, "counting NVIDIA cards")?
+    n
+}
+
+// Two cards. Each has its own context, and every call here but `share_with` goes to the context that `use_here` chose
+// last, so switch before talking to the other card, and back afterwards.
+
+/// Lets this card read and write the other card's memory. Leaves this card as the one in use.
+pub fn Cuda.share_with(mut c: Cuda, other: Cuda) needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() > 0 || other.paper.len() > 0 { return }
+    c.use_here()?
+    let out = c.nest.put<u32>(0)
+    cuda_check(CudaCall.can_peer(c.call.can_share, out, c.dev, other.dev), "asking whether the cards can share memory")?
+    if peek<u32>(out) == 0 { fail GpuFailure { what: "these two cards can't share memory" } }
+    let code = CudaCall.share_peer(c.call.share, other.context, 0)
+    // 704 says that they do already.
+    if code != 704 { cuda_check(code, "letting the cards share memory")? }
+}
+
+/// A point in the work of one card that the other can wait for. One that was never noted is already past.
+pub fn Cuda.point(mut c: Cuda) -> u64 needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() > 0 { c.paper[0].next += 256; return c.paper[0].next - 256 }
+    let out = c.nest.put<u64>(0)
+    // 2 is CU_EVENT_DISABLE_TIMING: these order work, and aren't read as clocks.
+    cuda_check(CudaCall.event(c.call.event, out, 2), "getting a point to wait for")?
+    peek<u64>(out)
+}
+/// From now on `point` is when everything told so far on the main path is done.
+pub fn Cuda.note_point(mut c: Cuda, point: u64) needs { Cudas } fails { GpuFailure } {
+    if c.noted(.Note(point)) { return }
+    cuda_check(CudaCall.c2(c.call.note, point, 0), "noting a point")?
+}
+/// The main path does what it is told next only after `point`, as last noted. This computer doesn't wait.
+pub fn Cuda.after(mut c: Cuda, point: u64) needs { Cudas } fails { GpuFailure } {
+    if c.noted(.After(point)) { return }
+    cuda_check(CudaCall.c3(c.call.wait_side, 0, point, 0), "waiting for a point")?
+}
+/// This computer waits until `point`, as last noted.
+pub fn Cuda.hold(c: Cuda, point: u64) needs { Cudas } fails { GpuFailure } {
+    if c.paper.len() == 0 { cuda_check(CudaCall.c1(c.call.wait, point), "waiting until a point is past")? }
+}
+priv fn Cuda.side_path(mut c: Cuda) -> u64 needs { Cudas } fails { GpuFailure } {
+    if c.lane != 0 { return c.lane }
+    let out = c.nest.put<u64>(0)
+    // 1 is CU_STREAM_NON_BLOCKING, so this path doesn't wait for the main one on its own.
+    cuda_check(CudaCall.event(c.call.side, out, 1), "opening a side path")?
+    c.lane = peek<u64>(out)
+    c.lane
+}
+/// The side path does what it is told next only after `point`.
+pub fn Cuda.side_after(mut c: Cuda, point: u64) needs { Cudas } fails { GpuFailure } {
+    if c.noted(.SideAfter(point)) { return }
+    let side = c.side_path()?
+    cuda_check(CudaCall.c3(c.call.wait_side, side, point, 0), "waiting for a point on the side path")?
+}
+/// Notes `point` when the side path has done what it was told.
+pub fn Cuda.note_side(mut c: Cuda, point: u64) needs { Cudas } fails { GpuFailure } {
+    if c.noted(.SideNote(point)) { return }
+    let side = c.side_path()?
+    cuda_check(CudaCall.c2(c.call.note, point, side), "noting a point on the side path")?
+}
+/// Copies `size` bytes from `src` on card `from` to `dst` on this one, on the side path, which should be waiting
+/// for whatever writes `src`. The cards share memory (`share_with`).
+pub fn Cuda.copy_from(mut c: Cuda, dst: u64, from: Cuda, src: u64, size: u64) needs { Cudas } fails { GpuFailure } {
+    if size == 0 { return }
+    if c.noted(.Across { from: src, to: dst, size }) { return }
+    let side = c.side_path()?
+    cuda_check(CudaCall.c6(c.call.peer_later, dst, c.context, src, from.context, size, side), "copying between the cards")?
 }
 
 /// How many bytes of the card nobody uses right now.
