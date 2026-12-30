@@ -1,35 +1,22 @@
 namespace blama
 
-/// What takes weights apart into those planes: a program for each `Plane`, two more for the two matrices of `Joined.paired`, and room on the card for `WEIGHTS_AT_ONCE` blocks. They cross
-/// from the two halves of `stage` in turns, so that one can be filled from the file while the card fetches the other. `done` is
-/// when the card is done with each.
-pub struct Splitter { pub floats: ichor.Kernel, pub words: ichor.Kernel, pub pair_floats: ichor.Kernel, pub pair_words: ichor.Kernel, pub room: ichor.Span_, priv stage: ichor.Near_, priv turn: u64, priv done: [ichor.Moment_; 2] }
+/// What takes weights apart into those planes: a program for each `Plane`, two more for the two matrices of `Joined.paired`, and room
+/// on the card for `WEIGHTS_AT_ONCE` blocks.
+@derive(Copy)
+pub struct Splitter { pub floats: ichor.Kernel, pub words: ichor.Kernel, pub pair_floats: ichor.Kernel, pub pair_words: ichor.Kernel, pub room: ichor.Span_ }
 priv const WEIGHTS_AT_ONCE: u64 = 262144
 /// `blocks` and `rows` are those of each matrix of a pair.
 pub fn splitter(mut c: ichor.Cuda, blocks: u64, rows: u64) -> Splitter needs { ichor.Cudas } fails { ichor.GpuFailure } {
-    let size = WEIGHTS_AT_ONCE * 144
     Splitter { floats: c.load(ichor.split_program())?, words: c.load(ichor.split_program(.None, .Word))?,
-        pair_floats: c.load(ichor.split_program(.Some((blocks, rows))))?, pair_words: c.load(ichor.split_program(.Some((blocks, rows)), .Word))?, room: c.span(size)?, stage: c.near(size * 2)?, turn: 0, done: [c.moment()?, c.moment()?] }
+        pair_floats: c.load(ichor.split_program(.Some((blocks, rows))))?, pair_words: c.load(ichor.split_program(.Some((blocks, rows)), .Word))?, room: c.span(WEIGHTS_AT_ONCE * 144)? }
 }
 /// Gives the room back once all weights are there.
-pub fn drop_splitter(mut c: ichor.Cuda, move s: Splitter) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+pub fn drop_splitter(mut c: ichor.Cuda, s: Splitter) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     c.unload(s.floats)?
     c.unload(s.words)?
     c.unload(s.pair_floats)?
     c.unload(s.pair_words)?
     c.drop_span(s.room)?
-    let stage = ichor.Near_.none()
-    std.mem.swap(mut stage, mut s.stage)
-    c.drop_near(move stage)?
-}
-/// Puts `bytes` in the splitter's room, in order with the card's other steps.
-priv fn Splitter.fetch(mut s: Splitter, mut c: ichor.Cuda, bytes: [u8]) needs { ichor.Cudas } fails { ichor.GpuFailure } {
-    s.turn = 1 - s.turn
-    let half = s.turn * WEIGHTS_AT_ONCE * 144
-    c.wait_for(s.done[s.turn])?
-    c.lay_bytes(s.stage, half, bytes)
-    c.bring(s.stage, half, s.room, 0, bytes.len())?
-    c.set_moment(s.done[s.turn])?
 }
 
 /// Whether a matrix can be used there: Q4_K, with a scale and an offset for whole blocks.
@@ -94,7 +81,7 @@ pub fn scales_between(d: [u8], t: ichor.Tensor) -> Option<(u32, u32)> {
 }
 
 /// Copies `parts` to the card as one matrix. With `paired`, they are the two that `s` was made for.
-pub fn join(mut c: ichor.Cuda, mut s: Splitter, d: [u8], parts: [ichor.Tensor], paired: bool = false) -> ichor.Joined needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
+pub fn join(mut c: ichor.Cuda, s: Splitter, d: [u8], parts: [ichor.Tensor], paired: bool = false) -> ichor.Joined needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
     let (cols, rows, first): (u64, u64, Vec<u64>) = (parts[0].cols, 0, [])
     for t in parts {
         assert t.kind == .Q4_K && t.cols == cols
@@ -108,7 +95,7 @@ pub fn join(mut c: ichor.Cuda, mut s: Splitter, d: [u8], parts: [ichor.Tensor], 
         let (t, done) = (parts[i], 0u64)
         while done < t.rows * blocks {
             let n = std.num.min(t.rows * blocks - done, WEIGHTS_AT_ONCE)
-            s.fetch(mut c, d[t.at + done * 144..t.at + (done + n) * 144])?
+            c.write(s.room, 0, d[t.at + done * 144..t.at + (done + n) * 144])?
             let counts: Vec<u32> = [(j.first[i] * blocks + done).to_u32(), n.to_u32()]
             if plane == .Word { counts.push(least) }
             let program = if paired { if plane == .Word { s.pair_words } else { s.pair_floats } } else if plane == .Word { s.words } else { s.floats }
@@ -205,7 +192,7 @@ pub fn cuda_size(m: Model, batch: u64, room: u64, most: u64) -> u64 {
 pub fn pairs_up(hidden: u64) -> bool { hidden % 32 == 0 && hidden >= 64 }
 
 /// Puts layer `y` on the card.
-pub fn store(mut c: ichor.Cuda, mut by: Splitter, d: [u8], y: Layer) -> Stored needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
+pub fn store(mut c: ichor.Cuda, by: Splitter, d: [u8], y: Layer) -> Stored needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
     let .Some(gate) = y.attn_gate else { fail ichor.GpuFailure { what: "a layer without an attention gate" } }
-    Stored { looks: join(mut c, mut by, d, [y.q, y.k, y.v, gate])?, o: join(mut c, mut by, d, [y.o])?, feeds: join(mut c, mut by, d, [y.up, y.gate], pairs_up(y.up.rows))?, down: join(mut c, mut by, d, [y.down])? }
+    Stored { looks: join(mut c, by, d, [y.q, y.k, y.v, gate])?, o: join(mut c, by, d, [y.o])?, feeds: join(mut c, by, d, [y.up, y.gate], pairs_up(y.up.rows))?, down: join(mut c, by, d, [y.down])? }
 }

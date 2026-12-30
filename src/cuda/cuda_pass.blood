@@ -94,11 +94,11 @@ priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, w
     for i in 0..m.layers.len() {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }
-        layers.push(store(mut c, mut by, d, y)?)
+        layers.push(store(mut c, by, d, y)?)
         sliding.push(y.sliding)
     }
-    let out = join(mut c, mut by, d, [m.out])?
-    drop_splitter(mut c, move by)?
+    let out = join(mut c, by, d, [m.out])?
+    drop_splitter(mut c, by)?
     let talks: Vec<CudaTalk> = [new_talk(mut c, s, sliding, batch, room, whole)?]
     let weighers = c.weighers(sizes_of(layers, out, false), s.hidden, rounds, sizes_of(layers, out, true))?
     let lookers = c.lookers(ichor.Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: true, asks: 0, branching: false })?
