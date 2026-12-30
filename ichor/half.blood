@@ -305,6 +305,14 @@ pub fn Cuda.halve_all(mut c: Cuda, d: [u8], parts: [Tensor]) -> Halved needs { C
     }
     halved(placed)
 }
+/// Copies a matrix to the card that is in Q8_0 the way `line_up_program` leaves it.
+pub fn Cuda.halve_lined(mut c: Cuda, lined: [u8], cols: u64, rows: u64) -> Halved needs { Cudas } fails { GpuFailure } {
+    let stride = cols / 256 * half_block(.Q8_0)
+    assert cols % 256 == 0 && lined.len() == rows * stride
+    let span = c.span(lined.len())?
+    c.write(span, 0, lined)?
+    Halved { cols, rows, parts: [HalfPart { kind: .Q8_0, at: span.at, rows, first: 0, stride }] }
+}
 /// The matrices from row `first` on.
 pub fn Halved.after(h: Halved, first: u64) -> Halved {
     let out = Halved { cols: h.cols, rows: h.rows - first, parts: [] }

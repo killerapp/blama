@@ -176,3 +176,75 @@ test "the drafter leaves out the start of a long prompt and finds the same after
         assert few == all
     } }
 }
+
+/// What the drafter finds for three places after a short prompt, with `light`: each place's likeliest tokens as bits, then their scores.
+priv fn found_with(light: Light) -> Vec<f32> needs { ichor.Cudas, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { ichor.GpuFailure, Fault } {
+    let (m, r, d) = draft_pair()
+    let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 64, false, .Blocks(1))?
+    g.attach(move r, d, m, d, light)?
+    assert (g.draft[0].whole.len() > 0) == light.whole
+    if light.whole { let (n, all) = g.draft[0].wholes(); assert n == all && n == 8 }
+    g.c.fill(g.work, g.spots.packed * 4, 0x5a5a5a5a, g.spots.tops - g.spots.packed)?
+    // Room for the drafter's rounded vectors, of which the weight step may read more than there are.
+    let a = g.draft[0].at
+    g.c.fill(g.draft[0].work, a.packed - g.draft[0].work.at, 0x5a5a5a5a, (g.draft[0].work.at + g.draft[0].work.size - a.packed) / 4)?
+    let f = Follower.new()?
+    let prompt: Vec<f32> = []
+    for i: u64 in 0..6 { read_row(d, m.embed, i * 37 % 300, mut prompt) }
+    let _ = g.read(m, prompt, 0, 6, false, false)?
+    let _ = g.branch(m, d, 9, 6, 3)?
+    f.follow(mut g.c)?
+    f.memory.floats(g.draft[0].found_at().0, 3 * 32)?
+}
+/// How far the scores are apart on average, for tokens that both found. At least 12 of a place's 16 must be in both.
+priv fn scores_apart(a: Vec<f32>, b: Vec<f32>) -> f64 needs { std.test.Asserts } {
+    let (off, all): (f64, f64) = (0.0, 0.0)
+    for p: u64 in 0..3 {
+        let both: u64 = 0
+        for i: u64 in 0..16 { for j: u64 in 0..16 {
+            if a[p * 32 + i].to_bits() != b[p * 32 + j].to_bits() { continue }
+            both += 1
+            let (x, y) = (a[p * 32 + 16 + i].to_f64(), b[p * 32 + 16 + j].to_f64())
+            off += (x - y) * (x - y)
+            all += x * x
+        } }
+        assert both >= 12
+    }
+    std.f64.sqrt(off / all)
+}
+
+test "a drafter with whole numbers for weights finds nearly the same" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let off = scores_apart(found_with(Light {})?, found_with(Light { whole: true })?)
+        dbg("off by $off")
+        // Rounding to 8 bits alone makes 5 to 7% in models as small as this one, and a wrong step far more.
+        assert off > 0.0 && off < 0.08
+    } }
+}
+
+test "a drafter with its blends in 8 bits finds nearly the same" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let off = scores_apart(found_with(Light {})?, found_with(Light { blends: true })?)
+        dbg("off by $off")
+        assert off > 0.0 && off < 0.02
+    } }
+}
+
+test "weights in 8 bits are as near as their scales allow" {
+    let row = mixed_up(mut 41, 512 * 3, 2.0)
+    // One group of 32 without anything in it.
+    for i in 64..96u64 { row[i] = 0.0 }
+    let d: Vec<u8> = []
+    for v in row { put_word(mut d, v.to_bits()) }
+    let q = in_eighths(d, ichor.Tensor { kind: .F32, at: 0, cols: 512, rows: 3 })
+    assert q.len() == 6 * 272
+    for i in 0..row.len() {
+        let (block, within) = (i / 256 * 272, i % 256)
+        let at = block + within / 32 * 2
+        let by = std.f16.from_bits(q[at].to_u16() | q[at + 1].to_u16() << 8).to_f32()
+        let v = q[block + 16 + within].to_i32()
+        let back = (if v > 127 { v - 256 } else { v }).to_f32() * by
+        assert (back - row[i]).abs() <= by * 0.51 + 0.0001
+        if i >= 64 && i < 96 { assert back == 0.0 }
+    }
+}
