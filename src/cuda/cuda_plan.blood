@@ -64,6 +64,34 @@ pub fn round_vectors(x: [f32], cols: u64, rounds: ichor.Bytes8) -> Rounded {
     r
 }
 
+/// The processor's version of `fine_program`: twice as many vectors.
+pub fn round_fine(x: [f32], cols: u64) -> Rounded {
+    let (count, blocks) = (x.len() / cols, cols / 256)
+    let r = Rounded { vectors: Vec.filled(count * cols * 2, 0), about: Vec.filled(count * blocks * 4, 0.0), apart: [], columns: [] }
+    let limit = ichor.FINEST.to_f32()
+    for v in 0..count { for b in 0..blocks {
+        let at = v * cols + b * 256
+        let top: f32 = 0.0
+        for c in 0..256u64 { top = std.num.max(top, x[at + c].abs()) }
+        let step = top / limit
+        let by: f32 = if step == 0.0 { 1.0 } else { step }
+        let sums: [i64; 2] = [0, 0]
+        for c in 0..256u64 {
+            let n = std.num.max(std.num.min((x[at + c] / by).round_ties_even(), limit), -limit).to_i64()
+            let low = ((n + 128) & 255) - 128
+            for (i, byte) in [(0u64, low), (1, (n - low) >> 8)] {
+                sums[i] += byte
+                r.vectors[(v * 2 + i) * cols + b * 256 + ichor.place_of(c)] = (byte & 255).to_u8()
+            }
+        }
+        for (i, size) in [(0u64, step), (1, step * 256.0)] {
+            r.about[((v * 2 + i) * blocks + b) * 2] = size
+            r.about[((v * 2 + i) * blocks + b) * 2 + 1] = sums[i].to_f32() * size
+        }
+    } }
+    r
+}
+
 /// A weight step to try: weights as in a model file, vectors as floats, both also as the programs want them, and room for
 /// `padded` vectors.
 pub struct Sample { pub rows: u64, pub cols: u64, pub count: u64, pub padded: u64, pub file: Vec<u8>, pub x: Vec<f32>, pub weights: Vec<u8>, pub scales: Vec<f32>, pub rounded: Rounded }
@@ -112,7 +140,26 @@ priv fn Sample.unrounded(s: Sample, rounds: ichor.Bytes8) -> Vec<f64> {
 /// What a weight step should make of the sample, for every vector the results of all rows. The weights are unpacked as
 /// blama does it on the processor.
 pub fn Sample.right(s: Sample, rounds: ichor.Bytes8) -> Vec<f64> {
-    let (y, t): (Vec<f64>, ichor.Tensor) = (s.unrounded(rounds), ichor.Tensor { kind: .Q4_K, at: 0, cols: s.cols, rows: s.rows })
+    s.right_for(s.unrounded(rounds))
+}
+
+priv fn signed_byte(b: u8) -> i64 { if b > 127 { b.to_i64() - 256 } else { b.to_i64() } }
+
+/// The same where they were rounded to 16 bits as `r`.
+pub fn Sample.right_fine(s: Sample, r: Rounded) -> Vec<f64> {
+    let (blocks, y): (u64, Vec<f64>) = (s.cols / 256, [])
+    for v in 0..s.count { for c in 0..s.cols {
+        let at = v * 2 * s.cols + c / 256 * 256 + ichor.place_of(c % 256)
+        y.push((signed_byte(r.vectors[at]) + 256 * signed_byte(r.vectors[at + s.cols])).to_f64() * r.about[(v * 2 * blocks + c / 256) * 2].to_f64())
+    } }
+    s.right_for(y)
+}
+
+/// The same for the vectors before they were rounded.
+pub fn Sample.exact(s: Sample) -> Vec<f64> { s.right_for([v.to_f64() for v in s.x]) }
+
+priv fn Sample.right_for(s: Sample, y: [f64]) -> Vec<f64> {
+    let t = ichor.Tensor { kind: .Q4_K, at: 0, cols: s.cols, rows: s.rows }
     let (all, row): (Vec<f64>, Vec<f32>) = (Vec.filled(s.rows * s.count, 0.0), [])
     for r in 0..s.rows {
         row.clear()
@@ -216,6 +263,33 @@ pub fn gated_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, g: ich
     c
 }
 
+/// The same for `count` vectors of 16 bits, up to 80, which are twice as many of 8 bits.
+pub fn fine_case(rows: u64, cols: u64, count: u64) -> CudaCase {
+    let two = count * 2
+    let run = ichor.weigh_plan(rows, two, CORES, 101376, .Blocks(0))[0]
+    assert run.weigh is .Few(_)
+    let sheet = if run.weigh is .Few(s) { s } else { ichor.Sheet { wide: 1, down: 1, parts: 1 } }
+    let c = weigh_case(rows, cols, two, .Blocks(0), .Some(run.weigh))
+    // As `weigh_case` made them: 32 rows and up to 8 vectors, over and over.
+    let (few_rows, few) = (std.num.min(rows, 32), std.num.min(count, 4))
+    let s = weigh_sample(few_rows, cols, few, .Blocks(0), rows + cols + count)
+    let r = round_fine(s.x, cols)
+    let (right, times) = (s.right_fine(r), (ichor.padded_vectors(two) + few * 2 - 1) / (few * 2))
+    c.given[0] = .Words(repeated(words_in(s.weights), (rows + few_rows - 1) / few_rows))
+    c.given[1] = .Words(repeated(bits_of(s.scales), (rows + few_rows - 1) / few_rows))
+    c.given[2] = .Words(repeated(words_in(r.vectors), times))
+    c.given[3] = .Words(repeated(bits_of(r.about), times))
+    // Half of the room stays empty.
+    let want: Vec<(u64, f32)> = []
+    for v in 0..count { let i: u64 = 0; while i < rows { want.push((v * rows + i, right[v % few * few_rows + i % few_rows].to_f32())); i += if i + 1 == rows { 1 } else { std.num.min(if rows <= 64 { 1u64 } else { 1021 }, rows - 1 - i) } } }
+    c.want = want
+    c.given[6] = .Words(Vec.filled(rows * two, 0))
+    c.program = ichor.few_program(cols, .Blocks(0), sheet, .None, true)
+    c.program.name = "$rows by $cols weights, $count tokens in 16 bits, few ${sheet.wide},${sheet.down},${sheet.parts}"
+    c.weights /= 2.0
+    c
+}
+
 /// The same with groups of `g` that take the vectors apart into halves of 4 bits. The right answers are the same.
 pub fn planes_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, g: ichor.Group, gated: bool = false) -> CudaCase {
     let c = if gated { gated_case(rows, cols, count, rounds, g) } else { weigh_case(rows, cols, count, rounds, .Some(.Read(g))) }
@@ -250,6 +324,7 @@ pub fn one_token_sheets() -> Vec<ichor.Sheet> {
 /// Small weight steps, for the pretend card and to begin with on a real one.
 pub fn weigh_cases() -> Vec<CudaCase> {
     let all: Vec<CudaCase> = []
+    for count: u64 in [1u64, 3, 4, 16, 20] { all.push(fine_case(40, 768, count)) }
     for rounds in [ichor.Bytes8.Blocks(1), .Token] {
         for count: u64 in [1u64, 16, 32, 40] { all.push(weigh_case(40, 768, count, rounds)) }
         for g in [ichor.SMALL, ichor.MIDDLE, ichor.LARGE] { all.push(weigh_case(g.rows() + 10, 768, g.vectors() + 3, rounds, .Some(.Read(g)))) }
@@ -263,7 +338,7 @@ pub fn weigh_cases() -> Vec<CudaCase> {
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 42
+pub const WEIGH_TIMINGS: u64 = 47
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
@@ -300,6 +375,9 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         36 => planes_case(rows, cols, 2048, one, ichor.LARGE), 37 => planes_case(rows, cols, 2048, one, ichor.MIDDLE),
         38 => planes_case(rows, cols, 2048, one, ichor.LARGE, true), 39 => planes_case(rows, cols, 2048, one, ichor.MIDDLE, true),
         40 => planes_case(rows, cols, 1024, one, ichor.MIDDLE), 41 => planes_case(rows, cols, 128, one, ichor.MIDDLE),
+        // Vectors of 16 bits. Compare 42 with 9, 44 with 11, 45 with 13, and 46 with 42: that is 9 without a column kept apart.
+        42 => fine_case(rows, cols, 1), 43 => fine_case(rows, cols, 4), 44 => fine_case(rows, cols, 16), 45 => fine_case(rows, cols, 32),
+        46 => weigh_case(rows, cols, 1, .Blocks(0)),
         // One token in other shapes. Compare with case 9.
         _ => weigh_case(rows, cols, 1, one, .Some(.Few(one_token_sheets()[nth - 31]))),
     }
