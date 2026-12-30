@@ -22,7 +22,7 @@ The RTX 4090 and the A6000 were tried, each by one [tester](#first-testers). The
 |---|---|
 | RTX 4090 (24 GB) | **Tested.** With the drafter and pictures, the whole card peaked at 18 to 20 GB |
 | RTX 3090 and 3090 Ti (24 GB), RTX 5090 (32 GB) | Should work with Ichor. Speeds will differ |
-| RTX A6000 (48 GB) | **Tested** by a second person, on Linux. New pictures were slow there |
+| RTX A6000 (48 GB) | **Tested** on Linux. New pictures were slow there |
 | RTX A5000, RTX 4500, 5000 and 6000 Ada, RTX PRO 4000 Blackwell and up (24 GB or more) | Should work with Ichor |
 | RTX 30, 40 and 50 with 16 GB or less | Too small. Ichor needs the whole model on the card, and its file alone has 15.7 GB |
 | RTX 20 and older | Not supported. Ichor needs a compute capability of 8.0 |
