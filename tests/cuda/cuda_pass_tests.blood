@@ -182,6 +182,39 @@ test "one column apart or one scale a token give the processor's scores on the p
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } { round_each([.Blocks(1), .Token])? } }
 }
 
+/// The scores after a prompt read as a body of 10 tokens and an end of 3. `how` is 0 for all with one column apart, 1 for `skim_by` with bodies of
+/// `from` tokens and more, and 2 for a body read with `round_by(.Token)`, which should be the same as 1.
+priv fn body_and_end(how: u64, from: u64) -> Vec<f32> needs { ichor.Cudas, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { Fault, ichor.GpuFailure } {
+    let p = Pair.new()?
+    if how == 1 { p.g.skim_by(.Token)?; p.g.skim_from = from; assert p.g.skims() }
+    if how == 2 { p.g.round_by(.Token)? }
+    let _ = p.on_card(some_words(0, 10), 0, false, true)?
+    if how == 2 { p.g.round_by(.Blocks(1))? }
+    let last = p.on_card(some_words(10, 3), 10, false, false)?
+    let _ = p.m.read(p.d, mut p.mem, some_words(0, 10), false)?
+    alike(last, p.m.read(p.d, mut p.mem, some_words(10, 3), false)?)
+    last
+}
+
+test "the body of a long prompt is rounded more coarsely on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } { assert body_and_end(1, 10)? == body_and_end(2, 0)? } }
+}
+
+test "the body of a shorter prompt isn't rounded more coarsely on the paper NVIDIA card" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let fine = body_and_end(0, 0)?
+        assert body_and_end(1, 11)? == fine && body_and_end(1, 10)? != fine
+    } }
+}
+
+test "a model with a LoRA doesn't round the body of a prompt more coarsely" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let p = Pair.new(true)?
+        p.g.skim_by(.Token)?
+        assert !p.g.skims()
+    } }
+}
+
 test "guesses that branch and the likeliest tokens on the paper NVIDIA card" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let p = Pair.new()?

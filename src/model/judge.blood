@@ -42,14 +42,21 @@ priv fn note(scores: [f32], next: Option<u32>, ids: [f32], mut out: [f32]) {
 }
 
 /// Reads `ids` from the start, `batch` at a time, and answers notes on each. `like` holds an earlier
-/// reading's, to keep the same tokens, or nothing.
-pub fn Model.sit(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, batch: u64, like: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
+/// reading's, to keep the same tokens, or nothing. With `span`, it answers notes only on the tokens from its first to its second place,
+/// and reads those before as the body of a prompt.
+pub fn Model.sit(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, batch: u64, like: Vec<f32>, span: Option<(u64, u64)> = .None) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Clock, ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
     let _ = mem.rewind(m, 0)
-    let notes: Vec<f32> = Vec.filled(ids.len() * NOTE, 0.0)
+    let (head, tail): (u64, u64) = span ?? (0, ids.len())
+    let notes: Vec<f32> = Vec.filled((tail - head) * NOTE, 0.0)
     let words = m.shape.words
     let at: u64 = 0
-    while at < ids.len() {
-        let to = std.num.min(at + batch, ids.len())
+    while at < head {
+        let to = std.num.min(at + mem.stride(), head)
+        let _ = m.read(d, mut mem, ids[at..to], false, [ids[to]])?
+        at = to
+    }
+    while at < tail {
+        let to = std.num.min(at + batch, tail)
         let from = at
         let scores = m.read(d, mut mem, ids[from..to], true)?
         // Those of a large batch come in parts.
@@ -60,10 +67,10 @@ pub fn Model.sit(m: Model, d: [u8], mut mem: Memory, ids: Vec<u32>, batch: u64, 
                 scores = mem.cuda[0].scores_of(first, count)?
             }
             let (start, end) = (done, done + scores.len() / words)
-            std.tasks.par_for_chunks_mut(mut notes.items.slice_mut(start * NOTE, end * NOTE), NOTE) { i, mut out =>
+            std.tasks.par_for_chunks_mut(mut notes.items.slice_mut((start - head) * NOTE, (end - head) * NOTE), NOTE) { i, mut out =>
                 let t = start + i
                 let next: Option<u32> = if t + 1 < ids.len() { .Some(ids[t + 1]) } else { .None }
-                let kept = if like.len() > 0 { like[t * NOTE + 2..t * NOTE + 2 + KEPT] } else { like[0..0] }
+                let kept = if like.len() > 0 { like[(t - head) * NOTE + 2..(t - head) * NOTE + 2 + KEPT] } else { like[0..0] }
                 note(scores[i * words..(i + 1) * words], next, kept, mut out)
             }
             done = end
@@ -160,6 +167,44 @@ pub fn judge_cuda(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, mo
         }
     }
     mem.cuda[0].use_weighers(first)
+}
+
+/// How many tokens after a prompt's body are compared.
+priv const AFTER: u64 = 256
+
+/// What the coarser rounding of a prompt's body (`CudaModel.skim_by`) does to what comes after it. Reads each text up to every place where a batch ends,
+/// once with each way of rounding, and compares the next `AFTER` tokens, which are read finely both times. For scale, it also compares with a body
+/// whose batches end elsewhere, which only changes what is rounded together.
+pub fn judge_body(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, most: u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, ichor.Native, ichor.CudaCall } fails { ichor.GpuFailure } {
+    let (every, others, coarse): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+    for (name, text) in texts {
+        let ids = m.vocab.encode(text, true)
+        ids.truncate(most)
+        let (a, b, c): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+        let cut = mem.stride()
+        while cut + 2 <= ids.len() {
+            let span: Option<(u64, u64)> = .Some((cut, std.num.min(cut + AFTER, ids.len())))
+            let held = mem.cuda[0].take_skim()
+            let fine = m.sit(d, mut mem, ids, SCORED, [], span)?
+            let whole = mem.cuda[0].batch
+            mem.cuda[0].batch = whole / 4 * 3
+            let shifted = try m.sit(d, mut mem, ids, SCORED, fine, span)
+            mem.cuda[0].batch = whole
+            b.append_copy(shifted?)
+            mem.cuda[0].give_skim(move held)
+            c.append_copy(m.sit(d, mut mem, ids, SCORED, fine, span)?)
+            a.append_copy(fine)
+            cut += mem.stride()
+        }
+        if a.len() == 0 { std.sys.Stdio.eprintln("blama: $name is too short: it needs more than ${mem.stride()} tokens"); continue }
+        std.sys.Stdio.eprintln("blama: $name, ${a.len() / NOTE} tokens after ${ids.len() / mem.stride()} prompts of up to ${ids.len()}, surprise ${places_of(weigh(a, a).before, 4)}")
+        std.sys.Stdio.eprintln("blama:   body in other batches: ${weigh(a, b).line()}")
+        std.sys.Stdio.eprintln("blama:   body with one scale a token: ${weigh(a, c).line()}")
+        every.append_copy(a); others.append_copy(b); coarse.append_copy(c)
+    }
+    if every.len() == 0 { return }
+    std.sys.Stdio.eprintln("blama: all ${every.len() / NOTE} tokens, body in other batches: ${weigh(every, others).line()}")
+    std.sys.Stdio.eprintln("blama: all ${every.len() / NOTE} tokens, body with one scale a token: ${weigh(every, coarse).line()}")
 }
 
 /// A reading next to other conversations: the notes on each token, and a number made of all bits of its scores.

@@ -108,6 +108,8 @@ On an RTX 4090, 8,192 tokens came out like this against 16 bits, whose surprise 
 
 One scale a token is what Meta names for this file, and its weight steps are about 13% faster, but it costs some twenty times as much. So `--cuda` uses it only with `--round token`. `--round auto`, the default, rounds as in the second row.
 
+`--round body` is in between, and not tried on a card yet: batches of a long prompt that others follow use one scale a token, and the last batch and everything written round as in the second row. It changes nothing with a LoRA. `--round body --judge FILE` compares the 256 tokens after each such body, all of them rounded finely, with what they are after a fine one, and with a fine one cut into other batches for scale.
+
 What rounding costs was also measured without a card, by rounding the same way inside llama.cpp on a processor, with Glimmer 30B in Q4_K_XL and 3,328 tokens of a story, code, a README and a tutorial. The model's surprise is in nats a token, where lower is better:
 
 | one scale for | surprise | chances apart (KL) | same first choice | sure choices changed, of 2,459 |

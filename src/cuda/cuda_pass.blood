@@ -44,6 +44,10 @@ pub struct CudaModel {
     pub ends: Vec<u64> = []
     spots: Spots, work: ichor.Span_, layers: Vec<Stored>, sliding: Vec<bool>, fixed: Vec<Fixed>, out: ichor.Joined, out_norm: u64
     lookers: ichor.Lookers, weighers: ichor.Weighers, steady: Steady
+    /// A quicker, coarser way to round, for the parts of a long prompt that nobody needs scores for, or none. See `skim_by`.
+    skim: Vec<ichor.Weighers> = [], skimming: bool = false
+    /// Fewer tokens than this aren't worth it.
+    pub skim_from: u64 = 200
     /// Two places to put numbers for the card, used in turns, and when it is done with each.
     stages: Vec<(ichor.Near_, ichor.Moment_)>, turn: u64
     /// For its LoRAs, or none.
@@ -131,13 +135,28 @@ pub fn CudaModel.round_by(mut g: CudaModel, rounds: ichor.Bytes8) needs { ichor.
     g.c.use_here()?
     g.weighers = g.c.weighers(sizes_of(g.shape), g.shape.hidden, rounds)?
 }
+/// Has batches that others follow (`more` in `read`) round by `rounds`, which is quicker with `.Token`. The last batch of a prompt and all that
+/// is written round as before. What `m` remembers of the prompt then comes from coarser steps. A model with a LoRA doesn't do it: nobody trained
+/// that for one scale a token.
+pub fn CudaModel.skim_by(mut g: CudaModel, rounds: ichor.Bytes8) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    if g.benders.len() > 0 { return }
+    g.c.use_here()?
+    g.skim = [g.c.weighers(sizes_of(g.shape), g.shape.hidden, rounds)?]
+}
+/// Whether it reads the body of a prompt that way.
+pub fn CudaModel.skims(g: CudaModel) -> bool { g.skim.len() > 0 }
+/// Takes that away, or gives it back.
+pub fn CudaModel.take_skim(mut g: CudaModel) -> Vec<ichor.Weighers> { let s: Vec<ichor.Weighers> = []; std.mem.swap(mut s, mut g.skim); s }
+pub fn CudaModel.give_skim(mut g: CudaModel, move s: Vec<ichor.Weighers>) { g.skim = move s }
+
 /// The programs of the weight step, for `use_weighers` to go back to.
 pub fn CudaModel.its_weighers(g: CudaModel) -> ichor.Weighers { g.weighers.clone() }
 pub fn CudaModel.use_weighers(mut g: CudaModel, w: ichor.Weighers) { g.weighers = w.clone() }
 
 /// Multiplies `n` vectors at `x`, `stride` floats apart, by a matrix. `gated` is as for `Cuda.weigh`.
 priv fn CudaModel.weigh(mut g: CudaModel, j: ichor.Joined, x: u64, stride: u64, y: u64, n: u64, gated: bool = false, readied: bool = false) needs { ichor.Cudas } fails { ichor.GpuFailure } {
-    g.c.weigh(g.weighers, j, x, stride, y, n, g.work.at + g.spots.packed * 4, gated, readied)?
+    let packed = g.work.at + g.spots.packed * 4
+    if g.skimming { g.c.weigh(g.skim[0], j, x, stride, y, n, packed, gated, readied)? } else { g.c.weigh(g.weighers, j, x, stride, y, n, packed, gated, readied)? }
 }
 
 /// Like `Gpu.read`: reads the `n` tokens in `x`, which follow `start` earlier ones, and answers scores for all of
@@ -237,7 +256,8 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     let readied = false
     let packed = at + p.packed * 4
     // The programs that round a vector while they make it round as the model was opened to. See `round_by`.
-    let rounding = g.merged && g.weighers.rounds() == k.rounds
+    g.skimming = more && n >= g.skim_from && g.skim.len() > 0
+    let rounding = g.merged && !g.skimming && g.weighers.rounds() == k.rounds
     for l in 0..s.layers {
         if g.draft.len() > 0 { tap(mut g.c, g.draft[0], l, at + p.x * 4, n)? }
         let (on, f, sliding) = (g.layers[l].clone(), g.fixed[l], g.sliding[l])
@@ -304,6 +324,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
         readied = g.join(o, x, a, f.ffn_post, if last { g.out_norm } else { g.fixed[l + 1].attn }, many, rounding && n == 1 && !last)?
         g.c.mark("adding and norms")?
     }
+    g.skimming = false
     if more {
         g.inform(shares, ends)?
         return []
@@ -417,6 +438,20 @@ pub fn CudaModel.prove(mut g: CudaModel, m: Model, d: [u8]) needs { ichor.Cudas,
         g.check_weights(d, on.down, [y.down], p.fed, s.hidden * 2, p.o, n, mut seed)?
         if n <= ABREAST { g.check_weights(d, g.out.clone(), [m.out], p.a, s.width, p.scores, n, mut seed)? }
     }
+    if g.skim.len() == 0 { return }
+    // The coarser way too, for as many tokens as it is used for.
+    g.skimming = true
+    let why = try {
+        for n in [std.num.min(g.skim_from, g.batch), g.batch] {
+            g.check_weights(d, on.looks, [y.q, y.k, y.v, y.attn_gate ?? y.q], p.a, s.width, p.looked, n, mut seed)?
+            g.check_weights(d, on.o, [y.o], p.mixed, s.heads * s.head, p.o, n, mut seed)?
+            g.check_weights(d, on.feeds, [y.up, y.gate], p.a, s.width, p.fed, n, mut seed)?
+            g.check_weights(d, on.down, [y.down], p.fed, s.hidden * 2, p.o, n, mut seed)?
+        }
+        ""
+    } catch { ichor.GpuFailure { what } => what }
+    g.skimming = false
+    if why != "" { fail ichor.GpuFailure { what: "reading long prompts: $why" } }
 }
 
 /// Reads a batch of made-up tokens and then a single one, as `Gpu.warm` does. `prove` only uses the first layer, so this is the
