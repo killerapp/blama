@@ -423,7 +423,7 @@ priv fn Seat.take_in(mut s: Seat, q: Request) -> (Vec<u32>, Vec<Framed>, Vec<Sce
         for u in q.sent {
             let what = if u.film { "video" } else { "image" }
             let file = if u.bare { unpack_base64(u.text, what)? } else { unpack_url(u.text, what)? }
-            scenes.push(if u.film { e.film(mut s.model, move file)? } else { Scene { shown: [e.show(file)?] } })
+            scenes.push(if u.film { e.film(mut s.model, move file)? } else { e.still(mut s.model.pictures, move file)? })
         }
     }
     let (ids, looks) = s.model.encode(q.prompt, scenes)?

@@ -53,3 +53,29 @@ test "the album knows a picture again, and lets go of the oldest" {
     a.piece(0x80002001, 1, mut x)
     assert x == [6.0]
 }
+
+test "a picture that comes again is known without being decoded, and gets the same pixels if they are needed" {
+    provide { std.sys.Host } {
+        // Only the size of a patch and the most tokens matter here.
+        let none = ichor.Tensor { kind: .F32, at: 0, cols: 1, rows: 1 }
+        let flat = Level { by: [], more: [] }
+        let e = Eyes {
+            layers: [], width: 4, hidden: 4, heads: 1, head: 4, eps: 1e-5, patch: 4, side: 1, cells: [], cell: 1, spots: [], turned: false,
+            first: flat.clone(), last: flat.clone(), joins: [none, none, none], most: 16, film: FilmRules { tokens: 4, frames: 8, pooled: false }, scratch: "",
+        }
+        // Two PNG files of 40 by 24 pixels.
+        let one = unpack_base64("iVBORw0KGgoAAAANSUhEUgAAACgAAAAYCAIAAAAH5iiXAAADf0lEQVR42r3W00KYYQAA0C9j2TaXzWUtY60Wtpa97Fq225bt1ZaWa7Xalm3btmsPsPv/Fc7VAYDbFI7PAlHQGkXEDk3MAVPSGUfGDV/ek0jRh1TlI4V6ILVWCN3rcMY3Uc8NYtneJXAaf+IxS+a3TBOyyRS1zxF3zJdyKZJ1L1XwKlfyrVD1r9YIqn0V2qAT0awX/dMw7pdR4m+Tz13mKb1W6QO2WcMfcsecCiZdi2cAkpANqqg9urgjlpQLrqw7gYIXsZIvmao/pUYQzatQep0IJr1oFsM4dqNELpPPvOYpAlbpwrZZLz7kSjgVSLsWy3l8fen9TdmvUi2gRjO4TjusUTeyRT+m7W18x/ukP6Zfui1S+6wzBu2yRxzyxp0Lp9xKZj3LFny+LwMMCSdsaVc8OQ/Cl94kyn7kagFUmsG02mEMupHM+jGsb+M53idxm37hs0gVtM4QscsWc8iTdC6UcSuR9yxT9Pmu8rFKPfCHVkj96/CmN1GtBrHt7xI6jT/9NUvusUzrt8kcss8ZdcyfcCmadi+d8ypf9K1Y8a9eD6rdAhCoenyd9/625Fe5GlCzEVy3Hda4F9lyCCBQ/Vi1FvhjM6R+J7xpP6r1KLb9NKHzAkCgGtqwG9F8EP3zOO7XWeLvy89dNym99wAC1Zi2k/iO86Q/V1+6b1P7HjIGQfYIHIBA9dPf6+Seu7T+x8whmJxR+PwJpKJpVACBavrAU9YwbO4YQsEkcvHMs6/zGN+WsAEEqnnjiIVTKCWzaGULmN+XcarW8H9sEgEIVEvn0MsXsSpWcKvXCWq3iBt2yZoPKAEEqpWreDUbhHXbJI175C2HVG0ntB3nDAAC1fod0qZ9itYj6vZTus4Lxr/Xz3vu2AAEqj+PaX6d0f++ZOq6Yem9Zx944hqG5QUQqP65Yu6+Ze174BgE3CNwfOOIglMoIgAC1f5HziEYnlF4/gkkoWlU0Tl08UUsKQCB6hiCwCSy8MyzF/MYEkvY0qt4chuELwEEqrNoYguYkss4Mmv48ptEijukKvsU6gAC1RVc2XUChS1ipV0y1QNKjWOaV2f0OgAC1W0S5T1ytUMqzRNa7XMG3Stm/VvWtwAC1SNqrVO61xeMb66fG9yxvXvkNIbhMQMQqF4y6d2wGN6zGz1xmcDymiMIWCEL2wIIVB843v9/WQCBKjy/5f+X/QdmVCubx8p0cwAAAABJRU5ErkJggg==", "image")?
+        let two = unpack_base64("iVBORw0KGgoAAAANSUhEUgAAACgAAAAYCAIAAAAH5iiXAAADsUlEQVR42r3U5VJVYQBA0Y9uaaS7pLtTGkFKAekGle4SpKS7pASlVVpC6VBROhQElO7uFHyBM+PM/XFeYc3sDYCADY60C5mqP4NeBJdZkujjnLueJZrBNYYxLdbpX50LRv3e/Q5vWEvsPMzuvy6ewKpeIGnepvtyxjGCIjxzS26V4t4Bs/5fXktMCUdiJR9a7dA7xvFCdi9l3QrVAysfRn60SOl5mjfkXTYVUrcc17aX+e3yzTh6xSwhwBB/SqToTaMVwm4UJ2ibKeP6Ri2g4sGLJvPk7ie5g16lv57XLsW27mb0XrweQ3v/h6BxnarriHXghn8SW2qRVGWHXvec0xRVxAFf3oNSI4jFIJrPKk3SKV/Z961OWL1JQod9Vp970c9nVfNRn7ZSP5++GkYun8b7sEIObsm5U9x7xqwfxWuZKuH4SsmnXDv0g3F8u93L726FPwIr5yI/bqb0nOQNIZVN4dYt327bY/x2yT2OLjZLqLBBff+Y7RFiZoBUxY9eN5zTNFHEIVveo1gjqNogutkq7YtT/ojv25mw+tWEjoOsvr9FPzGr5ok/bdF+Pr0zjCw0jSe7Qq6+z/TwiscCMTNAff8526NYAZsMaZfXqv7v9SIazZK6HucMeJZMBtcsxrTspH89LxhFffcbv2GNsvOQpf+abwJLcoFEeZtO54zDBEXYHjEzwPQwksciRfxpnqJ3mVZInVFcm23mN9c34wEVsy+aNpK7j3MHQekvnNolstZdht4LrjE00T8Ed9epNI9YDW/4rbGlnBEzAxwmCcL2WXLuRfeeVelHfbJM/ez4atinfDr0w0p8+/7L71eFPzAq54g+btL0nLAPIQlO4cos31bbY3xwyW2OLvaEUMELMTPAb50u5Vyg4vdON7zBNLHTIbvfo3giqHohunk77ctZ/gjK25lb9asUHQfMfX95f2JKzBMrbdFqn94xRhayw5N1I1cPRMwMiD3JVfAqvf+89lFsq01Gr8vrMf/3fyIa15O6jnIGbkomsWsWSVt26L+ec46iivzGl1+j1DhkMbjms8KSdCJR9qXTCUPMDPy39KYN6u5jtkEg8AtHeolMdZdB74LLDE30McFdTyrNYFbDGMTMwH9Lb99n+n7F8wNDfI5IcZNG64TdCEnQFlfG9bZaAOODF9zmyYiZARjuCGkGYLgjpBmA4Y6QZgCGO0KaARjuCGkGYLgjpBmA4Y6QZgCGO0KaARjuCGkGYLgjpBmA4Y6QZgCGO0KaARjuCGn2D63ksYyo2VIZAAAAAElFTkSuQmCC", "image")?
+        let a = Album {}
+        let first = e.still(mut a, one.clone())?
+        assert first.shown[0].rgb.len() > 0
+        let again = e.still(mut a, one.clone())?
+        assert again.shown[0].rgb.len() == 0 && a.stills.len() == 1
+        assert again.shown[0].wide == first.shown[0].wide && again.shown[0].high == first.shown[0].high
+        assert again.shown[0].mark == first.shown[0].mark && a.page(again.shown[0])? == a.page(first.shown[0])?
+        again.unpack(e)?
+        assert again.shown[0].rgb == first.shown[0].rgb && again.shown[0].mark == first.shown[0].mark
+        let other = e.still(mut a, two)?
+        assert other.shown[0].rgb.len() > 0 && other.shown[0].mark != first.shown[0].mark && a.stills.len() == 2
+    }
+}

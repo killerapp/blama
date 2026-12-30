@@ -133,8 +133,12 @@ pub fn Eyes.film(e: Eyes, mut m: Model, move file: Vec<u8>) -> Scene needs { std
     Scene { shown, times, film: move file }
 }
 
-/// Brings back the frames of a video that was known.
+/// Brings back the pixels of a video or picture that was known.
 pub fn Scene.unpack(mut s: Scene, e: Eyes) needs { std.sys.Process, std.sys.Fs } fails { BadChat } {
+    if s.still.len() > 0 {
+        s.shown = [e.show(s.still)?]
+        return
+    }
     let (_, shown) = e.unpack(s.film, std.crypto.sha256(s.film))?
     if shown.len() != s.shown.len() { fail BadChat { why: "a video came out differently the second time" } }
     s.shown = move shown
