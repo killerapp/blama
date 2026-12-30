@@ -53,7 +53,7 @@ pub fn small_glimmer() -> (Model, Vec<u8>) {
             q_norm: mixed_up(mut seed, 128, 1.5), k_norm: mixed_up(mut seed, 128, 1.5), sliding: i != 1,
         })
     }
-    let vocab = Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], stops: Set.new(), bos: .None, space_first: false, whole_words: false }
+    let vocab = Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], marks: Marks.of([], []), stops: Set.new(), bos: .None, space_first: false, whole_words: false }
     let turn: Vec<f32> = []
     for i in 0..64u64 { turn.push(std.f32.pow(10000.0, -(i.to_f32()) / 64.0)) }
     (Model { shape, vocab, embed: ichor.Tensor { kind: .Q4_K, at: 0, cols: width, rows: words }, out: ichor.Tensor { kind: .Q4_K, at: 5000 * 144, cols: width, rows: words }, out_norm: mixed_up(mut seed, width, 1.0), layers, turn, calls_tools: false, extra: [] }, d)
