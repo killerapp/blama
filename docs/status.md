@@ -42,7 +42,7 @@ On 27 December 2026, `ptxas` 13.5, NVIDIA's assembler, took all 150 programs tha
 
 ## Abilities
 
-All of these were seen on an RTX 4090 with Muse Glimmer 1.5 between 25 and 27 December 2026. "Checked without a card" means that tests on tiny random models cover it too, and anyone can [run those](testing.md).
+All of these were seen on an RTX 4090 with Muse Glimmer 1.5 between 25 and 27 December 2026. Release 0.1.5 for Windows showed pictures, video, tool calls, JSON replies, a LoRA, several chats at once and saved chats working on the same card on 30 December. "Checked without a card" means that tests on tiny random models cover it too, and anyone can [run those](testing.md).
 
 | Ability | Checked without a card |
 |---|---|
@@ -80,6 +80,8 @@ Tokens a second on one RTX 4090 with Glimmer 1.5 and its drafter, at temperature
 One person got 162 tokens a second here (llama.cpp 124), two asking at once got 173 together (llama.cpp 121), and four got 263 (llama.cpp 204). They asked different things, so these say nothing about how much a third and fourth person add.
 
 Read these with care. At Glimmer's own temperature of 1.0, which both servers use when an app names none, the lead in writing is smaller: 1.2 to 1.3 times instead of 1.2 to 1.5, from ten tries of each task. For code and tables single tries overlapped there. llama.cpp kept 8 to 16 processor cores busy while reading, though its log shows all layers on the card. Other builds or settings may be faster. The two word their replies differently, and some words are easier to guess, so writing speed is partly luck. These replies were written at the thinking effort `low`; a server starts at `xhigh`, which means more to write for each reply. The later build `a947221`, made with Blood 0.0.25, was as fast as `72bc69a` the same day. A second tester ran the same scenes [on another card](#rtx-a6000-on-linux).
+
+The table and the comparison above are of the builds of 27 December. blama has changed since, and the newer builds haven't been compared with llama.cpp in this way. On 30 December the published Windows program of release 0.1.5, run by itself on the same card, wrote 134.2 tokens a second with the drafter at temperature 1 and read long prompts at about 6,000, as fast as 0.1.4. Those are other prompts and replies than in the table, so don't set the numbers side by side. All 236 programs of `--bench-cuda` gave the right answers.
 
 ## First testers
 
