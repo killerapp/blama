@@ -268,13 +268,30 @@ priv fn row_q6_k(w: [u8], q: [i8], sums: [i32], scale: [f32]) -> f32 {
 priv fn row_f32(w: [u8], x: [f32]) -> f32 {
     let a0 = std.simd.f32x8.splat(0.0)
     let a1 = a0
+    let a2 = a0
+    let a3 = a0
+    let a4 = a0
+    let a5 = a0
+    let a6 = a0
+    let a7 = a0
     let i: u64 = 0
+    while i + 64 <= x.len() {
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4), std.simd.f32x8.load_slice(x, i), a0)
+        a4 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 128), std.simd.f32x8.load_slice(x, i + 32), a4)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 32), std.simd.f32x8.load_slice(x, i + 8), a1)
+        a5 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 160), std.simd.f32x8.load_slice(x, i + 40), a5)
+        a2 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 64), std.simd.f32x8.load_slice(x, i + 16), a2)
+        a6 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 192), std.simd.f32x8.load_slice(x, i + 48), a6)
+        a3 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 96), std.simd.f32x8.load_slice(x, i + 24), a3)
+        a7 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 224), std.simd.f32x8.load_slice(x, i + 56), a7)
+        i += 64
+    }
     while i + 16 <= x.len() {
         a0 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4), std.simd.f32x8.load_slice(x, i), a0)
         a1 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 32), std.simd.f32x8.load_slice(x, i + 8), a1)
         i += 16
     }
-    let out = (a0 + a1).reduce_add()
+    let out = (a0 + a1).reduce_add() + (a2 + a3).reduce_add() + (a4 + a5).reduce_add() + (a6 + a7).reduce_add()
     while i < x.len() { out += real(w, i * 4) * x[i]; i += 1 }
     out
 }
