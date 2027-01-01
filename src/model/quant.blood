@@ -268,15 +268,94 @@ priv fn row_q6_k(w: [u8], q: [i8], sums: [i32], scale: [f32]) -> f32 {
 priv fn row_f32(w: [u8], x: [f32]) -> f32 {
     let a0 = std.simd.f32x8.splat(0.0)
     let a1 = a0
+    let a2 = a0
+    let a3 = a0
+    let a4 = a0
+    let a5 = a0
+    let a6 = a0
+    let a7 = a0
     let i: u64 = 0
+    while i + 64 <= x.len() {
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4), std.simd.f32x8.load_slice(x, i), a0)
+        a4 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 128), std.simd.f32x8.load_slice(x, i + 32), a4)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 32), std.simd.f32x8.load_slice(x, i + 8), a1)
+        a5 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 160), std.simd.f32x8.load_slice(x, i + 40), a5)
+        a2 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 64), std.simd.f32x8.load_slice(x, i + 16), a2)
+        a6 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 192), std.simd.f32x8.load_slice(x, i + 48), a6)
+        a3 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 96), std.simd.f32x8.load_slice(x, i + 24), a3)
+        a7 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 224), std.simd.f32x8.load_slice(x, i + 56), a7)
+        i += 64
+    }
     while i + 16 <= x.len() {
         a0 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4), std.simd.f32x8.load_slice(x, i), a0)
         a1 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 32), std.simd.f32x8.load_slice(x, i + 8), a1)
         i += 16
     }
-    let out = (a0 + a1).reduce_add()
+    let out = (a0 + a1).reduce_add() + (a2 + a3).reduce_add() + (a4 + a5).reduce_add() + (a6 + a7).reduce_add()
     while i < x.len() { out += real(w, i * 4) * x[i]; i += 1 }
     out
+}
+
+/// Two weight rows times the same vector in one pass, so each `x` chunk is loaded once.
+priv fn row_pair_f32(w0: [u8], w1: [u8], x: [f32]) -> (f32, f32) {
+    let z = std.simd.f32x8.splat(0.0)
+    let a0 = z
+    let a1 = z
+    let a2 = z
+    let a3 = z
+    let a4 = z
+    let a5 = z
+    let a6 = z
+    let a7 = z
+    let b0 = z
+    let b1 = z
+    let b2 = z
+    let b3 = z
+    let b4 = z
+    let b5 = z
+    let b6 = z
+    let b7 = z
+    let i: u64 = 0
+    while i + 64 <= x.len() {
+        let xv0 = std.simd.f32x8.load_slice(x, i)
+        let xv1 = std.simd.f32x8.load_slice(x, i + 8)
+        let xv2 = std.simd.f32x8.load_slice(x, i + 16)
+        let xv3 = std.simd.f32x8.load_slice(x, i + 24)
+        let xv4 = std.simd.f32x8.load_slice(x, i + 32)
+        let xv5 = std.simd.f32x8.load_slice(x, i + 40)
+        let xv6 = std.simd.f32x8.load_slice(x, i + 48)
+        let xv7 = std.simd.f32x8.load_slice(x, i + 56)
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load(w0, i * 4), xv0, a0)
+        a4 = std.simd.f32x8.fma(std.simd.f32x8.load(w0, i * 4 + 128), xv4, a4)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load(w0, i * 4 + 32), xv1, a1)
+        a5 = std.simd.f32x8.fma(std.simd.f32x8.load(w0, i * 4 + 160), xv5, a5)
+        a2 = std.simd.f32x8.fma(std.simd.f32x8.load(w0, i * 4 + 64), xv2, a2)
+        a6 = std.simd.f32x8.fma(std.simd.f32x8.load(w0, i * 4 + 192), xv6, a6)
+        a3 = std.simd.f32x8.fma(std.simd.f32x8.load(w0, i * 4 + 96), xv3, a3)
+        a7 = std.simd.f32x8.fma(std.simd.f32x8.load(w0, i * 4 + 224), xv7, a7)
+        b0 = std.simd.f32x8.fma(std.simd.f32x8.load(w1, i * 4), xv0, b0)
+        b4 = std.simd.f32x8.fma(std.simd.f32x8.load(w1, i * 4 + 128), xv4, b4)
+        b1 = std.simd.f32x8.fma(std.simd.f32x8.load(w1, i * 4 + 32), xv1, b1)
+        b5 = std.simd.f32x8.fma(std.simd.f32x8.load(w1, i * 4 + 160), xv5, b5)
+        b2 = std.simd.f32x8.fma(std.simd.f32x8.load(w1, i * 4 + 64), xv2, b2)
+        b6 = std.simd.f32x8.fma(std.simd.f32x8.load(w1, i * 4 + 192), xv6, b6)
+        b3 = std.simd.f32x8.fma(std.simd.f32x8.load(w1, i * 4 + 96), xv3, b3)
+        b7 = std.simd.f32x8.fma(std.simd.f32x8.load(w1, i * 4 + 224), xv7, b7)
+        i += 64
+    }
+    while i + 16 <= x.len() {
+        let xv0 = std.simd.f32x8.load_slice(x, i)
+        let xv1 = std.simd.f32x8.load_slice(x, i + 8)
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load(w0, i * 4), xv0, a0)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load(w0, i * 4 + 32), xv1, a1)
+        b0 = std.simd.f32x8.fma(std.simd.f32x8.load(w1, i * 4), xv0, b0)
+        b1 = std.simd.f32x8.fma(std.simd.f32x8.load(w1, i * 4 + 32), xv1, b1)
+        i += 16
+    }
+    let out0 = (a0 + a1).reduce_add() + (a2 + a3).reduce_add() + (a4 + a5).reduce_add() + (a6 + a7).reduce_add()
+    let out1 = (b0 + b1).reduce_add() + (b2 + b3).reduce_add() + (b4 + b5).reduce_add() + (b6 + b7).reduce_add()
+    while i < x.len() { out0 += real(w0, i * 4) * x[i]; out1 += real(w1, i * 4) * x[i]; i += 1 }
+    (out0, out1)
 }
 
 /// One weight row times quantized vector `v` of `x`.
@@ -410,7 +489,40 @@ priv const SOLO: u64 = 250_000
 priv fn fill_rows(d: [u8], t: ichor.Tensor, x: [f32], steps: Steps, n: u64, first: u64, mut out: [f32]) {
     let stride = t.stride()
     let row: Vec<f32> = []
-    for i in 0..out.len() / n {
+    let i: u64 = 0
+    while i + 2 <= out.len() / n {
+        let r0 = first + i
+        let r1 = first + i + 1
+        let w0 = d[t.at + r0 * stride..t.at + (r0 + 1) * stride]
+        let w1 = d[t.at + r1 * stride..t.at + (r1 + 1) * stride]
+        if t.kind == .F16 || t.kind == .BF16 {
+            row.clear(); read_row(d, t, r0, mut row)
+            for v in 0..n {
+                let here = x[v * t.cols..(v + 1) * t.cols]
+                out[i * n + v] = dot_f32(row, here)
+            }
+            row.clear(); read_row(d, t, r1, mut row)
+            for v in 0..n {
+                let here = x[v * t.cols..(v + 1) * t.cols]
+                out[(i + 1) * n + v] = dot_f32(row, here)
+            }
+        } else if t.kind == .F32 {
+            for v in 0..n {
+                let here = x[v * t.cols..(v + 1) * t.cols]
+                let (o0, o1) = row_pair_f32(w0, w1, here)
+                out[i * n + v] = o0
+                out[(i + 1) * n + v] = o1
+            }
+        } else {
+            for v in 0..n {
+                let here = x[v * t.cols..(v + 1) * t.cols]
+                out[i * n + v] = dot_row(t.kind, w0, t.cols, steps, v)
+                out[(i + 1) * n + v] = dot_row(t.kind, w1, t.cols, steps, v)
+            }
+        }
+        i += 2
+    }
+    if i < out.len() / n {
         let r = first + i
         let w = d[t.at + r * stride..t.at + (r + 1) * stride]
         if t.kind == .F16 || t.kind == .BF16 { row.clear(); read_row(d, t, r, mut row) }
