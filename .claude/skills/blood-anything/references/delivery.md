@@ -19,7 +19,7 @@ In the checking job, inspect with `contract inspect FILE --sha256 HASH`. For tru
 
 ## Evaluate cost
 
-Use `blood-anything worth-it ROOT SCRIPT` on a trusted representative Python or ESM workload before optimizing. Inclusive times overlap. Do not add speedup ceilings. `blood-anything bench DIR --rounds 5 --cases cases.json` compares paired, verified batches including startup and transport. The Node CLI builds Rust and Go observers outside timed regions. It alternates which side goes first, checks every answer and omits a warm-up pair. Without `--cases` the full approved sequence is timed. A bad custom case can invalidate a sampled pass. The separate Python SDK includes Go compilation. Report the measured workload and cost scope. Measure the actual application before claiming an end-to-end speedup.
+Use `blood-anything worth-it ROOT SCRIPT` on a trusted representative Python or ESM workload before optimizing. Inclusive times overlap. Do not add speedup ceilings. `blood-anything bench DIR --rounds 5 --cases cases.json` compares paired, verified batches including startup and transport. The Node CLI builds Rust and Go observers outside timed regions. It alternates which side goes first, checks every answer and omits a warm-up pair. Without `--cases` the full approved sequence is timed. A bad custom case can invalidate a sampled pass. Report the measured workload and cost scope. Measure the actual application before claiming an end-to-end speedup.
 
 For plausible batch boundaries run `bench DIR --batch-sizes 1,16,128,1024 --rounds 7 --json`. Review `repeated_positions`, both medians and paired wins. A null `sustained_from` means the run did not establish a consistent lead. Report that outcome even if one size looks fast. The CLI uses a fresh process per batch.
 
@@ -40,19 +40,8 @@ Exercise the wrapper on the original first. If authorized, use `blood-anything s
 
 `blood-anything route DIR` distinguishes the active mode and the selected gate. Use `blood-anything enable DIR` only with explicit permission after reviewing the exact gate. Native errors fail the call. An authorized rollback uses `blood-anything disable DIR`, followed by a wrapper check. A fresh gate requires a new selection. Restart clients after changing source modules.
 
-## Explicit Python routing
+## Python callers
 
-Use `python3 -m blood_anything` for the entire Python SDK workspace.
+For Python sources, run `blood-anything doctor --build --language python` and use a new Node CLI workspace. After a passing gate, run `blood-anything call DIR cases.json --json` to check a batch. Keep the Python caller on its original implementation unless the user authorizes an integration.
 
-Install the Python package in the application's environment. Wrap the function in the consumer, leaving the original source intact. Use an absolute workspace path when the working directory varies.
-
-```python
-from blood_anything import bind
-from pricing import shipping as original
-
-shipping = bind(original, ".ports/fees")
-```
-
-1. With authorization to change routing, run `python3 -m blood_anything shadow .ports/fees` only on a pure function. Exercise real wrapped calls. The wrapper returns original answers and warns on differences or errors.
-2. After reviewing warnings and receiving permission to cut over, use `python3 -m blood_anything enable .ports/fees`. Check the caller again, including out-of-domain behavior. A native error fails the call.
-3. For an authorized rollback, revert with `python3 -m blood_anything disable .ports/fees` and verify the original path. Disable before rechecking a live port only within that routing authorization. Every gate has a new identity and requires a new explicit switch.
+For a standalone runner, use `blood-anything export DIR NEW_DIR`. Check the platform, argument types and integer bounds in the exported contract. The runner accepts a JSON array of objects with positional keys such as `a0` and `a1`. Check its exit status and read one JSON result per line. A new export does not switch live callers.
