@@ -29,7 +29,7 @@ You need Windows or Linux on x86-64, and for Ichor an NVIDIA RTX 30 or newer wit
 - Windows: `blama-0.1.5-windows-x64.zip`. It needs the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
 - Linux: `blama-0.1.5-linux-x64.tar.gz`, for glibc 2.34 or later.
 
-Or [build it yourself](docs/getting-started.md#build-it-on-linux) with Blood 0.0.28.
+Or [build it yourself](docs/getting-started.md#build-it-on-linux) with Blood 0.0.30.
 
 **Get the model** from [Meta's page on Hugging Face](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF):
 
