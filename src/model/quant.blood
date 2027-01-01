@@ -410,7 +410,39 @@ priv const SOLO: u64 = 250_000
 priv fn fill_rows(d: [u8], t: ichor.Tensor, x: [f32], steps: Steps, n: u64, first: u64, mut out: [f32]) {
     let stride = t.stride()
     let row: Vec<f32> = []
-    for i in 0..out.len() / n {
+    let i: u64 = 0
+    while i + 2 <= out.len() / n {
+        let r0 = first + i
+        let r1 = first + i + 1
+        let w0 = d[t.at + r0 * stride..t.at + (r0 + 1) * stride]
+        let w1 = d[t.at + r1 * stride..t.at + (r1 + 1) * stride]
+        if t.kind == .F16 || t.kind == .BF16 {
+            row.clear(); read_row(d, t, r0, mut row)
+            for v in 0..n {
+                let here = x[v * t.cols..(v + 1) * t.cols]
+                out[i * n + v] = dot_f32(row, here)
+            }
+            row.clear(); read_row(d, t, r1, mut row)
+            for v in 0..n {
+                let here = x[v * t.cols..(v + 1) * t.cols]
+                out[(i + 1) * n + v] = dot_f32(row, here)
+            }
+        } else if t.kind == .F32 {
+            for v in 0..n {
+                let here = x[v * t.cols..(v + 1) * t.cols]
+                out[i * n + v] = row_f32(w0, here)
+                out[(i + 1) * n + v] = row_f32(w1, here)
+            }
+        } else {
+            for v in 0..n {
+                let here = x[v * t.cols..(v + 1) * t.cols]
+                out[i * n + v] = dot_row(t.kind, w0, t.cols, steps, v)
+                out[(i + 1) * n + v] = dot_row(t.kind, w1, t.cols, steps, v)
+            }
+        }
+        i += 2
+    }
+    if i < out.len() / n {
         let r = first + i
         let w = d[t.at + r * stride..t.at + (r + 1) * stride]
         if t.kind == .F16 || t.kind == .BF16 { row.clear(); read_row(d, t, r, mut row) }
