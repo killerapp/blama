@@ -60,7 +60,7 @@ pub struct CudaDraft {
     priv stages: Vec<(ichor.Near_, ichor.Moment_)>, priv turn: u64
     priv halvers: ichor.Halvers, priv lookers: ichor.Lookers, priv weighers: Vec<ichor.Weighers>
     priv split: bool, priv blend_full_rows: u64
-    priv lay: ichor.Kernel, priv blend: ichor.Kernel, priv norm: ichor.Kernel, priv join: ichor.Kernel, priv asks: ichor.Kernel, priv answers: ichor.Kernel, priv swish: ichor.Kernel, priv list: ichor.Kernel, priv choose: ichor.Kernel, priv tidy: ichor.Kernel
+    priv lay: ichor.Kernel, priv blend: ichor.Kernel, priv blend_plus: ichor.Kernel, priv norm: ichor.Kernel, priv join: ichor.Kernel, priv asks: ichor.Kernel, priv answers: ichor.Kernel, priv swish: ichor.Kernel, priv list: ichor.Kernel, priv choose: ichor.Kernel, priv tidy: ichor.Kernel
     /// For `--log-guesses`, as in `Draft`.
     pub noting: bool = false, pub notes: Vec<u8> = []
 }
@@ -82,16 +82,21 @@ pub fn lay_program(width: u64) -> ichor.Program {
 /// conv.comp: blends each token's numbers with those of the one before it. The weight is a fixed part for each number, plus a part
 /// worked out per token for each `GROUP` numbers. x is a part of the vector (see `parts_of`), y the token. Takes the vectors, where
 /// the blends go, the fixed parts (`width` for the token and `width` for the one before), and the worked out ones,
-/// likewise. Then floats from one token's worked out parts to the next one's.
-pub fn blend_program(width: u64) -> ichor.Program {
+/// likewise. Then floats from one token's worked out parts to the next one's. With `plus`, takes an extra address at arg 4
+/// and adds it elementwise to `from` for both taps (shifting `stride` to arg 5).
+pub fn blend_program(width: u64, plus: bool = false) -> ichor.Program {
     assert width % GROUP == 0
     let threads = ichor.even_threads(width / 4)
     let k = ichor.Ptx.new()
-    let (from, to, fixed, own, stride) = (k.address(0), k.address(1), k.address(2), k.address(3), k.count(4))
+    let (from, to, fixed, own) = (k.address(0), k.address(1), k.address(2), k.address(3))
+    let extra: ichor.Val = if plus { k.address(4) } else { .Num(0) }
+    let stride = k.count(if plus { 5 } else { 4 })
     let (me, x, t) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
     let part = k.times(x, threads.to_i64(), me)
     let i = k.times(part, 4, .Num(0))
-    let here = k.reach(from, k.times(t, width.to_i64(), i), 4)
+    let off = k.times(t, width.to_i64(), i)
+    let here = k.reach(from, off, 4)
+    let extra_here: ichor.Val = if plus { k.reach(extra, off, 4) } else { .Num(0) }
     // The first token has none before it: it takes itself, times nothing.
     let later = k.asks("setp.gt.s32", [t, .Num(0)])
     let back = k.longs("selp.b64", [.Num(-(width * 4).to_i64()), .Num(0), later])
@@ -100,6 +105,10 @@ pub fn blend_program(width: u64) -> ichor.Program {
     let sums: Vec<ichor.Val> = []
     for tap in 0..TAPS {
         let v = k.load4(if tap == 0 { here } else { k.longs("add.s64", [here, back]) }, 0)
+        if plus {
+            let ev = k.load4(if tap == 0 { extra_here } else { k.longs("add.s64", [extra_here, back]) }, 0)
+            for e in 0..4 { v[e] = k.reals("add.rn.f32", [v[e], ev[e]]) }
+        }
         let w = k.load4(base, (tap * width * 4).to_i64())
         let add = k.real()
         k.load("ld.global.f32", add, mine, (tap * (width / GROUP) * 4).to_i64())
@@ -111,8 +120,8 @@ pub fn blend_program(width: u64) -> ichor.Program {
             }
         }
     }
-    k.store4(k.reach(to, k.times(t, width.to_i64(), i), 4), 0, [sums[0], sums[1], sums[2], sums[3]])
-    k.done("blending", threads, 0, 4, 1)
+    k.store4(k.reach(to, off, 4), 0, [sums[0], sums[1], sums[2], sums[3]])
+    k.done("blending", threads, 0, if plus { 5 } else { 4 }, 1)
 }
 
 /// How far back from where a conversation is taken up the drafter wants to remember.
@@ -258,7 +267,7 @@ pub fn attach(mut c: ichor.Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8]
         work, at: at_spots, look_room: r.look_room(batch), blank, stages, turn: 0, halvers,
         lookers: c.lookers(ichor.Looks { head: r.head, kv_heads: r.kv_heads, share: r.heads / r.kv_heads, asks: 0, branching: false, gated: false })?,
         weighers: move weighers, split, blend_full_rows,
-        lay: c.load(lay_program(r.width))?, blend: c.load(blend_program(r.width))?, norm: c.load(ichor.norm_program(r.width, r.eps))?, join: c.load(ichor.join_program(r.width, false, r.eps, r.eps))?,
+        lay: c.load(lay_program(r.width))?, blend: c.load(blend_program(r.width))?, blend_plus: c.load(blend_program(r.width, true))?, norm: c.load(ichor.norm_program(r.width, r.eps))?, join: c.load(ichor.join_program(r.width, false, r.eps, r.eps))?,
         asks: c.load(ichor.heads_program(heading))?, answers: c.load(ichor.heads_program(ichor.Heading { keep: true, ..heading }))?, swish: c.load(ichor.swish_program(r.hidden))?,
         list: c.load(ichor.best_program(m.shape.words, r.top, false))?, choose: c.load(ichor.best_program(m.shape.words, r.top, true))?, tidy: c.load(tidy_program(r.kv_heads * r.head * 2))?,
         r: move r,
@@ -361,10 +370,13 @@ pub fn inform(mut c: ichor.Cuda, mut a: CudaDraft, mut talks: Vec<CudaTalk>, sha
     c.mark("drafter: remembering")?
 }
 
-/// Blends `n` vectors. `side` 0 is the blend before a step, 1 the one after.
-priv fn draft_blend(mut c: ichor.Cuda, a: CudaDraft, from: u64, to: u64, base: u64, side: u64, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+/// Blends `n` vectors. `side` 0 is the blend before a step, 1 the one after. With `extra`, adds that vector elementwise first.
+priv fn draft_blend(mut c: ichor.Cuda, a: CudaDraft, from: u64, to: u64, base: u64, side: u64, n: u64, extra: Option<u64> = .None) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let w = a.r.width
-    c.run(a.blend, [from, to, base + side * TAPS * w * 4, a.at.blend + side * TAPS * (w / GROUP) * 4], [(2 * TAPS * (w / GROUP)).to_u32()], ichor.parts_of(w), n)?
+    match extra {
+        .None => c.run(a.blend, [from, to, base + side * TAPS * w * 4, a.at.blend + side * TAPS * (w / GROUP) * 4], [(2 * TAPS * (w / GROUP)).to_u32()], ichor.parts_of(w), n)?
+        .Some(ea) => c.run(a.blend_plus, [from, to, base + side * TAPS * w * 4, a.at.blend + side * TAPS * (w / GROUP) * 4, ea], [(2 * TAPS * (w / GROUP)).to_u32()], ichor.parts_of(w), n)?
+    }
     c.mark("drafter: blends")?
 }
 
@@ -504,11 +516,11 @@ priv fn CudaModel.draft_backbone_both(mut g: CudaModel, m: Model, whole: [u8], l
                         draft_blend(mut g.c, a, p.a, p.b, on.ffn_base, 0, n)?
                         if on.feeds is .Fast(fj) {
                             if on.down is .Fast(dj) {
-                                g.draft_feed_both(l, a.weighers[0].clone(), fj.clone(), dj.clone(), p.b, p.a, p.fed, p.packed, width, hidden, n)?
+                                g.draft_feed_both(l, a.weighers[0].clone(), fj.clone(), dj.clone(), p.b, p.a, p.fed, p.packed, width, hidden, n, false)?
                             }
                         }
                         g.c.mark("drafter: weights")?
-                        draft_blend(mut g.c, a, p.a, p.b, on.ffn_base, 1, n)?
+                        draft_blend(mut g.c, a, p.a, p.b, on.ffn_base, 1, n, .Some(g.both[0].scratch_at()))?
                         let next = if l + 1 == a.layers.len() { a.out_norm } else { a.layers[l + 1].attn_norm }
                         g.c.run(a.join, [p.b, p.x, p.a, next, next], [], n, 1)?
                         g.c.mark("drafter: adding and norms")?

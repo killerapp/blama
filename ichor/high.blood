@@ -11,13 +11,14 @@ priv fn Ptx.unpack_q6(mut k: Ptx, ql_w: Val, qh_w: Val, h: u64) -> Val {
     } else {
         k.words("and.b32", [k.words("shr.u32", [ql_w, .Num(4)]), .Num(0x0f0f0f0f)])
     }
-    let hi = match h {
-        0 => k.words("and.b32", [k.words("shl.b32", [qh_w, .Num(4)]), .Num(0x30303030)])
-        1 => k.words("and.b32", [k.words("shl.b32", [qh_w, .Num(2)]), .Num(0x30303030)])
-        2 => k.words("and.b32", [qh_w, .Num(0x30303030)])
-        _ => k.words("and.b32", [k.words("shr.u32", [qh_w, .Num(2)]), .Num(0x30303030)])
+    let hi_src = match h {
+        0 => k.words("shl.b32", [qh_w, .Num(4)])
+        1 => k.words("shl.b32", [qh_w, .Num(2)])
+        2 => qh_w
+        _ => k.words("shr.u32", [qh_w, .Num(2)])
     }
-    let u6 = k.words("or.b32", [lo, hi])
+    let u6 = k.word()
+    k.line("lop3.b32 ${u6.text()}, ${lo.text()}, ${hi_src.text()}, 0x30303030, 0xf8")
     k.words("xor.b32", [k.words("add.s32", [u6, .Num(0x60606060)]), .Num(0x80808080)])
 }
 
@@ -414,22 +415,24 @@ priv fn ReadQ8.compute(mut r: ReadQ8, half_off: i64) {
             let (s0, s1) = ([r.k.word(), r.k.word()], [r.k.word(), r.k.word()])
             r.k.line("ld.shared.v2.b32 ${braced(s0)}, ${spot_text(r.a_sc_near, half_off + r.a_sz + m.to_i64() * 128)}")
             r.k.line("ld.shared.v2.b32 ${braced(s1)}, ${spot_text(r.a_sc_near, half_off + r.a_sz + m.to_i64() * 128 + 64)}")
-            for p: u64 in 0..2 {
-                let sub = ch * 2 + p
-                let ds = [r.k.f16_scale(s0, sub), r.k.f16_scale(s1, sub)]
-                let am = [a0[p * 2], a1[p * 2], a0[p * 2 + 1], a1[p * 2 + 1]]
-                for n in 0..r.t.wide {
+            let ds0 = [r.k.f16_scale(s0, ch * 2), r.k.f16_scale(s1, ch * 2)]
+            let ds1 = [r.k.f16_scale(s0, ch * 2 + 1), r.k.f16_scale(s1, ch * 2 + 1)]
+            let dss = [ds0, ds1]
+            for n in 0..r.t.wide {
+                let off_b = half_off + r.a_sz + r.a_sc_sz + r.b_sz + n.to_i64() * 128 + (ch * 8).to_i64()
+                let bs0 = [r.k.real(), r.k.real()]
+                let bs1 = [r.k.real(), r.k.real()]
+                r.k.line("ld.shared.v2.f32 ${braced(bs0)}, ${spot_text(r.b_sc_near, off_b)}")
+                r.k.line("ld.shared.v2.f32 ${braced(bs1)}, ${spot_text(r.b_sc_near, off_b + 16)}")
+                let bss = [bs0, bs1]
+                let fi = m * r.t.wide + n
+                for p: u64 in 0..2 {
+                    let am = [a0[p * 2], a1[p * 2], a0[p * 2 + 1], a1[p * 2 + 1]]
                     let tmp = [r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)])]
                     r.k.tensor(tmp, am, [b_vec[n][p * 2], b_vec[n][p * 2 + 1]], tmp)
-                    let off_b = half_off + r.a_sz + r.a_sc_sz + r.b_sz + n.to_i64() * 128 + (sub * 4).to_i64()
-                    let (bs0, bs1) = (r.k.real(), r.k.real())
-                    r.k.load("ld.shared.f32", bs0, r.b_sc_near, off_b)
-                    r.k.load("ld.shared.f32", bs1, r.b_sc_near, off_b + 16)
-                    let bss = [bs0, bs1]
-                    let fi = m * r.t.wide + n
                     for rr: u64 in 0..2 { for vv: u64 in 0..2 {
                         let idx = rr * 2 + vv
-                        let sc = r.k.reals("mul.rn.f32", [ds[rr], bss[vv]])
+                        let sc = r.k.reals("mul.rn.f32", [dss[p][rr], bss[vv][p]])
                         let tf = r.k.reals("cvt.rn.f32.s32", [tmp[idx]])
                         r.k.op("fma.rn.f32", r.f[fi][idx], [sc, tf, r.f[fi][idx]])
                     } }

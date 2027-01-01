@@ -448,7 +448,8 @@ pub fn CudaModel.draft_blend_both(mut g: CudaModel, l: u64, is_ffn: u64, c1_halv
 }
 
 /// Runs layer `l` of the drafter's INT8 Q4_K FFN split across both cards (fusing SiLU into `down`'s ready step).
-pub fn CudaModel.draft_feed_both(mut g: CudaModel, l: u64, c1_w: ichor.Weighers, c1_feeds: ichor.Joined, c1_down: ichor.Joined, b_addr: u64, out_addr: u64, a_fed: u64, a_packed: u64, width: u64, hidden: u64, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+/// When `add` is false, Card 0's partial sum stays in `h.scratch.at` for the caller's fused `blend_plus`.
+pub fn CudaModel.draft_feed_both(mut g: CudaModel, l: u64, c1_w: ichor.Weighers, c1_feeds: ichor.Joined, c1_down: ichor.Joined, b_addr: u64, out_addr: u64, a_fed: u64, a_packed: u64, width: u64, hidden: u64, n: u64, add: bool = true) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let h = g.both.pop() catch { NotFound { .. } => fail ichor.GpuFailure { what: "the second card is missing" } }
     let why = try {
         let (sent, copied, done) = (h.draft_ffn_sent[l], h.draft_ffn_copied[l], h.draft_ffn_done[l])
@@ -477,8 +478,10 @@ pub fn CudaModel.draft_feed_both(mut g: CudaModel, l: u64, c1_w: ichor.Weighers,
         g.c.ready(c1_w, c1_down, a_fed, hidden, n, a_packed, true, 0)?
         g.c.multiply(c1_w, c1_down, out_addr, n, a_packed, false)?
         g.c.after(done)?
-        let total = n * width
-        g.c.run(h.adder, [out_addr, h.scratch.at], [total.to_u32()], (total + 255) / 256, 1)?
+        if add {
+            let total = n * width
+            g.c.run(h.adder, [out_addr, h.scratch.at], [total.to_u32()], (total + 255) / 256, 1)?
+        }
         ""
     } catch { ichor.GpuFailure { what } => what }
     g.both.push(move h)
