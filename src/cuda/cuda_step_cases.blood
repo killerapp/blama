@@ -57,6 +57,14 @@ pub fn rows_case(width: u64, n: u64) -> CudaCase {
     CudaCase { program: ichor.rows_program(width, 1e-5), given: [.Words([word(d, i * 4) for i in 0..d.len() / 4]), .Room(width * n)], counts: [], x: n, y: 1, out: 1, want: some_of(want, if n < 8 { want.len() } else { 2000 }), slack: 3e-6 }
 }
 
+/// Adds two lists of numbers, which have no whole number of groups.
+pub fn add_case(n: u64) -> CudaCase {
+    let seed: u64 = 8
+    let (a, b) = (mixed_up(mut seed, n, 3.0), mixed_up(mut seed, n, 5.0))
+    let want: Vec<f32> = [a[i] + b[i] for i in 0..n]
+    CudaCase { program: ichor.add_program(), given: [.Words(bits_of(a)), .Words(bits_of(b))], counts: [n.to_u32()], x: (n + 255) / 256, y: 1, out: 0, want: some_of(want, n), slack: 1e-6 }
+}
+
 /// `next` checks what goes on to the next step, and otherwise the running vectors.
 pub fn join_case(width: u64, n: u64, scaled: bool, next: bool) -> CudaCase {
     let seed: u64 = 6
@@ -342,7 +350,7 @@ pub fn step_cases() -> Vec<CudaCase> {
         keep_case(ichor.Heading { keep: true, ..h }, 2, 3, false), keep_case(ichor.Heading { keep: true, ..h }, 2, 3, true),
         join_ready_case(6656, .Blocks(1), false), join_ready_case(6656, .Blocks(1), true), join_ready_case(512, .Blocks(2), true), join_round_case(6656, 2, .Blocks(1)), join_round_case(512, 3, .Blocks(2)),
         both_case(h, 4, 2, 2, false), both_case(h, 4, 2, 2, true),
-        swish_case(1248, 2), finals_case(1184, 2),
+        swish_case(1248, 2), finals_case(1184, 2), add_case(1000),
         lists_case(9000, 1), lists_case(5000, TOPS), choose_case(9000, 1), choose_case(9000, TOPS),
         lower_case(1664, 16, 5, 2), lower_case(1664, 4, 3, 3), lower_case(256, 32, 1, 1), raise_case(16, 128, 5, 2), raise_case(4, 96, 18, 1), raise_case(32, 64, 1, 1),
     ]

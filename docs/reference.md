@@ -88,6 +88,8 @@ That first version read its very first prompt, of 195 tokens, at only 622 a seco
 
 `--card N` picks an NVIDIA card, counted from 0. `--ctx N` sets aside room for a conversation of N tokens; the room doubles when a conversation outgrows it.
 
+`--both` splits each layer's feed-forward step between two NVIDIA cards: the one `--card` names (0 unless you say otherwise) and card 1, or card 0 if you named another. It means `--cuda`. The first card keeps attention, the drafter and everything that is remembered, and half of the feed-forward step's weights. The second holds the other half. The idea and the first code are Brad Bouldin's. **This version has not been run on two real cards**, so take it as experimental: it is checked on two cards made of Blood code, which shows the arithmetic and the order of the steps, not the driver's part. Both cards need to be an RTX 30 or newer and able to read each other's memory. Where that or the room is missing, or there is a LoRA, blama says why and uses one card. Every start with it checks the split step against the processor first.
+
 blama guesses the next tokens when the text repeats something from earlier in the conversation, and checks up to 7 guesses in one go, or up to 15 with `--guesses 15`. More than 7 are only made where at least the last 8 tokens have come up before. Only guesses the model would have written itself are kept. `--no-guess` turns this off.
 
 With a drafter, the guesses of a round may branch. The drafter gives 16 likely tokens for each place and says how well they go after each other. blama turns that into chances and checks the 15 guesses that the text is most likely to reach, so where the drafter isn't sure, there are several for one place. The idea is described for DFlash 2 drafters in [Arbora](https://arxiv.org/abs/2611.38735), which also trains a part for it; blama uses the drafter as it is, but divides its scores by 1.35 first, because it is too sure of its later guesses. With 15 guesses on an RTX 4090, that made writing 3.7% faster at temperature 1, give or take 0.6%, over eight kinds of text with six seeds each. At temperature 0 there was no clear difference. Each guess only sees the ones it follows, and what is remembered of those that come true is then moved side by side. `--one-chain` turns it off.
@@ -327,6 +329,7 @@ A package of its own, which blama depends on. It knows nothing of blama: no mode
 ### `src/cuda/`: a Glimmer on Ichor (only used with `--cuda`)
 
 - `cuda_model.blood`, `cuda_pass.blood`: a Glimmer's weights and working numbers on the card, and a whole pass through it
+- `cuda_both.blood`: the feed-forward step on two cards, for `--both`
 - `cuda_past.blood`, `cuda_bend.blood`: what is remembered, and LoRAs
 - `cuda_talk.blood`, `cuda_attic.blood`: all that belongs to one conversation there, and conversations put away in the computer's memory
 - `cuda_draft.blood`: the drafter there

@@ -1,0 +1,231 @@
+namespace blama
+
+// The feed-forward step split over two NVIDIA cards, which `--both` asks for. It is Brad Bouldin's idea and code, moved
+// to the engine as it is now. Everything else stays on the first card.
+//
+// Of each layer's `up` and `gate`, each card has half of the rows, and of `down` the half of the columns that takes
+// what those rows make. The first card rounds the input to 8 bits once, and the second copies those bytes while the
+// first multiplies. Each makes half of the result, the second writes its half straight into the first card's memory,
+// and the first adds them. The cards wait for each other; this computer doesn't wait for either.
+
+/// The second card, with its halves and what both cards need for the step.
+pub struct Helper {
+    pub c: ichor.Cuda
+    priv feeds: Vec<ichor.Joined>, priv down: Vec<ichor.Joined>
+    pub weighers: ichor.Weighers
+    /// On the second card: where its half of the first part's results goes, and the rounded vectors.
+    priv work: ichor.Span_, priv fed: u64, priv packed: u64
+    /// On the first card: what adds the second's result, and where that goes.
+    priv adder: ichor.Kernel, priv scratch: ichor.Span_
+    /// Points the cards wait for, one of each for every layer: the rounded input is there, the second card has its
+    /// copy, and its half of the result is written.
+    priv sent: Vec<u64>, priv copied: Vec<u64>, priv done: Vec<u64>
+}
+
+/// How far the step on both cards may be from the processor's, which works with the whole of it. It is two weight
+/// steps that round in a row, so twice what one may be off.
+priv const BOTH_OFF: f64 = 0.12
+
+/// Why this model's feed-forward step can't be split, or nothing if it can.
+pub fn not_for_both(m: Model) -> Option<str> {
+    let hidden = m.shape.hidden
+    if hidden % 512 != 0 { return .Some("the feed-forward step of this model can't be split evenly") }
+    for i in 0..m.layers.len() {
+        let y = m.layers.get_view(i)
+        let .Some(y) = y else { break }
+        if y.bends.len() > 0 { return .Some("a LoRA stays on one card") }
+        if y.up.rows != hidden || y.gate.rows != hidden || y.down.cols != hidden { return .Some("the feed-forward step has another shape than the model says") }
+    }
+    .None
+}
+
+/// Bytes of the first card that the second one's halves leave free.
+pub fn both_saves(m: Model) -> u64 {
+    let sum: u64 = 0
+    for i in 0..m.layers.len() {
+        let y = m.layers.get_view(i)
+        let .Some(y) = y else { break }
+        sum += (ichor.planes(y.up) + ichor.planes(y.gate) + ichor.planes(y.down)) / 2
+    }
+    sum
+}
+
+/// Floats of the second card for the results of its half of the first part, and for rounded vectors.
+priv fn other_floats(s: Shape, batch: u64) -> (u64, u64) {
+    let most = std.num.max(s.width, s.hidden)
+    (batch * s.hidden, batch * (most / 4 + (most / 256 + 1) * 3))
+}
+
+/// Bytes the second card needs: its halves and its working memory.
+pub fn other_size(m: Model, batch: u64) -> u64 {
+    let (fed, packed) = other_floats(m.shape, batch)
+    both_saves(m) + (fed + packed) * 4
+}
+
+/// Opens the other NVIDIA card next to card `nth`, which `c` is, and lets the two share memory. Leaves `c` in use.
+pub fn open_other(mut c: ichor.Cuda, nth: u64) -> ichor.Cuda needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    if ichor.Cuda.cards()? < 2 { fail ichor.GpuFailure { what: "this computer has only one NVIDIA card" } }
+    let h = ichor.Cuda.open(if nth == 0 { 1 } else { 0 })?
+    let why = try {
+        if h.kind < 80 { fail ichor.GpuFailure { what: "it takes an RTX 30 or newer" } }
+        c.share_with(h)?
+        h.share_with(c)?
+        ""
+    } catch { ichor.GpuFailure { what } => what }
+    if why != "" {
+        h.use_here()?
+        h.close()?
+        c.use_here()?
+        fail ichor.GpuFailure { what: why }
+    }
+    c.use_here()?
+    move h
+}
+
+/// Gives back the second card, if it is still in `other`.
+pub fn close_other(mut other: Vec<ichor.Cuda>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    while other.len() > 0 {
+        let h = other.pop() catch { NotFound { .. } => break }
+        h.use_here()?
+        h.close()?
+    }
+}
+
+/// Puts the second halves on the card in `other`, and takes it from there once nothing can fail any more. `c` is the
+/// first card, which has the first halves already and is in use before and after.
+pub fn help(mut c: ichor.Cuda, mut other: Vec<ichor.Cuda>, m: Model, d: [u8], batch: u64, rounds: ichor.Bytes8) -> Helper needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
+    let s = m.shape
+    let adder = c.load(ichor.add_program())?
+    let scratch = c.span(batch * s.width * 4)?
+    let sent: Vec<u64> = []
+    for _i in 0..s.layers { sent.push(c.point()?) }
+    other[0].use_here()?
+    let by = splitter(mut other[0], s.width / 256, s.hidden / 2)?
+    let feeds: Vec<ichor.Joined> = []
+    let down: Vec<ichor.Joined> = []
+    for i in 0..m.layers.len() {
+        let y = m.layers.get_view(i)
+        let .Some(y) = y else { break }
+        feeds.push(half_feeds(mut other[0], by, d, y, 1)?)
+        down.push(half_down(mut other[0], by, d, y, 1)?)
+    }
+    drop_splitter(mut other[0], by)?
+    let weighers = weighers_for(mut other[0], feeds, down, s.hidden / 2, rounds)?
+    let (fed, packed) = other_floats(s, batch)
+    let work = other[0].span((fed + packed) * 4)?
+    let copied: Vec<u64> = []
+    let done: Vec<u64> = []
+    for _i in 0..s.layers {
+        copied.push(other[0].point()?)
+        done.push(other[0].point()?)
+    }
+    c.use_here()?
+    let h = other.pop() catch { NotFound { .. } => fail ichor.GpuFailure { what: "the second card is missing" } }
+    Helper { c: move h, feeds: move feeds, down: move down, weighers, work, fed: work.at, packed: work.at + fed * 4, adder, scratch, sent, copied, done }
+}
+
+priv fn weighers_for(mut c: ichor.Cuda, feeds: Vec<ichor.Joined>, down: Vec<ichor.Joined>, half: u64, rounds: ichor.Bytes8) -> ichor.Weighers needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let (plain, paired): (Vec<(u64, u64, ichor.Plane)>, Vec<(u64, u64, ichor.Plane)>) = ([], [])
+    for list in [feeds.clone(), down.clone()] { for j in list {
+        if j.paired { if !paired.contains((j.cols, j.rows, j.plane)) { paired.push((j.cols, j.rows, j.plane)) } }
+        else if !plain.contains((j.cols, j.rows, j.plane)) { plain.push((j.cols, j.rows, j.plane)) }
+    } }
+    c.weighers(plain, half, rounds, paired)?
+}
+
+/// Has the second card round vectors by `rounds` from now on. Leaves it in use.
+pub fn Helper.round_by(mut h: Helper, rounds: ichor.Bytes8) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    h.c.use_here()?
+    let half = h.down[0].cols
+    h.weighers = weighers_for(mut h.c, h.feeds, h.down, half, rounds)?
+}
+
+/// Gives the second card back.
+pub fn Helper.close(move h: Helper) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let c = ichor.Cuda.on_paper()
+    std.mem.swap(mut c, mut h.c)
+    c.use_here()?
+    c.close()?
+}
+
+/// Layer `l`'s feed-forward step on both cards: `many` vectors at `a`, results at `o`, both on the first card. With
+/// `readied`, the first card has rounded them already. `asked` is as for `Cuda.ready`. The first card is in use
+/// before and after.
+pub fn CudaModel.feed_both(mut g: CudaModel, l: u64, a: u64, o: u64, many: u64, readied: bool, asked: u64 = 0) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let h = g.both.pop() catch { NotFound { .. } => fail ichor.GpuFailure { what: "the second card is missing" } }
+    let why = try { g.split_step(mut h, l, a, o, many, readied, asked)?; "" } catch { ichor.GpuFailure { what } => what }
+    g.both.push(move h)
+    if why != "" {
+        g.c.use_here()?
+        fail ichor.GpuFailure { what: why }
+    }
+}
+
+priv fn CudaModel.split_step(mut g: CudaModel, mut h: Helper, l: u64, a: u64, o: u64, many: u64, readied: bool, asked: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let s = g.shape
+    let (mine, mine_down) = (g.layers[l].feeds.clone(), g.layers[l].down.clone())
+    let (theirs, their_down) = (h.feeds[l].clone(), h.down[l].clone())
+    let (packed, fed) = (g.work.at + g.spots.packed * 4, g.work.at + g.spots.fed * 4)
+    let bytes = g.weighers.packed_bytes(s.width, many)
+    let (sent, copied, done) = (h.sent[l], h.copied[l], h.done[l])
+    // Whether each card's large groups gate by themselves. The two cards may plan differently.
+    let through = g.merged && g.c.gates(g.weighers, mine, many)
+    let their_through = g.merged && h.c.gates(h.weighers, theirs, many)
+
+    g.c.hold(sent)?
+    h.c.use_here()?
+    h.c.hold(copied)?
+    h.c.hold(done)?
+
+    // Round the input once, and say so before multiplying, so that the second card can copy it meanwhile.
+    g.c.use_here()?
+    if !readied { g.c.ready(g.weighers, mine, a, s.width, many, packed, false, asked)? }
+    g.c.note_point(sent)?
+    g.c.multiply(g.weighers, mine, fed, many, packed, through)?
+
+    h.c.use_here()?
+    h.c.side_after(sent)?
+    h.c.copy_from(h.packed, g.c, packed, bytes)?
+    h.c.note_side(copied)?
+    h.c.after(copied)?
+    h.c.multiply(h.weighers, theirs, h.fed, many, h.packed, their_through)?
+    h.c.ready(h.weighers, their_down, h.fed, s.hidden, many, h.packed, !their_through)?
+    h.c.multiply(h.weighers, their_down, h.scratch.at, many, h.packed)?
+    h.c.note_point(done)?
+
+    // The rounded input is overwritten next, so the second card has to have its copy.
+    g.c.use_here()?
+    g.c.after(copied)?
+    g.c.ready(g.weighers, mine_down, fed, s.hidden, many, packed, !through)?
+    g.c.multiply(g.weighers, mine_down, o, many, packed)?
+    g.c.after(done)?
+    let n = many * s.width
+    g.c.run(h.adder, [o, h.scratch.at], [n.to_u32()], (n + 255) / 256, 1)?
+}
+
+/// Whether the feed-forward step on both cards gives what the processor gets, for the first and last of `n` made-up
+/// vectors. `up`, `gate` and `down` are the first layer's.
+pub fn CudaModel.check_both(mut g: CudaModel, d: [u8], up: ichor.Tensor, gate: ichor.Tensor, down: ichor.Tensor, n: u64, mut seed: u64) needs { ichor.Cudas, std.tasks.Tasks } fails { ichor.GpuFailure } {
+    let (s, p, at) = (g.shape, g.spots, g.work.at)
+    let some = mixed_up(mut seed, s.width * std.num.min(n, 8), 2.0)
+    for v in 0..n { g.c.write_f32(g.work, (p.a + v * s.width) * 4, some[v % 8 * s.width..(v % 8 + 1) * s.width])? }
+    g.feed_both(0, at + p.a * 4, at + p.o * 4, n, false)?
+    let ends: Vec<u64> = if n == 1 { [0] } else { [0, n - 1] }
+    for v in ends {
+        let x = some[v % 8 * s.width..(v % 8 + 1) * s.width]
+        let got = g.c.read_f32(g.work, (p.o + v * s.width) * 4, s.width)?
+        if !near_fed_through(got, d, up, gate, down, x) { fail ichor.GpuFailure { what: "the feed-forward step on both cards is wrong for $n vectors" } }
+    }
+}
+
+/// Whether `got` is what the processor's whole feed-forward step makes of the vector `x`, as near as the cards' two
+/// weight steps have to be.
+pub fn near_fed_through(got: Vec<f32>, d: [u8], up: ichor.Tensor, gate: ichor.Tensor, down: ichor.Tensor, x: [f32]) -> bool needs { std.tasks.Tasks } {
+    let (first, open) = (mul(d, up, x, 1), mul(d, gate, x, 1))
+    let fed: Vec<f32> = [(first[i].to_f64() * open[i].to_f64() / (1.0 + std.f64.exp(-open[i].to_f64()))).to_f32() for i in 0..up.rows]
+    let want = mul(d, down, fed, 1)
+    let (off, all): (f64, f64) = (0.0, 0.0)
+    for i in 0..want.len() { let e = (got[i] - want[i]).to_f64(); off += e * e; all += want[i].to_f64() * want[i].to_f64() }
+    // Written so that what is no number counts as wrong.
+    off <= BOTH_OFF * BOTH_OFF * all
+}

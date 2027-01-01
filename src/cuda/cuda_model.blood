@@ -106,6 +106,30 @@ pub fn join(mut c: ichor.Cuda, s: Splitter, d: [u8], parts: [ichor.Tensor], pair
     move j
 }
 
+/// The same as `join` for one matrix, but only its columns from `from` on, `cols` of them, both whole blocks of 256.
+/// What the words of a `.Word` plane count from is that of the whole matrix, which holds for any part of it.
+pub fn join_cols(mut c: ichor.Cuda, s: Splitter, d: [u8], t: ichor.Tensor, from: u64, cols: u64) -> ichor.Joined needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
+    assert t.kind == .Q4_K && from % 256 == 0 && cols % 256 == 0 && from + cols <= t.cols
+    let (of, blocks) = (t.cols / 256, cols / 256)
+    let (plane, least): (ichor.Plane, u32) = if least_for(d, [t]) is .Some(least) { (.Word, least) } else { (.Floats, 0) }
+    let j = ichor.Joined { span: c.span(t.rows * blocks * (128 + plane.size()))?, cols, rows: t.rows, first: [0], plane, least }
+    let row: u64 = 0
+    while row < t.rows {
+        let n = std.num.min(t.rows - row, WEIGHTS_AT_ONCE / blocks)
+        let some: Vec<u8> = Vec.with_capacity(n * blocks * 144)
+        for r in row..row + n {
+            let at = t.at + (r * of + from / 256) * 144
+            some.append_copy(std.slice.to_vec(d[at..at + blocks * 144]))
+        }
+        c.write(s.room, 0, some)?
+        let counts: Vec<u32> = [(row * blocks).to_u32(), (n * blocks).to_u32()]
+        if plane == .Word { counts.push(least) }
+        c.run(if plane == .Word { s.words } else { s.floats }, [s.room.at, j.weights(), j.scales()], counts, (n * blocks + 255) / 256, 1)?
+        row += n
+    }
+    move j
+}
+
 /// One layer's weights by the vectors they are multiplied by: the queries, keys, values and attention gate; what puts the
 /// heads together; the two halves of the feed-forward step's first part; and its second part.
 pub struct Stored { pub looks: ichor.Joined, pub o: ichor.Joined, pub feeds: ichor.Joined, pub down: ichor.Joined }
@@ -122,7 +146,7 @@ pub struct Spots { pub x: u64, pub a: u64, pub looked: u64, pub mixed: u64, pub 
 pub const CUDA_BATCHES: [u64; 2] = [1024, 512]
 
 /// What the driver takes beside what blama asks for, such as for programs. A guess, on the safe side.
-priv const DRIVERS: u64 = 512 << 20
+pub const DRIVERS: u64 = 512 << 20
 
 /// Which of `CUDA_BATCHES` to use on a card with `memory` bytes, `spare` of them free, where they take `sizes`. None if even
 /// the last is too much. More tokens at once are only worth it in memory that is really free: Windows moves what
@@ -191,8 +215,26 @@ pub fn cuda_size(m: Model, batch: u64, room: u64, most: u64) -> u64 {
 /// Whether the two halves of the feed-forward step's first part, of `hidden` rows each, can take turns.
 pub fn pairs_up(hidden: u64) -> bool { hidden % 32 == 0 && hidden >= 64 }
 
-/// Puts layer `y` on the card.
-pub fn store(mut c: ichor.Cuda, by: Splitter, d: [u8], y: Layer) -> Stored needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
+/// Puts layer `y` on the card. With `half`, which is 0 or 1, its feed-forward step is that half of it only (see
+/// cuda_both.blood).
+pub fn store(mut c: ichor.Cuda, by: Splitter, d: [u8], y: Layer, half: Option<u64> = .None) -> Stored needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
     let .Some(gate) = y.attn_gate else { fail ichor.GpuFailure { what: "a layer without an attention gate" } }
-    Stored { looks: join(mut c, by, d, [y.q, y.k, y.v, gate])?, o: join(mut c, by, d, [y.o])?, feeds: join(mut c, by, d, [y.up, y.gate], pairs_up(y.up.rows))?, down: join(mut c, by, d, [y.down])? }
+    let looks = join(mut c, by, d, [y.q, y.k, y.v, gate])?
+    let o = join(mut c, by, d, [y.o])?
+    let .Some(which) = half else { return Stored { looks, o, feeds: join(mut c, by, d, [y.up, y.gate], pairs_up(y.up.rows))?, down: join(mut c, by, d, [y.down])? } }
+    let feeds = half_feeds(mut c, by, d, y, which)?
+    Stored { looks, o, feeds, down: half_down(mut c, by, d, y, which)? }
+}
+/// Half `which` of the rows of `up` and of `gate`, taking turns as the whole ones do.
+pub fn half_feeds(mut c: ichor.Cuda, by: Splitter, d: [u8], y: Layer, which: u64) -> ichor.Joined needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
+    let rows = y.up.rows / 2
+    join(mut c, by, d, [slice_of(y.up, which * rows, rows), slice_of(y.gate, which * rows, rows)], pairs_up(rows))?
+}
+/// Rows `from` until `from + rows` of `t`.
+priv fn slice_of(t: ichor.Tensor, from: u64, rows: u64) -> ichor.Tensor {
+    ichor.Tensor { kind: t.kind, at: t.at + from * (t.cols / 256) * 144, cols: t.cols, rows }
+}
+/// Half `which` of the columns of `down`, which take what that half of the rows made.
+pub fn half_down(mut c: ichor.Cuda, by: Splitter, d: [u8], y: Layer, which: u64) -> ichor.Joined needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
+    join_cols(mut c, by, d, y.down, which * (y.down.cols / 2), y.down.cols / 2)?
 }
