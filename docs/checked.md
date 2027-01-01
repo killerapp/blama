@@ -2,7 +2,7 @@
 
 > Alpha software, without any warranty. See the [disclaimer](../DISCLAIMER.md).
 
-`python tools/works.py ./blama --write docs/checked.md` wrote this page on 2026-12-27, on Linux (x86_64), without a graphics card. The program's code was last changed in `a947221`. The models were tiny and random, so this shows that blama computes and answers as it should, and says nothing about speed or about what a real model writes. What was seen on a real card is in [What works](status.md).
+`python tools/works.py ./blama --write docs/checked.md` wrote this page on 2026-12-31, on Linux (x86_64), without a graphics card. The program's code was last changed in `fbb1b68`. The models were tiny and random, so this shows that blama computes and answers as it should, and says nothing about speed or about what a real model writes. What was seen on a real card is in [What works](status.md).
 
 - [x] Bad files, unknown models and wrong options are refused with a reason
 - [x] Llama-style and Glimmer-style models write text, and the same seed writes the same

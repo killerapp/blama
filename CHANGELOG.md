@@ -10,7 +10,9 @@ Speeds here were measured on one RTX 4090 with Muse Glimmer 1.5, each on the bui
 
 ## 0.1.5, 30 December 2026
 
-Brings blama closer to llama.cpp's behaviour and builds with Blood 0.0.28. No speeds were measured. **The exact 0.1.5 files have not been run on a graphics card.**
+Brings blama closer to llama.cpp's behaviour and builds with Blood 0.0.28.
+
+The published Windows program was run on the RTX 4090 after the release, on 30 December 2026. It was as fast as 0.1.4: writing with the drafter at temperature 1 came to 134.2 tokens a second, and long prompts were read at about 6,000. It answered 99 of 100 GSM8K questions right, all 236 programs of `--bench-cuda` gave the right answers, and pictures, video, tool calls, JSON replies, a LoRA, several chats at once and saved chats worked. The Linux program has not been run on a card.
 
 ### Changed
 
