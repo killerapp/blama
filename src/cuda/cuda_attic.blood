@@ -356,6 +356,14 @@ pub fn Attic.has_beginning(mut s: Attic, ids: Vec<u32>) -> bool {
 }
 pub fn CudaModel.stow_beginning(mut g: CudaModel, ids: Vec<u32>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.attic.make_room_to_try()
+    if g.has_attn_split() {
+        let h = g.both.pop() catch { NotFound { .. } => fail ichor.GpuFailure { what: "the second card is missing" } }
+        let why = try { let _ = put_away_two(mut g.c, mut h.c, mut h.attic_pages, mut g.attic, mut g.talks[g.now], mut h.talks[g.now], ids, ids.len(), .None, true)?; "" } catch { ichor.GpuFailure { what } => what }
+        g.both.push(move h)
+        g.c.use_here()?
+        if why != "" { fail ichor.GpuFailure { what: why } }
+        return
+    }
     let _ = put_away(mut g.c, mut g.attic, mut g.talks[g.now], ids, ids.len(), .None, true)?
 }
 /// Notes which beginnings the prompt `ids` has, whether they come from here or the card still has them.
@@ -384,12 +392,196 @@ pub fn Attic.make_room_to_try(mut s: Attic) {
     }
 }
 
+/// Gets `count` pages free for two cards sharing attention + KV cache, keeping total RAM <= `s.limit`.
+priv fn clear_pages_two(mut c: ichor.Cuda, mut h: ichor.Cuda, mut h_pages: Vec<ichor.Near_>, mut s: Attic, count: u64, sparing: Option<u64>) -> bool needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    while s.free.len() < count {
+        if (s.pages.len() + 1) * 2 * s.size <= s.limit {
+            let more: Option<ichor.Near_> = try { .Some(c.near(s.size)?) } catch { ichor.GpuFailure { .. } => .None }
+            if move more is .Some(p0) {
+                h.use_here()?
+                let more1: Option<ichor.Near_> = try { .Some(h.near(s.size)?) } catch { ichor.GpuFailure { .. } => .None }
+                c.use_here()?
+                if move more1 is .Some(p1) {
+                    s.free.push(s.pages.len())
+                    s.pages.push(move p0)
+                    h_pages.push(move p1)
+                    continue
+                }
+                c.drop_near(move p0)?
+            }
+            s.limit = s.pages.len() * 2 * s.size
+        }
+        let oldest: Option<u64> = .None
+        for i in 0..s.talks.len() {
+            if sparing is .Some(id) && s.talks[i].id == id { continue }
+            if oldest is .Some(o) && s.talks[o].used <= s.talks[i].used { continue }
+            oldest = .Some(i)
+        }
+        let .Some(i) = oldest else { return false }
+        s.forget(i)
+    }
+    true
+}
+
+priv fn lay_away_other(mut c: ichor.Cuda, h_pages: Vec<ichor.Near_>, o: Sort, at: u64, count: u64, pages: Vec<u64>, from: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    for p in from..pages.len() {
+        let first = p * o.tokens
+        let n = std.num.min(o.tokens, count - first)
+        for j in 0..o.layers.len() {
+            c.keep(o.layers[j].0, (at + first) * o.each, h_pages[pages[p]], j * 2 * o.tokens * o.each, n * o.each)?
+            c.keep(o.layers[j].1, (at + first) * o.each, h_pages[pages[p]], (j * 2 + 1) * o.tokens * o.each, n * o.each)?
+        }
+    }
+}
+
+priv fn take_out_other(mut c: ichor.Cuda, h_pages: Vec<ichor.Near_>, o: Sort, skip: u64, count: u64, pages: Vec<u64>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    if count == 0 || o.layers.len() == 0 { return }
+    for p in skip / o.tokens..o.pages(count) {
+        let first = p * o.tokens
+        let start = std.num.max(first, skip)
+        let n = std.num.min(first + o.tokens, count) - start
+        for j in 0..o.layers.len() {
+            c.bring(h_pages[pages[p]], (j * 2 * o.tokens + start - first) * o.each, o.layers[j].0, start * o.each, n * o.each)?
+            c.bring(h_pages[pages[p]], ((j * 2 + 1) * o.tokens + start - first) * o.each, o.layers[j].1, start * o.each, n * o.each)?
+        }
+    }
+}
+
+priv fn move_slot_other(mut c: ichor.Cuda, h_pages: Vec<ichor.Near_>, o: Sort, p: OtherPast, k: u64, count: u64, pages: Vec<u64>, span_tokens: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    c.finish()?
+    let span = span_tokens * p.each
+    for q in 0..pages.len() {
+        let first = q * o.tokens
+        let n = std.num.min(o.tokens, count - first)
+        for j in 0..o.layers.len() * 2 { c.pass_on(p.slots[k], j * span + first * o.each, h_pages[pages[q]], j * o.tokens * o.each, n * o.each) }
+    }
+}
+
+priv fn put_away_two(mut c: ichor.Cuda, mut h: ichor.Cuda, mut h_pages: Vec<ichor.Near_>, mut s: Attic, mut t: CudaTalk, mut ot: OtherTalk, ids: Vec<u32>, asked: u64, sparing: Option<u64>, begins: bool = false) -> bool needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let len = ids.len()
+    if s.limit == 0 || len == 0 { return false }
+    assert t.untidy is .None && asked <= len
+    let back = t.past.forget.back
+    let span_tokens = t.past.forget.span()
+    put_back(mut c, mut t.past)?
+    h.use_here()?
+    put_back_other(mut h, ot.past, back, span_tokens)?
+    c.use_here()?
+    let (whole, each) = (t.whole_layers(), t.past.each)
+    if s.size == 0 {
+        s.size = s.tokens * std.num.max(whole.len(), 1) * 2 * each
+        if 2 * s.size > s.limit { s.limit = 0; return false }
+    }
+    let (all, near) = (s.sort(whole, each), s.sort(t.past.layers, each))
+    let (h_all, h_near) = (s.sort(ot.whole_layers(), each), s.sort(ot.past.layers, each))
+    let stretches = t.past.stretches(len, asked)
+    let (drafts, drafted) = if t.draft.len() > 0 { (s.sort(t.draft[0].layers, t.draft[0].each), t.draft[0].worth(len, asked)) } else { (s.sort([], 1), (0u64, 0u64)) }
+    if all.tokens == 0 || near.tokens == 0 || drafts.tokens == 0 { return false }
+
+    let like: Option<u64> = .None
+    let kept: Vec<u64> = []
+    let old: Vec<u64> = []
+    if !begins { for r in s.talks { if !r.begins && same_start(r.ids, ids) + MARGIN >= r.asked && sparing != .Some(r.id) { old.push(r.id) } } }
+    if t.stowed is .Some((id, same)) && old.contains(id) && s.at(id) is .Some(i) {
+        let good = std.num.min(std.num.min(same, s.talks[i].ids.len()), len) / all.tokens
+        if whole.len() > 0 { while kept.len() < good { kept.push(s.talks[i].all[kept.len()]) } }
+        like = .Some(id)
+    }
+    let need = all.pages(len) - kept.len() + drafts.pages(drafted.1)
+    for (_, n, _) in stretches { need += near.pages(n) }
+    let spared: u64 = if sparing is .Some(id) && s.at(id) is .Some(i) { s.talks[i].takes() } else { 0 }
+    if need + kept.len() + spared > s.limit / (2 * s.size) { return false }
+    if like is .Some(id) && s.at(id) is .Some(i) { s.talks[i].all = std.slice.to_vec(s.talks[i].all[kept.len()..s.talks[i].all.len()]) }
+    for id in old { if s.at(id) is .Some(i) { s.forget(i) } }
+    if !clear_pages_two(mut c, mut h, mut h_pages, mut s, need, sparing)? {
+        s.free.append_copy(kept)
+        if !begins { t.stowed = .None }
+        return false
+    }
+
+    let good = kept.len()
+    kept.append_copy(s.hand_out(all.pages(len) - good))
+    lay_away(mut c, s, all, 0, len, kept, good)?
+    h.use_here()?
+    lay_away_other(mut h, h_pages, h_all, 0, len, kept, good)?
+    c.use_here()?
+    let out: Vec<Stretch> = []
+    for (from, count, slot) in stretches {
+        let pages = s.hand_out(near.pages(count))
+        if slot is .Some(k) {
+            move_slot(mut c, s, near, t.past, k, count, pages)?
+            h.use_here()?
+            move_slot_other(mut h, h_pages, h_near, ot.past, k, count, pages, span_tokens)?
+            c.use_here()?
+        } else {
+            lay_away(mut c, s, near, from - t.past.forget.kept.from, count, pages, 0)?
+            h.use_here()?
+            lay_away_other(mut h, h_pages, h_near, from - t.past.forget.kept.from, count, pages, 0)?
+            c.use_here()?
+        }
+        out.push(Stretch { from, count, pages })
+    }
+    let draft = Stretch { from: drafted.0, count: drafted.1, pages: s.hand_out(drafts.pages(drafted.1)) }
+    if draft.count > 0 { lay_away(mut c, s, drafts, draft.from - t.draft[0].kept.from, draft.count, draft.pages, 0)? }
+    s.clock += 1
+    let id = s.clock
+    s.talks.push(Stowed { id, ids: ids.clone(), asked, used: s.clock, all: kept, near: out, draft, begins })
+    if !begins { t.stowed = .Some((id, len)) }
+    true
+}
+
+priv fn fetch_two(mut c: ichor.Cuda, mut h: ichor.Cuda, h_pages: Vec<ichor.Near_>, mut s: Attic, mut t: CudaTalk, mut ot: OtherTalk, id: u64, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let i = s.at(id) ?? s.talks.len()
+    assert n <= t.room
+    s.clock += 1
+    s.talks[i].used = s.clock
+    let each = t.past.each
+    let (all, near) = (s.sort(t.whole_layers(), each), s.sort(t.past.layers, each))
+    let (h_all, h_near) = (s.sort(ot.whole_layers(), each), s.sort(ot.past.layers, each))
+    let (left, which) = s.talks[i].reach(n, t.past.window)
+    assert left == n
+    let same: u64 = if t.stowed is .Some((was, same)) && was == id { std.num.min(same, n) } else { 0 }
+    take_out(mut c, s, all, same, n, s.talks[i].all)?
+    let from = s.talks[i].near[which].from
+    take_out(mut c, s, near, 0, n - from, s.talks[i].near[which].pages)?
+    h.use_here()?
+    take_out_other(mut h, h_pages, h_all, same, n, s.talks[i].all)?
+    take_out_other(mut h, h_pages, h_near, 0, n - from, s.talks[i].near[which].pages)?
+    c.use_here()?
+    t.past.forget.restart(from, n - from)
+    if t.draft.len() > 0 {
+        let (first, count) = (s.talks[i].draft.from, s.talks[i].draft.count)
+        let kept = if first < n && n <= first + count { Kept { from: first, held: n - first } } else { Kept { from: n, held: 0 } }
+        take_out(mut c, s, s.sort(t.draft[0].layers, t.draft[0].each), 0, kept.held, s.talks[i].draft.pages)?
+        t.draft[0].kept = kept
+    }
+    t.untidy = .None
+    t.stowed = .Some((id, n))
+}
+
 /// `Cuda.put_away` and `Cuda.fetch` for the conversation it is at.
 pub fn CudaModel.stow(mut g: CudaModel, ids: Vec<u32>, asked: u64, sparing: Option<u64>) -> bool needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    if g.has_attn_split() {
+        let h = g.both.pop() catch { NotFound { .. } => fail ichor.GpuFailure { what: "the second card is missing" } }
+        let ok = false
+        let why = try { ok = put_away_two(mut g.c, mut h.c, mut h.attic_pages, mut g.attic, mut g.talks[g.now], mut h.talks[g.now], ids, asked, sparing)?; "" } catch { ichor.GpuFailure { what } => what }
+        g.both.push(move h)
+        g.c.use_here()?
+        if why != "" { fail ichor.GpuFailure { what: why } }
+        return ok
+    }
     put_away(mut g.c, mut g.attic, mut g.talks[g.now], ids, asked, sparing)?
 }
 pub fn CudaModel.recall_talk(mut g: CudaModel, id: u64, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
     g.grow(g.now, n)?
+    if g.has_attn_split() {
+        let h = g.both.pop() catch { NotFound { .. } => fail ichor.GpuFailure { what: "the second card is missing" } }
+        let why = try { fetch_two(mut g.c, mut h.c, h.attic_pages, mut g.attic, mut g.talks[g.now], mut h.talks[g.now], id, n)?; "" } catch { ichor.GpuFailure { what } => what }
+        g.both.push(move h)
+        g.c.use_here()?
+        if why != "" { fail ichor.GpuFailure { what: why } }
+        return
+    }
     fetch(mut g.c, mut g.attic, mut g.talks[g.now], id, n)?
 }

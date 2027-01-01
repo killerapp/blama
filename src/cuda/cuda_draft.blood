@@ -17,10 +17,26 @@ pub fn draft_not_for_cuda(r: Drafter) -> Option<str> {
     .None
 }
 
+/// Whether all Q4_K weight matrices in `r` are flat and divisible for Ichor's fast INT8 path.
+pub fn draft_joins(d: [u8], r: Drafter) -> bool needs { std.tasks.Tasks } {
+    if r.layers.len() == 0 || r.hidden % 512 != 0 || !joins(d, r.fuse) { return false }
+    for i in 0..r.layers.len() {
+        let y = r.layers.get_view(i)
+        let .Some(y) = y else { break }
+        for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down] { if !joins(d, t) { return false } }
+    }
+    true
+}
+
+priv enum DraftMat { Half(ichor.Halved), Fast(ichor.Joined) }
+priv fn DraftMat.is_fast(m: DraftMat) -> bool { m is .Fast(_) }
+priv fn DraftMat.cols(m: DraftMat) -> u64 { match m { .Half(h) => h.cols, .Fast(j) => j.cols } }
+priv fn DraftMat.rows(m: DraftMat) -> u64 { match m { .Half(h) => h.rows, .Fast(j) => j.rows } }
+
 /// One layer. `looks` has the queries', keys' and values' weights one below the other, `past` only those of keys and
 /// values, and `feeds` the two halves of the feed-forward step's first part. The rest are addresses of fixed numbers.
 priv struct CudaDraftLayer {
-    looks: ichor.Halved, past: ichor.Halved, o: ichor.Halved, feeds: ichor.Halved, down: ichor.Halved, attn_blend: ichor.Halved, ffn_blend: ichor.Halved
+    looks: DraftMat, past: DraftMat, o: DraftMat, feeds: DraftMat, down: DraftMat, attn_blend: ichor.Halved, ffn_blend: ichor.Halved
     attn_base: u64, ffn_base: u64, attn_norm: u64, ffn_norm: u64, q_norm: u64, k_norm: u64
 }
 
@@ -34,7 +50,7 @@ pub struct CudaDraft {
     /// Tokens it remembers beyond its window from before the end of a long read, for going back.
     pub margin: u64
     pub r: Drafter
-    priv layers: Vec<CudaDraftLayer>, priv fuse: ichor.Halved, priv gate: ichor.Halved, priv fuse_norm: u64, priv out_norm: u64
+    priv layers: Vec<CudaDraftLayer>, priv fuse: DraftMat, priv gate: ichor.Halved, priv fuse_norm: u64, priv out_norm: u64
     /// How many tokens it remembers of a conversation at most.
     priv room: u64
     priv work: ichor.Span_, priv at: CudaDraftSpots, priv look_room: u64
@@ -42,7 +58,8 @@ pub struct CudaDraft {
     priv blank: ichor.Span_
     /// Two places to put numbers for the card, used in turns, and when it is done with each.
     priv stages: Vec<(ichor.Near_, ichor.Moment_)>, priv turn: u64
-    priv halvers: ichor.Halvers, priv lookers: ichor.Lookers
+    priv halvers: ichor.Halvers, priv lookers: ichor.Lookers, priv weighers: Vec<ichor.Weighers>
+    priv split: bool, priv blend_full_rows: u64
     priv lay: ichor.Kernel, priv blend: ichor.Kernel, priv norm: ichor.Kernel, priv join: ichor.Kernel, priv asks: ichor.Kernel, priv answers: ichor.Kernel, priv swish: ichor.Kernel, priv list: ichor.Kernel, priv choose: ichor.Kernel, priv tidy: ichor.Kernel
     /// For `--log-guesses`, as in `Draft`.
     pub noting: bool = false, pub notes: Vec<u8> = []
@@ -109,11 +126,13 @@ priv fn Drafter.cuda_spots(r: Drafter, words: u64, batch: u64, at: u64) -> (Cuda
     let (all, kv) = (r.heads * r.head, r.kv_heads * r.head)
     // A round may be longer than a batch.
     let most = std.num.max(batch, PLACES)
+    let max_cols = std.num.max(r.fuse.cols, std.num.max(r.hidden, all))
+    let fast_packed = ichor.Packed.at(0, max_cols, most, .Blocks(0)).end / 4 + 64
     let sizes = [
         batch * r.fuse.cols, PLACES * r.width, most * r.width, PLACES * r.width, PLACES * r.layers[0].attn_blend.rows, std.num.max(PLACES * (all + 2 * kv), batch * 2 * kv),
         PLACES * all, PLACES * r.hidden * 2, most * r.head, PLACES * words, PLACES * lists_size(words, r.top), PLACES * (r.top * 2 + r.gate.rows), r.look_room(batch),
-        // Two numbers to a word.
-        std.num.max(batch * r.fuse.cols, PLACES * std.num.max(r.hidden, all)) / 2,
+        // Two numbers to a word for FP16, or packed INT8 activations for `.Blocks(0)`.
+        std.num.max(std.num.max(batch * r.fuse.cols, PLACES * std.num.max(r.hidden, all)) / 2, fast_packed),
     ]
     let places: Vec<u64> = []
     let next = at
@@ -135,34 +154,80 @@ pub fn Drafter.cuda_size(r: Drafter, m: Model, batch: u64) -> u64 {
 }
 
 /// Puts a drafter on the card. `d` is its file and `whole` the model's. The model reads up to `batch` tokens at once.
-pub fn attach(mut c: ichor.Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8], batch: u64) -> CudaDraft needs { ichor.Cudas } fails { ichor.GpuFailure } {
+pub fn attach(mut c: ichor.Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8], batch: u64, split_draft: bool = false) -> CudaDraft needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
     if draft_not_for_cuda(r) is .Some(why) { fail ichor.GpuFailure { what: why } }
+    let fast = draft_joins(d, r)
+    let split = fast && split_draft && r.layers[0].attn_blend.rows % 8 == 0 && r.layers[0].ffn_blend.rows % 8 == 0
+    let blend_full_rows = r.layers[0].attn_blend.rows
     let norms: Vec<f32> = []
     let halvers = ichor.Halvers.new()
     let layers: Vec<CudaDraftLayer> = []
     let room = r.cuda_room(batch)
+    let by: Vec<Splitter> = []
+    if fast { by.push(splitter(mut c, r.width / 256, if split { r.hidden / 2 } else { r.hidden })?) }
+    let (plain, paired): (Vec<(u64, u64, ichor.Plane)>, Vec<(u64, u64, ichor.Plane)>) = ([], [])
     for i in 0..r.layers.len() {
         let y = r.layers.get_view(i)
         let .Some(y) = y else { break }
-        let looks = c.halve_all(d, [y.q, y.k, y.v])?
+        let (ab_t, fb_t) = if split {
+            (slice_of(y.attn_blend, 0, y.attn_blend.rows / 2), slice_of(y.ffn_blend, 0, y.ffn_blend.rows / 2))
+        } else { (y.attn_blend, y.ffn_blend) }
+        let attn_blend = c.halve_all(d, [ab_t])?
+        let ffn_blend = c.halve_all(d, [fb_t])?
+        c.halvers(mut halvers, attn_blend, PLACES)?
+        c.halvers(mut halvers, ffn_blend, PLACES)?
+        let (looks, past, o, feeds, down): (DraftMat, DraftMat, DraftMat, DraftMat, DraftMat) = if fast {
+            let lj = join(mut c, by[0], d, [y.q, y.k, y.v])?
+            let pj = join(mut c, by[0], d, [y.k, y.v])?
+            let oj = join(mut c, by[0], d, [y.o])?
+            let (fj, dj) = if split {
+                let hr = y.up.rows / 2
+                (join(mut c, by[0], d, [slice_of(y.up, 0, hr), slice_of(y.gate, 0, hr)], pairs_up(hr))?, join_cols(mut c, by[0], d, y.down, 0, r.hidden / 2)?)
+            } else {
+                (join(mut c, by[0], d, [y.up, y.gate], pairs_up(y.up.rows))?, join(mut c, by[0], d, [y.down])?)
+            }
+            for j in [lj.clone(), pj.clone(), oj.clone(), dj.clone()] {
+                if !plain.contains((j.cols, j.rows, j.plane)) { plain.push((j.cols, j.rows, j.plane)) }
+            }
+            if fj.paired { if !paired.contains((fj.cols, fj.rows, fj.plane)) { paired.push((fj.cols, fj.rows, fj.plane)) } }
+            else if !plain.contains((fj.cols, fj.rows, fj.plane)) { plain.push((fj.cols, fj.rows, fj.plane)) }
+            (.Fast(move lj), .Fast(move pj), .Fast(move oj), .Fast(move fj), .Fast(move dj))
+        } else {
+            let lh = c.halve_all(d, [y.q, y.k, y.v])?
+            let ph = lh.after(y.q.rows)
+            let oh = c.halve_all(d, [y.o])?
+            let fh = c.halve_all(d, [y.up, y.gate])?
+            let dh = c.halve_all(d, [y.down])?
+            c.halvers(mut halvers, lh, PLACES)?
+            c.halvers(mut halvers, oh, PLACES)?
+            c.halvers(mut halvers, fh, PLACES)?
+            c.halvers(mut halvers, dh, PLACES)?
+            c.halvers(mut halvers, ph, batch)?
+            (.Half(lh), .Half(ph), .Half(oh), .Half(fh), .Half(dh))
+        }
         let on = CudaDraftLayer {
-            past: looks.after(y.q.rows), looks, o: c.halve_all(d, [y.o])?, feeds: c.halve_all(d, [y.up, y.gate])?, down: c.halve_all(d, [y.down])?,
-            attn_blend: c.halve_all(d, [y.attn_blend])?, ffn_blend: c.halve_all(d, [y.ffn_blend])?,
+            looks, past, o, feeds, down, attn_blend, ffn_blend,
             attn_base: tuck(mut norms, y.attn_base), ffn_base: tuck(mut norms, y.ffn_base), attn_norm: tuck(mut norms, y.attn_norm), ffn_norm: tuck(mut norms, y.ffn_norm),
             q_norm: tuck(mut norms, y.q_norm), k_norm: tuck(mut norms, y.k_norm),
         }
-        c.halvers(mut halvers, on.looks, PLACES)?
-        c.halvers(mut halvers, on.o, PLACES)?
-        c.halvers(mut halvers, on.feeds, PLACES)?
-        c.halvers(mut halvers, on.down, PLACES)?
-        c.halvers(mut halvers, on.attn_blend, PLACES)?
-        c.halvers(mut halvers, on.ffn_blend, PLACES)?
-        c.halvers(mut halvers, on.past, batch)?
         layers.push(on)
     }
-    let (fuse, gate) = (c.halve_all(d, [r.fuse])?, c.halve_all(d, [r.gate])?)
-    c.halvers(mut halvers, fuse, batch)?
+    let gate = c.halve_all(d, [r.gate])?
     c.halvers(mut halvers, gate, PLACES)?
+    let fuse: DraftMat = if fast {
+        let fj = join(mut c, by[0], d, [r.fuse])?
+        if !plain.contains((fj.cols, fj.rows, fj.plane)) { plain.push((fj.cols, fj.rows, fj.plane)) }
+        .Fast(move fj)
+    } else {
+        let fh = c.halve_all(d, [r.fuse])?
+        c.halvers(mut halvers, fh, batch)?
+        .Half(fh)
+    }
+    let weighers: Vec<ichor.Weighers> = []
+    if fast {
+        drop_splitter(mut c, by[0])?
+        weighers.push(c.weighers(plain, if split { r.hidden / 2 } else { r.hidden }, .Blocks(0), paired)?)
+    }
     let (fuse_norm, out_norm) = (tuck(mut norms, r.fuse_norm), tuck(mut norms, r.out_norm))
     let fixed = c.span(norms.len() * 4)?
     c.write_f32(fixed, 0, norms)?
@@ -175,7 +240,10 @@ pub fn attach(mut c: ichor.Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8]
         on.q_norm = fixed.at + on.q_norm * 4
         on.k_norm = fixed.at + on.k_norm * 4
     }
-    let work = c.span(r.cuda_spots(m.shape.words, batch, 0).1)?
+    let total_bytes = r.cuda_spots(m.shape.words, batch, 0).1
+    let work = c.span(total_bytes)?
+    let at_spots = r.cuda_spots(m.shape.words, batch, work.at).0
+    c.fill(work, at_spots.packed - work.at, 0, (work.at + total_bytes - at_spots.packed) / 4)?
     let blank = c.span(PLACES * r.width * 4)?
     let row: Vec<f32> = []
     read_row(whole, m.embed, r.mask.to_u64(), mut row)
@@ -187,8 +255,9 @@ pub fn attach(mut c: ichor.Cuda, move r: Drafter, d: [u8], m: Model, whole: [u8]
     let heading = ichor.Heading { head: r.head, keep: false, scaled: true, turned: true, apart: true, eps: r.eps }
     CudaDraft {
         layers, fuse, gate, fuse_norm: fixed.at + fuse_norm * 4, out_norm: fixed.at + out_norm * 4, room,
-        work, at: r.cuda_spots(m.shape.words, batch, work.at).0, look_room: r.look_room(batch), blank, stages, turn: 0, halvers,
+        work, at: at_spots, look_room: r.look_room(batch), blank, stages, turn: 0, halvers,
         lookers: c.lookers(ichor.Looks { head: r.head, kv_heads: r.kv_heads, share: r.heads / r.kv_heads, asks: 0, branching: false, gated: false })?,
+        weighers: move weighers, split, blend_full_rows,
         lay: c.load(lay_program(r.width))?, blend: c.load(blend_program(r.width))?, norm: c.load(ichor.norm_program(r.width, r.eps))?, join: c.load(ichor.join_program(r.width, false, r.eps, r.eps))?,
         asks: c.load(ichor.heads_program(heading))?, answers: c.load(ichor.heads_program(ichor.Heading { keep: true, ..heading }))?, swish: c.load(ichor.swish_program(r.hidden))?,
         list: c.load(ichor.best_program(m.shape.words, r.top, false))?, choose: c.load(ichor.best_program(m.shape.words, r.top, true))?, tidy: c.load(tidy_program(r.kv_heads * r.head * 2))?,
@@ -211,7 +280,19 @@ pub fn tap(mut c: ichor.Cuda, a: CudaDraft, l: u64, x: u64, n: u64) needs { icho
 }
 
 /// Matrices times `n` vectors that lie side by side.
-priv fn draft_mul(mut c: ichor.Cuda, a: CudaDraft, h: ichor.Halved, from: u64, to: u64, stride: u64, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+priv fn draft_mul(mut c: ichor.Cuda, a: CudaDraft, m: DraftMat, from: u64, to: u64, stride: u64, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    match m {
+        .Fast(j) => {
+            assert stride == j.rows
+            c.weigh(a.weighers[0], j, from, j.cols, to, n, a.at.packed, false, false, false, 0)?
+        }
+        .Half(h) => {
+            c.round_half(a.halvers, h.cols, from, h.cols, a.at.packed, n)?
+            c.times_half(a.halvers, h, a.at.packed, to, stride, n)?
+        }
+    }
+}
+priv fn draft_mul_half(mut c: ichor.Cuda, a: CudaDraft, h: ichor.Halved, from: u64, to: u64, stride: u64, n: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     c.round_half(a.halvers, h.cols, from, h.cols, a.at.packed, n)?
     c.times_half(a.halvers, h, a.at.packed, to, stride, n)?
 }
@@ -256,13 +337,25 @@ pub fn inform(mut c: ichor.Cuda, mut a: CudaDraft, mut talks: Vec<CudaTalk>, sha
     draft_begin(mut c, mut a, [], angles)?
     draft_mul(mut c, a, a.fuse, a.at.taps, a.at.a, width, n)?
     c.run(a.norm, [a.at.a, a.at.a, a.fuse_norm], [], n, 1)?
-    c.round_half(a.halvers, width, a.at.a, width, a.at.packed, n)?
-    for l in 0..a.layers.len() {
-        c.times_half(a.halvers, a.layers[l].past, a.at.packed, a.at.looked, 2 * kv, n)?
-        let first: u64 = 0
-        for i in 0..shares.len() {
-            draft_keep(mut c, a, talks[shares[i].who].draft[0], l, a.at.looked + first * 2 * kv * 4, 2 * kv, first, places[i], shares[i].n)?
-            first += shares[i].n
+    if a.layers[0].past is .Fast(p0) {
+        c.ready(a.weighers[0], p0, a.at.a, width, n, a.at.packed, false, 0)?
+        for l in 0..a.layers.len() {
+            if a.layers[l].past is .Fast(pl) { c.multiply(a.weighers[0], pl, a.at.looked, n, a.at.packed, false)? }
+            let first: u64 = 0
+            for i in 0..shares.len() {
+                draft_keep(mut c, a, talks[shares[i].who].draft[0], l, a.at.looked + first * 2 * kv * 4, 2 * kv, first, places[i], shares[i].n)?
+                first += shares[i].n
+            }
+        }
+    } else {
+        c.round_half(a.halvers, width, a.at.a, width, a.at.packed, n)?
+        for l in 0..a.layers.len() {
+            if a.layers[l].past is .Half(pl) { c.times_half(a.halvers, pl, a.at.packed, a.at.looked, 2 * kv, n)? }
+            let first: u64 = 0
+            for i in 0..shares.len() {
+                draft_keep(mut c, a, talks[shares[i].who].draft[0], l, a.at.looked + first * 2 * kv * 4, 2 * kv, first, places[i], shares[i].n)?
+                first += shares[i].n
+            }
         }
     }
     c.mark("drafter: remembering")?
@@ -306,32 +399,30 @@ priv fn considered(mut c: ichor.Cuda, a: CudaDraft) -> Vec<f32> needs { ichor.Cu
 /// Where that is, and how many floats.
 pub fn CudaDraft.found_at(a: CudaDraft) -> (u64, u64) { (a.at.picks, PLACES * (a.r.top * 2 + a.r.gate.rows)) }
 
-/// Lets the drafter work out what it makes of the `count` places after `last`. Answers how many places it does.
-pub fn consider(mut c: ichor.Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: ichor.Weighers, out: ichor.Joined, packed: u64, last: u32, start: u64, count: u64) -> u64 needs { ichor.Cudas } fails { ichor.GpuFailure } {
+/// Runs the drafter backbone and leaves hidden states in `a.at.a`, returning `many`.
+priv fn draft_backbone(mut c: ichor.Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> u64 needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let .Some(at) = past.kept.place(start) else { return 0 }
     let n = std.num.min(count + 1, std.num.min(a.r.block, PLACES))
     if n < 2 { return 0 }
     let (p, width, hidden) = (a.at, a.r.width, a.r.hidden)
     let (all, kv) = (a.r.heads * a.r.head, a.r.kv_heads * a.r.head)
     let beside = all + 2 * kv
-    // As they are in the file: only Glimmer itself scales them.
     let x: Vec<f32> = Vec.with_capacity(width)
     read_row(whole, m.embed, last.to_u64(), mut x)
     draft_begin(mut c, mut a, x, angles_of(a.r.turn, start, ichor.depths_of([], n)))?
     c.carry(a.blank, 0, a.work, p.x - a.work.at + width * 4, (n - 1) * width * 4)?
-    // They all see each other.
     let sight = ichor.sights_of([], n, true, a.r.window)
     c.run(a.norm, [p.x, p.a, a.layers[0].attn_norm], [], n, 1)?
     c.mark("drafter: adding and norms")?
     for l in 0..a.layers.len() {
         let on = a.layers.get_view(l)
         let .Some(on) = on else { break }
-        draft_mul(mut c, a, on.attn_blend, p.a, p.blend, on.attn_blend.rows, n)?
+        draft_mul_half(mut c, a, on.attn_blend, p.a, p.blend, on.attn_blend.rows, n)?
+        c.mark("drafter: weights")?
         draft_blend(mut c, a, p.a, p.b, on.attn_base, 0, n)?
         draft_mul(mut c, a, on.looks, p.b, p.looked, beside, n)?
         c.mark("drafter: weights")?
         c.run(a.asks, [p.looked, on.q_norm, p.angles], [beside.to_u32()], a.r.heads, n)?
-        // Written after what is remembered, where the next tokens to remember will replace them.
         draft_keep(mut c, a, past, l, p.looked + all * 4, beside, 0, at, n)?
         let (keys, values) = past.layers[l]
         c.look(a.lookers, p.looked, p.looked, p.mixed, keys, values, p.look, a.look_room, at, a.r.window, n, .Some(sight.clone()), beside, all)?
@@ -339,26 +430,109 @@ pub fn consider(mut c: ichor.Cuda, mut a: CudaDraft, past: DraftPast, m: Model, 
         draft_mul(mut c, a, on.o, p.mixed, p.a, width, n)?
         c.mark("drafter: weights")?
         draft_blend(mut c, a, p.a, p.b, on.attn_base, 1, n)?
-        // Added to the running vectors, and scaled for the next step.
         c.run(a.join, [p.b, p.x, p.a, on.ffn_norm, on.ffn_norm], [], n, 1)?
         c.mark("drafter: adding and norms")?
-        draft_mul(mut c, a, on.ffn_blend, p.a, p.blend, on.ffn_blend.rows, n)?
+        draft_mul_half(mut c, a, on.ffn_blend, p.a, p.blend, on.ffn_blend.rows, n)?
+        c.mark("drafter: weights")?
         draft_blend(mut c, a, p.a, p.b, on.ffn_base, 0, n)?
-        draft_mul(mut c, a, on.feeds, p.b, p.fed, 2 * hidden, n)?
-        c.mark("drafter: weights")?
-        c.run(a.swish, [p.fed, p.fed + hidden * 4], [(2 * hidden).to_u32()], ichor.parts_of(hidden), n)?
-        c.mark("drafter: adding and norms")?
-        c.round_half(a.halvers, hidden, p.fed, 2 * hidden, p.packed, n)?
-        c.times_half(a.halvers, on.down, p.packed, p.a, width, n)?
-        c.mark("drafter: weights")?
+        match (on.feeds, on.down) {
+            (.Fast(fj), .Fast(dj)) => {
+                let through = c.gates(a.weighers[0], fj, n)
+                c.weigh(a.weighers[0], fj, p.b, width, p.fed, n, p.packed, false, false, through, 0)?
+                c.weigh(a.weighers[0], dj, p.fed, 2 * hidden, p.a, n, p.packed, !through, false, false, 0)?
+                c.mark("drafter: weights")?
+            }
+            _ => {
+                draft_mul(mut c, a, on.feeds, p.b, p.fed, 2 * hidden, n)?
+                c.mark("drafter: weights")?
+                c.run(a.swish, [p.fed, p.fed + hidden * 4], [(2 * hidden).to_u32()], ichor.parts_of(hidden), n)?
+                c.mark("drafter: adding and norms")?
+                c.round_half(a.halvers, hidden, p.fed, 2 * hidden, p.packed, n)?
+                if on.down is .Half(dh) { c.times_half(a.halvers, dh, p.packed, p.a, width, n)? }
+                c.mark("drafter: weights")?
+            }
+        }
         draft_blend(mut c, a, p.a, p.b, on.ffn_base, 1, n)?
         let next = if l + 1 == a.layers.len() { a.out_norm } else { a.layers[l + 1].attn_norm }
         c.run(a.join, [p.b, p.x, p.a, next, next], [], n, 1)?
         c.mark("drafter: adding and norms")?
     }
+    n - 1
+}
+
+/// Runs the drafter backbone with BF16 blends and INT8 Q4_K FFN split across both GPUs.
+priv fn CudaModel.draft_backbone_both(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> u64 needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let a = g.draft.pop() catch { NotFound { .. } => fail ichor.GpuFailure { what: "the drafter is missing" } }
+    let past = g.talks[g.now].draft[0].clone()
+    let many: u64 = 0
+    let why = try {
+        match past.kept.place(start) {
+            .None => { many = 0 }
+            .Some(at) => {
+                let n = std.num.min(count + 1, std.num.min(a.r.block, PLACES))
+                if n < 2 { many = 0 } else {
+                    let (p, width, hidden) = (a.at, a.r.width, a.r.hidden)
+                    let (all, kv) = (a.r.heads * a.r.head, a.r.kv_heads * a.r.head)
+                    let beside = all + 2 * kv
+                    let x: Vec<f32> = Vec.with_capacity(width)
+                    read_row(whole, m.embed, last.to_u64(), mut x)
+                    draft_begin(mut g.c, mut a, x, angles_of(a.r.turn, start, ichor.depths_of([], n)))?
+                    g.c.carry(a.blank, 0, a.work, p.x - a.work.at + width * 4, (n - 1) * width * 4)?
+                    let sight = ichor.sights_of([], n, true, a.r.window)
+                    g.c.run(a.norm, [p.x, p.a, a.layers[0].attn_norm], [], n, 1)?
+                    g.c.mark("drafter: adding and norms")?
+                    for l in 0..a.layers.len() {
+                        let on = a.layers.get_view(l)
+                        let .Some(on) = on else { break }
+                        g.draft_blend_both(l, 0, a.halvers.clone(), on.attn_blend.clone(), p.a, p.blend, a.blend_full_rows, width, p.packed, n)?
+                        g.c.mark("drafter: weights")?
+                        draft_blend(mut g.c, a, p.a, p.b, on.attn_base, 0, n)?
+                        draft_mul(mut g.c, a, on.looks, p.b, p.looked, beside, n)?
+                        g.c.mark("drafter: weights")?
+                        g.c.run(a.asks, [p.looked, on.q_norm, p.angles], [beside.to_u32()], a.r.heads, n)?
+                        draft_keep(mut g.c, a, past, l, p.looked + all * 4, beside, 0, at, n)?
+                        let (keys, values) = past.layers[l]
+                        g.c.look(a.lookers, p.looked, p.looked, p.mixed, keys, values, p.look, a.look_room, at, a.r.window, n, .Some(sight.clone()), beside, all)?
+                        g.c.mark("drafter: attention")?
+                        draft_mul(mut g.c, a, on.o, p.mixed, p.a, width, n)?
+                        g.c.mark("drafter: weights")?
+                        draft_blend(mut g.c, a, p.a, p.b, on.attn_base, 1, n)?
+                        g.c.run(a.join, [p.b, p.x, p.a, on.ffn_norm, on.ffn_norm], [], n, 1)?
+                        g.c.mark("drafter: adding and norms")?
+                        g.draft_blend_both(l, 1, a.halvers.clone(), on.ffn_blend.clone(), p.a, p.blend, a.blend_full_rows, width, p.packed, n)?
+                        g.c.mark("drafter: weights")?
+                        draft_blend(mut g.c, a, p.a, p.b, on.ffn_base, 0, n)?
+                        if on.feeds is .Fast(fj) {
+                            if on.down is .Fast(dj) {
+                                g.draft_feed_both(l, a.weighers[0].clone(), fj.clone(), dj.clone(), p.b, p.a, p.fed, p.packed, width, hidden, n)?
+                            }
+                        }
+                        g.c.mark("drafter: weights")?
+                        draft_blend(mut g.c, a, p.a, p.b, on.ffn_base, 1, n)?
+                        let next = if l + 1 == a.layers.len() { a.out_norm } else { a.layers[l + 1].attn_norm }
+                        g.c.run(a.join, [p.b, p.x, p.a, next, next], [], n, 1)?
+                        g.c.mark("drafter: adding and norms")?
+                    }
+                    many = n - 1
+                }
+            }
+        }
+        ""
+    } catch { ichor.GpuFailure { what } => what }
+    g.draft.push(move a)
+    if why != "" {
+        g.c.use_here()?
+        fail ichor.GpuFailure { what: why }
+    }
+    many
+}
+
+/// Lets the drafter work out what it makes of the `count` places after `last`. Answers how many places it does.
+pub fn consider(mut c: ichor.Cuda, mut a: CudaDraft, past: DraftPast, m: Model, whole: [u8], weighers: ichor.Weighers, out: ichor.Joined, packed: u64, last: u32, start: u64, count: u64) -> u64 needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let many = draft_backbone(mut c, mut a, past, m, whole, last, start, count)?
+    if many == 0 { return 0 }
+    let (p, width, words) = (a.at, a.r.width, m.shape.words)
     // The first place holds the sure token, so nothing is guessed there.
-    let many = n - 1
-    let words = m.shape.words
     c.weigh(weighers, out, p.a + width * 4, width, p.scores, many, packed)?
     c.round_half(a.halvers, width, p.a + width * 4, width, p.packed, many)?
     c.times_half(a.halvers, a.gate, p.packed, p.picks + PLACES * a.r.top * 8, a.r.gate.rows, many)?
@@ -366,6 +540,31 @@ pub fn consider(mut c: ichor.Cuda, mut a: CudaDraft, past: DraftPast, m: Model, 
     c.run(a.list, [p.scores, p.lists], [], (words + ichor.BEST_PART - 1) / ichor.BEST_PART, many)?
     c.run(a.choose, [p.lists, p.picks], [], 1, many)?
     c.mark("choosing")?
+    many
+}
+
+/// Same as `consider`, using split drafter backbone and/or split `output.weight` across both GPUs.
+priv fn CudaModel.consider_both(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> u64 needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let many = if g.draft[0].split && g.both.len() > 0 && g.both[0].draft_feeds.len() > 0 {
+        g.draft_backbone_both(m, whole, last, start, count)?
+    } else {
+        draft_backbone(mut g.c, mut g.draft[0], g.talks[g.now].draft[0], m, whole, last, start, count)?
+    }
+    if many == 0 { return 0 }
+    let (p, width, words) = (g.draft[0].at, g.draft[0].r.width, m.shape.words)
+    if g.both[0].out_rows > 0 {
+        let dg = (g.draft[0].halvers.clone(), g.draft[0].gate.clone(), p.packed, p.picks + PLACES * g.draft[0].r.top * 8, g.draft[0].r.gate.rows)
+        g.score_both(p.a + width * 4, many, 0, false, 16, g.draft[0].work, p.scores, p.lists, g.steady.draft_half, .Some(dg))?
+        g.c.mark("drafter: weights")?
+    } else {
+        g.c.weigh(g.weighers, g.out, p.a + width * 4, width, p.scores, many, g.work.at + g.spots.packed * 4)?
+        g.c.round_half(g.draft[0].halvers, width, p.a + width * 4, width, p.packed, many)?
+        g.c.times_half(g.draft[0].halvers, g.draft[0].gate, p.packed, p.picks + PLACES * g.draft[0].r.top * 8, g.draft[0].r.gate.rows, many)?
+        g.c.mark("drafter: weights")?
+        g.c.run(g.draft[0].list, [p.scores, p.lists], [], (words + ichor.BEST_PART - 1) / ichor.BEST_PART, many)?
+    }
+    g.c.run(g.draft[0].choose, [p.lists, p.picks], [], 1, many)?
+    g.c.mark("choosing")?
     many
 }
 
@@ -377,10 +576,12 @@ pub fn settle(mut c: ichor.Cuda, a: CudaDraft, p: DraftPast, start: u64, taken: 
 }
 
 /// Puts a drafter next to its model. `d` is its file and `whole` the model's.
-pub fn CudaModel.attach(mut g: CudaModel, move r: Drafter, d: [u8], m: Model, whole: [u8]) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+pub fn CudaModel.attach(mut g: CudaModel, move r: Drafter, d: [u8], m: Model, whole: [u8]) needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
-    let a = attach(mut g.c, move r, d, m, whole, g.batch)?
+    let split_draft = g.both.len() > 0 && draft_joins(d, r) && r.layers[0].attn_blend.rows % 8 == 0 && r.layers[0].ffn_blend.rows % 8 == 0
+    let a = attach(mut g.c, move r, d, m, whole, g.batch, split_draft)?
     for t in mut g.talks { t.draft = [draft_past(mut g.c, a)?] }
+    if split_draft { g.attach_draft_both(a.r.clone(), d)? }
     g.draft = [move a]
 }
 /// Tries the drafter's steps on this card, as `CudaModel.prove` does the model's. Fails if one is wrong.
@@ -392,10 +593,26 @@ pub fn CudaModel.prove_drafter(mut g: CudaModel) needs { ichor.Cudas } fails { i
 pub fn CudaModel.guess(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> Vec<u32> needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
     g.tidy_up(g.now)?
+    if g.both.len() > 0 && (g.both[0].out_rows > 0 || (g.draft.len() > 0 && g.draft[0].split)) {
+        let many = g.consider_both(m, whole, last, start, count)?
+        if many == 0 { return [] }
+        let found = considered(mut g.c, g.draft[0])?
+        let chosen = g.draft[0].r.choose(found, last, many)
+        if g.draft[0].noting {
+            let line = g.draft[0].r.weighed(found, last, start, chosen)
+            g.draft[0].notes.append_copy(line)
+        }
+        return chosen
+    }
     guess(mut g.c, mut g.draft[0], g.talks[g.now].draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
 }
 pub fn CudaModel.branch(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> (Vec<u32>, Vec<u64>) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
     g.tidy_up(g.now)?
+    if g.both.len() > 0 && (g.both[0].out_rows > 0 || (g.draft.len() > 0 && g.draft[0].split)) {
+        let many = g.consider_both(m, whole, last, start, count)?
+        if many == 0 { return ([], []) }
+        return g.draft[0].r.choose_branches(considered(mut g.c, g.draft[0])?, last, many, if count >= PLACES { count } else { many })
+    }
     branch(mut g.c, mut g.draft[0], g.talks[g.now].draft[0], m, whole, g.weighers, g.out, g.work.at + g.spots.packed * 4, last, start, count)?
 }

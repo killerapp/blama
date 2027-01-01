@@ -169,9 +169,83 @@ test "the drafter runs on the first of two paper cards" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
         let one = drafted(false, .Token)?
         let (other_way, two) = (apart(drafted(false, .Blocks(1))?, one), apart(drafted(true, .Token)?, one))
-        dbg("one card with another rounding: off by $other_way; two cards: off by $two")
-        // The two halves round their columns apart from each other, so the drafter's input differs a little. No more than
-        // when one card rounds in another way.
-        assert two < other_way * 1.5 && two < 0.12
+        let one_b = drafted(false, .Blocks(1))?
+        let two_b = apart(drafted(true, .Blocks(1))?, one_b)
+        dbg("one card with another rounding: off by $other_way; two cards (Token): off by $two; two cards (Blocks(1)): off by $two_b")
+        // With Token rounding, each split half of `o` and `down` picks its own max-abs scale.
+        // With Blocks(1), block scales are already per-256 columns, so split vs unsplit matches tightly.
+        assert two < other_way * 1.6 && two_b < 0.02
+    } }
+}
+
+test "two paper cards split attention and keep half of KV cache" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let (one, two) = (Pair.new()?, two_cards([0, 1, 2])?)
+        assert two.g.both[0].attn
+        let wide = one.g.shape.heads * one.g.shape.head
+        for i in 0..two.g.layers.len() {
+            assert two.g.layers[i].looks.rows < one.g.layers[i].looks.rows
+            assert two.g.layers[i].o.cols == wide / 2
+        }
+        assert two.g.talks[0].past.each == one.g.talks[0].past.each / 2
+    } }
+}
+
+test "two paper cards handle multiple conversations, tidy_up, grow, and attic" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        for order in [[0u64, 1, 2], [2, 1, 0]] {
+            let p = two_cards(order)?
+            p.g.attic = Attic.new(1 << 26, 8)
+            assert p.g.open_talk(32)? == 1
+            assert p.g.both[0].talks.len() == 2
+            let mem0 = Memory.new(p.m)
+            let mem1 = Memory.new(p.m)
+
+            // Initial prompts on both conversations.
+            let ids0 = some_words(0, 18)
+            let ids1 = some_words(50, 12)
+            p.g.now = 0
+            let _ = p.on_card(ids0, 0, false, false)?
+            let _ = p.m.read(p.d, mut mem0, ids0, false)?
+            p.g.now = 1
+            let _ = p.on_card(ids1, 0, false, false)?
+            let _ = p.m.read(p.d, mut mem1, ids1, false)?
+
+            // Concurrent read_together with branching `before` on talk 0.
+            let r0 = some_words(100, 4)
+            let r1 = some_words(150, 3)
+            let all_ids = r0.clone()
+            all_ids.append_copy(r1)
+            let bunches: Vec<Bunch> = [Bunch { who: 0, start: 18, n: 4, before: [0, 0, 0, 1] }, Bunch { who: 1, start: 12, n: 3, before: [] }]
+            let _ = p.g.read_together(p.m, p.d, [], all_ids, bunches)?
+            p.f.catch_up(mut p.g)?
+            let _ = p.m.read(p.d, mut mem0, [r0[0], r0[1], r0[3]], false)?
+            let _ = p.m.read(p.d, mut mem1, r1, false)?
+
+            // Trigger tidy_up on talk 0, then grow past initial room=32.
+            p.g.now = 0
+            p.g.keep(18, [1, 3])
+            let extra = some_words(200, 19)
+            let got = p.on_card(extra, 21, false, false)?
+            let want = p.m.read(p.d, mut mem0, extra, false)?
+            assert off_on_average(got, want) < 0.06
+            assert p.g.talks[0].room >= 40 && p.g.both[0].talks[0].room >= 40
+
+            // Stow talk 0 to attic, overwrite VRAM with unrelated tokens, recall, and continue.
+            let full0 = ids0.clone()
+            full0.append_copy([r0[0], r0[1], r0[3]])
+            full0.append_copy(extra)
+            assert p.g.stow(full0, full0.len(), .None)?
+            p.f.catch_up(mut p.g)?
+            let stowed_id = p.g.attic.talks[0].id
+            let junk = some_words(300, 10)
+            let _ = p.on_card(junk, 0, false, false)?
+            p.g.recall_talk(stowed_id, full0.len())?
+            p.f.catch_up(mut p.g)?
+            let tail = some_words(400, 1)
+            let got_tail = p.on_card(tail, full0.len(), false, false)?
+            let want_tail = p.m.read(p.d, mut mem0, tail, false)?
+            assert off_on_average(got_tail, want_tail) < 0.06
+        }
     } }
 }

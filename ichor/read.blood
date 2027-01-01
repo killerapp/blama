@@ -31,17 +31,24 @@ pub enum Bytes8 {
     /// a float for each vector and block: the sum of the rounded numbers, in steps. `apart` has the scale of
     /// each vector.
     Token
+    /// Every 32 numbers have their own symmetric scale, stored as 8 floats per 256-col block in `about`.
+    /// No column is kept apart and no sum is needed because Q8_0 and sign-centered Q6_K have zero offset.
+    Sub32
 }
 
 /// How many columns are kept apart.
-pub fn Bytes8.kept(r: Bytes8) -> u64 { match r { .Blocks(n) => n, .Token => 0 } }
+pub fn Bytes8.kept(r: Bytes8) -> u64 { match r { .Blocks(n) => n, .Token | .Sub32 => 0 } }
 
 /// Bytes of `about` for each vector and block.
-pub fn Bytes8.wide(r: Bytes8) -> u64 { match r { .Blocks(_) => 8, .Token => 4 } }
+pub fn Bytes8.wide(r: Bytes8) -> u64 { match r { .Blocks(_) => 8, .Token => 4, .Sub32 => 32 } }
 
 /// Where the byte for column `c` of a block is in `vectors`. Eight bytes in a row are what one register pair of a
 /// multiplication takes: four columns, and the four that share their weights' bytes.
 pub fn place_of(c: u64) -> u64 { c / 128 * 128 + c / 64 % 2 * 64 + c % 32 / 16 * 32 + c % 16 / 4 * 8 + c / 32 % 2 * 4 + c % 4 }
+
+/// Where the byte for column `c` (0..255) of a block is in `vectors` under `Bytes8.Sub32`:
+/// lane-aligned so one `ld.v4.b32` at `chunk * 64 + q * 16` delivers four 16-col sub-blocks in MMA operand order.
+pub fn sub32_place(c: u64) -> u64 { c / 64 * 64 + c % 16 / 4 * 16 + c % 64 / 16 * 4 + c % 4 }
 
 /// What a group makes: `down` times `across` warps, each 16 * `tall` rows by 8 * `wide` vectors.
 @derive(Copy, Eq)
@@ -95,6 +102,15 @@ priv fn Reading.each(r: Reading) -> i64 { if r.t.tall == 2 { 4 } else { 3 } }
 pub fn Group.shares(t: Group, r: Bytes8) -> u64 {
     let words = t.vectors() * (r.wide() + if r.kept() > 0 { 4 } else { 0 })
     2 * (t.rows() * 128 + t.vectors() * 256 + words)
+}
+/// Bytes of shared memory a group needs for a given weight format (Q8_0 and Q6_K stage 128 columns at a time).
+pub fn Group.shares_for(t: Group, kind: Kind, r: Bytes8) -> u64 {
+    match kind {
+        .Q4_K => t.shares(r)
+        .Q8_0 => 2 * (t.rows() * 128 + t.rows() * 8 + t.vectors() * 128 + t.vectors() * 16)
+        .Q6_K => 2 * (t.rows() * 64 + t.rows() * 32 + t.rows() * 8 + t.vectors() * 128 + t.vectors() * 16)
+        _ => 0
+    }
 }
 
 priv fn four(mut k: Ptx) -> [Val; 4] { [k.word(), k.word(), k.word(), k.word()] }

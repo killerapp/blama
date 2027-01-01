@@ -5,7 +5,13 @@ namespace blama
 
 /// `layers` are the keys and values of the layers with a window, and `each` how many bytes a token's keys take, as many as its
 /// values.
-pub struct CudaPast { pub forget: Forget, pub layers: Vec<(ichor.Span_, ichor.Span_)>, each: u64, window: u64, slots: Vec<ichor.Near_> }
+pub struct CudaPast { pub forget: Forget, pub layers: Vec<(ichor.Span_, ichor.Span_)>, pub each: u64, window: u64, slots: Vec<ichor.Near_> }
+
+/// What `make_way_full` did to the primary card's sliding-window memory, so a second card can replay it identically.
+pub struct PastWay { pub rolling: u64, pub back: Option<(u64, u64)>, pub moved: Option<u64>, pub saves: Vec<Saving> }
+
+/// The second card's mirror of sliding-window KV memory; Card 1 owns the single `Forget` state machine.
+pub struct OtherPast { pub layers: Vec<(ichor.Span_, ichor.Span_)>, pub each: u64, pub window: u64, pub slots: Vec<ichor.Near_> }
 
 /// For batches of up to `batch` tokens. `forget.most` says how many tokens the layers' memory needs room for at most.
 pub fn CudaPast.new(window: u64, each: u64, batch: u64, whole: bool) -> CudaPast {
@@ -28,12 +34,13 @@ pub fn put_back(mut c: ichor.Cuda, mut p: CudaPast) needs { ichor.Cudas } fails 
 }
 
 /// Gets these layers ready for `n` tokens from the conversation's token `start` on, and answers where in their memory those
-/// go. Everything on the card happens in order, so nothing waits here.
-pub fn make_way(mut c: ichor.Cuda, mut p: CudaPast, start: u64, n: u64) -> u64 needs { ichor.Cudas } fails { ichor.GpuFailure } {
+/// go along with the actions taken so a second card can mirror them.
+pub fn make_way_full(mut c: ichor.Cuda, mut p: CudaPast, start: u64, n: u64) -> PastWay needs { ichor.Cudas } fails { ichor.GpuFailure } {
     if p.layers.len() == 0 {
         p.forget.kept = Kept { from: 0, held: start + n }
-        return start
+        return PastWay { rolling: start, back: .None, moved: .None, saves: [] }
     }
+    let back = p.forget.back
     put_back(mut c, mut p)?
     let span = p.forget.span() * p.each
     let room = p.layers[0].0.size / p.each
@@ -49,7 +56,47 @@ pub fn make_way(mut c: ichor.Cuda, mut p: CudaPast, start: u64, n: u64) -> u64 n
     if berth.moved is .Some(from) {
         for (keys, values) in p.layers { slide(mut c, keys, values, from, p.window, p.each)? }
     }
-    berth.at
+    PastWay { rolling: berth.at, back, moved: berth.moved, saves }
+}
+
+/// Gets these layers ready for `n` tokens from the conversation's token `start` on, and answers where in their memory those
+/// go. Everything on the card happens in order, so nothing waits here.
+pub fn make_way(mut c: ichor.Cuda, mut p: CudaPast, start: u64, n: u64) -> u64 needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    make_way_full(mut c, mut p, start, n)?.rolling
+}
+
+/// Copies what a step back needs of a slot to the second card's sliding-window layers.
+pub fn put_back_other(mut c: ichor.Cuda, p: OtherPast, back: Option<(u64, u64)>, span_tokens: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let .Some((slot, count)) = back else { return }
+    let span = span_tokens * p.each
+    for j in 0..p.layers.len() {
+        let (keys, values) = p.layers[j]
+        c.bring(p.slots[slot], j * 2 * span, keys, 0, count * p.each)?
+        c.bring(p.slots[slot], (j * 2 + 1) * span, values, 0, count * p.each)?
+    }
+}
+
+/// Replays `way` from the primary card onto the second card's sliding-window layers.
+pub fn apply_way(mut c: ichor.Cuda, mut p: OtherPast, way: PastWay, span_tokens: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    if p.layers.len() == 0 { return }
+    put_back_other(mut c, p, way.back, span_tokens)?
+    let span = span_tokens * p.each
+    for s in way.saves {
+        while p.slots.len() <= s.slot { p.slots.push(c.near(p.layers.len() * 2 * span)?) }
+        for j in 0..p.layers.len() {
+            let (keys, values) = p.layers[j]
+            c.keep(keys, s.from * p.each, p.slots[s.slot], j * 2 * span, s.count * p.each)?
+            c.keep(values, s.from * p.each, p.slots[s.slot], (j * 2 + 1) * span, s.count * p.each)?
+        }
+    }
+    if way.moved is .Some(from) {
+        for (keys, values) in p.layers { slide(mut c, keys, values, from, p.window, p.each)? }
+    }
+}
+
+/// Gives back the computer's memory that `p` saved something in.
+pub fn drop_other_slots(mut c: ichor.Cuda, move p: OtherPast) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    for s in move p.slots { c.drop_near(move s)? }
 }
 
 /// Gives back the computer's memory that `p` saved something in.

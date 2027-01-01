@@ -47,8 +47,8 @@ pub struct Cuda {
     pub name: str
     /// What the graphics driver can do at most, such as 13050 for CUDA 13.5.
     pub version: u64
-    /// All of its memory in bytes, how many cores it has, and how much a group can share.
-    pub memory: u64, pub cores: u64, pub shared: u64
+    /// All of its memory in bytes, how many cores it has, how much a group can share, and its L2 cache in bytes.
+    pub memory: u64, pub cores: u64, pub shared: u64, pub l2: u64
     /// How many bytes of it are set aside.
     pub held: u64
     /// Bytes that were free when it was opened. Other programs have the rest.
@@ -100,7 +100,7 @@ pub fn Cuda.on_paper_at(base: u64) -> Cuda {
         can_share: 0, share: 0, peer_later: 0, side: 0, wait_side: 0,
     }
     Cuda {
-        nest: Nest { base: 0, used: 0 }, call: none, context: 0, dev: 0, name: "paper", version: 0, memory: 24 << 30, held: 0, spare: 24 << 30, cores: 128, shared: 101376, kind: 89,
+        nest: Nest { base: 0, used: 0 }, call: none, context: 0, dev: 0, name: "paper", version: 0, memory: 24 << 30, held: 0, spare: 24 << 30, cores: 128, shared: 101376, l2: 72 << 20, kind: 89,
         events: [], names: [], timing: false, spent: [], paper: [Jotter { programs: [], did: [], next: base }], stages: [], turn: 0,
     }
 }
@@ -167,9 +167,9 @@ pub fn Cuda.open(nth: u64) -> Cuda needs { Cudas } fails { GpuFailure } {
     cuda_check(CudaCall.of_device(cuda_fun(lib, c"cuDeviceTotalMem_v2")?, out, dev), "asking for the card's memory")?
     let memory = peek<u64>(out)
     let ask = cuda_fun(lib, c"cuDeviceGetAttribute")?
-    let facts: [u64; 4] = [0, 0, 0, 0]
-    // Cores, the most a group can share if a program asks for it, and the two halves of its generation.
-    for (i, what) in [(0u64, 16i32), (1, 97), (2, 75), (3, 76)] {
+    let facts: [u64; 5] = [0, 0, 0, 0, 0]
+    // Cores, the most a group can share if a program asks for it, the two halves of its generation, and its L2 cache.
+    for (i, what) in [(0u64, 16i32), (1, 97), (2, 75), (3, 76), (4, 38)] {
         std.ffi.MutPtr.from_raw<u32>(out).write(0)
         cuda_check(CudaCall.about(ask, out, what, dev), "asking what the card can do")?
         facts[i] = peek<u32>(out).to_u64()
@@ -187,7 +187,7 @@ pub fn Cuda.open(nth: u64) -> Cuda needs { Cudas } fails { GpuFailure } {
     }
     cuda_check(CudaCall.of_device(cuda_fun(lib, c"cuDevicePrimaryCtxRetain")?, out, dev), "opening the card")?
     let c = Cuda {
-        nest, call, context: peek<u64>(out), dev, name: std.text.from_utf8_lossy(name), version, memory, held: 0, spare: 0, cores: facts[0], shared: facts[1], kind: facts[2] * 10 + facts[3],
+        nest, call, context: peek<u64>(out), dev, name: std.text.from_utf8_lossy(name), version, memory, held: 0, spare: 0, cores: facts[0], shared: facts[1], l2: facts[4], kind: facts[2] * 10 + facts[3],
         events: [], names: [], timing: false, spent: [], paper: [], stages: [], turn: 0,
     }
     c.use_here()?

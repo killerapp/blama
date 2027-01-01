@@ -190,7 +190,7 @@ pub fn weigh_case(rows: u64, cols: u64, count: u64, rounds: ichor.Bytes8, with: 
         v += if all || v + 1 == count { 1 } else { std.num.min(37, count - 1 - v) }
     }
     let program = run.weigh.program(cols, rounds, .None, plane)
-    program.name = "$rows by $cols weights, $count tokens, ${match rounds { .Token => "one scale a token", .Blocks(0) => "a scale for 256", .Blocks(n) => "a scale for 256 and $n apart" }}, ${match run.weigh { .Few(w) => "few ${w.wide},${w.down},${w.parts}${if w.lone { " alone" } else { "" }}", .Read(g) => "groups of ${g.rows()} by ${g.vectors()}" }}${if plane == .Floats { ", scales as two floats" } else { "" }}"
+    program.name = "$rows by $cols weights, $count tokens, ${match rounds { .Token => "one scale a token", .Sub32 => "sub32", .Blocks(0) => "a scale for 256", .Blocks(n) => "a scale for 256 and $n apart" }}, ${match run.weigh { .Few(w) => "few ${w.wide},${w.down},${w.parts}${if w.lone { " alone" } else { "" }}", .Read(g) => "groups of ${g.rows()} by ${g.vectors()}" }}${if plane == .Floats { ", scales as two floats" } else { "" }}"
     CudaCase { program, given, counts: run.counts(rows, count, plane, s.least), x: run.x, y: run.y, out: 6, want, slack: 0.0001, weights: ((run.to - run.from) * cols * count).to_f64() / 1000000000.0 }
 }
 
@@ -252,9 +252,185 @@ pub fn weigh_cases() -> Vec<CudaCase> {
     all
 }
 
+/// CPU-side GGUF Q8_0 or Q6_K generation and repacking for benchmarking native high-quant kernels.
+priv fn make_high_file(kind: ichor.Kind, rows: u64, cols: u64, mut seed: u64) -> Vec<u8> {
+    if kind == .Q8_0 {
+        let out: Vec<u8> = Vec.with_capacity(rows * cols / 32 * 34)
+        for _b in 0..rows * cols / 32 {
+            seed = random_step(seed)
+            let s = (0.01 + ((seed >> 8) % 50).to_f32() / 1000.0).to_f16().to_bits()
+            out.push((s & 255).to_u8()); out.push((s >> 8).to_u8())
+            for _i: u64 in 0..32 { seed = random_step(seed); out.push(((seed >> 16) & 255).to_u8()) }
+        }
+        return out
+    }
+    let out: Vec<u8> = Vec.with_capacity(rows * cols / 256 * 210)
+    for _b in 0..rows * cols / 256 {
+        for _i: u64 in 0..192 { seed = random_step(seed); out.push(((seed >> 16) & 255).to_u8()) }
+        for _i: u64 in 0..16 {
+            seed = random_step(seed)
+            let sc = ((seed >> 20) % 61).to_i32() - 30
+            out.push((sc & 255).to_u8())
+        }
+        seed = random_step(seed)
+        let d = (0.005 + ((seed >> 8) % 30).to_f32() / 1000.0).to_f16().to_bits()
+        out.push((d & 255).to_u8()); out.push((d >> 8).to_u8())
+    }
+    out
+}
+
+priv fn round_sub32_plan(x: [f32], cols: u64) -> (Vec<u8>, Vec<f32>) {
+    let (count, blocks) = (x.len() / cols, cols / 256)
+    let vecs: Vec<u8> = Vec.filled(count * cols, 0)
+    let scales: Vec<f32> = []
+    for v in 0..count { for b in 0..blocks { for s: u64 in 0..8 {
+        let base = v * cols + b * 256 + s * 32
+        let top: f32 = 0.0
+        for i: u64 in 0..32 { top = std.num.max(top, x[base + i].abs()) }
+        let step = top / 127.0
+        let by: f32 = if step == 0.0 { 1.0 } else { step }
+        scales.push(step)
+        for i: u64 in 0..32 {
+            let q = std.num.max(std.num.min((x[base + i] / by).round_ties_even(), 127.0), -127.0).to_i64()
+            vecs[v * cols + b * 256 + ichor.sub32_place(s * 32 + i)] = (q & 255).to_u8()
+        }
+    } } }
+    (vecs, scales)
+}
+
+priv fn repeat_bytes(one: [u8], times: u64, limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(limit + 4)
+    let copy = std.slice.to_vec(one)
+    for _i in 0..times {
+        if out.len() >= limit { break }
+        out.append_copy(copy)
+    }
+    out.truncate(limit)
+    while out.len() % 4 != 0 { out.push(0) }
+    out
+}
+
+/// High-quant (`Q8_0`/`Q6_K`) weight step for benchmarking at Glimmer sizes, repeating a small tile of rows and vectors.
+pub fn high_weigh_case(kind: ichor.Kind, rows: u64, cols: u64, count: u64, with: Option<ichor.Weigh> = .None, pairs: ichor.Pairs = .None) -> CudaCase {
+    assert kind == .Q8_0 || kind == .Q6_K
+    let (few_rows, few): (u64, u64) = (std.num.min(rows, 32), std.num.min(count, 8))
+    assert pairs != .Gated || (few_rows == 32 && rows % 32 == 0)
+    let blocks = cols / 256
+    let padded = ichor.padded_vectors(count)
+    let (down, across) = ((rows + few_rows - 1) / few_rows, (padded + few - 1) / few)
+    let s: u64 = rows + cols + count + (if kind == .Q8_0 { 80 } else { 60 })
+    let file = make_high_file(kind, few_rows, cols, mut s)
+    let x: Vec<f32> = []
+    for _v in 0..few { for _c in 0..cols {
+        s = random_step(s)
+        x.push(((s >> 40) % 20001).to_f32() / 10000.0 - 1.0)
+    } }
+    let (vecs, vscales) = round_sub32_plan(x, cols)
+    let run = if with is .Some(w) { ichor.launch_of(w, rows, count) } else { ichor.weigh_plan_for(kind, rows, count, CORES, 101376, .Sub32)[0] }
+    let n_few = few_rows * blocks
+    let (weights, scales): (Vec<u32>, Vec<u32>) = if kind == .Q8_0 {
+        let w_one: Vec<u8> = Vec.filled(n_few * 256, 0)
+        let s_one: Vec<u8> = Vec.filled(n_few * 16, 0)
+        for blk in 0..n_few {
+            for sb: u64 in 0..8 {
+                let src = blk * 272 + sb * 34
+                s_one[blk * 16 + sb * 2] = file[src]
+                s_one[blk * 16 + sb * 2 + 1] = file[src + 1]
+                for i: u64 in 0..32 { w_one[blk * 256 + ichor.sub32_place(sb * 32 + i)] = file[src + 2 + i] }
+            }
+        }
+        let ww = repeated(words_in(w_one), down); ww.truncate(rows * blocks * 64)
+        let ss = repeated(words_in(s_one), down); ss.truncate(rows * blocks * 4)
+        (ww, ss)
+    } else {
+        let ql_one: Vec<u8> = Vec.filled(n_few * 128, 0)
+        let qh_one: Vec<u8> = Vec.filled(n_few * 64, 0)
+        let sc_one: Vec<u8> = Vec.filled(n_few * 16, 0)
+        let dd_one: Vec<u8> = Vec.filled(n_few * 2, 0)
+        for blk in 0..n_few {
+            let at = blk * 210
+            dd_one[blk * 2] = file[at + 208]; dd_one[blk * 2 + 1] = file[at + 209]
+            for i: u64 in 0..16 { sc_one[blk * 16 + i] = file[at + 192 + i] }
+            for half: u64 in 0..2 {
+                let (ql_src, qh_src) = (at + half * 64, at + 128 + half * 32)
+                for q: u64 in 0..4 { for e: u64 in 0..4 {
+                    for pair_h: u64 in 0..2 {
+                        let b0 = file[ql_src + pair_h * 32 + q * 4 + e]
+                        let b1 = file[ql_src + pair_h * 32 + 16 + q * 4 + e]
+                        ql_one[blk * 128 + half * 64 + q * 16 + pair_h * 4 + e] = (b0 & 15) | ((b1 & 15) << 4)
+                        ql_one[blk * 128 + half * 64 + q * 16 + (2 + pair_h) * 4 + e] = (b0 >> 4) | ((b1 >> 4) << 4)
+                    }
+                    let q0 = file[qh_src + q * 4 + e]
+                    let q1 = file[qh_src + 16 + q * 4 + e]
+                    for ch: u64 in 0..2 {
+                        let h0 = (q0 >> (ch * 4).to_u8()) & 3
+                        let h1 = (q1 >> (ch * 4).to_u8()) & 3
+                        let h2 = (q0 >> (ch * 4 + 2).to_u8()) & 3
+                        let h3 = (q1 >> (ch * 4 + 2).to_u8()) & 3
+                        qh_one[blk * 64 + half * 32 + q * 8 + ch * 4 + e] = h0 | (h1 << 2) | (h2 << 4) | (h3 << 6)
+                    }
+                } }
+            }
+        }
+        let ww = repeated(words_in(ql_one), down); ww.truncate(rows * blocks * 32)
+        let qh_rep = repeated(words_in(qh_one), down); qh_rep.truncate(rows * blocks * 16)
+        ww.append_copy(qh_rep)
+        let ss = repeated(words_in(sc_one), down); ss.truncate(rows * blocks * 4)
+        let dd_rep = repeat_bytes(dd_one, down, rows * blocks * 2)
+        ss.append_copy(words_in(dd_rep))
+        (ww, ss)
+    }
+    let t = ichor.Tensor { kind, at: 0, cols, rows: few_rows }
+    let (right, row): (Vec<f64>, Vec<f32>) = (Vec.filled(few_rows * few, 0.0), [])
+    for r in 0..few_rows {
+        row.clear()
+        read_row(file, t, r, mut row)
+        for v in 0..few {
+            let sum: f64 = 0.0
+            for c in 0..cols {
+                let (b, cc) = (c / 256, c % 256)
+                let raw = vecs[v * cols + b * 256 + ichor.sub32_place(cc)].to_i64()
+                let q = if raw > 127 { raw - 256 } else { raw }
+                sum += row[c].to_f64() * (q.to_f64() * vscales[(v * blocks + b) * 8 + cc / 32].to_f64())
+            }
+            right[v * few_rows + r] = sum
+        }
+    }
+    let want: Vec<(u64, f32)> = []
+    let v: u64 = 0
+    while v < count {
+        if pairs == .Gated {
+            let i: u64 = 0
+            while i < rows / 2 {
+                let (xv, zv) = (right[v % few * 32 + i % 16], right[v % few * 32 + 16 + i % 16])
+                want.push((v * rows + i, (xv * (zv / (1.0 + std.f64.exp(-zv)))).to_f32()))
+                i += std.num.min(1021, std.num.max(rows / 2 - 1 - i, 1))
+            }
+        } else {
+            let i = run.from
+            while i < run.to {
+                want.push((v * rows + i, right[v % few * few_rows + i % few_rows].to_f32()))
+                i += if i + 1 == run.to { 1 } else { std.num.min(1021, run.to - 1 - i) }
+            }
+        }
+        v += if v + 1 == count { 1 } else { std.num.min(37, count - 1 - v) }
+    }
+    let given: Vec<Given> = [
+        .Words(weights), .Words(scales),
+        .Words(repeated(words_in(vecs), across)),
+        .Words(repeated(bits_of(vscales), across)),
+        .Words([0]), .Words([0]),
+        if pairs == .Gated { .Words(Vec.filled(rows * count, 0)) } else { .Room(rows * count) },
+    ]
+    let program = run.weigh.program_for(kind, cols, .Sub32, pairs)
+    let kname = if kind == .Q8_0 { "Q8_0" } else { "Q6_K" }
+    program.name = "$kname $rows by $cols weights, $count tokens, sub32, ${match run.weigh { .Few(w) => "few ${w.wide},${w.down},${w.parts}${if w.lone { " alone" } else { "" }}", .Read(g) => "groups of ${g.rows()} by ${g.vectors()}" }}${if pairs == .Gated { ", gated" } else { "" }}"
+    CudaCase { program, given, counts: run.counts(rows, count, .Floats, 0), x: run.x, y: run.y, out: 6, want, slack: if pairs == .Gated { 0.0005 } else { 0.0001 }, weights: ((run.to - run.from) * cols * count).to_f64() / 1000000000.0 }
+}
+
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 40
+pub const WEIGH_TIMINGS: u64 = 58
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
@@ -288,6 +464,19 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         // What scales in one word instead of two floats gain: compare with cases 9, 11, 19 and 20.
         36 => weigh_case(rows, cols, 1, one, .None, .Floats), 37 => weigh_case(rows, cols, 16, one, .None, .Floats),
         38 => weigh_case(rows, cols, 1024, one, .None, .Floats), 39 => weigh_case(rows, cols, 1024, one, .Some(.Read(ichor.SMALL)), .Floats),
+        // Native INT8 tensor-core Q8_0 and Q6_K timings (Bytes8.Sub32).
+        40 => high_weigh_case(.Q8_0, rows, cols, 1), 41 => high_weigh_case(.Q8_0, rows, cols, 16),
+        42 => high_weigh_case(.Q8_0, rows, cols, 32), 43 => high_weigh_case(.Q8_0, rows, cols, 64),
+        44 => high_weigh_case(.Q8_0, rows, cols, 512), 45 => high_weigh_case(.Q8_0, rows, cols, 1024),
+        46 => high_weigh_case(.Q8_0, rows, cols, 1024, .Some(.Read(ichor.LARGE)), .Gated),
+        47 => high_weigh_case(.Q6_K, rows, cols, 1), 48 => high_weigh_case(.Q6_K, rows, cols, 16),
+        49 => high_weigh_case(.Q6_K, rows, cols, 32), 50 => high_weigh_case(.Q6_K, rows, cols, 64),
+        51 => high_weigh_case(.Q6_K, rows, cols, 512), 52 => high_weigh_case(.Q6_K, rows, cols, 1024),
+        53 => high_weigh_case(.Q6_K, rows, cols, 1024, .Some(.Read(ichor.LARGE)), .Gated),
+        54 => high_weigh_case(.Q6_K, rows, cols, 16, .Some(.Few(ichor.Sheet { wide: 2, down: 2, parts: 4 }))),
+        55 => high_weigh_case(.Q8_0, rows, cols, 16, .Some(.Few(ichor.Sheet { wide: 2, down: 2, parts: 4 }))),
+        56 => high_weigh_case(.Q6_K, rows, cols, 1024, .Some(.Read(ichor.MIDDLE))),
+        57 => high_weigh_case(.Q6_K, rows, cols, 1024, .Some(.Read(ichor.MIDDLE)), .Gated),
         // One token in other shapes. Compare with case 9.
         _ => weigh_case(rows, cols, 1, one, .Some(.Few(one_token_sheets()[nth - 31]))),
     }

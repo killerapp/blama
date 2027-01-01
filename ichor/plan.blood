@@ -12,6 +12,15 @@ pub fn Weigh.program(w: Weigh, cols: u64, rounds: Bytes8, pairs: Pairs = .None, 
     match w { .Few(s) => few_program(cols, rounds, s, pairs, plane), .Read(g) => read_program(cols, rounds, g, false, pairs, plane) }
 }
 
+/// Program for any supported weight kind (`Q4_K`, `Q8_0`, or `Q6_K`).
+pub fn Weigh.program_for(w: Weigh, kind: Kind, cols: u64, rounds: Bytes8, pairs: Pairs = .None, plane: Plane = .Floats) -> Program {
+    match kind {
+        .Q8_0 => match w { .Few(s) => few_q8_0_program(cols, s, pairs), .Read(g) => read_q8_0_program(cols, g, pairs) }
+        .Q6_K => match w { .Few(s) => few_q6_k_program(cols, s, pairs), .Read(g) => read_q6_k_program(cols, g, pairs) }
+        _ => w.program(cols, rounds, pairs, plane)
+    }
+}
+
 /// `x` by `y` groups of a program, for rows `from` to `to`.
 @derive(Copy)
 pub struct Launch { pub weigh: Weigh, pub from: u64, pub to: u64, pub x: u64, pub y: u64 }
@@ -63,6 +72,32 @@ pub fn weigh_plan(rows: u64, count: u64, cores: u64, shared: u64, rounds: Bytes8
     // A core does one large group at a time. With few of them, small ones keep more cores busy.
     if rows < big.rows() || groups * 2 <= cores { return [reading(SMALL, 0, rows, count)] }
     // The last round of groups would leave at least half of the cores idle, so its rows are done in small ones.
+    let over = groups % cores
+    if groups > cores && over != 0 && over * 2 <= cores && over % one.x == 0 {
+        let head = (one.y - over / one.x) * big.rows()
+        if rows - head >= SMALL.rows() { return [reading(big, 0, head, count), reading(SMALL, head, rows, count)] }
+    }
+    [one]
+}
+
+/// Plan for any supported weight kind (`Q4_K`, `Q8_0`, or `Q6_K`). `Q4_K` delegates directly to `weigh_plan`.
+pub fn weigh_plan_for(kind: Kind, rows: u64, count: u64, cores: u64, shared: u64, rounds: Bytes8) -> Vec<Launch> {
+    if kind == .Q4_K { return weigh_plan(rows, count, cores, shared, rounds) }
+    assert rows >= 16 && count > 0
+    let few = count < 97 || (count > 128 && count < 161)
+    if few || rows < 64 {
+        let s = if count == 1 { Sheet { wide: 1, down: 1, parts: 16, lone: true } }
+            else if count <= 8 { Sheet { wide: 1, down: 1, parts: 8 } }
+            else if count <= 16 { Sheet { wide: 2, down: 1, parts: 8 } }
+            else if count <= 32 { Sheet { wide: 4, down: 1, parts: 4 } }
+            else if rows >= 2048 { Sheet { wide: 4, down: 8, parts: 1 } }
+            else { Sheet { wide: 4, down: 4, parts: 1 } }
+        return [launch_of(.Few(s), rows, count)]
+    }
+    let big = if LARGE.shares_for(kind, rounds) <= shared { LARGE } else { MIDDLE }
+    let one = reading(big, 0, rows, count)
+    let groups = one.x * one.y
+    if rows < big.rows() || groups * 2 <= cores { return [reading(SMALL, 0, rows, count)] }
     let over = groups % cores
     if groups > cores && over != 0 && over * 2 <= cores && over % one.x == 0 {
         let head = (one.y - over / one.x) * big.rows()

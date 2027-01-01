@@ -21,6 +21,16 @@ pub fn Ahead.none() -> Ahead { Ahead { weights: 0, scales: 0, threads: 0, apiece
 pub fn Joined.ahead(j: Joined, from: u64, most: u64) -> Ahead {
     let each = PIECES * AHEAD_PIECE
     assert from % each == 0 && most % each == 0
+    if j.kind == .Q8_0 {
+        let size = j.rows * j.cols
+        if from >= size { return Ahead.none() }
+        return Ahead { weights: j.weights() + from, scales: j.scales() + from / 16, threads: std.num.min(most, size - from) / each, apiece: PIECES * 8 }
+    }
+    if j.kind == .Q6_K {
+        let size = j.rows * (j.cols / 2)
+        if from >= size { return Ahead.none() }
+        return Ahead { weights: j.weights() + from, scales: j.qh() + from / 2, threads: std.num.min(most, size - from) / each, apiece: PIECES * 4 }
+    }
     let size = j.rows * (j.cols / 2)
     if from >= size { return Ahead.none() }
     Ahead { weights: j.weights() + from, scales: j.scales() + from / 128 * j.plane.size(), threads: std.num.min(most, size - from) / each, apiece: PIECES * j.plane.size() }

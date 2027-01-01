@@ -1,0 +1,457 @@
+namespace blama
+
+// Paper-card verification for native Q8_0, Q6_K, Q5_K, and Bytes8.Sub32 kernels.
+
+/// Random GGUF Q8_0 bytes (`rows * cols / 32 * 34` bytes, 2-byte aligned blocks).
+pub fn random_q8_0(rows: u64, cols: u64, mut seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(rows * cols / 32 * 34)
+    for _b in 0..rows * cols / 32 {
+        seed = random_step(seed)
+        let s = (0.01 + ((seed >> 8) % 50).to_f32() / 1000.0).to_f16().to_bits()
+        out.push((s & 255).to_u8())
+        out.push((s >> 8).to_u8())
+        for _i: u64 in 0..32 {
+            seed = random_step(seed)
+            out.push(((seed >> 16) & 255).to_u8())
+        }
+    }
+    out
+}
+
+/// Random GGUF Q6_K bytes (`rows * cols / 256 * 210` bytes, 2-byte aligned blocks).
+pub fn random_q6_k(rows: u64, cols: u64, mut seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(rows * cols / 256 * 210)
+    for _b in 0..rows * cols / 256 {
+        // 128 bytes ql, 64 bytes qh, 16 bytes signed scales, 2 bytes f16 d
+        for _i: u64 in 0..192 {
+            seed = random_step(seed)
+            out.push(((seed >> 16) & 255).to_u8())
+        }
+        for _i: u64 in 0..16 {
+            seed = random_step(seed)
+            let sc = ((seed >> 20) % 61).to_i32() - 30
+            out.push((sc & 255).to_u8())
+        }
+        seed = random_step(seed)
+        let d = (0.005 + ((seed >> 8) % 30).to_f32() / 1000.0).to_f16().to_bits()
+        out.push((d & 255).to_u8())
+        out.push((d >> 8).to_u8())
+    }
+    out
+}
+
+/// Random GGUF Q5_K bytes (`rows * cols / 256 * 176` bytes).
+pub fn random_q5_k(rows: u64, cols: u64, mut seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(rows * cols / 256 * 176)
+    for _b in 0..rows * cols / 256 {
+        seed = random_step(seed)
+        let d = (0.01 + ((seed >> 8) % 10).to_f32() / 500.0).to_f16().to_bits()
+        let dm = (0.02 + ((seed >> 16) % 10).to_f32() / 500.0).to_f16().to_bits()
+        out.push((d & 255).to_u8()); out.push((d >> 8).to_u8())
+        out.push((dm & 255).to_u8()); out.push((dm >> 8).to_u8())
+        for _i: u64 in 0..12 { seed = random_step(seed); out.push(((seed >> 12) & 255).to_u8()) }
+        for _i: u64 in 0..32 { seed = random_step(seed); out.push(((seed >> 12) & 255).to_u8()) }
+        for _i: u64 in 0..128 { seed = random_step(seed); out.push(((seed >> 12) & 255).to_u8()) }
+    }
+    out
+}
+
+/// CPU reference quantization for `Bytes8.Sub32`.
+pub fn round_sub32_cpu(x: [f32], cols: u64) -> (Vec<u8>, Vec<f32>) {
+    let (count, blocks) = (x.len() / cols, cols / 256)
+    let vecs: Vec<u8> = Vec.filled(count * cols, 0)
+    let scales: Vec<f32> = []
+    for v in 0..count {
+        for b in 0..blocks {
+            for s: u64 in 0..8 {
+                let base = v * cols + b * 256 + s * 32
+                let top: f32 = 0.0
+                for i: u64 in 0..32 { top = std.num.max(top, x[base + i].abs()) }
+                let step = top / 127.0
+                let by: f32 = if step == 0.0 { 1.0 } else { step }
+                scales.push(step)
+                for i: u64 in 0..32 {
+                    let q = std.num.max(std.num.min((x[base + i] / by).round_ties_even(), 127.0), -127.0).to_i64()
+                    vecs[v * cols + b * 256 + ichor.sub32_place(s * 32 + i)] = (q & 255).to_u8()
+                }
+            }
+        }
+    }
+    (vecs, scales)
+}
+
+/// CPU reference unpacking of `split_q8_0_program` via `PtxCard`.
+priv fn split_q8_on_paper(d: [u8], cols: u64, rows: u64, pair: Option<(u64, u64)> = .None) -> (Vec<u8>, Vec<u8>) fails { Fault } {
+    let n = rows * (cols / 256)
+    let prog = ichor.split_q8_0_program(pair)
+    let c = PtxCard.new(prog.text)?
+    let (src, w_at, s_at) = (c.give(d), c.room(n * 256), c.room(n * 16))
+    c.launch(((n + 255) / 256, 1, 1), (prog.threads, 1, 1), 0, [src, w_at, s_at, 0, n])?
+    let w_words = c.words(w_at, n * 64)?
+    let s_words = c.words(s_at, n * 4)?
+    let (wb, sb): (Vec<u8>, Vec<u8>) = ([], [])
+    for w in w_words { put_word(mut wb, w) }
+    for w in s_words { put_word(mut sb, w) }
+    (wb, sb)
+}
+
+/// CPU reference unpacking of `split_q6_k_program` via `PtxCard`.
+priv fn split_q6_on_paper(d: [u8], cols: u64, rows: u64, pair: Option<(u64, u64)> = .None) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) fails { Fault } {
+    let n = rows * (cols / 256)
+    let prog = ichor.split_q6_k_program(pair)
+    let c = PtxCard.new(prog.text)?
+    let (src, w_at, s_at) = (c.give(d), c.room(n * 192), c.room(n * 18))
+    c.launch(((n + 255) / 256, 1, 1), (prog.threads, 1, 1), 0, [src, w_at, s_at, 0, n, n])?
+    let ql_words = c.words(w_at, n * 32)?
+    let qh_words = c.words(w_at + n * 128, n * 16)?
+    let sc_words = c.words(s_at, n * 4)?
+    let d_words = c.words(s_at + n * 16, (n + 1) / 2)?
+    let (ql, qh, sc, dd): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [], [])
+    for w in ql_words { put_word(mut ql, w) }
+    for w in qh_words { put_word(mut qh, w) }
+    for w in sc_words { put_word(mut sc, w) }
+    for w in d_words { put_word(mut dd, w) }
+    dd.truncate(n * 2)
+    (ql, qh, sc, dd)
+}
+
+/// Exact dot product against Sub32-quantized vectors (matching what the INT8 tensor-core kernels compute).
+priv fn exact_sub32_mul(d: [u8], kind: ichor.Kind, rows: u64, cols: u64, vecs: [u8], scales: [f32], count: u64) -> Vec<f64> {
+    let t = ichor.Tensor { kind, at: 0, cols, rows }
+    let (out, row): (Vec<f64>, Vec<f32>) = (Vec.filled(rows * count, 0.0), [])
+    let blocks = cols / 256
+    for r in 0..rows {
+        row.clear()
+        read_row(d, t, r, mut row)
+        for v in 0..count {
+            let sum: f64 = 0.0
+            for c in 0..cols {
+                let b = c / 256
+                let cc = c % 256
+                let raw = vecs[v * cols + b * 256 + ichor.sub32_place(cc)].to_i64()
+                let q = if raw > 127 { raw - 256 } else { raw }
+                let x = q.to_f64() * scales[(v * blocks + b) * 8 + cc / 32].to_f64()
+                sum += row[c].to_f64() * x
+            }
+            out[v * rows + r] = sum
+        }
+    }
+    out
+}
+
+/// Runs a `Q8_0` or `Q6_K` weight program on `PtxCard`.
+priv fn run_high(kind: ichor.Kind, d: [u8], rows: u64, cols: u64, vecs: [u8], scales: [f32], count: u64, w: ichor.Weigh, pairs: ichor.Pairs = .None) -> Vec<f32> fails { Fault } {
+    let blocks = cols / 256
+    let pair_arg: Option<(u64, u64)> = if pairs == .None { .None } else { .Some((blocks, rows / 2)) }
+    let p = ichor.launch_of(w, rows, count)
+    let prog = p.weigh.program_for(kind, cols, .Sub32, pairs)
+    let c = PtxCard.new(prog.text)?
+    let (w_buf, s_buf) = if kind == .Q8_0 {
+        let (wb, sb) = split_q8_on_paper(d, cols, rows, pair_arg)?
+        (c.give(wb), c.give(sb))
+    } else {
+        let (ql, qh, sc, dd) = split_q6_on_paper(d, cols, rows, pair_arg)?
+        let all_w = ql.clone(); all_w.append_copy(qh)
+        let all_s = sc.clone(); all_s.append_copy(dd)
+        // Ensure 4-byte padded buffer size
+        while all_s.len() % 4 != 0 { all_s.push(0) }
+        (c.give(all_w), c.give(all_s))
+    }
+    let out_words = if pairs == .Gated { rows * count } else { rows * count }
+    let out = c.room(out_words * 4)
+    let given: Vec<u64> = [w_buf, s_buf, c.give(vecs), c.give_floats(scales), c.give_words([0]), c.give_words([0]), out]
+    for n in p.counts(rows, count, .Floats, 0) { given.push(n.to_u64()) }
+    c.launch((p.x, p.y, 1), (prog.threads, 1, 1), prog.shared, given)?
+    if pairs != .Gated { return c.floats(out, rows * count)? }
+    let res: Vec<f32> = []
+    for v in 0..count { res.append_copy(c.floats(out + v * rows * 4, rows / 2)?) }
+    res
+}
+
+test "sub32_place is a bijection over 0..255" {
+    let seen: Vec<bool> = Vec.filled(256, false)
+    for c: u64 in 0..256 {
+        let p = ichor.sub32_place(c)
+        assert p < 256 && !seen[p]
+        seen[p] = true
+    }
+}
+
+test "Q8_0 and Q6_K repackers match CPU read_row exactly" {
+    let (rows, cols): (u64, u64) = (17, 512)
+    let seed: u64 = 101
+    let d8 = random_q8_0(rows, cols, mut seed)
+    let (w8, s8) = split_q8_on_paper(d8, cols, rows)?
+    let row: Vec<f32> = []
+    for r in [0u64, 5, 16] {
+        row.clear()
+        read_row(d8, ichor.Tensor { kind: .Q8_0, at: 0, cols, rows }, r, mut row)
+        for c in 0..cols {
+            let b = c / 256; let cc = c % 256
+            let raw = w8[(r * (cols / 256) + b) * 256 + ichor.sub32_place(cc)].to_i64()
+            let q = if raw > 127 { raw - 256 } else { raw }
+            let sb = (r * (cols / 256) + b) * 16 + (cc / 32) * 2
+            let sc = std.f16.from_bits(s8[sb].to_u16() | (s8[sb + 1].to_u16() << 8)).to_f32()
+            assert (q.to_f32() * sc - row[c]).abs() == 0.0
+        }
+    }
+    let d6 = random_q6_k(rows, cols, mut seed)
+    let (ql, qh, sc, dd) = split_q6_on_paper(d6, cols, rows)?
+    for r in [0u64, 7, 16] {
+        row.clear()
+        read_row(d6, ichor.Tensor { kind: .Q6_K, at: 0, cols, rows }, r, mut row)
+        for c in 0..cols {
+            let b = c / 256; let cc = c % 256
+            let half = cc / 128; let ch = (cc % 128) / 64; let h = (cc % 64) / 16; let q = (cc % 16) / 4; let e = cc % 4
+            let blk = r * (cols / 256) + b
+            let ql_byte = ql[blk * 128 + half * 64 + q * 16 + ch * 8 + (h / 2) * 4 + e]
+            let lo = (if h % 2 == 0 { ql_byte & 15 } else { ql_byte >> 4 }).to_i32()
+            let qh_byte = qh[blk * 64 + half * 32 + q * 8 + ch * 4 + e]
+            let hi = ((qh_byte >> (h * 2).to_u8()) & 3).to_i32()
+            let s_raw = sc[blk * 16 + cc / 16].to_i32()
+            let s_val = if s_raw > 127 { s_raw - 256 } else { s_raw }
+            let d_val = std.f16.from_bits(dd[blk * 2].to_u16() | (dd[blk * 2 + 1].to_u16() << 8)).to_f32()
+            let want = d_val * s_val.to_f32() * (lo + hi * 16 - 32).to_f32()
+            assert (want - row[c]).abs() == 0.0
+        }
+    }
+}
+
+test "Sub32 rounding matches CPU in round, ready, join_ready, and join_round" {
+    let (cols, count): (u64, u64) = (512, 11)
+    let seed: u64 = 42
+    let x = mixed_up(mut seed, count * cols, 4.0)
+    let (want_v, want_s) = round_sub32_cpu(x, cols)
+    let padded = ichor.padded_vectors(count)
+    for ready in [false, true] {
+        let prog = if ready { ichor.ready_sub32_program(cols, false, false) } else { ichor.round_sub32_program(cols, false) }
+        let c = PtxCard.new(prog.text)?
+        let (v_at, s_at) = (c.room(padded * cols), c.room(padded * (cols / 256) * 32))
+        let given: Vec<u64> = [c.give_floats(x), v_at, s_at, c.give_words([0]), c.give_words([0])]
+        if ready { given.push(count) }
+        given.push(cols)
+        c.launch((if ready { cols / 256 } else { count }, 1, 1), (prog.threads, 1, 1), prog.shared, given)?
+        let got_v_w = c.words(v_at, count * cols / 4)?
+        let got_v: Vec<u8> = []
+        for w in got_v_w { put_word(mut got_v, w) }
+        assert got_v == want_v
+        assert c.floats(s_at, want_s.len())? == want_s
+    }
+    // Fused join_ready (n = 1) and join_round (n = 3) for width = 512.
+    let (made, run, after, before) = (mixed_up(mut seed, 3 * cols, 2.0), mixed_up(mut seed, 3 * cols, 3.0), mixed_up(mut seed, cols, 1.5), mixed_up(mut seed, cols, 1.5))
+    for n: u64 in [1u64, 3] {
+        let jp = ichor.join_program(cols, true, 1e-8, 1e-5)
+        let cj = PtxCard.new(jp.text)?
+        let dst = cj.room(n * cols * 4)
+        cj.launch((n, 1, 1), (jp.threads, 1, 1), jp.shared, [cj.give_floats(made[0..n * cols]), cj.give_floats(run[0..n * cols]), dst, cj.give_floats(after), cj.give_floats(before)])?
+        let ref_a = cj.floats(dst, n * cols)?
+        let (rw_v, rw_s) = round_sub32_cpu(ref_a, cols)
+        let fp = if n == 1 { ichor.join_ready_program(cols, 1e-8, 1e-5, .Sub32) } else { ichor.join_round_program(cols, 1e-8, 1e-5, .Sub32) }
+        let cf = PtxCard.new(fp.text)?
+        let (fv, fs) = (cf.room(n * cols), cf.room(n * (cols / 256) * 32))
+        let fargs: Vec<u64> = if n == 1 {
+            [cf.give_floats(made[0..cols]), cf.give_floats(run[0..cols]), cf.room(cols * 4), cf.give_floats(after), cf.give_floats(before), fv, fs, cf.give_words([0]), cf.give_words([0])]
+        } else {
+            [cf.give_floats(made[0..n * cols]), cf.give_floats(run[0..n * cols]), cf.give_floats(after), cf.give_floats(before), fv, fs, cf.give_words([0]), cf.give_words([0])]
+        }
+        cf.launch((n, 1, 1), (fp.threads, 1, 1), fp.shared, fargs)?
+        let got_w = cf.words(fv, n * cols / 4)?
+        let got_b: Vec<u8> = []
+        for w in got_w { put_word(mut got_b, w) }
+        assert got_b == rw_v
+        assert cf.floats(fs, rw_s.len())? == rw_s
+    }
+}
+
+test "Q8_0 and Q6_K few and read kernels match exact CPU Sub32 matmul" {
+    let seed: u64 = 77
+    let (rows, cols): (u64, u64) = (160, 512)
+    let d8 = random_q8_0(rows, cols, mut seed)
+    let d6 = random_q6_k(rows, cols, mut seed)
+    for count: u64 in [1u64, 16, 33, 68] {
+        let padded = ichor.padded_vectors(count)
+        let x = mixed_up(mut seed, padded * cols, 3.0)
+        let (vecs, scales) = round_sub32_cpu(x, cols)
+        let ws: Vec<ichor.Weigh> = match count {
+            1 => [.Few(ichor.Sheet { wide: 1, down: 1, parts: 16, lone: true })]
+            16 => [.Few(ichor.Sheet { wide: 2, down: 1, parts: 8 })]
+            33 => [.Few(ichor.Sheet { wide: 4, down: 4, parts: 1 })]
+            _ => [.Read(ichor.SMALL), .Read(ichor.LARGE)]
+        }
+        for (kind, d) in [(ichor.Kind.Q8_0, d8.clone()), (.Q6_K, d6.clone())] {
+            let right = exact_sub32_mul(d, kind, rows, cols, vecs, scales, count)
+            for w in ws {
+                let got = run_high(kind, d, rows, cols, vecs, scales, count, w, .None)?
+                assert farthest(got, right) < 0.00001
+                if w is .Read(_) {
+                    let apart = run_high(kind, d, rows, cols, vecs, scales, count, w, .Apart)?
+                    let gated = run_high(kind, d, rows, cols, vecs, scales, count, w, .Gated)?
+                    for v in 0..count { for i in 0..rows / 2 {
+                        let xv = apart[v * rows + i].to_f64()
+                        let zv = apart[v * rows + rows / 2 + i].to_f64()
+                        let want = xv * (zv / (1.0 + std.f64.exp(-zv)))
+                        assert (gated[v * (rows / 2) + i].to_f64() - want).abs() <= 1e-4 * (want.abs() + 1.0)
+                    } }
+                }
+            }
+        }
+    }
+}
+
+test "Q8_0 rows_q8_0_program and Q5_K half_program match CPU reference" {
+    let seed: u64 = 55
+    let d8 = random_q8_0(3, 512, mut seed)
+    let prog = ichor.rows_q8_0_program(512, 1e-5)
+    let c = PtxCard.new(prog.text)?
+    let out = c.room(3 * 512 * 4)
+    c.launch((3, 1, 1), (prog.threads, 1, 1), prog.shared, [c.give(d8), out])?
+    let got = c.floats(out, 3 * 512)?
+    for t: u64 in 0..3 {
+        let want: Vec<f32> = []
+        read_row(d8, ichor.Tensor { kind: .Q8_0, at: 0, cols: 512, rows: 3 }, t, mut want)
+        rms_norm(mut want.items.slice_mut(0, 512), [], 1e-5)
+        for i: u64 in 0..512 { assert (got[t * 512 + i] - want[i]).abs() <= 1e-5 * (want[i].abs() + 1.0) }
+    }
+    // Q5_K half_program
+    let (rows, cols, n): (u64, u64, u64) = (20, 512, 8)
+    let d5 = random_q5_k(rows, cols, mut seed)
+    let x = [(v * 128.0).round() / 128.0 for v in mixed_up(mut seed, cols * n, 1.0)]
+    let packed: Vec<u32> = [x[i * 2].to_f16().to_bits().to_u32() | (x[i * 2 + 1].to_f16().to_bits().to_u32() << 16) for i in 0..x.len() / 2]
+    let p5 = ichor.half_program(ichor.Halving { kind: .Q5_K, cols, tall: 16, wide: 16 })
+    let c5 = PtxCard.new(p5.text)?
+    let out5 = c5.room(n * rows * 4)
+    c5.launch((1, (rows + 15) / 16, 1), (p5.threads, 1, 1), p5.shared, [c5.give(d5), c5.give_words(packed), out5, rows, n, rows])?
+    let got5 = c5.floats(out5, n * rows)?
+    let row5: Vec<f32> = []
+    for r in [0u64, 7, 19] {
+        row5.clear()
+        read_row(d5, ichor.Tensor { kind: .Q5_K, at: 0, cols, rows }, r, mut row5)
+        for v in [0u64, 7] {
+            let sum: f64 = 0.0
+            for i in 0..cols { sum += row5[i].to_f16().to_f64() * x[v * cols + i].to_f64() }
+            assert (got5[v * rows + r].to_f64() - sum).abs() <= 1e-2 * (sum.abs() + 1.0)
+        }
+    }
+}
+
+priv fn add_high_tensor(mut buf: Vec<u8>, kind: ichor.Kind, rows: u64, cols: u64, mut s: u64) -> ichor.Tensor {
+    let at = buf.len()
+    let bytes = match kind {
+        .Q8_0 => random_q8_0(rows, cols, mut s)
+        .Q6_K => random_q6_k(rows, cols, mut s)
+        _ => random_q5_k(rows, cols, mut s)
+    }
+    buf.append_copy(bytes)
+    // Pad so next tensor starts cleanly aligned
+    while buf.len() % 16 != 0 { buf.push(0) }
+    ichor.Tensor { kind, at, cols, rows }
+}
+
+test "mixed Q8_0 + Q6_K + Q5_K Glimmer pass on paper card matches CPU" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let (width, hidden, words, seed): (u64, u64, u64, u64) = (256, 512, 512, 91)
+        let d: Vec<u8> = []
+        let shape = Shape { family: .MuseGlimmer, layers: 2, width, hidden, heads: 4, kv_heads: 2, head: 128, words, train_ctx: 128, eps: 1e-5, window: 9, logit_scale: 0.5, logit_cap: 30.0 }
+        let embed = add_high_tensor(mut d, .Q8_0, words, width, mut seed)
+        let out = add_high_tensor(mut d, .Q6_K, words, width, mut seed)
+        // Layer 0: Q8_0 qkv, Q6_K attn_gate, Q6_K o, Q8_0 up/gate, Q6_K down
+        let l0 = Layer {
+            bends: [],
+            q: add_high_tensor(mut d, .Q8_0, 512, width, mut seed), k: add_high_tensor(mut d, .Q8_0, 256, width, mut seed), v: add_high_tensor(mut d, .Q8_0, 256, width, mut seed),
+            attn_gate: .Some(add_high_tensor(mut d, .Q6_K, 512, width, mut seed)), o: add_high_tensor(mut d, .Q6_K, width, 512, mut seed),
+            up: add_high_tensor(mut d, .Q8_0, hidden, width, mut seed), gate: add_high_tensor(mut d, .Q8_0, hidden, width, mut seed), down: add_high_tensor(mut d, .Q6_K, width, hidden, mut seed),
+            attn_norm: mixed_up(mut seed, width, 1.0), ffn_norm: mixed_up(mut seed, width, 1.0), attn_post: mixed_up(mut seed, width, 1.0), ffn_post: mixed_up(mut seed, width, 1.0),
+            q_norm: mixed_up(mut seed, 128, 1.5), k_norm: mixed_up(mut seed, 128, 1.5), sliding: true,
+        }
+        // Layer 1: Q6_K qkv, Q5_K attn_gate, Q8_0 o, Q6_K up/gate, Q8_0 down
+        let l1 = Layer {
+            bends: [],
+            q: add_high_tensor(mut d, .Q6_K, 512, width, mut seed), k: add_high_tensor(mut d, .Q6_K, 256, width, mut seed), v: add_high_tensor(mut d, .Q6_K, 256, width, mut seed),
+            attn_gate: .Some(add_high_tensor(mut d, .Q5_K, 512, width, mut seed)), o: add_high_tensor(mut d, .Q8_0, width, 512, mut seed),
+            up: add_high_tensor(mut d, .Q6_K, hidden, width, mut seed), gate: add_high_tensor(mut d, .Q6_K, hidden, width, mut seed), down: add_high_tensor(mut d, .Q8_0, width, hidden, mut seed),
+            attn_norm: mixed_up(mut seed, width, 1.0), ffn_norm: mixed_up(mut seed, width, 1.0), attn_post: mixed_up(mut seed, width, 1.0), ffn_post: mixed_up(mut seed, width, 1.0),
+            q_norm: mixed_up(mut seed, 128, 1.5), k_norm: mixed_up(mut seed, 128, 1.5), sliding: false,
+        }
+        let vocab = Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], marks: Marks.of([], []), stops: Set.new(), bos: .None, space_first: false, whole_words: false }
+        let turn: Vec<f32> = [std.f32.pow(10000.0, -(i.to_f32()) / 64.0) for i in 0..64u64]
+        let m = Model { shape, vocab, embed, out, out_norm: mixed_up(mut seed, width, 1.0), layers: [l0, l1], turn, calls_tools: false, extra: [] }
+        assert m.has_high_quant() && not_for_cuda(m, d) is .None
+        let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 32, false, .Sub32)?
+        let f = Follower.new()?
+        f.follow(mut g.c)?
+        // The weight step may read past the last vector, and mustn't care what is there.
+        f.memory.put(g.work.at + g.spots.packed * 4, Vec.filled(g.spots.tops - g.spots.packed, 0x5a5a5a5au32))?
+        let mem = Memory.new(m)
+        let ids: Vec<u32> = [3, 17, 42, 9, 100]
+        assert g.knows(m, ids)
+        let _ = g.read_tokens(m, d, ids, 0, false, false)?
+        f.follow(mut g.c)?
+        let got = f.memory.floats(g.work.at + g.spots.scores * 4, words)?
+        let want = m.read(d, mut mem, ids, false)?
+        let off = off_on_average(got, want)
+        dbg("mixed Q8_0+Q6_K+Q5_K off by $off")
+        assert off < 0.06
+    } }
+}
+
+priv fn make_mixed_high_model() -> (Model, Vec<u8>) {
+    let (width, hidden, words, seed): (u64, u64, u64, u64) = (256, 512, 512, 91)
+    let d: Vec<u8> = []
+    let shape = Shape { family: .MuseGlimmer, layers: 2, width, hidden, heads: 4, kv_heads: 2, head: 128, words, train_ctx: 128, eps: 1e-5, window: 9, logit_scale: 0.5, logit_cap: 30.0 }
+    let embed = add_high_tensor(mut d, .Q8_0, words, width, mut seed)
+    let out = add_high_tensor(mut d, .Q6_K, words, width, mut seed)
+    let l0 = Layer {
+        bends: [],
+        q: add_high_tensor(mut d, .Q8_0, 512, width, mut seed), k: add_high_tensor(mut d, .Q8_0, 256, width, mut seed), v: add_high_tensor(mut d, .Q8_0, 256, width, mut seed),
+        attn_gate: .Some(add_high_tensor(mut d, .Q6_K, 512, width, mut seed)), o: add_high_tensor(mut d, .Q6_K, width, 512, mut seed),
+        up: add_high_tensor(mut d, .Q8_0, hidden, width, mut seed), gate: add_high_tensor(mut d, .Q8_0, hidden, width, mut seed), down: add_high_tensor(mut d, .Q6_K, width, hidden, mut seed),
+        attn_norm: mixed_up(mut seed, width, 1.0), ffn_norm: mixed_up(mut seed, width, 1.0), attn_post: mixed_up(mut seed, width, 1.0), ffn_post: mixed_up(mut seed, width, 1.0),
+        q_norm: mixed_up(mut seed, 128, 1.5), k_norm: mixed_up(mut seed, 128, 1.5), sliding: true,
+    }
+    let l1 = Layer {
+        bends: [],
+        q: add_high_tensor(mut d, .Q6_K, 512, width, mut seed), k: add_high_tensor(mut d, .Q6_K, 256, width, mut seed), v: add_high_tensor(mut d, .Q6_K, 256, width, mut seed),
+        attn_gate: .Some(add_high_tensor(mut d, .Q5_K, 512, width, mut seed)), o: add_high_tensor(mut d, .Q8_0, width, 512, mut seed),
+        up: add_high_tensor(mut d, .Q6_K, hidden, width, mut seed), gate: add_high_tensor(mut d, .Q6_K, hidden, width, mut seed), down: add_high_tensor(mut d, .Q8_0, width, hidden, mut seed),
+        attn_norm: mixed_up(mut seed, width, 1.0), ffn_norm: mixed_up(mut seed, width, 1.0), attn_post: mixed_up(mut seed, width, 1.0), ffn_post: mixed_up(mut seed, width, 1.0),
+        q_norm: mixed_up(mut seed, 128, 1.5), k_norm: mixed_up(mut seed, 128, 1.5), sliding: false,
+    }
+    let vocab = Vocab { cut: .Gpt2, text: [], score: [], kind: [], ids: Map.new(), merges: Map.new(), special: [], marks: Marks.of([], []), stops: Set.new(), bos: .None, space_first: false, whole_words: false }
+    let turn: Vec<f32> = [std.f32.pow(10000.0, -(i.to_f32()) / 64.0) for i in 0..64u64]
+    (Model { shape, vocab, embed, out, out_norm: mixed_up(mut seed, width, 1.0), layers: [l0, l1], turn, calls_tools: false, extra: [] }, d)
+}
+
+test "mixed Q8_0 + Q6_K + Q5_K --both on two paper cards matches CPU" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ichor.Sys, ichor.CudaCall } {
+        let found: Vec<Vec<f32>> = []
+        for order in [[0u64, 1, 2], [2, 1, 0]] {
+            let (m, d) = make_mixed_high_model()
+            assert m.has_high_quant() && not_for_cuda(m, d) is .None && not_for_both(m) is .None
+            let other = ichor.Cuda.on_paper_at(1 << 40)
+            other.cores = 16
+            let g = CudaModel.open(ichor.Cuda.on_paper(), m, d, 128, 32, false, .Sub32, [move other])?
+            assert g.both.len() == 1
+            let f = Follower.new()?
+            f.order = order
+            f.catch_up(mut g)?
+            f.memory.put(g.work.at + g.spots.packed * 4, Vec.filled(g.spots.tops - g.spots.packed, 0x5a5a5a5au32))?
+            let mem = Memory.new(m)
+            let seen: Vec<f32> = []
+            let start: u64 = 0
+            let batches: Vec<Vec<u32>> = [[3, 17, 42, 9, 100], [55]]
+            for ids in batches {
+                let _ = g.read_tokens(m, d, ids, start, false, false)?
+                f.catch_up(mut g)?
+                let got = f.memory.floats(g.work.at + g.spots.scores * 4, 512)?
+                let want = m.read(d, mut mem, ids, false)?
+                let off = off_on_average(got, want)
+                dbg("mixed --both n=${ids.len()} off by $off")
+                assert off < 0.06
+                seen.append_copy(got)
+                start += ids.len()
+            }
+            found.push(seen)
+        }
+        assert found[0] == found[1]
+    } }
+}

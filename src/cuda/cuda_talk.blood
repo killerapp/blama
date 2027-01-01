@@ -51,8 +51,10 @@ pub fn span_pairs(mut c: ichor.Cuda, sizes: Vec<u64>) -> Vec<(ichor.Span_, ichor
 
 /// One more conversation, empty, with room for `room` tokens. Answers which it is. If the card has no room for it, nothing changes.
 pub fn CudaModel.open_talk(mut g: CudaModel, room: u64) -> u64 needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    let split_attn = g.has_attn_split()
+    let talk_shape = if split_attn { half_shape(g.shape) } else { g.shape }
     g.c.use_here()?
-    let t = new_talk(mut g.c, g.shape, g.sliding, g.batch, room, g.whole)?
+    let t = new_talk(mut g.c, talk_shape, g.sliding, g.batch, room, g.whole)?
     if g.draft.len() > 0 {
         let more: Option<DraftPast> = .None
         let why = try { more = .Some(draft_past(mut g.c, g.draft[0])?); "" } catch { ichor.GpuFailure { what } => what }
@@ -61,6 +63,20 @@ pub fn CudaModel.open_talk(mut g: CudaModel, room: u64) -> u64 needs { ichor.Cud
             fail ichor.GpuFailure { what: why }
         }
         if move more is .Some(p) { t.draft.push(move p) }
+    }
+    if split_attn {
+        let h = g.both.pop() catch { NotFound { .. } => { drop_talk(mut g.c, move t)?; fail ichor.GpuFailure { what: "the second card is missing" } } }
+        let why = try {
+            h.c.use_here()?
+            h.talks.push(new_other_talk(mut h.c, talk_shape, g.sliding, g.batch, room, g.whole)?)
+            ""
+        } catch { ichor.GpuFailure { what } => what }
+        g.both.push(move h)
+        g.c.use_here()?
+        if why != "" {
+            drop_talk(mut g.c, move t)?
+            fail ichor.GpuFailure { what: why }
+        }
     }
     g.talks.push(move t)
     g.talks.len() - 1
@@ -73,12 +89,27 @@ priv const LEFT_FREE: u64 = 768 << 20
 pub fn CudaModel.no_room(mut g: CudaModel, room: u64) -> Option<str> needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
     let most = g.talks[0].past.forget.most
-    let size: u64 = 0
-    for slides in g.sliding { size += (if slides { std.num.min(room, most) } else { room }) * g.shape.each() * 2 }
+    let each = g.talks[0].past.each
+    let kv_size: u64 = 0
+    for slides in g.sliding { kv_size += (if slides { std.num.min(room, most) } else { room }) * each * 2 }
+    let size = kv_size
     if g.draft.len() > 0 { for (keys, values) in g.talks[0].draft[0].layers { size += keys.size + values.size } }
     let free = g.c.free()?
-    if free >= size + LEFT_FREE { return .None }
-    .Some("it takes ${size >> 20} MB and should leave ${LEFT_FREE >> 20}, but only ${free >> 20} are free")
+    if free < size + LEFT_FREE { return .Some("it takes ${size >> 20} MB and should leave ${LEFT_FREE >> 20}, but only ${free >> 20} are free") }
+    if g.has_attn_split() {
+        let h = g.both.pop() catch { NotFound { .. } => return .Some("the second card is missing") }
+        let other_free: u64 = 0
+        let why = try {
+            h.c.use_here()?
+            other_free = h.c.free()?
+            ""
+        } catch { ichor.GpuFailure { what } => what }
+        g.both.push(move h)
+        g.c.use_here()?
+        if why != "" { fail ichor.GpuFailure { what: why } }
+        if other_free < kv_size + LEFT_FREE { return .Some("it takes ${kv_size >> 20} MB on the second card and should leave ${LEFT_FREE >> 20}, but only ${other_free >> 20} are free") }
+    }
+    .None
 }
 /// Gives back what conversation `i` holds. Those after it move up by one. It can't be the one the model is at.
 pub fn CudaModel.close_talk(mut g: CudaModel, i: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
@@ -93,6 +124,24 @@ pub fn CudaModel.close_talk(mut g: CudaModel, i: u64) needs { ichor.Cudas } fail
     g.talks = move rest
     if g.now > i { g.now -= 1 }
     for t in move gone { drop_talk(mut g.c, move t)? }
+    if g.has_attn_split() {
+        let h = g.both.pop() catch { NotFound { .. } => fail ichor.GpuFailure { what: "the second card is missing" } }
+        let why = try {
+            h.c.use_here()?
+            let h_rest: Vec<OtherTalk> = []
+            let h_all: Vec<OtherTalk> = []
+            std.mem.swap(mut h_all, mut h.talks)
+            let h_gone: Vec<OtherTalk> = []
+            let hn: u64 = 0
+            for t in move h_all { if hn == i { h_gone.push(move t) } else { h_rest.push(move t) }; hn += 1 }
+            h.talks = move h_rest
+            for t in move h_gone { drop_other_talk(mut h.c, move t)? }
+            ""
+        } catch { ichor.GpuFailure { what } => what }
+        g.both.push(move h)
+        g.c.use_here()?
+        if why != "" { fail ichor.GpuFailure { what: why } }
+    }
 }
 priv fn drop_talk(mut c: ichor.Cuda, move t: CudaTalk) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     for (keys, values) in t.layers { c.drop_span(keys)?; c.drop_span(values)? }
@@ -104,26 +153,62 @@ priv fn drop_talk(mut c: ichor.Cuda, move t: CudaTalk) needs { ichor.Cudas } fai
 pub fn CudaModel.grow(mut g: CudaModel, i: u64, need: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     if need <= g.talks[i].room { return }
     let room = std.num.max(g.talks[i].room * 2, need)
-    let each = g.shape.each()
+    let each = g.talks[i].past.each
+    let most = g.talks[i].past.forget.most
     let j: u64 = 0
     for l in 0..g.sliding.len() {
-        let mine = if g.sliding[l] { std.num.min(room, g.talks[i].past.forget.most) } else { room }
+        let mine = if g.sliding[l] { std.num.min(room, most) } else { room }
         // One after the other, so that a failure leaves each layer with memory it can go on with.
         if mine * each > g.talks[i].layers[l].0.size { g.talks[i].layers[l].0 = widen(mut g.c, g.talks[i].layers[l].0, mine * each)? }
         if mine * each > g.talks[i].layers[l].1.size { g.talks[i].layers[l].1 = widen(mut g.c, g.talks[i].layers[l].1, mine * each)? }
         if g.sliding[l] { g.talks[i].past.layers[j] = g.talks[i].layers[l]; j += 1 }
     }
     g.talks[i].room = room
+    if g.has_attn_split() {
+        let h = g.both.pop() catch { NotFound { .. } => fail ichor.GpuFailure { what: "the second card is missing" } }
+        let why = try {
+            h.c.use_here()?
+            let hj: u64 = 0
+            for l in 0..g.sliding.len() {
+                let mine = if g.sliding[l] { std.num.min(room, most) } else { room }
+                if mine * each > h.talks[i].layers[l].0.size { h.talks[i].layers[l].0 = widen(mut h.c, h.talks[i].layers[l].0, mine * each)? }
+                if mine * each > h.talks[i].layers[l].1.size { h.talks[i].layers[l].1 = widen(mut h.c, h.talks[i].layers[l].1, mine * each)? }
+                if g.sliding[l] { h.talks[i].past.layers[hj] = h.talks[i].layers[l]; hj += 1 }
+            }
+            h.talks[i].room = room
+            ""
+        } catch { ichor.GpuFailure { what } => what }
+        g.both.push(move h)
+        g.c.use_here()?
+        if why != "" { fail ichor.GpuFailure { what: why } }
+    }
 }
 
 /// Moves what is remembered of guesses that came true in conversation `i` side by side, before anything else is read there.
 pub fn CudaModel.tidy_up(mut g: CudaModel, i: u64) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let .Some((start, taken)) = g.talks[i].untidy.clone() else { return }
     g.talks[i].untidy = .None
-    let each = g.shape.each()
+    let each = g.talks[i].past.each
     let all: Vec<(ichor.Span_, ichor.Span_)> = []
     for l in 0..g.sliding.len() { if !g.sliding[l] { all.push(g.talks[i].layers[l]) } }
     tidy(mut g.c, g.tidy, all, each, start, taken)?
-    if g.talks[i].past.forget.kept.place(start) is .Some(at) { tidy(mut g.c, g.tidy, g.talks[i].past.layers, each, at, taken)? }
+    let near_at = g.talks[i].past.forget.kept.place(start)
+    if near_at is .Some(at) { tidy(mut g.c, g.tidy, g.talks[i].past.layers, each, at, taken)? }
+    if g.has_attn_split() {
+        let h = g.both.pop() catch { NotFound { .. } => fail ichor.GpuFailure { what: "the second card is missing" } }
+        let why = try {
+            if h.tidy is .Some(ht) {
+                h.c.use_here()?
+                let h_all: Vec<(ichor.Span_, ichor.Span_)> = []
+                for l in 0..g.sliding.len() { if !g.sliding[l] { h_all.push(h.talks[i].layers[l]) } }
+                tidy(mut h.c, ht, h_all, each, start, taken)?
+                if near_at is .Some(at) { tidy(mut h.c, ht, h.talks[i].past.layers, each, at, taken)? }
+            }
+            ""
+        } catch { ichor.GpuFailure { what } => what }
+        g.both.push(move h)
+        g.c.use_here()?
+        if why != "" { fail ichor.GpuFailure { what: why } }
+    }
     if g.draft.len() > 0 { settle(mut g.c, g.draft[0], g.talks[i].draft[0], start, taken)? }
 }

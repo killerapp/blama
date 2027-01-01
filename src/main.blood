@@ -61,6 +61,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, ichor.Native, ich
     let guess = true
     // How CUDA rounds vectors.
     let rounds: ichor.Bytes8 = .Blocks(1)
+    let rounds_set = false
     let whole = false
     let drafter = ""
     let guesses: Option<u64> = .None
@@ -178,8 +179,9 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, ichor.Native, ich
         }
         else if a == "--drafter" || a == "--spec-draft-model" || a == "--model-draft" || a == "-md" { drafter = v }
         else if a == "--round" {
-            if v != "auto" && v != "token" { fail BadUse { why: "--round takes auto or token" } }
-            rounds = if v == "token" { .Token } else { .Blocks(1) }
+            if v != "auto" && v != "token" && v != "sub32" { fail BadUse { why: "--round takes auto, token, or sub32" } }
+            rounds = if v == "token" { .Token } else if v == "sub32" { .Sub32 } else { .Blocks(1) }
+            rounds_set = true
         }
         else if a == "--guesses" || a == "--spec-draft-n-max" { guesses = .Some(std.num.parse_u64(v)?) }
         else if a == "--log-guesses" { notes = v }
@@ -229,6 +231,7 @@ fn run() -> Option<Job> needs { std.sys.Host, std.tasks.Tasks, ichor.Native, ich
     defer unmap(move map)
     let d = map.view_of()
     let m = Model.load(d)?
+    if !rounds_set && m.has_high_quant() { rounds = .Sub32 }
     // A prompt in the command gets the likeliest words, always the same. A server does as llama-server.
     let lucky = if how.seed is .Some(n) { n < 0 } else { port > 0 }
     let taste = how.taste(if port > 0 { server_taste(d) } else { Taste {} }, lucky, random_step(std.sys.Clock.now()))?
@@ -399,9 +402,10 @@ priv fn start_on(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: ic
     if c.kind < 80 { c.close()?; fail ichor.GpuFailure { what: "it takes an RTX 30 or newer" } }
     let sizes: [u64; 2] = [0, 0]
     for i in 0..sizes.len() {
-        sizes[i] = cuda_size(m, CUDA_BATCHES[i], room, if whole { std.u64.MAX } else { 2 * m.shape.window + 2 * CUDA_BATCHES[i] }) + beside[i]
-        // The second card has half of the feed-forward step, and this one a place for its results.
-        if both { sizes[i] += CUDA_BATCHES[i] * m.shape.width * 4; sizes[i] -= both_saves(m) }
+        let most = if whole { std.u64.MAX } else { 2 * m.shape.window + 2 * CUDA_BATCHES[i] }
+        sizes[i] = cuda_size(m, CUDA_BATCHES[i], room, most) + beside[i]
+        // The second card has half of FFN, output, and (when supported) attention + KV cache; this one holds scratch.
+        if both { sizes[i] += CUDA_BATCHES[i] * m.shape.width * 4; sizes[i] -= both_saves(m, room, most) }
     }
     // Pictures win over larger batches, but not over CUDA.
     sizes[0] += sight
@@ -414,7 +418,8 @@ priv fn start_on(m: Model, d: [u8], nth: u64, room: u64, whole: bool, rounds: ic
     if both {
         let why = try {
             other.push(open_other(mut c, nth)?)
-            let need = other_size(m, batch) + DRIVERS
+            let most = if whole { std.u64.MAX } else { 2 * m.shape.window + 2 * batch }
+            let need = other_size(m, batch, room, most) + DRIVERS
             other[0].use_here()?
             if other[0].free()? < need { fail ichor.GpuFailure { what: "the second card doesn't have ${need / 1048576} MB free" } }
             ""

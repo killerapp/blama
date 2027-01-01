@@ -7,7 +7,7 @@ namespace ichor
 pub struct Weighers {
     /// Whether to ask for weights before they are wanted, which changes no result. Only tests turn it off.
     pub early: bool = true
-    priv rounds: Bytes8, priv weigh: Vec<(u64, Pairs, Plane, Weigh, Kernel)>, priv round: Vec<(Rounding, Kernel)>
+    priv rounds: Bytes8, priv weigh: Vec<(u64, Pairs, Plane, Weigh, Kernel)>, priv round: Vec<(Rounding, Kernel)>, priv high: Vec<(Kind, u64, Pairs, Weigh, Kernel)> = []
 }
 
 /// A program that gets vectors of `cols` numbers ready, and whether they go through the feed-forward gate on the way.
@@ -17,10 +17,14 @@ priv struct Rounding { cols: u64, gated: bool, how: Step8 }
 @derive(Copy, Eq)
 priv enum Step8 { Vote, Round, Ready(u64) }
 priv fn Rounding.program(r: Rounding, rounds: Bytes8) -> Program {
+    if rounds == .Sub32 {
+        return match r.how { .Ready(_) => ready_sub32_program(r.cols, r.gated, true), _ => round_sub32_program(r.cols, r.gated) }
+    }
     match r.how { .Vote => vote_program(r.cols, rounds, r.gated), .Round => round_program(r.cols, rounds, r.gated), .Ready(most) => ready_program(r.cols, rounds, r.gated, most, true) }
 }
 /// What gets `n` vectors ready, one after the other.
 priv fn steps8(n: u64, rounds: Bytes8) -> Vec<Step8> {
+    if rounds == .Sub32 { return [if n <= READIED { .Ready(READIED) } else { .Round }] }
     if rounds != .Token && n <= READIED { [.Ready(if n <= 16 { 16 } else { READIED })] } else if rounds.kept() > 0 { [.Vote, .Round] } else { [.Round] }
 }
 
@@ -36,15 +40,33 @@ pub fn weighs_for(all: [(u64, u64, Plane)], cores: u64, shared: u64, rounds: Byt
 
 /// Has the programs compiled for matrices of these columns, rows and planes, with vectors rounded by `rounds`. Vectors of `gated`
 /// numbers can go through the feed-forward gate on the way. `pairs` are the same of matrices that are two whose rows take turns.
-pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64, Plane)>, gated: u64, rounds: Bytes8, pairs: Vec<(u64, u64, Plane)> = []) -> Weighers needs { Cudas } fails { GpuFailure } {
-    let w = Weighers { rounds, weigh: [], round: [] }
+/// `high` and `high_pairs` list any `Q8_0` or `Q6_K` matrices as `(kind, cols, rows)`.
+pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64, Plane)>, gated: u64, rounds: Bytes8, pairs: Vec<(u64, u64, Plane)> = [], high: Vec<(Kind, u64, u64)> = [], high_pairs: Vec<(Kind, u64, u64)> = []) -> Weighers needs { Cudas } fails { GpuFailure } {
+    let w = Weighers { rounds, weigh: [], round: [], high: [] }
     for (cols, plane, weigh) in weighs_for(all, c.cores, c.shared, w.rounds) { w.weigh.push((cols, .None, plane, weigh, c.load(weigh.program(cols, w.rounds, .None, plane))?)) }
     for (cols, plane, weigh) in weighs_for(pairs, c.cores, c.shared, w.rounds) {
         w.weigh.push((cols, .Apart, plane, weigh, c.load(weigh.program(cols, w.rounds, .Apart, plane))?))
         if weigh is .Read(_) { w.weigh.push((cols, .Gated, plane, weigh, c.load(weigh.program(cols, w.rounds, .Gated, plane))?)) }
     }
+    let h_seen: Vec<(Kind, u64, Weigh)> = []
+    for (kind, cols, rows) in high { for n: u64 in 1..2049 {
+        for p in weigh_plan_for(kind, rows, n, c.cores, c.shared, w.rounds) { if !h_seen.contains((kind, cols, p.weigh)) { h_seen.push((kind, cols, p.weigh)) } }
+    } }
+    for (kind, cols, weigh) in h_seen { w.high.push((kind, cols, .None, weigh, c.load(weigh.program_for(kind, cols, w.rounds, .None))?)) }
+    let hp_seen: Vec<(Kind, u64, Weigh)> = []
+    for (kind, cols, rows) in high_pairs { for n: u64 in 1..2049 {
+        for p in weigh_plan_for(kind, rows, n, c.cores, c.shared, w.rounds) { if !hp_seen.contains((kind, cols, p.weigh)) { hp_seen.push((kind, cols, p.weigh)) } }
+    } }
+    for (kind, cols, weigh) in hp_seen {
+        w.high.push((kind, cols, .Apart, weigh, c.load(weigh.program_for(kind, cols, w.rounds, .Apart))?))
+        if weigh is .Read(_) && kind != .Q6_K { w.high.push((kind, cols, .Gated, weigh, c.load(weigh.program_for(kind, cols, w.rounds, .Gated))?)) }
+    }
     let seen: Vec<(u64, bool)> = []
-    for (cols, _, _) in all { for gate in [false, true] {
+    let all_cols: Vec<u64> = []
+    for (cols, _, _) in all { if !all_cols.contains(cols) { all_cols.push(cols) } }
+    for (_, cols, _) in high { if !all_cols.contains(cols) { all_cols.push(cols) } }
+    for (_, cols, _) in high_pairs { if !all_cols.contains(cols) { all_cols.push(cols) } }
+    for cols in all_cols { for gate in [false, true] {
         if seen.contains((cols, gate)) || (gate && cols != gated) { continue }
         seen.push((cols, gate))
         let steps: Vec<Step8> = []
@@ -64,6 +86,10 @@ pub struct Packed { pub vectors: u64, pub about: u64, pub apart: u64, pub column
 pub fn Packed.at(from: u64, cols: u64, n: u64, rounds: Bytes8) -> Packed {
     let (padded, blocks) = (padded_vectors(n), cols / 256)
     let about = from + padded * cols
+    if rounds == .Sub32 {
+        let end = about + padded * blocks * 32
+        return Packed { vectors: from, about, apart: end, columns: end, end }
+    }
     let apart = about + padded * blocks * rounds.wide()
     let columns = apart + padded * 4 * if rounds == .Token { 1 } else { blocks }
     Packed { vectors: from, about, apart, columns, end: columns + blocks * 4 * rounds.kept() }
@@ -75,6 +101,8 @@ pub struct Places { pub vectors: u64, pub about: u64, pub apart: u64, pub column
 
 /// How many bytes of weights to ask for while vectors are rounded, which takes some 4 us. A 4090's memory brings 3 MB in that time.
 pub const WHILE_ROUNDING: u64 = 3 << 20
+/// Cap an L2 prefetch request to a quarter of the card's L2 cache, aligned to 2,048 bytes.
+pub fn Cuda.ahead_cap(c: Cuda, most: u64) -> u64 { std.num.min(most, (c.l2 / 4) / 2048 * 2048) }
 
 /// How these round vectors.
 pub fn Weighers.rounds(w: Weighers) -> Bytes8 { w.rounds }
@@ -89,8 +117,8 @@ pub fn Weighers.places(w: Weighers, cols: u64, packed: u64, n: u64 = 1) -> Place
 
 /// Whether `weigh` can gate the results of `j` for `n` vectors by itself.
 pub fn Cuda.gates(c: Cuda, w: Weighers, j: Joined, n: u64) -> bool {
-    if !j.paired { return false }
-    for p in weigh_plan(j.rows, n, c.cores, c.shared, w.rounds) { if p.weigh is .Few(_) { return false } }
+    if !j.paired || j.kind == .Q6_K { return false }
+    for p in weigh_plan_for(j.kind, j.rows, n, c.cores, c.shared, w.rounds) { if p.weigh is .Few(_) { return false } }
     true
 }
 
@@ -118,7 +146,7 @@ pub fn Cuda.ready(mut c: Cuda, w: Weighers, j: Joined, x: u64, stride: u64, n: u
             .Vote => c.run(k, [x, to.columns], [n.to_u32(), stride.to_u32()], j.cols / 256, 1)?,
             .Round => c.run(k, [x, to.vectors, to.about, to.apart, to.columns], [stride.to_u32()], n, 1)?,
             .Ready(_) => {
-                let (a, own) = (if w.early { j.ahead(asked, WHILE_ROUNDING) } else { Ahead.none() }, j.cols / 256)
+                let (a, own) = (if w.early { j.ahead(asked, c.ahead_cap(WHILE_ROUNDING)) } else { Ahead.none() }, j.cols / 256)
                 let (at, counts) = (a.addresses(), a.counts(own))
                 c.run(k, [x, to.vectors, to.about, to.apart, to.columns, at[0], at[1]], [n.to_u32(), stride.to_u32(), counts[0], counts[1], counts[2]], own + a.groups(256, 1), 1)?
             }
@@ -131,6 +159,18 @@ pub fn Cuda.multiply(mut c: Cuda, w: Weighers, j: Joined, y: u64, n: u64, packed
     assert packed % 16 == 0
     let to = Packed.at(packed, j.cols, n, w.rounds)
     let pairs: Pairs = if through { .Gated } else if j.paired { .Apart } else { .None }
+    if j.kind == .Q8_0 || j.kind == .Q6_K {
+        for p in weigh_plan_for(j.kind, j.rows, n, c.cores, c.shared, w.rounds) {
+            let found = false
+            for (kind, cols, how, weigh, kernel) in w.high {
+                if kind != j.kind || cols != j.cols || weigh != p.weigh || how != pairs { continue }
+                c.run(kernel, [j.weights(), j.scales(), to.vectors, to.about, to.apart, to.columns, y], p.counts(j.rows, n, .Floats, 0), p.x, p.y)?
+                found = true
+            }
+            if !found { fail GpuFailure { what: "no program for ${j.cols} columns and $n vectors" } }
+        }
+        return
+    }
     for p in weigh_plan(j.rows, n, c.cores, c.shared, w.rounds) {
         let found = false
         for (cols, how, plane, weigh, kernel) in w.weigh {

@@ -114,6 +114,12 @@ pub fn Ptx.tensor(mut k: Ptx, to: [Val; 4], a: [Val; 4], b: [Val; 2], c: [Val; 4
     k.line("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 ${braced(to)}, ${braced(a)}, ${braced(b)}, ${braced(c)}")
 }
 
+/// The same for 8-bit signed numbers, 16 deep (exact fit for Q6_K sub-blocks of 16 weights). Thread t brings
+/// four numbers of rows t / 4 and t / 4 + 8 of `a`, four of column t / 4 of `b`, and holds the same outputs as `tensor`.
+pub fn Ptx.tensor_k16(mut k: Ptx, to: [Val; 4], a: [Val; 2], b: Val, c: [Val; 4]) {
+    k.line("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 ${braced(to)}, ${braced(a)}, {${b.text()}}, ${braced(c)}")
+}
+
 /// The same for 16-bit floats, 16 deep, added up in 32 bits. Thread t brings numbers 0-1 and 8-9 of the 16, plus
 /// t % 4 * 2, where `tensor` has fours.
 pub fn Ptx.tensor_half(mut k: Ptx, to: [Val; 4], a: [Val; 4], b: [Val; 2], c: [Val; 4]) {

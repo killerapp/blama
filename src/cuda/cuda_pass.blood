@@ -9,7 +9,12 @@ priv struct Fixed { attn: u64, ffn: u64, attn_post: u64, ffn_post: u64, q: u64, 
 
 /// The small steps, compiled. Queries and keys come twice: without angles, and with them for layers with a window.
 @derive(Copy)
-priv struct Steady { rows: ichor.Kernel, norm: ichor.Kernel, join: ichor.Kernel, queries: [ichor.Kernel; 2], keys: [ichor.Kernel; 2], gate: ichor.Kernel, finals: ichor.Kernel, one: [ichor.Kernel; 2], many: [ichor.Kernel; 2], join_ready: Option<ichor.Kernel>, join_many: Option<[ichor.Kernel; 3]>, both: [ichor.Kernel; 2], rounds: ichor.Bytes8 }
+priv struct Steady {
+    rows: ichor.Kernel, norm: ichor.Kernel, join: ichor.Kernel, queries: [ichor.Kernel; 2], keys: [ichor.Kernel; 2], gate: ichor.Kernel, finals: ichor.Kernel, finals_half: ichor.Kernel, one: [ichor.Kernel; 2], many: [ichor.Kernel; 2], draft_half: Option<ichor.Kernel>,
+    join_ready: Option<ichor.Kernel>, join_many: Option<[ichor.Kernel; 3]>, join_sub32: Option<ichor.Kernel>,
+    join_plus: Option<ichor.Kernel>, join_ready_plus: Option<ichor.Kernel>, join_many_plus: Option<[ichor.Kernel; 3]>, join_sub32_plus: Option<ichor.Kernel>,
+    both: [ichor.Kernel; 2], rounds: ichor.Bytes8,
+}
 
 /// The most tokens that several conversations have in one batch together. Every one of them gets scores, and up to so many are rounded and
 /// gated in one step (`READIED`).
@@ -21,7 +26,7 @@ pub struct Bunch { pub who: u64, pub start: u64, pub n: u64, pub before: Vec<u64
 
 /// The same while a pass goes on: how many tokens of the batch come before, where these go in layers with a window, and what
 /// they see in layers that remember everything and in those with a window.
-priv struct Berthed { who: u64, start: u64, n: u64, first: u64, rolling: u64, far: Option<ichor.Outlook>, near: Option<ichor.Outlook> }
+pub struct Berthed { pub who: u64, pub start: u64, pub n: u64, pub first: u64, pub rolling: u64, pub far: Option<ichor.Outlook>, pub near: Option<ichor.Outlook> }
 
 /// Glimmer on a card, with the conversations it remembers (see cuda_talk.blood).
 pub struct CudaModel {
@@ -43,7 +48,7 @@ pub struct CudaModel {
     /// Where the next read's conversation will be taken up again, if that is known to be further on. See `drafter_skips`.
     pub ends: Vec<u64> = []
     spots: Spots, work: ichor.Span_, layers: Vec<Stored>, sliding: Vec<bool>, fixed: Vec<Fixed>, out: ichor.Joined, out_norm: u64
-    lookers: ichor.Lookers, weighers: ichor.Weighers, steady: Steady
+    lookers: ichor.Lookers, weighers: ichor.Weighers, halvers: ichor.Halvers, steady: Steady
     /// Two places to put numbers for the card, used in turns, and when it is done with each.
     stages: Vec<(ichor.Near_, ichor.Moment_)>, turn: u64
     /// For its LoRAs, or none.
@@ -84,6 +89,8 @@ priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, w
     let kv = s.kv_heads * s.head
     let split = other.len() > 0
     if split { if not_for_both(m) is .Some(why) { fail ichor.GpuFailure { what: why } } }
+    let split_attn = split && can_split_attn(m)
+    let talk_shape = if split_attn { half_shape(s) } else { s }
     // The rows of each half of the feed-forward step's first part that this card has.
     let feed = if split { s.hidden / 2 } else { s.hidden }
     c.use_here()?
@@ -105,38 +112,55 @@ priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, w
     for i in 0..m.layers.len() {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }
-        layers.push(store(mut c, by, d, y, if split { .Some(0) } else { .None })?)
+        layers.push(store(mut c, by, d, y, if split { .Some(0) } else { .None }, split_attn)?)
         sliding.push(y.sliding)
     }
-    let out = join(mut c, by, d, [m.out])?
+    let half_out = if split { split_out_rows(s.words) } else { 0 }
+    let out = if half_out > 0 { join(mut c, by, d, [slice_of(m.out, 0, half_out)])? } else { join(mut c, by, d, [m.out])? }
     drop_splitter(mut c, by)?
-    let talks: Vec<CudaTalk> = [new_talk(mut c, s, sliding, batch, room, whole)?]
-    let weighers = c.weighers(sizes_of(layers, out, false), feed, rounds, sizes_of(layers, out, true))?
-    let lookers = c.lookers(ichor.Looks { head: s.head, kv_heads: s.kv_heads, share: s.heads / s.kv_heads, gated: true, asks: 0, branching: false })?
+    let talks: Vec<CudaTalk> = [new_talk(mut c, talk_shape, sliding, batch, room, whole)?]
+    let (h_plain, h_pairs) = high_sizes_of(layers, out)
+    let weighers = c.weighers(sizes_of(layers, out, false), feed, rounds, sizes_of(layers, out, true), h_plain, h_pairs)?
+    let halvers = ichor.Halvers.new()
+    for i in 0..layers.len() {
+        if layers[i].attn_gate is .Half(ag) { c.halvers(mut halvers, ag, batch)? }
+    }
+    let lookers = c.lookers(ichor.Looks { head: talk_shape.head, kv_heads: talk_shape.kv_heads, share: talk_shape.heads / talk_shape.kv_heads, gated: true, asks: 0, branching: false })?
     c.lookers_ready(mut lookers, rounds)?
-    let h = ichor.Heading { head: s.head, keep: false, scaled: true, turned: false, apart: false, eps: s.eps }
+    let h = ichor.Heading { head: talk_shape.head, keep: false, scaled: true, turned: false, apart: false, eps: talk_shape.eps }
     let join_ready: Option<ichor.Kernel> = .None
     if rounds != .Token { join_ready = .Some(c.load(ichor.join_ready_program(s.width, 1e-8, s.eps, rounds, true))?) }
     let join_many: Option<[ichor.Kernel; 3]> = .None
     if rounds.kept() > 0 { join_many = .Some([c.load(ichor.join_some_program(s.width, 1e-8, s.eps))?, c.load(ichor.vote_program(s.width, rounds, false))?, c.load(ichor.join_round_program(s.width, 1e-8, s.eps, rounds))?]) }
+    let join_sub32: Option<ichor.Kernel> = .None
+    if rounds == .Sub32 { join_sub32 = .Some(c.load(ichor.join_round_program(s.width, 1e-8, s.eps, .Sub32, true))?) }
+    let join_plus: Option<ichor.Kernel> = if split { .Some(c.load(ichor.join_program(s.width, true, 1e-8, s.eps, true, true))?) } else { .None }
+    let join_ready_plus: Option<ichor.Kernel> = if split && rounds != .Token { .Some(c.load(ichor.join_ready_program(s.width, 1e-8, s.eps, rounds, true, true))?) } else { .None }
+    let join_many_plus: Option<[ichor.Kernel; 3]> = if split && rounds.kept() > 0 { .Some([c.load(ichor.join_some_program(s.width, 1e-8, s.eps, true))?, c.load(ichor.vote_program(s.width, rounds, false))?, c.load(ichor.join_round_program(s.width, 1e-8, s.eps, rounds, false, true))?]) } else { .None }
+    let join_sub32_plus: Option<ichor.Kernel> = if split && rounds == .Sub32 { .Some(c.load(ichor.join_round_program(s.width, 1e-8, s.eps, .Sub32, true, true))?) } else { .None }
+    let rows_k = if m.embed.kind == .Q8_0 { c.load(ichor.rows_q8_0_program(s.width, s.eps))? } else { c.load(ichor.rows_program(s.width, s.eps))? }
     let both = [c.load(ichor.both_heads_program(h, true))?, c.load(ichor.both_heads_program(ichor.Heading { turned: true, ..h }, true))?]
+    let total_parts = (s.words + ichor.BEST_PART - 1) / ichor.BEST_PART
+    let finals_k = c.load(ichor.finals_program(s.words, s.logit_scale, s.logit_cap))?
+    let finals_half = if half_out > 0 { c.load(ichor.finals_program(half_out, s.logit_scale, s.logit_cap))? } else { finals_k }
+    let one = if half_out > 0 { [c.load(ichor.best_program(half_out, 1, false, 0, total_parts))?, c.load(ichor.best_program(s.words, 1, true))?] } else { [c.load(ichor.best_program(s.words, 1, false))?, c.load(ichor.best_program(s.words, 1, true))?] }
+    let many = if half_out > 0 { [c.load(ichor.best_program(half_out, TOPS, false, 0, total_parts))?, c.load(ichor.best_program(s.words, TOPS, true))?] } else { [c.load(ichor.best_program(s.words, TOPS, false))?, c.load(ichor.best_program(s.words, TOPS, true))?] }
+    let draft_half: Option<ichor.Kernel> = if half_out > 0 { .Some(c.load(ichor.best_program(half_out, 16, false, 0, total_parts))?) } else { .None }
     let steady = Steady {
-        rows: c.load(ichor.rows_program(s.width, s.eps))?, norm: c.load(ichor.norm_program(s.width, s.eps))?, join: c.load(ichor.join_program(s.width, true, 1e-8, s.eps, true))?,
+        rows: rows_k, norm: c.load(ichor.norm_program(s.width, s.eps))?, join: c.load(ichor.join_program(s.width, true, 1e-8, s.eps, true))?,
         queries: [c.load(ichor.heads_program(h))?, c.load(ichor.heads_program(ichor.Heading { turned: true, ..h }))?],
         keys: [c.load(ichor.heads_program(ichor.Heading { keep: true, ..h }))?, c.load(ichor.heads_program(ichor.Heading { keep: true, turned: true, ..h }))?],
-        gate: c.load(ichor.swish_program(s.hidden))?, finals: c.load(ichor.finals_program(s.words, s.logit_scale, s.logit_cap))?,
-        one: [c.load(ichor.best_program(s.words, 1, false))?, c.load(ichor.best_program(s.words, 1, true))?],
-        many: [c.load(ichor.best_program(s.words, TOPS, false))?, c.load(ichor.best_program(s.words, TOPS, true))?],
-        join_ready, join_many, both, rounds,
+        gate: c.load(ichor.swish_program(s.hidden))?, finals: finals_k, finals_half, one, many, draft_half,
+        join_ready, join_many, join_sub32, join_plus, join_ready_plus, join_many_plus, join_sub32_plus, both, rounds,
     }
     let stages: Vec<(ichor.Near_, ichor.Moment_)> = []
     for _i: u64 in 0..2 { stages.push((c.near(batch * (s.width + s.head) * 4)?, c.moment()?)) }
-    let tidy = c.load(tidy_program(kv * 2))?
+    let tidy = c.load(tidy_program(talk_shape.each()))?
     let benders = benders(mut c, m, batch)?
     // Last, since from here on the other card belongs to the model.
     let both: Vec<Helper> = []
-    if split { both.push(help(mut c, mut other, m, d, batch, rounds)?) }
-    CudaModel { both: move both, c: ichor.Cuda.on_paper(), shape: s, talks: move talks, now: 0, attic: Attic.new(0), whole, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, steady, stages, turn: 0, tidy, benders: move benders, merged: true }
+    if split { both.push(help(mut c, mut other, m, d, batch, room, whole, sliding, rounds, split_attn)?) }
+    CudaModel { both: move both, c: ichor.Cuda.on_paper(), shape: s, talks: move talks, now: 0, attic: Attic.new(0), whole, brief: 0, before: [], spots, batch, work, layers, sliding, fixed, out, out_norm: norms.at + last * 4, lookers, weighers, halvers, steady, stages, turn: 0, tidy, benders: move benders, merged: true }
 }
 
 /// How many bytes of the next weights to ask for while the queries and keys are made and looked at, and while a step's results are
@@ -145,18 +169,41 @@ priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, w
 priv const WHILE_LOOKING: u64 = 16 << 20
 priv const WHILE_JOINING: u64 = 8 << 20
 /// With more tokens, a weight step waits for arithmetic and not for memory.
-priv fn few_enough(n: u64) -> bool { n <= ichor.READIED }
-priv fn CudaModel.ahead_of(g: CudaModel, j: ichor.Joined, n: u64, most: u64) -> ichor.Ahead { if g.weighers.early && few_enough(n) { j.ahead(0, most) } else { ichor.Ahead.none() } }
-priv fn asked_for(n: u64, most: u64) -> u64 { if few_enough(n) { most } else { 0 } }
+pub fn few_enough(n: u64) -> bool { n <= ichor.READIED }
+pub fn CudaModel.ahead_of(g: CudaModel, j: ichor.Joined, n: u64, most: u64) -> ichor.Ahead { if g.weighers.early && few_enough(n) { j.ahead(0, g.c.ahead_cap(most)) } else { ichor.Ahead.none() } }
+pub fn CudaModel.asked_for(g: CudaModel, n: u64, most: u64) -> u64 { if few_enough(n) { g.c.ahead_cap(most) } else { 0 } }
 
-/// The columns, rows and planes of every matrix the weight step works on, each once: those that are `paired`, or the others.
+/// The columns, rows and planes of every `Q4_K` matrix the weight step works on, each once: those that are `paired`, or the others.
 pub fn sizes_of(layers: Vec<Stored>, out: ichor.Joined, paired: bool) -> Vec<(u64, u64, ichor.Plane)> {
     let all: Vec<(u64, u64, ichor.Plane)> = []
-    for y in layers { for j in [y.looks.clone(), y.o.clone(), y.feeds.clone(), y.down.clone()] {
-        if j.paired == paired && !all.contains((j.cols, j.rows, j.plane)) { all.push((j.cols, j.rows, j.plane)) }
-    } }
-    if out.paired == paired && !all.contains((out.cols, out.rows, out.plane)) { all.push((out.cols, out.rows, out.plane)) }
+    for y in layers {
+        for j in [y.looks.clone(), y.o.clone(), y.feeds.clone(), y.down.clone()] {
+            if j.kind == .Q4_K && j.paired == paired && !all.contains((j.cols, j.rows, j.plane)) { all.push((j.cols, j.rows, j.plane)) }
+        }
+        if y.attn_gate is .Joined(ag) {
+            if ag.kind == .Q4_K && ag.paired == paired && !all.contains((ag.cols, ag.rows, ag.plane)) { all.push((ag.cols, ag.rows, ag.plane)) }
+        }
+    }
+    if out.kind == .Q4_K && out.paired == paired && !all.contains((out.cols, out.rows, out.plane)) { all.push((out.cols, out.rows, out.plane)) }
     all
+}
+
+priv fn add_high(mut list: Vec<(ichor.Kind, u64, u64)>, j: ichor.Joined) {
+    if (j.kind == .Q8_0 || j.kind == .Q6_K) && !list.contains((j.kind, j.cols, j.rows)) { list.push((j.kind, j.cols, j.rows)) }
+}
+/// The `(kind, cols, rows)` of every `Q8_0` or `Q6_K` matrix, separated into plain and paired.
+pub fn high_sizes_of(layers: Vec<Stored>, out: ichor.Joined) -> (Vec<(ichor.Kind, u64, u64)>, Vec<(ichor.Kind, u64, u64)>) {
+    let (plain, paired): (Vec<(ichor.Kind, u64, u64)>, Vec<(ichor.Kind, u64, u64)>) = ([], [])
+    for y in layers {
+        for j in [y.looks.clone(), y.o.clone(), y.feeds.clone(), y.down.clone()] {
+            if j.paired { add_high(mut paired, j) } else { add_high(mut plain, j) }
+        }
+        if y.attn_gate is .Joined(ag) {
+            if ag.paired { add_high(mut paired, ag) } else { add_high(mut plain, ag) }
+        }
+    }
+    if out.paired { add_high(mut paired, out) } else { add_high(mut plain, out) }
+    (plain, paired)
 }
 
 /// Has the weight step round vectors by `rounds` from now on.
@@ -169,7 +216,8 @@ pub fn CudaModel.round_by(mut g: CudaModel, rounds: ichor.Bytes8) needs { ichor.
     }
     g.c.use_here()?
     let feed = if g.both.len() > 0 { g.shape.hidden / 2 } else { g.shape.hidden }
-    g.weighers = g.c.weighers(sizes_of(g.layers, g.out, false), feed, rounds, sizes_of(g.layers, g.out, true))?
+    let (h_plain, h_pairs) = high_sizes_of(g.layers, g.out)
+    g.weighers = g.c.weighers(sizes_of(g.layers, g.out, false), feed, rounds, sizes_of(g.layers, g.out, true), h_plain, h_pairs)?
 }
 /// The programs of the weight step on both cards, for `use_weighers` to go back to. Both cards have to round vectors
 /// alike, so they are kept together.
@@ -181,7 +229,7 @@ pub fn CudaModel.use_weighers(mut g: CudaModel, w: Ways) {
 }
 
 /// Multiplies `n` vectors at `x`, `stride` floats apart, by a matrix. `gated` is as for `Cuda.weigh`.
-priv fn CudaModel.weigh(mut g: CudaModel, j: ichor.Joined, x: u64, stride: u64, y: u64, n: u64, gated: bool = false, readied: bool = false, through: bool = false, asked: u64 = 0) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+pub fn CudaModel.weigh(mut g: CudaModel, j: ichor.Joined, x: u64, stride: u64, y: u64, n: u64, gated: bool = false, readied: bool = false, through: bool = false, asked: u64 = 0) needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.weigh(g.weighers, j, x, stride, y, n, g.work.at + g.spots.packed * 4, gated, readied, through, asked)?
 }
 
@@ -196,7 +244,7 @@ pub fn CudaModel.read(mut g: CudaModel, m: Model, x: Vec<f32>, start: u64, n: u6
 
 /// Whether `read_tokens` can take `tokens`: pieces of pictures aren't in the model's list.
 pub fn CudaModel.knows(g: CudaModel, m: Model, tokens: [u32]) -> bool {
-    if m.embed.kind != .Q4_K || m.embed.cols != g.shape.width { return false }
+    if (m.embed.kind != .Q4_K && m.embed.kind != .Q8_0) || m.embed.cols != g.shape.width { return false }
     for t in tokens { if t.to_u64() >= m.embed.rows { return false } }
     true
 }
@@ -228,6 +276,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     let at = g.work.at
     let (wide, kv, both) = (s.heads * s.head, s.kv_heads * s.head, s.hidden * 2)
     let row = (wide + kv) * 2
+    let split_attn = g.has_attn_split()
     let parts: Vec<Berthed> = []
     let angles: Vec<f32> = Vec.with_capacity(n * s.head)
     let first: u64 = 0
@@ -238,7 +287,10 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
         g.grow(a.who, a.start + a.n)?
         // From here on it differs from its copy in the attic.
         if g.talks[a.who].stowed is .Some((id, same)) { g.talks[a.who].stowed = .Some((id, std.num.min(same, a.start))) }
-        let part = Berthed { who: a.who, start: a.start, n: a.n, first, rolling: make_way(mut g.c, mut g.talks[a.who].past, a.start, a.n)?, far: .None, near: .None }
+        let way = make_way_full(mut g.c, mut g.talks[a.who].past, a.start, a.n)?
+        let rolling = way.rolling
+        if split_attn { g.apply_way_other(a.who, way, g.talks[a.who].past.forget.span())? }
+        let part = Berthed { who: a.who, start: a.start, n: a.n, first, rolling, far: .None, near: .None }
         if a.before.len() > 0 { part.far = .Some(ichor.sights_of(a.before, a.n, false, 0)); part.near = .Some(ichor.sights_of(a.before, a.n, false, s.window)) }
         let deep = ichor.depths_of(a.before, a.n)
         for t in 0..a.n {
@@ -259,6 +311,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     let size = if tokens.len() > 0 { n * m.embed.stride() } else { x.len() * 4 }
     g.c.lay(g.stages[turn].0, 0, angles)
     g.c.bring(g.stages[turn].0, 0, g.work, p.angles * 4, angles.len() * 4)?
+    if split_attn { g.bring_angles_other(angles)? }
     // Behind the most angles there can be, so that they begin at a multiple of 16.
     let behind = g.batch * s.head * 4
     if tokens.len() > 0 {
@@ -287,33 +340,69 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     // The programs that round a vector while they make it round as the model was opened to. See `round_by`.
     let rounding = g.merged && g.weighers.rounds() == k.rounds
     // LoRAs want the vectors in full size too.
-    let many_rounding = rounding && n > ichor.READIED && g.benders.len() == 0
+    let many_rounding = rounding && (n > ichor.READIED || k.rounds == .Sub32 && n > 1) && g.benders.len() == 0
     for l in 0..s.layers {
         if g.draft.len() > 0 && unseen < n { tap(mut g.c, g.draft[0], l, at + (p.x + unseen * s.width) * 4, n - unseen)? }
         let (on, f, sliding) = (g.layers[l].clone(), g.fixed[l], g.sliding[l])
         let (looked, last) = (at + p.looked * 4, l + 1 == s.layers)
+        if split_attn {
+            g.attn_both(l, n, parts.clone(), readied, rounding, last, all, more)?
+            if last && more { break }
+            let skip: u64 = if last && !all { n - 1 } else { 0 }
+            let (many, o) = (n - skip, at + p.o * 4)
+            let (x, a) = (at + (p.x + skip * s.width) * 4, at + (p.a + skip * s.width) * 4)
+            let fed_ready = g.join(o, x, a, f.attn_post, f.ffn, many, rounding && many == 1 || many_rounding && many == n, on.feeds, .Some(g.both[0].scratch_at()))?
+            g.c.mark("adding and norms")?
+            g.feed_both(l, a, o, many, fed_ready, g.asked_for(many, WHILE_JOINING), false)?
+            g.c.mark("weights")?
+            let next_needs_full = !last && (g.layers[l + 1].attn_gate is .Half(_))
+            readied = g.join(o, x, a, f.ffn_post, if last { g.out_norm } else { g.fixed[l + 1].attn }, many, (rounding && n == 1 || many_rounding && !next_needs_full) && !last, if last { g.out.clone() } else { g.layers[l + 1].looks.clone() }, .Some(g.both[0].scratch_at()))?
+            g.c.mark("adding and norms")?
+            continue
+        }
         let y = m.layers.get_view(l)
         let .Some(y) = y else { break }
-        g.weigh(on.looks, at + p.a * 4, s.width, looked, n, false, readied, false, if l > 0 { asked_for(n, WHILE_JOINING) } else { 0 })?
+        let separate_gate = !(on.attn_gate is .None)
+        let qkv_row = if separate_gate { wide + kv * 2 } else { row }
+        let gates_base = if separate_gate { looked + n * qkv_row * 4 } else { looked + (wide + kv * 2) * 4 }
+        let open_stride: u64 = if separate_gate { wide } else { 0 }
+        g.weigh(on.looks, at + p.a * 4, s.width, looked, n, false, readied, false, if l > 0 { g.asked_for(n, WHILE_JOINING) } else { 0 })?
+        match on.attn_gate {
+            .None => {}
+            .Joined(ag) => {
+                // Reuse the already-rounded activation buffer (`packed`) for the separate gate projection.
+                g.weigh(ag, at + p.a * 4, s.width, gates_base, n, false, k.rounds == .Sub32, false, 0)?
+            }
+            .Half(ag) => {
+                // `o` is unused until after attention and holds at least `n * width * 4 >= n * width * 2` bytes.
+                g.c.round_half(g.halvers, s.width, at + p.a * 4, s.width, at + p.o * 4, n)?
+                g.c.times_half(g.halvers, ag, at + p.o * 4, gates_base, wide, n)?
+            }
+        }
         readied = false
         g.c.mark("weights")?
         let first = on.looks.first.clone()
-        bend(mut g.c, g.benders, y, [(.Q, looked), (.K, looked + first[1] * 4), (.V, looked + first[2] * 4), (.AttnGate, looked + first[3] * 4)], at + p.a * 4, s.width, row, n)?
+        if !separate_gate {
+            bend(mut g.c, g.benders, y, [(.Q, looked), (.K, looked + first[1] * 4), (.V, looked + first[2] * 4), (.AttnGate, looked + first[3] * 4)], at + p.a * 4, s.width, row, n)?
+        } else {
+            bend(mut g.c, g.benders, y, [(.Q, looked), (.K, looked + first[1] * 4), (.V, looked + first[2] * 4)], at + p.a * 4, s.width, qkv_row, n)?
+            bend(mut g.c, g.benders, y, [(.AttnGate, gates_base)], at + p.a * 4, s.width, wide, n)?
+        }
         let turned: u64 = if sliding { 1 } else { 0 }
         // With one conversation, the queries and keys are one start.
         let together = g.merged && parts.len() == 1
-        if !together { g.c.run(k.queries[turned], [looked, f.q, at + p.angles * 4], [row.to_u32()], s.heads, n)? }
+        if !together { g.c.run(k.queries[turned], [looked, f.q, at + p.angles * 4], [qkv_row.to_u32()], s.heads, n)? }
         for a in parts {
             // Where the new tokens' keys and values go in this layer's memory.
-            let (mine, off) = (looked + a.first * row * 4, (if sliding { a.rolling } else { a.start }) * kv * 2)
+            let (mine, off) = (looked + a.first * qkv_row * 4, (if sliding { a.rolling } else { a.start }) * kv * 2)
             let (own_keys, own_values) = g.talks[a.who].layers[l]
             let (keys, turns, values) = (mine + wide * 4, at + (p.angles + a.first * s.head) * 4, mine + (wide + kv) * 4)
             if together {
                 let (own, next) = (s.heads + s.kv_heads, if last && more { ichor.Ahead.none() } else { g.ahead_of(on.o, n, WHILE_LOOKING) })
                 let (there, counts) = (next.addresses(), next.counts(own))
-                g.c.run(k.both[turned], [looked, f.q, at + p.angles * 4, keys, f.k, values, own_keys.at + off, own_values.at + off, there[0], there[1]], [row.to_u32(), s.heads.to_u32(), s.kv_heads.to_u32(), counts[0], counts[1], counts[2]], own + next.groups(s.head / 4, n), n)?
+                g.c.run(k.both[turned], [looked, f.q, at + p.angles * 4, keys, f.k, values, own_keys.at + off, own_values.at + off, there[0], there[1]], [qkv_row.to_u32(), s.heads.to_u32(), s.kv_heads.to_u32(), counts[0], counts[1], counts[2]], own + next.groups(s.head / 4, n), n)?
             } else {
-                g.c.run(k.keys[turned], [keys, f.k, turns, values, own_keys.at + off, own_values.at + off], [row.to_u32()], s.kv_heads, a.n)?
+                g.c.run(k.keys[turned], [keys, f.k, turns, values, own_keys.at + off, own_values.at + off], [qkv_row.to_u32()], s.kv_heads, a.n)?
             }
         }
         g.c.mark("queries and keys")?
@@ -322,11 +411,13 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
         let window: u64 = if sliding { s.window } else { 0 }
         let looked_and_readied = false
         for a in parts {
-            let mine = looked + a.first * row * 4
+            let mine = looked + a.first * qkv_row * 4
+            let my_gate = gates_base + a.first * (if separate_gate { wide } else { row }) * 4
             let (own_keys, own_values) = g.talks[a.who].layers[l]
             let sight = if sliding { a.near.clone() } else { a.far.clone() }
-            let then: Option<ichor.Places> = if rounding && n == 1 { .Some(g.weighers.places(on.o.cols, packed)) } else { .None }
-            looked_and_readied = g.c.look(g.lookers, mine, mine + (wide + kv * 2) * 4, at + (p.mixed + a.first * wide) * 4, own_keys, own_values, at + p.look * 4, g.work.size / 4 - p.look, if sliding { a.rolling } else { a.start }, window, a.n, sight, row, wide, then)?
+            let can_fuse = rounding && (n == 1 || (k.rounds == .Sub32 && g.benders.len() == 0 && parts.len() == 1 && !(last && !all)))
+            let then: Option<ichor.Places> = if can_fuse { .Some(g.weighers.places(on.o.cols, packed, n)) } else { .None }
+            looked_and_readied = g.c.look(g.lookers, mine, my_gate, at + (p.mixed + a.first * wide) * 4, own_keys, own_values, at + p.look * 4, g.work.size / 4 - p.look, if sliding { a.rolling } else { a.start }, window, a.n, sight, qkv_row, wide, then, open_stride)?
         }
         g.c.mark("attention")?
         // Nothing after the last layer's attention looks at other tokens. So where only the last token's
@@ -334,19 +425,19 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
         let skip: u64 = if last && !all { n - 1 } else { 0 }
         let (many, o, fed) = (n - skip, at + p.o * 4, at + p.fed * 4)
         let (x, a) = (at + (p.x + skip * s.width) * 4, at + (p.a + skip * s.width) * 4)
-        g.weigh(on.o, at + (p.mixed + skip * wide) * 4, wide, o, many, false, looked_and_readied, false, if together { asked_for(n, WHILE_LOOKING) } else { 0 })?
+        g.weigh(on.o, at + (p.mixed + skip * wide) * 4, wide, o, many, false, looked_and_readied, false, if together { g.asked_for(n, WHILE_LOOKING) } else { 0 })?
         g.c.mark("weights")?
         bend(mut g.c, g.benders, y, [(.O, o)], at + (p.mixed + skip * wide) * 4, wide, s.width, many)?
         let fed_ready = g.join(o, x, a, f.attn_post, f.ffn, many, rounding && many == 1 || many_rounding && many == n, on.feeds)?
         g.c.mark("adding and norms")?
         if g.both.len() > 0 {
             // No LoRA here, which would need both halves of the whole step on one card.
-            g.feed_both(l, a, o, many, fed_ready, asked_for(many, WHILE_JOINING))?
+            g.feed_both(l, a, o, many, fed_ready, g.asked_for(many, WHILE_JOINING), false)?
         } else {
             // Many tokens go through the gate before anything is written, but a LoRA wants both halves.
             let through = g.merged && g.c.gates(g.weighers, on.feeds, many)
             for b in y.bends { if b.part == .Up || b.part == .Gate || b.part == .Down { through = false } }
-            g.weigh(on.feeds, a, s.width, fed, many, false, fed_ready, through, asked_for(many, WHILE_JOINING))?
+            g.weigh(on.feeds, a, s.width, fed, many, false, fed_ready, through, g.asked_for(many, WHILE_JOINING))?
             g.c.mark("weights")?
             bend(mut g.c, g.benders, y, [(.Up, fed), (.Gate, fed + s.hidden * 4)], a, s.width, both, many)?
             // The gate goes together with rounding. Only a LoRA needs what it lets through in full size.
@@ -361,7 +452,9 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
         g.c.mark("weights")?
         bend(mut g.c, g.benders, y, [(.Down, o)], fed, both, s.width, many)?
         // What follows the last layer's is the final scores, which other vectors go into.
-        readied = g.join(o, x, a, f.ffn_post, if last { g.out_norm } else { g.fixed[l + 1].attn }, many, (rounding && n == 1 || many_rounding) && !last, if last { g.out.clone() } else { g.layers[l + 1].looks.clone() })?
+        let next_needs_full = !last && (g.layers[l + 1].attn_gate is .Half(_))
+        let extra: Option<u64> = if g.both.len() > 0 { .Some(g.both[0].scratch_at()) } else { .None }
+        readied = g.join(o, x, a, f.ffn_post, if last { g.out_norm } else { g.fixed[l + 1].attn }, many, (rounding && n == 1 || many_rounding && !next_needs_full) && !last, if last { g.out.clone() } else { g.layers[l + 1].looks.clone() }, extra)?
         g.c.mark("adding and norms")?
     }
     if more {
@@ -372,8 +465,25 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     let count = std.num.min(n - from, if shares.len() > 1 { ABREAST } else { SCORED })
     let scores = at + p.scores * 4
     // The last layer's last step asked for the first of these weights.
-    g.score(from, count, asked_for(if all { n } else { 1 }, WHILE_JOINING))?
     let few = std.num.min(g.brief, s.words)
+    let split_out = g.both.len() > 0 && g.both[0].out_rows > 0
+    if split_out {
+        let asked_n = g.asked_for(if all { n } else { 1 }, WHILE_JOINING)
+        let card1_k: Option<ichor.Kernel> = if few == 1 { .Some(k.one[0]) } else if few > 0 { .Some(k.many[0]) } else { .None }
+        g.score_both(at + (p.a + from * s.width) * 4, count, asked_n, true, if few == 0 { 0 } else if few == 1 { 1 } else { TOPS }, g.work, scores, at + p.lists * 4, card1_k)?
+        if few == 0 {
+            g.c.mark("final scores")?
+            g.inform(shares, unseen)?
+            return g.c.read_f32(g.work, p.scores * 4, count * s.words)?
+        }
+        assert few <= TOPS
+        let (pair, asked) = if few == 1 { (k.one, 1u64) } else { (k.many, TOPS) }
+        g.c.run(pair[1], [at + p.lists * 4, at + p.tops * 4], [], 1, count)?
+        g.c.mark("final scores")?
+        g.inform(shares, unseen)?
+        return g.c.read_f32(g.work, p.tops * 4, count * asked * 2)?
+    }
+    g.score(from, count, g.asked_for(if all { n } else { 1 }, WHILE_JOINING))?
     if few == 0 {
         g.c.mark("final scores")?
         g.inform(shares, unseen)?
@@ -400,7 +510,12 @@ priv fn CudaModel.score(mut g: CudaModel, from: u64, count: u64, asked: u64 = 0)
 /// The scores for `count` tokens from the `from`th on of the batch that `read` read last, with `all`.
 pub fn CudaModel.scores_of(mut g: CudaModel, from: u64, count: u64) -> Vec<f32> needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
-    g.score(from, count)?
+    if g.both.len() > 0 && g.both[0].out_rows > 0 {
+        let at = g.work.at
+        g.score_both(at + (g.spots.a + from * g.shape.width) * 4, count, 0, true, 0, g.work, at + g.spots.scores * 4, at + g.spots.lists * 4, .None)?
+    } else {
+        g.score(from, count)?
+    }
     g.c.mark("final scores")?
     g.c.read_f32(g.work, g.spots.scores * 4, count * g.shape.words)?
 }
@@ -408,12 +523,37 @@ pub fn CudaModel.scores_of(mut g: CudaModel, from: u64, count: u64) -> Vec<f32> 
 /// Adds what a step made to the running vectors and scales them for the next one. With `ready`, which is for a single
 /// vector or more than `READIED`, it rounds them for the next weight step too, where there are programs for it, and tells so. Then many vectors are
 /// at `to` no more. `next` is what that step multiplies.
-priv fn CudaModel.join(mut g: CudaModel, made: u64, x: u64, to: u64, after: u64, before: u64, n: u64, ready: bool, next: ichor.Joined) -> bool needs { ichor.Cudas } fails { ichor.GpuFailure } {
+priv fn CudaModel.join(mut g: CudaModel, made: u64, x: u64, to: u64, after: u64, before: u64, n: u64, ready: bool, next: ichor.Joined, plus: Option<u64> = .None) -> bool needs { ichor.Cudas } fails { ichor.GpuFailure } {
     let next = g.ahead_of(next, n, WHILE_JOINING)
     let (there, threads) = (next.addresses(), ichor.even_threads(g.shape.width / 4))
     let r = g.weighers.places(g.shape.width, g.work.at + g.spots.packed * 4, n)
+    if plus is .Some(extra) {
+        if ready && n == 1 && g.steady.join_ready_plus is .Some(k) {
+            g.c.run(k, [made, x, to, after, before, r.vectors, r.about, r.apart, r.columns, extra, there[0], there[1]], next.counts(1), 1 + next.groups(ichor.join_ready_threads(g.shape.width), 1), 1)?
+            return true
+        }
+        if ready && n > 1 && g.steady.join_sub32_plus is .Some(k) {
+            g.c.run(k, [made, x, after, before, r.vectors, r.about, r.apart, r.columns, extra, there[0], there[1]], next.counts(n), n + next.groups(threads, 1), 1)?
+            return true
+        }
+        if ready && n > 1 && g.steady.join_many_plus is .Some(three) {
+            let voters = std.num.min(n, ichor.VOTERS)
+            g.c.run(three[0], [made, x, to, after, before, extra], [n.to_u32()], voters, 1)?
+            g.c.run(three[1], [to, r.columns], [voters.to_u32(), g.shape.width.to_u32()], g.shape.width / 256, 1)?
+            g.c.run(three[2], [made, x, after, before, r.vectors, r.about, r.apart, r.columns, extra], [], n, 1)?
+            return true
+        }
+        if g.steady.join_plus is .Some(k) {
+            g.c.run(k, [made, x, to, after, before, extra, there[0], there[1]], next.counts(n), n + next.groups(threads, 1), 1)?
+            return false
+        }
+    }
     if ready && n == 1 && g.steady.join_ready is .Some(k) {
         g.c.run(k, [made, x, to, after, before, r.vectors, r.about, r.apart, r.columns, there[0], there[1]], next.counts(1), 1 + next.groups(ichor.join_ready_threads(g.shape.width), 1), 1)?
+        return true
+    }
+    if ready && n > 1 && g.steady.join_sub32 is .Some(k) {
+        g.c.run(k, [made, x, after, before, r.vectors, r.about, r.apart, r.columns, there[0], there[1]], next.counts(n), n + next.groups(threads, 1), 1)?
         return true
     }
     if ready && n > 1 && g.steady.join_many is .Some(three) {
@@ -459,6 +599,13 @@ pub fn CudaModel.keep(mut g: CudaModel, start: u64, taken: Vec<u64>) {
 pub fn CudaModel.row(mut g: CudaModel, i: u64) -> Vec<f32> needs { ichor.Cudas } fails { ichor.GpuFailure } {
     assert i < ABREAST
     g.c.use_here()?
+    if g.both.len() > 0 && g.both[0].out_rows > 0 && g.both[0].out_packed {
+        let half = g.both[0].out_rows
+        let rest = g.shape.words - half
+        let out = g.c.read_f32(g.work, (g.spots.scores + i * half) * 4, half)?
+        out.append_copy(g.read_other_scores(i, rest)?)
+        return out
+    }
     g.c.read_f32(g.work, (g.spots.scores + i * g.shape.words) * 4, g.shape.words)?
 }
 
@@ -482,25 +629,106 @@ priv const OFF: f64 = 0.06
 
 /// Tries the programs on this card before anything depends on them: the small steps and attention with numbers whose answers are
 /// known, and the first layer's own weights, and the scores', against the processor. Fails if one is wrong.
+@derive(Copy, Eq)
+priv struct LayerSig { q: ichor.Kind, gate: ichor.Kind, o: ichor.Kind, up: ichor.Kind, down: ichor.Kind }
+
 pub fn CudaModel.prove(mut g: CudaModel, m: Model, d: [u8]) needs { ichor.Cudas, std.tasks.Tasks } fails { ichor.GpuFailure } {
     for list in [step_cases(), look_cases()] { for t in list { let _ = try_case(mut g.c, t, 1)? } }
     g.c.stop_timing()
     let (s, p) = (g.shape, g.spots)
-    let y = m.layers.get_view(0)
-    let .Some(y) = y else { return }
-    let on = g.layers[0].clone()
+    let seen: Vec<LayerSig> = []
     let seed: u64 = 17
-    for n in [1u64, 16, 40, ABREAST, g.batch] {
-        g.check_weights(d, on.looks, [y.q, y.k, y.v, y.attn_gate ?? y.q], p.a, s.width, p.looked, n, mut seed)?
-        g.check_weights(d, on.o, [y.o], p.mixed, s.heads * s.head, p.o, n, mut seed)?
-        if g.both.len() > 0 {
-            g.check_both(d, y.up, y.gate, y.down, n, mut seed)?
-        } else {
-            g.check_weights(d, on.feeds, [y.up, y.gate], p.a, s.width, p.fed, n, mut seed)?
-            if g.c.gates(g.weighers, on.feeds, n) { g.check_gate(on.feeds, n)? }
-            g.check_weights(d, on.down, [y.down], p.fed, s.hidden * 2, p.o, n, mut seed)?
+    for l in 0..m.layers.len() {
+        let y = m.layers.get_view(l)
+        let .Some(y) = y else { break }
+        let gk = (y.attn_gate ?? y.q).kind
+        let sig = LayerSig { q: y.q.kind, gate: gk, o: y.o.kind, up: y.up.kind, down: y.down.kind }
+        if seen.contains(sig) { continue }
+        seen.push(sig)
+        let on = g.layers[l].clone()
+        let split_attn = g.has_attn_split()
+        let (hw, hkv) = if split_attn { (s.heads / 2 * s.head, s.kv_heads / 2 * s.head) } else { (s.heads * s.head, s.kv_heads * s.head) }
+        for n in [1u64, 16, 40, ABREAST, g.batch] {
+            let (q0, k0, v0, g0) = if split_attn {
+                (slice_of(y.q, 0, hw), slice_of(y.k, 0, hkv), slice_of(y.v, 0, hkv), slice_of(y.attn_gate ?? y.q, 0, hw))
+            } else { (y.q, y.k, y.v, y.attn_gate ?? y.q) }
+            match on.attn_gate {
+                .None => g.check_weights(d, on.looks, [q0, k0, v0, g0], p.a, s.width, p.looked, n, mut seed)?
+                .Joined(ag) => {
+                    g.check_weights(d, on.looks, [q0, k0, v0], p.a, s.width, p.looked, n, mut seed)?
+                    g.check_weights(d, ag, [g0], p.a, s.width, p.looked, n, mut seed)?
+                }
+                .Half(ag) => {
+                    g.check_weights(d, on.looks, [q0, k0, v0], p.a, s.width, p.looked, n, mut seed)?
+                    if n == 1 || n == 16 {
+                        let some = mixed_up(mut seed, g0.cols * std.num.min(n, 8), 2.0)
+                        for v in 0..n { g.c.write_f32(g.work, (p.a + v * s.width) * 4, some[v % 8 * g0.cols..(v % 8 + 1) * g0.cols])? }
+                        g.c.round_half(g.halvers, s.width, g.work.at + p.a * 4, s.width, g.work.at + p.o * 4, n)?
+                        g.c.times_half(g.halvers, ag, g.work.at + p.o * 4, g.work.at + p.looked * 4, g0.rows, n)?
+                        let want = mul(d, g0, some[0..g0.cols], 1)
+                        let got = g.c.read_f32(g.work, p.looked * 4, 16)?
+                        let (off, all): (f64, f64) = (0.0, 0.0)
+                        for r in 0..16u64 { let e = (got[r] - want[r]).to_f64(); off += e * e; all += want[r].to_f64() * want[r].to_f64() }
+                        if !(off <= OFF * OFF * all) { fail ichor.GpuFailure { what: "the Q5_K attention gate for $n vectors is wrong on this card" } }
+                    }
+                }
+            }
+            if split_attn {
+                if n == 1 || n == 16 { g.check_other_attn(l, d, y, n, mut seed)? }
+                g.check_attn_o_both(l, d, y.o, n, mut seed)?
+            } else {
+                g.check_weights(d, on.o, [y.o], p.mixed, s.heads * s.head, p.o, n, mut seed)?
+            }
+            if g.both.len() > 0 {
+                g.check_both(l, d, y.up, y.gate, y.down, n, mut seed)?
+            } else {
+                g.check_weights(d, on.feeds, [y.up, y.gate], p.a, s.width, p.fed, n, mut seed)?
+                if g.c.gates(g.weighers, on.feeds, n) { g.check_gate(on.feeds, n)? }
+                g.check_weights(d, on.down, [y.down], p.fed, s.hidden * 2, p.o, n, mut seed)?
+            }
         }
-        if n <= ABREAST { g.check_weights(d, g.out.clone(), [m.out], p.a, s.width, p.scores, n, mut seed)? }
+    }
+    if g.both.len() > 0 && g.both[0].out_rows > 0 {
+        let half_out = g.both[0].out_rows
+        for n in [1u64, 16] {
+            let some = mixed_up(mut seed, s.width * std.num.min(n, 8), 2.0)
+            for v in 0..n { g.c.write_f32(g.work, (p.a + v * s.width) * 4, some[v % 8 * s.width..(v % 8 + 1) * s.width])? }
+            g.score_both(g.work.at + p.a * 4, n, 0, false, 0, g.work, g.work.at + p.scores * 4, g.work.at + p.lists * 4, .None)?
+            let rows: u64 = 16
+            let ends: Vec<u64> = if n == 1 { [0] } else { [0, n - 1] }
+            for v in ends {
+                for from in [0u64, half_out, s.words - rows] {
+                    let t = ichor.Tensor { kind: m.out.kind, at: m.out.at + from * m.out.stride(), cols: m.out.cols, rows }
+                    let want = mul(d, t, some[v % 8 * s.width..(v % 8 + 1) * s.width], 1)
+                    let got = g.c.read_f32(g.work, (p.scores + v * s.words + from) * 4, rows)?
+                    let (off, all): (f64, f64) = (0.0, 0.0)
+                    for r in 0..rows { let e = (got[r] - want[r]).to_f64(); off += e * e; all += want[r].to_f64() * want[r].to_f64() }
+                    if !(off <= OFF * OFF * all) { fail ichor.GpuFailure { what: "the split output step for $n vectors is wrong on this card (row $from)" } }
+                }
+            }
+            g.score_both(g.work.at + p.a * 4, n, 0, true, TOPS, g.work, g.work.at + p.scores * 4, g.work.at + p.lists * 4, .Some(g.steady.many[0]))?
+            g.c.run(g.steady.many[1], [g.work.at + p.lists * 4, g.work.at + p.tops * 4], [], 1, n)?
+            for v in ends {
+                let full = g.row(v)?
+                if full.len() != s.words { fail ichor.GpuFailure { what: "the split output row for $n vectors has the wrong length" } }
+                let tops = g.c.read_f32(g.work, (p.tops + v * TOPS * 2) * 4, TOPS * 2)?
+                for i in 0..TOPS {
+                    let id = tops[i].to_bits().to_u64()
+                    let sc = tops[TOPS + i]
+                    if id >= s.words || full[id] != sc { fail ichor.GpuFailure { what: "the split top-K entry $i for $n vectors is wrong (id $id)" } }
+                    if i > 0 && sc > tops[TOPS + i - 1] { fail ichor.GpuFailure { what: "the split top-K list for $n vectors is unsorted at $i" } }
+                }
+                let best_id: u64 = 0
+                for j in 0..s.words { if full[j] > full[best_id] { best_id = j } }
+                if tops[0].to_bits().to_u64() != best_id && full[tops[0].to_bits().to_u64()] != full[best_id] {
+                    fail ichor.GpuFailure { what: "the split top-K argmax for $n vectors is wrong" }
+                }
+            }
+        }
+    } else {
+        for n in [1u64, 16, 40, ABREAST] {
+            g.check_weights(d, g.out.clone(), [m.out], p.a, s.width, p.scores, n, mut seed)?
+        }
     }
 }
 
@@ -542,7 +770,7 @@ priv fn CudaModel.check_weights(mut g: CudaModel, d: [u8], j: ichor.Joined, part
     for v in ends {
         for i in 0..parts.len() {
             for from in [0u64, parts[i].rows - rows] {
-                let t = ichor.Tensor { kind: .Q4_K, at: parts[i].at + from * (parts[i].cols / 256 * 144), cols: parts[i].cols, rows }
+                let t = ichor.Tensor { kind: parts[i].kind, at: parts[i].at + from * parts[i].stride(), cols: parts[i].cols, rows }
                 let want = mul(d, t, some[v % 8 * j.cols..(v % 8 + 1) * j.cols], 1)
                 let got = g.c.read_f32(g.work, (y + v * j.rows + j.first[i] + from) * 4, rows)?
                 let (off, all): (f64, f64) = (0.0, 0.0)

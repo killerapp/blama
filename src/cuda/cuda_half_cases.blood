@@ -3,11 +3,12 @@ namespace blama
 /// A matrix of format `kind` with made-up numbers, as words.
 priv fn made_matrix(kind: ichor.Kind, cols: u64, rows: u64, mut seed: u64) -> Vec<u32> {
     let out: Vec<u32> = []
-    if kind == .Q4_K {
+    if kind == .Q4_K || kind == .Q5_K {
+        let extra: u64 = if kind == .Q5_K { 8 } else { 0 }
         for _b in 0..rows * cols / 256 {
             seed = random_step(seed)
             out.push((0.01 + (seed >> 9 & 7).to_f32() / 1000.0).to_f16().to_bits().to_u32() | (0.02 + (seed >> 14 & 7).to_f32() / 500.0).to_f16().to_bits().to_u32() << 16)
-            for _i: u64 in 0..35 { seed = random_step(seed); out.push((seed >> 7 & 0xffffffff).to_u32()) }
+            for _i: u64 in 0..35 + extra { seed = random_step(seed); out.push((seed >> 7 & 0xffffffff).to_u32()) }
         }
         return out
     }
@@ -119,6 +120,7 @@ pub fn half_cases() -> Vec<CudaCase> {
         half_case(ichor.Halving { kind: .F16, cols: 512, tall: 32, wide: 16 }, 32, 7, 224), half_case(ichor.Halving { kind: .F32, cols: 256, tall: 16, wide: 32 }, 20, 33, 660),
         half_case(ichor.Halving { kind: .Q8_0, cols: 512, tall: 64, wide: 32 }, 68, 33, 2244), half_case(ichor.Halving { kind: .Q4_1, cols: 512, tall: 64, wide: 32 }, 68, 33, 2244),
         line_up_case(.Q8_0, 640, 8), line_up_case(.Q4_1, 640, 8), line_up_case(.Q8_0, 512, 24), line_up_case(.Q4_1, 512, 24),
+        half_case(ichor.Halving { kind: .Q5_K, cols: 512, tall: 16, wide: 16 }, 20, 15, 300),
     ]
 }
 /// Sizes like a drafter's, for a real card. The last are what it does with 512 tokens of a prompt.

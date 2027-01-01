@@ -138,6 +138,22 @@ pub fn judge_cuda(m: Model, d: [u8], mut mem: Memory, texts: Vec<(str, str)>, mo
         if ids.len() >= 2 { all.push((name.clone(), ids)) }
     }
     let first = mem.cuda[0].its_weighers()
+    if m.has_high_quant() {
+        let ways: Vec<Ways> = []
+        mem.cuda[0].round_by(.Sub32)?
+        mem.cuda[0].prove(m, d)?
+        ways.push(mem.cuda[0].its_weighers())
+        for (name, ids) in all {
+            std.sys.Stdio.eprintln("blama: $name, ${ids.len()} tokens, $SCORED at a time")
+            mem.cuda[0].use_weighers(ways[0])
+            let notes = m.sit(d, mut mem, ids, SCORED, [])?
+            std.sys.Stdio.eprintln("blama:   sub32: surprise ${places_of(weigh(notes, notes).before, 4)}")
+            let large = m.sit(d, mut mem, ids, mem.stride(), notes)?
+            std.sys.Stdio.eprintln("blama:   the same ${mem.stride()} at a time, after sub32: ${weigh(notes, large).line()}")
+        }
+        mem.cuda[0].use_weighers(first)
+        return
+    }
     let ways: Vec<Ways> = []
     for (rounds, _) in WAYS {
         mem.cuda[0].round_by(rounds)?

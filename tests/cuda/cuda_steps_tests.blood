@@ -98,6 +98,32 @@ test "the likeliest tokens' places are right on the paper NVIDIA card" {
     }
 }
 
+test "split-vocab best_program matches unsplit choose_case bit-for-bit" {
+    let (width, half, rest, best): (u64, u64, u64, u64) = (9000, 4096, 4904, TOPS)
+    let total_parts = (width + ichor.BEST_PART - 1) / ichor.BEST_PART
+    let full = lists_case(width, best)
+    let (full_card, full_at) = full.run_on_paper()?
+    let want = full_card.words(full_at[full.out], total_parts * 2 * best * 2)?
+    let seed: u64 = 10
+    let x = mixed_up(mut seed, width * 2, 300.0)
+    for i in 0..x.len() { x[i] = x[i].round() }
+    let (x0, x1): (Vec<f32>, Vec<f32>) = ([], [])
+    for v: u64 in 0..2 { x0.append_copy(std.slice.to_vec(x[v * width..v * width + half])); x1.append_copy(std.slice.to_vec(x[v * width + half..(v + 1) * width])) }
+    let p0 = ichor.best_program(half, best, false, 0, total_parts)
+    let p1 = ichor.best_program(rest, best, false, half, total_parts)
+    let c0 = PtxCard.new(p0.text)?
+    let out = c0.room(total_parts * 2 * best * 8)
+    let x0_at = c0.give_floats(x0)
+    let x1_at = c0.give_floats(x1)
+    c0.launch((1, 2, 1), (p0.threads, 1, 1), p0.shared, [x0_at, out])?
+    let c1 = PtxCard.new(p1.text)?
+    c0.trade(mut c1)
+    c1.launch((2, 2, 1), (p1.threads, 1, 1), p1.shared, [x1_at, out + best * 8])?
+    c0.trade(mut c1)
+    let got = c0.words(out, total_parts * 2 * best * 2)?
+    assert got == want
+}
+
 test "keys and values go to memory in 16 bits on the paper NVIDIA card" {
     let s = ichor.Heading { keep: true, ..a_heading() }
     // Two heads of two tokens, with their values after them.

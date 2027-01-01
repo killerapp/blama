@@ -173,7 +173,7 @@ pub const READIED: u64 = 64
 /// through a vector block by block. A group does one block of all vectors, and a warp every eighth of them. It takes the addresses that
 /// `round_program` takes, then how many vectors there are and the floats from one to the next. `ahead` is as for `both_heads_program`.
 pub fn ready_program(cols: u64, rounds: Bytes8, gated: bool, most: u64, ahead: bool = false) -> Program {
-    assert cols % 256 == 0 && cols > 0 && rounds != .Token && (most == 16 || most == READIED)
+    assert cols % 256 == 0 && cols > 0 && rounds != .Token && rounds != .Sub32 && (most == 16 || most == READIED)
     let k = Ptx.new()
     let more: u64 = if ahead { 2 } else { 0 }
     if ahead { k.ask_ahead(5, 9, 256) }
@@ -240,7 +240,7 @@ pub fn ready_program(cols: u64, rounds: Bytes8, gated: bool, most: u64, ahead: b
 /// there is. `x` is the address of the vector; the other addresses and `columns` are as `ready_program` takes them. All of
 /// a warp must come here together, with the same `first`.
 pub fn Ptx.ready_one(mut k: Ptx, rounds: Bytes8, x: Val, vectors: Val, about: Val, apart: Val, columns: Val, me: Val, first: Val, end: u64, by: u64) {
-    assert rounds != .Token
+    assert rounds != .Token && rounds != .Sub32
     let kept = rounds.kept()
     let lane = k.words("and.b32", [me, .Num(31)])
     let column = k.first_column(lane)
@@ -276,7 +276,7 @@ pub fn Ptx.ready_one(mut k: Ptx, rounds: Bytes8, x: Val, vectors: Val, about: Va
 /// Rounds the vector of `cols` numbers at `near` in shared memory, which is the `nth` of all, as `round_program` does: a warp does
 /// every `warps`th block.
 pub fn Ptx.round_near(mut k: Ptx, cols: u64, rounds: Bytes8, near: Val, nth: Val, vectors: Val, about: Val, apart: Val, columns: Val, me: Val, warps: u64) {
-    assert rounds != .Token
+    assert rounds != .Token && rounds != .Sub32
     let blocks = (cols / 256).to_i64()
     let lane = k.words("and.b32", [me, .Num(31)])
     let column = k.first_column(lane)
@@ -424,4 +424,260 @@ pub fn split_program(pair: Option<(u64, u64)> = .None, plane: Plane = .Floats) -
     }
     k.mark("done")
     move k.done("taking weights apart", 256, 0, 3, if plane == .Word { 3 } else { 2 })
+}
+
+// ---- Bytes8.Sub32 quantization and Q8_0 / Q6_K load-time repackers ----
+
+/// Rounds one 256-col block under `Bytes8.Sub32`: a warp of 32 threads handles 8 sub-blocks of 32 weights
+/// (`s = lane / 4`, `q = lane % 4`), each thread holding columns `s*32 + q*4..+3` and `s*32 + 16 + q*4..+3`.
+/// Writes `st.global.v2.b32` in `sub32_place` order and 8 `f32` scales (one per 32 weights) to `about`.
+priv fn Ptx.round_block_sub32(mut k: Ptx, v: [Val; 8], is_sub_head: Val, bytes_to: Val, scale_to: Val) {
+    let top = k.reals("mov.f32", [.Float(0.0)])
+    for e: u64 in 0..8 { top = k.reals("max.f32", [top, k.reals("abs.f32", [v[e]])]) }
+    // Reduce across the 4 lanes (q = 0..3) of each 32-weight sub-block only.
+    for by: i64 in [1i64, 2] {
+        let other = k.real()
+        k.op("shfl.sync.bfly.b32", other, [top, .Num(by), .Num(31), .Num(-1)])
+        top = k.reals("max.f32", [top, other])
+    }
+    let step = k.reals("div.rn.f32", [top, .Float(127.0)])
+    let by = k.reals("selp.f32", [.Float(1.0), step, k.asks("setp.eq.f32", [step, .Float(0.0)])])
+    let bytes = [k.words("mov.b32", [.Num(0)]), k.words("mov.b32", [.Num(0)])]
+    for e: u64 in 0..8 {
+        let n = k.words("cvt.rni.s32.f32", [k.reals("div.rn.f32", [v[e], by])])
+        n = k.words("max.s32", [k.words("min.s32", [n, .Num(127)]), .Num(-127)])
+        k.op("bfi.b32", bytes[e / 4], [n, bytes[e / 4], .Num((e % 4 * 8).to_i64()), .Num(8)])
+    }
+    k.line("st.global.v2.b32 ${spot_text(bytes_to, 0)}, ${braced(bytes)}")
+    k.only(is_sub_head, "st.global.f32 ${spot_text(scale_to, 0)}, ${step.text()}")
+}
+
+/// First column of a lane in `Sub32` layout: `s * 32 + q * 4`.
+priv fn Ptx.sub32_col(mut k: Ptx, lane: Val) -> Val {
+    k.times(k.words("shr.u32", [lane, .Num(2)]), 32, k.words("shl.b32", [k.words("and.b32", [lane, .Num(3)]), .Num(2)]))
+}
+
+/// Byte offset inside a 256-byte `Sub32` vector block for lane `lane`: `(s/2)*64 + q*16 + (s%2)*8`.
+priv fn Ptx.sub32_byte(mut k: Ptx, lane: Val) -> Val {
+    let s = k.words("shr.u32", [lane, .Num(2)])
+    let q = k.words("and.b32", [lane, .Num(3)])
+    k.times(k.words("shr.u32", [s, .Num(1)]), 64, k.times(q, 16, k.words("shl.b32", [k.words("and.b32", [s, .Num(1)]), .Num(3)])))
+}
+
+/// Loads `s*32 + q*4..+3` and `s*32 + 16 + q*4..+3` from `at` (optional gate at `+gate` bytes).
+priv fn Ptx.lane_of_sub32(mut k: Ptx, at: Val, gate: i64) -> [Val; 8] {
+    let (a, b) = (k.gated4(at, 0, gate), k.gated4(at, 64, gate))
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+}
+
+/// `round_program` for `Bytes8.Sub32`. Same parameter signature as `round_program` (`apart` and `columns` are unused).
+pub fn round_sub32_program(cols: u64, gated: bool) -> Program {
+    assert cols % 256 == 0 && cols > 0
+    let k = Ptx.new()
+    let blocks = (cols / 256).to_i64()
+    let gate = if gated { cols.to_i64() * 4 } else { 0 }
+    let (from, vectors, about) = (k.address(0), k.address(1), k.address(2))
+    let (me, nth) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    let (warp, lane) = (k.words("shr.u32", [me, .Num(5)]), k.words("and.b32", [me, .Num(31)]))
+    let s = k.words("shr.u32", [lane, .Num(2)])
+    let is_head = k.asks("setp.eq.u32", [k.words("and.b32", [lane, .Num(3)]), .Num(0)])
+    let x = k.reach(k.vector(from, nth, k.count(5)), k.sub32_col(lane), 4)
+    let to_b = k.reach(k.reach(vectors, nth, blocks * 256), k.sub32_byte(lane), 1)
+    let to_s = k.reach(k.reach(about, nth, blocks * 32), s, 4)
+    let block = k.words("mov.b32", [warp])
+    k.only(k.asks("setp.ge.u32", [block, .Num(blocks)]), "bra done")
+    let turn = k.label()
+    let v = k.lane_of_sub32(k.reach(x, block, 1024), gate)
+    k.round_block_sub32(v, is_head, k.reach(to_b, block, 256), k.reach(to_s, block, 32))
+    k.op("add.s32", block, [block, .Num(8)])
+    k.again(turn, k.asks("setp.lt.u32", [block, .Num(blocks)]))
+    k.mark("done")
+    move k.done("${if gated { "gating and " } else { "" }}rounding $cols numbers (sub32)", 256, 0, 5, 1)
+}
+
+/// `ready_program` for `Bytes8.Sub32`: works for any `count >= 1` with no voting or shared memory.
+pub fn ready_sub32_program(cols: u64, gated: bool, ahead: bool = false) -> Program {
+    assert cols % 256 == 0 && cols > 0
+    let k = Ptx.new()
+    let more: u64 = if ahead { 2 } else { 0 }
+    if ahead { k.ask_ahead(5, 9, 256) }
+    let blocks = (cols / 256).to_i64()
+    let gate = if gated { cols.to_i64() * 4 } else { 0 }
+    let (from, vectors, about) = (k.address(0), k.address(1), k.address(2))
+    let (count, stride) = (k.count(5 + more), k.count(6 + more))
+    let (me, block) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    let (warp, lane) = (k.words("shr.u32", [me, .Num(5)]), k.words("and.b32", [me, .Num(31)]))
+    let s = k.words("shr.u32", [lane, .Num(2)])
+    let is_head = k.asks("setp.eq.u32", [k.words("and.b32", [lane, .Num(3)]), .Num(0)])
+    let x = k.reach(k.reach(from, block, 1024), k.sub32_col(lane), 4)
+    let to_b_off = k.sub32_byte(lane)
+    let nth = k.words("mov.b32", [warp])
+    k.only(k.asks("setp.ge.u32", [nth, count]), "bra done")
+    let turn = k.label()
+    let v = k.lane_of_sub32(k.vector(x, nth, stride), gate)
+    let on = k.times(nth, blocks, block)
+    k.round_block_sub32(v, is_head, k.reach(k.reach(vectors, on, 256), to_b_off, 1), k.reach(k.reach(about, on, 32), s, 4))
+    k.op("add.s32", nth, [nth, .Num(8)])
+    k.again(turn, k.asks("setp.lt.u32", [nth, count]))
+    k.mark("done")
+    move k.done("${if gated { "gating and " } else { "" }}rounding $cols numbers (sub32, ready)", 256, 0, 5 + more, if ahead { 5 } else { 2 })
+}
+
+/// Fused end-of-step `Sub32` rounding for one vector (blocks `first..end` stepping by `by`).
+pub fn Ptx.ready_one_sub32(mut k: Ptx, x: Val, vectors: Val, about: Val, me: Val, first: Val, end: u64, by: u64) {
+    let lane = k.words("and.b32", [me, .Num(31)])
+    let s = k.words("shr.u32", [lane, .Num(2)])
+    let is_head = k.asks("setp.eq.u32", [k.words("and.b32", [lane, .Num(3)]), .Num(0)])
+    let col = k.sub32_col(lane)
+    let b_off = k.sub32_byte(lane)
+    let block = k.words("mov.b32", [first])
+    let out = k.leap(k.asks("setp.ge.u32", [block, .Num(end.to_i64())]), false)
+    let turn = k.label()
+    let v = k.lane_of_sub32(k.reach(k.reach(x, block, 1024), col, 4), 0)
+    k.round_block_sub32(v, is_head, k.reach(k.reach(vectors, block, 256), b_off, 1), k.reach(k.reach(about, block, 32), s, 4))
+    k.op("add.s32", block, [block, .Num(by.to_i64())])
+    k.again(turn, k.asks("setp.lt.u32", [block, .Num(end.to_i64())]))
+    k.land(out)
+}
+
+/// Rounds vector `nth` of `cols` floats in shared memory `near` under `Bytes8.Sub32`.
+pub fn Ptx.round_near_sub32(mut k: Ptx, cols: u64, near: Val, nth: Val, vectors: Val, about: Val, me: Val, warps: u64) {
+    let blocks = (cols / 256).to_i64()
+    let lane = k.words("and.b32", [me, .Num(31)])
+    let s = k.words("shr.u32", [lane, .Num(2)])
+    let is_head = k.asks("setp.eq.u32", [k.words("and.b32", [lane, .Num(3)]), .Num(0)])
+    let x = k.times(k.sub32_col(lane), 4, near)
+    let b_off = k.sub32_byte(lane)
+    let block = k.words("shr.u32", [me, .Num(5)])
+    let out = k.leap(k.asks("setp.ge.u32", [block, .Num(blocks)]), false)
+    let turn = k.label()
+    let at = k.times(block, 1024, x)
+    let v: [Val; 8] = [.Num(0), .Num(0), .Num(0), .Num(0), .Num(0), .Num(0), .Num(0), .Num(0)]
+    for half: u64 in 0..2 {
+        let some = [k.real(), k.real(), k.real(), k.real()]
+        k.line("ld.shared.v4.f32 ${braced(some)}, ${spot_text(at, half.to_i64() * 64)}")
+        for e in 0..4 { v[half * 4 + e] = some[e] }
+    }
+    let on = k.times(nth, blocks, block)
+    k.round_block_sub32(v, is_head, k.reach(k.reach(vectors, on, 256), b_off, 1), k.reach(k.reach(about, on, 32), s, 4))
+    k.op("add.s32", block, [block, .Num(warps.to_i64())])
+    k.again(turn, k.asks("setp.lt.u32", [block, .Num(blocks)]))
+    k.land(out)
+}
+
+/// Computes the destination block index `on` with optional 16-row pairing between two equal-sized matrices.
+priv fn Ptx.paired_block(mut k: Ptx, on: Val, pair: Option<(u64, u64)>) -> Val {
+    if pair is .Some((blocks, rows)) {
+        let (row, block) = (k.words("div.u32", [on, .Num(blocks.to_i64())]), k.words("rem.u32", [on, .Num(blocks.to_i64())]))
+        let (second, own) = (k.words("div.u32", [row, .Num(rows.to_i64())]), k.words("rem.u32", [row, .Num(rows.to_i64())]))
+        let to = k.times(k.words("shr.u32", [own, .Num(4)]), 32, k.times(second, 16, k.words("and.b32", [own, .Num(15)])))
+        return k.times(to, blocks.to_i64(), block)
+    }
+    on
+}
+
+/// Repacks GGUF `Q8_0` blocks (8 consecutive 34-byte blocks = 272 bytes = 256 weights per thread) into two
+/// 16-byte-aligned planes: `weights` (`i8` in `sub32_place` order, 256 B) and `scales` (8 `f16`s, 16 B).
+/// Raw GGUF blocks are only 2-byte aligned (34 % 4 == 2), so all global loads use `b16`.
+pub fn split_q8_0_program(pair: Option<(u64, u64)> = .None) -> Program {
+    let k = Ptx.new()
+    let (from, weights, scales) = (k.address(0), k.address(1), k.address(2))
+    let (first, count) = (k.count(3), k.count(4))
+    let nth = k.times(k.given("%ctaid.x"), 256, k.given("%tid.x"))
+    k.only(k.asks("setp.ge.u32", [nth, count]), "bra done")
+    let at = k.reach(from, nth, 272)
+    let on = k.paired_block(k.add(nth, first), pair)
+    let to_s = k.reach(scales, on, 16)
+    for s: i64 in 0..8 {
+        let h = k.half()
+        k.load("ld.global.b16", h, at, s * 34)
+        k.store("st.global.b16", to_s, s * 2, h)
+    }
+    let to_w = k.reach(weights, on, 256)
+    for chunk: i64 in 0..4 {
+        for q: i64 in 0..4 {
+            let ws: [Val; 4] = [.Num(0), .Num(0), .Num(0), .Num(0)]
+            for h: u64 in 0..4 {
+                let s = chunk * 2 + (h / 2).to_i64()
+                let off = s * 34 + 2 + (h % 2).to_i64() * 16 + q * 4
+                let (lo, hi) = (k.half(), k.half())
+                k.load("ld.global.b16", lo, at, off)
+                k.load("ld.global.b16", hi, at, off + 2)
+                let (wlo, whi) = (k.word(), k.word())
+                k.op("cvt.u32.u16", wlo, [lo])
+                k.op("cvt.u32.u16", whi, [hi])
+                ws[h] = k.words("bfi.b32", [whi, wlo, .Num(16), .Num(16)])
+            }
+            k.line("st.global.v4.b32 ${spot_text(to_w, chunk * 64 + q * 16)}, ${braced(ws)}")
+        }
+    }
+    k.mark("done")
+    move k.done("taking Q8_0 weights apart", 256, 0, 3, 2)
+}
+
+/// Repacks GGUF `Q6_K` blocks (210 bytes = 256 weights per thread) into four contiguous planes:
+/// `weights` (`ql`, 128 B), `qh` (64 B, right after `ql`), `scales` (`sc`, 16 B), and `d` (2 B, right after `sc`).
+/// Takes `[from, ql_plane, sc_plane]` and `[first, count, total_blocks]`.
+/// Raw GGUF blocks are only 2-byte aligned (210 % 4 == 2), so all global loads use `u8`/`u16`.
+pub fn split_q6_k_program(pair: Option<(u64, u64)> = .None) -> Program {
+    let k = Ptx.new()
+    let (from, weights, scales) = (k.address(0), k.address(1), k.address(2))
+    let (first, count, total) = (k.count(3), k.count(4), k.count(5))
+    let nth = k.times(k.given("%ctaid.x"), 256, k.given("%tid.x"))
+    k.only(k.asks("setp.ge.u32", [nth, count]), "bra done")
+    let at = k.reach(from, nth, 210)
+    let on = k.paired_block(k.add(nth, first), pair)
+    let qh_base = k.reach(weights, total, 128)
+    let d_base = k.reach(scales, total, 16)
+    let hd = k.half()
+    k.load("ld.global.u16", hd, at, 208)
+    k.store("st.global.b16", k.reach(d_base, on, 2), 0, hd)
+    let to_sc = k.reach(scales, on, 16)
+    for g: i64 in 0..4 {
+        let w = k.words("mov.b32", [.Num(0)])
+        for e: i64 in 0..4 {
+            let b = k.word()
+            k.load("ld.global.u8", b, at, 192 + g * 4 + e)
+            k.op("bfi.b32", w, [b, w, .Num(e * 8), .Num(8)])
+        }
+        k.store("st.global.b32", to_sc, g * 4, w)
+    }
+    let to_ql = k.reach(weights, on, 128)
+    let to_qh = k.reach(qh_base, on, 64)
+    for half: i64 in 0..2 {
+        let ql_src = half * 64
+        let qh_src = 128 + half * 32
+        for q: i64 in 0..4 {
+            let ql_out = [k.words("mov.b32", [.Num(0)]), k.words("mov.b32", [.Num(0)]), k.words("mov.b32", [.Num(0)]), k.words("mov.b32", [.Num(0)])]
+            let qh_out = [k.words("mov.b32", [.Num(0)]), k.words("mov.b32", [.Num(0)])]
+            for e: i64 in 0..4 {
+                for pair_h: u64 in 0..2 {
+                    let b0 = k.word()
+                    let b1 = k.word()
+                    k.load("ld.global.u8", b0, at, ql_src + pair_h.to_i64() * 32 + q * 4 + e)
+                    k.load("ld.global.u8", b1, at, ql_src + pair_h.to_i64() * 32 + 16 + q * 4 + e)
+                    let lo_byte = k.words("bfi.b32", [k.words("and.b32", [b1, .Num(15)]), k.words("and.b32", [b0, .Num(15)]), .Num(4), .Num(4)])
+                    let hi_byte = k.words("bfi.b32", [k.words("shr.u32", [b1, .Num(4)]), k.words("shr.u32", [b0, .Num(4)]), .Num(4), .Num(4)])
+                    k.op("bfi.b32", ql_out[pair_h], [lo_byte, ql_out[pair_h], .Num(e * 8), .Num(8)])
+                    k.op("bfi.b32", ql_out[2 + pair_h], [hi_byte, ql_out[2 + pair_h], .Num(e * 8), .Num(8)])
+                }
+                let q0 = k.word()
+                let q1 = k.word()
+                k.load("ld.global.u8", q0, at, qh_src + q * 4 + e)
+                k.load("ld.global.u8", q1, at, qh_src + 16 + q * 4 + e)
+                for ch: u64 in 0..2 {
+                    let h0 = k.words("and.b32", [k.words("shr.u32", [q0, .Num(ch.to_i64() * 4)]), .Num(3)])
+                    let h1 = k.words("and.b32", [k.words("shr.u32", [q1, .Num(ch.to_i64() * 4)]), .Num(3)])
+                    let h2 = k.words("and.b32", [k.words("shr.u32", [q0, .Num(ch.to_i64() * 4 + 2)]), .Num(3)])
+                    let h3 = k.words("and.b32", [k.words("shr.u32", [q1, .Num(ch.to_i64() * 4 + 2)]), .Num(3)])
+                    let hb = k.words("or.b32", [k.words("or.b32", [h0, k.words("shl.b32", [h1, .Num(2)])]), k.words("or.b32", [k.words("shl.b32", [h2, .Num(4)]), k.words("shl.b32", [h3, .Num(6)])])])
+                    k.op("bfi.b32", qh_out[ch], [hb, qh_out[ch], .Num(e * 8), .Num(8)])
+                }
+            }
+            k.line("st.global.v4.b32 ${spot_text(to_ql, half * 64 + q * 16)}, ${braced(ql_out)}")
+            k.line("st.global.v2.b32 ${spot_text(to_qh, half * 32 + q * 8)}, ${braced(qh_out)}")
+        }
+    }
+    k.mark("done")
+    move k.done("taking Q6_K weights apart", 256, 0, 3, 3)
 }

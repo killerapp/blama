@@ -1,14 +1,23 @@
 namespace blama
 
-/// What takes weights apart into those planes: a program for each `Plane`, two more for the two matrices of `Joined.paired`, and room
-/// on the card for `WEIGHTS_AT_ONCE` blocks.
+/// What takes weights apart into those planes: programs for `Q4_K` (each `Plane`), `Q8_0`, and `Q6_K`, paired variants,
+/// and room on the card for `WEIGHTS_AT_ONCE` Q4_K blocks.
 @derive(Copy)
-pub struct Splitter { pub floats: ichor.Kernel, pub words: ichor.Kernel, pub pair_floats: ichor.Kernel, pub pair_words: ichor.Kernel, pub room: ichor.Span_ }
+pub struct Splitter {
+    pub floats: ichor.Kernel, pub words: ichor.Kernel, pub pair_floats: ichor.Kernel, pub pair_words: ichor.Kernel,
+    pub q8: ichor.Kernel, pub pair_q8: ichor.Kernel, pub q6: ichor.Kernel, pub pair_q6: ichor.Kernel,
+    pub room: ichor.Span_,
+}
 priv const WEIGHTS_AT_ONCE: u64 = 262144
 /// `blocks` and `rows` are those of each matrix of a pair.
 pub fn splitter(mut c: ichor.Cuda, blocks: u64, rows: u64) -> Splitter needs { ichor.Cudas } fails { ichor.GpuFailure } {
-    Splitter { floats: c.load(ichor.split_program())?, words: c.load(ichor.split_program(.None, .Word))?,
-        pair_floats: c.load(ichor.split_program(.Some((blocks, rows))))?, pair_words: c.load(ichor.split_program(.Some((blocks, rows)), .Word))?, room: c.span(WEIGHTS_AT_ONCE * 144)? }
+    Splitter {
+        floats: c.load(ichor.split_program())?, words: c.load(ichor.split_program(.None, .Word))?,
+        pair_floats: c.load(ichor.split_program(.Some((blocks, rows))))?, pair_words: c.load(ichor.split_program(.Some((blocks, rows)), .Word))?,
+        q8: c.load(ichor.split_q8_0_program())?, pair_q8: c.load(ichor.split_q8_0_program(.Some((blocks, rows))))?,
+        q6: c.load(ichor.split_q6_k_program())?, pair_q6: c.load(ichor.split_q6_k_program(.Some((blocks, rows))))?,
+        room: c.span(WEIGHTS_AT_ONCE * 144)?,
+    }
 }
 /// Gives the room back once all weights are there.
 pub fn drop_splitter(mut c: ichor.Cuda, s: Splitter) needs { ichor.Cudas } fails { ichor.GpuFailure } {
@@ -16,7 +25,17 @@ pub fn drop_splitter(mut c: ichor.Cuda, s: Splitter) needs { ichor.Cudas } fails
     c.unload(s.words)?
     c.unload(s.pair_floats)?
     c.unload(s.pair_words)?
+    c.unload(s.q8)?
+    c.unload(s.pair_q8)?
+    c.unload(s.q6)?
+    c.unload(s.pair_q6)?
     c.drop_span(s.room)?
+}
+
+/// Whether a matrix can run in Ichor's fast INT8 path: Q4_K (even blocks), Q8_0, or Q6_K.
+pub fn joins_any(d: [u8], t: ichor.Tensor) -> bool needs { std.tasks.Tasks } {
+    if t.cols % 256 != 0 { return false }
+    t.kind == .Q8_0 || t.kind == .Q6_K || joins(d, t)
 }
 
 /// Whether a matrix can be used there: Q4_K, with a scale and an offset for whole blocks.
@@ -82,23 +101,39 @@ pub fn scales_between(d: [u8], t: ichor.Tensor) -> Option<(u32, u32)> {
 
 /// Copies `parts` to the card as one matrix. With `paired`, they are the two that `s` was made for.
 pub fn join(mut c: ichor.Cuda, s: Splitter, d: [u8], parts: [ichor.Tensor], paired: bool = false) -> ichor.Joined needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
-    let (cols, rows, first): (u64, u64, Vec<u64>) = (parts[0].cols, 0, [])
+    let (kind, cols, rows, first): (ichor.Kind, u64, u64, Vec<u64>) = (parts[0].kind, parts[0].cols, 0, [])
     for t in parts {
-        assert t.kind == .Q4_K && t.cols == cols
+        assert t.kind == kind && t.cols == cols
         first.push(rows)
         rows += t.rows
     }
     let blocks = cols / 256
-    let (plane, least): (ichor.Plane, u32) = if least_for(d, parts) is .Some(least) { (.Word, least) } else { (.Floats, 0) }
-    let j = ichor.Joined { span: c.span(rows * blocks * (128 + plane.size()))?, cols, rows, first, plane, least, paired }
+    let (plane, least): (ichor.Plane, u32) = if kind == .Q4_K {
+        if least_for(d, parts) is .Some(least) { (.Word, least) } else { (.Floats, 0) }
+    } else { (.Floats, 0) }
+    let bytes_per_block: u64 = match kind { .Q8_0 => 272, .Q6_K => 210, _ => 144 }
+    let total_size: u64 = match kind {
+        .Q8_0 => rows * blocks * 272
+        .Q6_K => (rows * blocks * 210 + 15) / 16 * 16
+        _ => rows * blocks * (128 + plane.size())
+    }
+    let max_blocks = s.room.size / bytes_per_block
+    let j = ichor.Joined { span: c.span(total_size)?, cols, rows, first, plane, least, paired, kind }
     for i in 0..parts.len() {
         let (t, done) = (parts[i], 0u64)
         while done < t.rows * blocks {
-            let n = std.num.min(t.rows * blocks - done, WEIGHTS_AT_ONCE)
-            c.write(s.room, 0, d[t.at + done * 144..t.at + (done + n) * 144])?
+            let n = std.num.min(t.rows * blocks - done, max_blocks)
+            c.write(s.room, 0, d[t.at + done * bytes_per_block..t.at + (done + n) * bytes_per_block])?
             let counts: Vec<u32> = [(j.first[i] * blocks + done).to_u32(), n.to_u32()]
-            if plane == .Word { counts.push(least) }
-            let program = if paired { if plane == .Word { s.pair_words } else { s.pair_floats } } else if plane == .Word { s.words } else { s.floats }
+            let program = if kind == .Q8_0 {
+                if paired { s.pair_q8 } else { s.q8 }
+            } else if kind == .Q6_K {
+                counts.push((rows * blocks).to_u32())
+                if paired { s.pair_q6 } else { s.q6 }
+            } else {
+                if plane == .Word { counts.push(least) }
+                if paired { if plane == .Word { s.pair_words } else { s.pair_floats } } else if plane == .Word { s.words } else { s.floats }
+            }
             c.run(program, [s.room.at, j.weights(), j.scales()], counts, (n + 255) / 256, 1)?
             done += n
         }
@@ -109,30 +144,50 @@ pub fn join(mut c: ichor.Cuda, s: Splitter, d: [u8], parts: [ichor.Tensor], pair
 /// The same as `join` for one matrix, but only its columns from `from` on, `cols` of them, both whole blocks of 256.
 /// What the words of a `.Word` plane count from is that of the whole matrix, which holds for any part of it.
 pub fn join_cols(mut c: ichor.Cuda, s: Splitter, d: [u8], t: ichor.Tensor, from: u64, cols: u64) -> ichor.Joined needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
-    assert t.kind == .Q4_K && from % 256 == 0 && cols % 256 == 0 && from + cols <= t.cols
+    assert (t.kind == .Q4_K || t.kind == .Q8_0 || t.kind == .Q6_K) && from % 256 == 0 && cols % 256 == 0 && from + cols <= t.cols
     let (of, blocks) = (t.cols / 256, cols / 256)
-    let (plane, least): (ichor.Plane, u32) = if least_for(d, [t]) is .Some(least) { (.Word, least) } else { (.Floats, 0) }
-    let j = ichor.Joined { span: c.span(t.rows * blocks * (128 + plane.size()))?, cols, rows: t.rows, first: [0], plane, least }
+    let (plane, least): (ichor.Plane, u32) = if t.kind == .Q4_K {
+        if least_for(d, [t]) is .Some(least) { (.Word, least) } else { (.Floats, 0) }
+    } else { (.Floats, 0) }
+    let bytes_per_block: u64 = match t.kind { .Q8_0 => 272, .Q6_K => 210, _ => 144 }
+    let total_size: u64 = match t.kind {
+        .Q8_0 => t.rows * blocks * 272
+        .Q6_K => (t.rows * blocks * 210 + 15) / 16 * 16
+        _ => t.rows * blocks * (128 + plane.size())
+    }
+    let max_blocks = s.room.size / bytes_per_block
+    let j = ichor.Joined { span: c.span(total_size)?, cols, rows: t.rows, first: [0], plane, least, kind: t.kind }
     let row: u64 = 0
     while row < t.rows {
-        let n = std.num.min(t.rows - row, WEIGHTS_AT_ONCE / blocks)
-        let some: Vec<u8> = Vec.with_capacity(n * blocks * 144)
+        let n = std.num.min(t.rows - row, max_blocks / blocks)
+        let some: Vec<u8> = Vec.with_capacity(n * blocks * bytes_per_block)
         for r in row..row + n {
-            let at = t.at + (r * of + from / 256) * 144
-            some.append_copy(std.slice.to_vec(d[at..at + blocks * 144]))
+            let at = t.at + (r * of + from / 256) * bytes_per_block
+            some.append_copy(std.slice.to_vec(d[at..at + blocks * bytes_per_block]))
         }
         c.write(s.room, 0, some)?
         let counts: Vec<u32> = [(row * blocks).to_u32(), (n * blocks).to_u32()]
-        if plane == .Word { counts.push(least) }
-        c.run(if plane == .Word { s.words } else { s.floats }, [s.room.at, j.weights(), j.scales()], counts, (n * blocks + 255) / 256, 1)?
+        let program = if t.kind == .Q8_0 {
+            s.q8
+        } else if t.kind == .Q6_K {
+            counts.push((t.rows * blocks).to_u32())
+            s.q6
+        } else {
+            if plane == .Word { counts.push(least) }
+            if plane == .Word { s.words } else { s.floats }
+        }
+        c.run(program, [s.room.at, j.weights(), j.scales()], counts, (n * blocks + 255) / 256, 1)?
         row += n
     }
     move j
 }
 
-/// One layer's weights by the vectors they are multiplied by: the queries, keys, values and attention gate; what puts the
-/// heads together; the two halves of the feed-forward step's first part; and its second part.
-pub struct Stored { pub looks: ichor.Joined, pub o: ichor.Joined, pub feeds: ichor.Joined, pub down: ichor.Joined }
+/// Optional separate attention gate when its format differs from `q/k/v` (or is `Q5_K`).
+pub enum ExtraGate { None, Joined(ichor.Joined), Half(ichor.Halved) }
+
+/// One layer's weights by the vectors they are multiplied by: the queries, keys, values (and attention gate if same format);
+/// optional separate attention gate; what puts the heads together; the two halves of the feed-forward step's first part; and its second part.
+pub struct Stored { pub looks: ichor.Joined, pub attn_gate: ExtraGate = .None, pub o: ichor.Joined, pub feeds: ichor.Joined, pub down: ichor.Joined }
 
 /// Where each step keeps its numbers in the working memory, counted in floats. For every token, `looked` has its
 /// queries, keys, values and gate next to each other, and `fed` its two halves of the feed-forward step.
@@ -170,10 +225,10 @@ pub fn spots(s: Shape, batch: u64, room: u64) -> (Spots, u64) {
     let o = next; next += batch * s.width
     let angles = next; next += batch * s.head
     let scores = next; next += ABREAST * s.words
-    // Vectors rounded to 8 bits, and three words for every 256 of their numbers.
+    // Vectors rounded to 8 bits, and up to 8 floats for every 256 of their numbers (`Bytes8.Sub32`).
     let packed = next
     let most = std.num.max(std.num.max(s.width, s.hidden), all)
-    next += batch * (most / 4 + (most / 256 + 1) * 3)
+    next += batch * (most / 4 + (most / 256 + 1) * 8)
     let tops = next; next += ABREAST * TOPS * 2
     let lists = next; next += ABREAST * lists_size(s.words, TOPS)
     // What `Cuda.look` finds in its first step: a head and four more numbers for every query of every piece. A prompt
@@ -182,18 +237,34 @@ pub fn spots(s: Shape, batch: u64, room: u64) -> (Spots, u64) {
     (Spots { x, a, looked, mixed, fed, o, angles, scores, packed, tops, lists, look }, next)
 }
 
+/// Whether `m` contains any high-bit quantized weights (`Q8_0`, `Q6_K`, or `Q5_K`).
+pub fn Model.has_high_quant(m: Model) -> bool {
+    if m.out.kind != .Q4_K || m.embed.kind != .Q4_K { return true }
+    for i in 0..m.layers.len() {
+        let y = m.layers.get_view(i)
+        let .Some(y) = y else { break }
+        for t in [y.q, y.k, y.v, y.attn_gate ?? y.q, y.o, y.up, y.gate, y.down] {
+            if t.kind != .Q4_K { return true }
+        }
+    }
+    false
+}
+
 /// Why CUDA can't run this model, or nothing if CUDA can run it.
 pub fn not_for_cuda(m: Model, d: [u8]) -> Option<str> needs { std.tasks.Tasks } {
     if m.shape.family != .MuseGlimmer { return .Some("only Glimmer runs through CUDA so far") }
-    if !joins(d, m.out) { return .Some("the scores' weights are in another format than Q4_K with even blocks") }
+    if !joins_any(d, m.out) { return .Some("the scores' weights are in an unsupported format") }
     for i in 0..m.layers.len() {
         let y = m.layers.get_view(i)
         let .Some(y) = y else { break }
         for b in y.bends { if !bends_well(b) { return .Some("the LoRA has a shape that blama's CUDA steps don't do") } }
         let .Some(gate) = y.attn_gate else { return .Some("layer $i has no attention gate") }
-        for t in [y.q, y.k, y.v, gate, y.o, y.up, y.gate, y.down] {
-            if !joins(d, t) { return .Some("layer $i has weights in another format than Q4_K with even blocks") }
+        for t in [y.q, y.k, y.v, y.o, y.up, y.gate, y.down] {
+            if !joins_any(d, t) { return .Some("layer $i has weights in an unsupported format") }
         }
+        if !joins_any(d, gate) && !(gate.kind == .Q5_K && ichor.halves_well(gate)) { return .Some("layer $i has attention gate weights in an unsupported format") }
+        if y.q.kind != y.k.kind || y.q.kind != y.v.kind { return .Some("layer $i has mixed q/k/v formats") }
+        if y.up.kind != y.gate.kind { return .Some("layer $i has mixed ffn up/gate formats") }
         if y.q.cols != y.k.cols || y.q.cols != y.v.cols || y.q.cols != gate.cols || y.up.cols != y.gate.cols { return .Some("layer $i has matrices that don't fit together") }
     }
     .None
@@ -216,14 +287,25 @@ pub fn cuda_size(m: Model, batch: u64, room: u64, most: u64) -> u64 {
 pub fn pairs_up(hidden: u64) -> bool { hidden % 32 == 0 && hidden >= 64 }
 
 /// Puts layer `y` on the card. With `half`, which is 0 or 1, its feed-forward step is that half of it only (see
-/// cuda_both.blood).
-pub fn store(mut c: ichor.Cuda, by: Splitter, d: [u8], y: Layer, half: Option<u64> = .None) -> Stored needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
+/// cuda_both.blood). With `split_attn`, its attention matrices (`q/k/v/gate` rows and `o` cols) are split the same way.
+pub fn store(mut c: ichor.Cuda, by: Splitter, d: [u8], y: Layer, half: Option<u64> = .None, split_attn: bool = false) -> Stored needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
     let .Some(gate) = y.attn_gate else { fail ichor.GpuFailure { what: "a layer without an attention gate" } }
-    let looks = join(mut c, by, d, [y.q, y.k, y.v, gate])?
-    let o = join(mut c, by, d, [y.o])?
-    let .Some(which) = half else { return Stored { looks, o, feeds: join(mut c, by, d, [y.up, y.gate], pairs_up(y.up.rows))?, down: join(mut c, by, d, [y.down])? } }
+    let same_gate = gate.kind == y.q.kind && gate.kind != .Q5_K
+    let (q_t, k_t, v_t, g_t) = if split_attn {
+        let which = half ?? 0
+        let (hw, hkv) = (y.q.rows / 2, y.k.rows / 2)
+        (slice_of(y.q, which * hw, hw), slice_of(y.k, which * hkv, hkv), slice_of(y.v, which * hkv, hkv), slice_of(gate, which * hw, hw))
+    } else { (y.q, y.k, y.v, gate) }
+    let looks = if same_gate { join(mut c, by, d, [q_t, k_t, v_t, g_t])? } else { join(mut c, by, d, [q_t, k_t, v_t])? }
+    let attn_gate: ExtraGate = if same_gate { .None } else if g_t.kind == .Q5_K { .Half(c.halve_all(d, [g_t])?) } else { .Joined(join(mut c, by, d, [g_t])?) }
+    let o = if split_attn {
+        let which = half ?? 0
+        let hw = y.o.cols / 2
+        join_cols(mut c, by, d, y.o, which * hw, hw)?
+    } else { join(mut c, by, d, [y.o])? }
+    let .Some(which) = half else { return Stored { looks, attn_gate, o, feeds: join(mut c, by, d, [y.up, y.gate], pairs_up(y.up.rows))?, down: join(mut c, by, d, [y.down])? } }
     let feeds = half_feeds(mut c, by, d, y, which)?
-    Stored { looks, o, feeds, down: half_down(mut c, by, d, y, which)? }
+    Stored { looks, attn_gate, o, feeds, down: half_down(mut c, by, d, y, which)? }
 }
 /// Half `which` of the rows of `up` and of `gate`, taking turns as the whole ones do.
 pub fn half_feeds(mut c: ichor.Cuda, by: Splitter, d: [u8], y: Layer, which: u64) -> ichor.Joined needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
@@ -231,8 +313,8 @@ pub fn half_feeds(mut c: ichor.Cuda, by: Splitter, d: [u8], y: Layer, which: u64
     join(mut c, by, d, [slice_of(y.up, which * rows, rows), slice_of(y.gate, which * rows, rows)], pairs_up(rows))?
 }
 /// Rows `from` until `from + rows` of `t`.
-priv fn slice_of(t: ichor.Tensor, from: u64, rows: u64) -> ichor.Tensor {
-    ichor.Tensor { kind: t.kind, at: t.at + from * (t.cols / 256) * 144, cols: t.cols, rows }
+pub fn slice_of(t: ichor.Tensor, from: u64, rows: u64) -> ichor.Tensor {
+    ichor.Tensor { kind: t.kind, at: t.at + from * t.stride(), cols: t.cols, rows }
 }
 /// Half `which` of the columns of `down`, which take what that half of the rows made.
 pub fn half_down(mut c: ichor.Cuda, by: Splitter, d: [u8], y: Layer, which: u64) -> ichor.Joined needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {

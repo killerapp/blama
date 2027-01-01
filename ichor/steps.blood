@@ -136,19 +136,60 @@ pub fn rows_program(width: u64, eps: f32) -> Program {
     k.done("tokens to vectors", threads, 32, 2, 0)
 }
 
+/// Turns rows of a `Q8_0` matrix (34 bytes per 32 weights, only 2-byte aligned) into RMS-normed vectors.
+pub fn rows_q8_0_program(width: u64, eps: f32) -> Program {
+    assert width % 256 == 0
+    let threads = even_threads(width / 4)
+    let k = Ptx.new()
+    let (src, dst) = (k.address(0), k.address(1))
+    let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
+    let stage = k.stage()
+    let from = k.reach(src, t, (width / 32 * 34).to_i64())
+    let all: Vec<[Val; 4]> = []
+    let sum = k.reals("mov.f32", [.Float(0.0)])
+    for i in 0..width / 4 / threads {
+        let c = k.times(me, 4, .Num((i * threads * 4).to_i64()))
+        let at = k.reach(from, k.words("shr.u32", [c, .Num(5)]), 34)
+        let h = k.half()
+        k.load("ld.global.b16", h, at, 0)
+        let scale = k.real()
+        k.op("cvt.f32.f16", scale, [h])
+        let in_b = k.words("and.b32", [c, .Num(31)])
+        let bp = k.reach(at, in_b, 1)
+        let v: [Val; 4] = [.Num(0), .Num(0), .Num(0), .Num(0)]
+        for e: u64 in 0..4 {
+            let b = k.word()
+            k.load("ld.global.u8", b, bp, 2 + e.to_i64())
+            let s = k.words("bfe.s32", [b, .Num(0), .Num(8)])
+            v[e] = k.reals("mul.rn.f32", [scale, k.reals("cvt.rn.f32.s32", [s])])
+        }
+        k.squares(sum, v)
+        all.push(v)
+    }
+    let scale = k.unit(k.total(sum, me, stage, threads, 0), width, eps)
+    let to = k.reach(dst, k.times(t, width.to_i64(), k.times(me, 4, .Num(0))), 4)
+    for i in 0..all.len() {
+        for e in 0..4 { all[i][e] = k.reals("mul.rn.f32", [all[i][e], scale]) }
+        k.store4(to, (i * threads * 16).to_i64(), all[i])
+    }
+    k.done("Q8_0 tokens to vectors", threads, 32, 2, 0)
+}
+
 /// join.comp: adds what a step made to the running vectors, `scaled` first if so, and writes the new ones, scaled for the
 /// next step. x is the vector. Takes what was made, the running vectors, where the scaled ones go, the fixed numbers
 /// for what is added (not used unless `scaled`) and those for the next step. With `ahead`, then what `Ahead` has,
 /// whose groups come after the vectors'.
-pub fn join_program(width: u64, scaled: bool, after_eps: f32, before_eps: f32, ahead: bool = false) -> Program {
+pub fn join_program(width: u64, scaled: bool, after_eps: f32, before_eps: f32, ahead: bool = false, plus: bool = false) -> Program {
     assert width % 4 == 0
     let threads = even_threads(width / 4)
     let k = Ptx.new()
-    if ahead { k.ask_ahead(5, 7, threads) }
+    let p_off: u64 = if plus { 1 } else { 0 }
+    if ahead { k.ask_ahead(5 + p_off, 7 + p_off, threads) }
     let (made, x, dst, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
+    let other: Option<Val> = if plus { .Some(k.address(5)) } else { .None }
     let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
-    k.join_up(width, scaled, after_eps, before_eps, [made, x, dst, after, before], me, t)
-    k.done("adding and norms", threads, 64, if ahead { 7 } else { 5 }, if ahead { 3 } else { 0 })
+    k.join_up(width, scaled, after_eps, before_eps, [made, x, dst, after, before], me, t, .None, false, other)
+    k.done("adding and norms", threads, 64, 5 + p_off + (if ahead { 2 } else { 0 }), if ahead { 3 } else { 0 })
 }
 
 /// Most warps in a group of `join_ready_program`. The 26 blocks of Glimmer's vectors make two turns for each, and a core has 157 registers for
@@ -162,22 +203,25 @@ pub fn join_ready_threads(width: u64) -> u64 { std.num.max(even_threads(width / 
 /// `columns` go. One group. Its first threads add up just as `join_program` does, to the last digit, and the others wait for them.
 /// Then all share the rounding, a warp for one or two blocks: four warps alone had seven each, one after the other. `ahead` is as for `join_program`,
 /// with groups of `join_ready_threads`.
-pub fn join_ready_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8, ahead: bool = false) -> Program {
+pub fn join_ready_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8, ahead: bool = false, plus: bool = false) -> Program {
     assert width % 256 == 0
     let threads = even_threads(width / 4)
     let k = Ptx.new()
     let warps = join_ready_threads(width) / 32
-    if ahead { k.ask_ahead(9, 11, warps * 32) }
+    let p_off: u64 = if plus { 1 } else { 0 }
+    if ahead { k.ask_ahead(9 + p_off, 11 + p_off, warps * 32) }
     let (made, x, dst, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
     let (vectors, about, apart, columns) = (k.address(5), k.address(6), k.address(7), k.address(8))
+    let other: Option<Val> = if plus { .Some(k.address(9)) } else { .None }
     let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
     k.set_aside(k.asks("setp.ge.u32", [me, .Num(threads.to_i64())]))
-    k.join_up(width, true, after_eps, before_eps, [made, x, dst, after, before], me, t)
+    k.join_up(width, true, after_eps, before_eps, [made, x, dst, after, before], me, t, .None, false, other)
     k.all_back()
     // Every warp is about to read what others wrote.
     k.meet()
-    k.ready_one(rounds, dst, vectors, about, apart, columns, me, k.words("shr.u32", [me, .Num(5)]), width / 256, warps)
-    k.done("adding, norms and rounding", warps * 32, 64, if ahead { 11 } else { 9 }, if ahead { 3 } else { 0 })
+    if rounds == .Sub32 { k.ready_one_sub32(dst, vectors, about, me, k.words("shr.u32", [me, .Num(5)]), width / 256, warps) }
+    else { k.ready_one(rounds, dst, vectors, about, apart, columns, me, k.words("shr.u32", [me, .Num(5)]), width / 256, warps) }
+    k.done("adding, norms and rounding", warps * 32, 64, 9 + p_off + (if ahead { 2 } else { 0 }), if ahead { 3 } else { 0 })
 }
 
 /// The most tokens whose largest numbers are asked for which columns to keep apart. See `vote_program`.
@@ -186,49 +230,61 @@ pub const VOTERS: u64 = 64
 /// The new vectors that `vote_program` would look at, side by side, before `join_round_program` makes all of them: up to `VOTERS`
 /// tokens, evenly spread. Takes what `join_program` takes, and how many tokens there are. x is one of those looked at. The running
 /// vectors stay as they are.
-pub fn join_some_program(width: u64, after_eps: f32, before_eps: f32) -> Program {
+pub fn join_some_program(width: u64, after_eps: f32, before_eps: f32, plus: bool = false) -> Program {
     let threads = even_threads(width / 4)
     let k = Ptx.new()
+    let p_off: u64 = if plus { 1 } else { 0 }
     let (made, x, dst, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
-    let count = k.count(5)
+    let other: Option<Val> = if plus { .Some(k.address(5)) } else { .None }
+    let count = k.count(5 + p_off)
     let (me, i) = (k.given("%tid.x"), k.given("%ctaid.x"))
     let spread = k.words("shr.u32", [k.words("mul.lo.u32", [i, count]), .Num(6)])
     let t = k.words("selp.b32", [i, spread, k.asks("setp.le.u32", [count, .Num(VOTERS.to_i64())])])
-    k.join_up(width, true, after_eps, before_eps, [made, x, dst, after, before], me, t, .Some(i))
-    k.done("adding and norms of some", threads, 64, 5, 1)
+    k.join_up(width, true, after_eps, before_eps, [made, x, dst, after, before], me, t, .Some(i), false, other)
+    k.done("adding and norms of some", threads, 64, 5 + p_off, 1)
 }
 
 /// `join_program` with `scaled`, whose new vectors go only to the group's shared memory and are rounded from there. So the card's
 /// memory never sees them in full size. `columns` has the columns to keep apart. x is the token. Takes what was made, the running
 /// vectors, the two lots of fixed numbers, and then where `vectors`, `about`, `apart` and `columns` are.
-pub fn join_round_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8) -> Program {
+pub fn join_round_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8, ahead: bool = false, plus: bool = false) -> Program {
     assert width % 256 == 0 && rounds != .Token
     let threads = even_threads(width / 4)
     let k = Ptx.new()
+    let p_off: u64 = if plus { 1 } else { 0 }
+    if ahead { k.ask_ahead(8 + p_off, 10 + p_off, threads) }
     let (made, x, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3))
     let (vectors, about, apart, columns) = (k.address(4), k.address(5), k.address(6), k.address(7))
+    let other: Option<Val> = if plus { .Some(k.address(8)) } else { .None }
     let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
     let near = k.words("add.s32", [k.stage(), .Num(64)])
-    k.join_up(width, true, after_eps, before_eps, [made, x, near, after, before], me, t, .None, true)
+    k.join_up(width, true, after_eps, before_eps, [made, x, near, after, before], me, t, .None, true, other)
     k.meet()
-    k.round_near(width, rounds, near, t, vectors, about, apart, columns, me, threads / 32)
-    k.done("adding, norms and rounding of many", threads, 64 + width * 4, 8, 0)
+    if rounds == .Sub32 { k.round_near_sub32(width, near, t, vectors, about, me, threads / 32) }
+    else { k.round_near(width, rounds, near, t, vectors, about, apart, columns, me, threads / 32) }
+    k.done("adding, norms and rounding of many", threads, 64 + width * 4, 8 + p_off + (if ahead { 2 } else { 0 }), if ahead { 3 } else { 0 })
 }
 
 /// With `some`, the running vectors aren't changed, and the new one goes to that place among the others. With `near`, it goes to
-/// shared memory, where `at_[2]` is.
-priv fn Ptx.join_up(mut k: Ptx, width: u64, scaled: bool, after_eps: f32, before_eps: f32, at_: [Val; 5], me: Val, t: Val, some: Option<Val> = .None, near: bool = false) {
+/// shared memory, where `at_[2]` is. With `other`, that vector is added to `made` before scaling.
+priv fn Ptx.join_up(mut k: Ptx, width: u64, scaled: bool, after_eps: f32, before_eps: f32, at_: [Val; 5], me: Val, t: Val, some: Option<Val> = .None, near: bool = false, other: Option<Val> = .None) {
     let threads = even_threads(width / 4)
     let (made, x, dst, after, before) = (at_[0], at_[1], at_[2], at_[3], at_[4])
     let stage = k.stage()
     let at = k.times(t, width.to_i64(), k.times(me, 4, .Num(0)))
     let (from, running) = (k.reach(made, at, 4), k.reach(x, at, 4))
+    let extra_from: Option<Val> = if other is .Some(extra) { .Some(k.reach(extra, at, 4)) } else { .None }
     let to = if near { k.times(me, 16, dst) } else if some is .Some(i) { k.reach(dst, k.times(i, width.to_i64(), k.times(me, 4, .Num(0))), 4) } else { k.reach(dst, at, 4) }
     let count = width / 4 / threads
     let (adds, sums): (Vec<[Val; 4]>, Vec<[Val; 4]>) = ([], [])
     for i in 0..count {
         let off = (i * threads * 16).to_i64()
-        adds.push(k.load4(from, off))
+        let v = k.load4(from, off)
+        if extra_from is .Some(ef) {
+            let ev = k.load4(ef, off)
+            for e in 0..4 { v[e] = k.reals("add.rn.f32", [v[e], ev[e]]) }
+        }
+        adds.push(v)
         sums.push(k.load4(running, off))
     }
     if scaled {
@@ -420,125 +476,218 @@ pub fn finals_program(width: u64, scale: f32, cap: f32) -> Program {
     k.done("final scores", threads, 0, 1, 0)
 }
 
+/// Parallel 512-element bitonic sort over `(f32 val, u32 idx)` pairs at `stage`, descending (best at index 0).
+priv fn Ptx.bitonic_512(mut k: Ptx, stage: Val, me: Val) {
+    let size = k.words("mov.b32", [.Num(2)])
+    let s_loop = k.label()
+    let stride = k.words("shr.u32", [size, .Num(1)])
+    let t_loop = k.label()
+    let mask = k.words("sub.s32", [stride, .Num(1)])
+    let lo = k.words("or.b32", [k.words("shl.b32", [k.words("and.b32", [me, k.words("not.b32", [mask])]), .Num(1)]), k.words("and.b32", [me, mask])])
+    let hi = k.add(lo, stride)
+    let lo_at = k.times(lo, 8, stage)
+    let hi_at = k.times(hi, 8, stage)
+    let (xv, xq, yv, yq) = (k.real(), k.word(), k.real(), k.word())
+    k.load("ld.shared.f32", xv, lo_at, 0)
+    k.load("ld.shared.b32", xq, lo_at, 4)
+    k.load("ld.shared.f32", yv, hi_at, 0)
+    k.load("ld.shared.b32", yq, hi_at, 4)
+    let asc = k.asks("setp.ne.u32", [k.words("and.b32", [lo, size]), .Num(0)])
+    let swap = k.asks("xor.pred", [k.beats(yv, yq, xv, xq), asc])
+    k.store("st.shared.f32", lo_at, 0, k.reals("selp.f32", [yv, xv, swap]))
+    k.store("st.shared.b32", lo_at, 4, k.words("selp.b32", [yq, xq, swap]))
+    k.store("st.shared.f32", hi_at, 0, k.reals("selp.f32", [xv, yv, swap]))
+    k.store("st.shared.b32", hi_at, 4, k.words("selp.b32", [xq, yq, swap]))
+    k.meet()
+    k.op("shr.u32", stride, [stride, .Num(1)])
+    k.again(t_loop, k.asks("setp.gt.u32", [stride, .Num(0)]))
+    k.op("shl.b32", size, [size, .Num(1)])
+    k.again(s_loop, k.asks("setp.le.u32", [size, .Num(512)]))
+}
+
+/// Copies `cols` floats per row (multiple of 4) from `src` (tight stride `cols`) into `dst` (row stride `dst_stride`).
+pub fn copy_rows_program(cols: u64, dst_stride: u64) -> Program {
+    assert cols % 4 == 0
+    let k = Ptx.new()
+    let (src, dst) = (k.address(0), k.address(1))
+    let (me, gx, gy) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let col = k.times(k.times(gx, 256, me), 4, .Num(0))
+    let skip = k.leap(k.asks("setp.lt.s32", [col, .Num(cols.to_i64())]), true)
+    let from = k.reach(src, k.times(gy, cols.to_i64(), col), 4)
+    let to = k.reach(dst, k.times(gy, dst_stride.to_i64(), col), 4)
+    let v = k.load4(from, 0)
+    k.store4(to, 0, v)
+    k.land(skip)
+    k.done("copying rows", 256, 0, 2, 0)
+}
+
 /// best.comp: finds the `best` highest of each vector's `width` numbers, highest first and the earlier of equals:
 /// writes their places, then the numbers. First every `BEST_PART` numbers get a list of their own: x is the part, y the
 /// vector. Then, with `lists`, those lists of a vector are made one: y is the vector. Takes the numbers or
 /// lists, and where the lists go.
-pub fn best_program(width: u64, best: u64, lists: bool) -> Program {
-    let threads: u64 = 64
+pub fn best_program(width: u64, best: u64, lists: bool, offset: u64 = 0, stride_parts: u64 = 0) -> Program {
+    assert best >= 1 && best <= 64
+    let threads: u64 = 256
     let parts = (width + BEST_PART - 1) / BEST_PART
+    let out_parts = if stride_parts > 0 { stride_parts } else { parts }
     let k = Ptx.new()
     let (src, dst) = (k.address(0), k.address(1))
     let (me, part, v) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"))
+    let (warp, lane) = (k.words("shr.u32", [me, .Num(5)]), k.words("and.b32", [me, .Num(31)]))
     let stage = k.stage()
     let most = best.to_i64()
-    // Everyone keeps a list in shared memory: `best` pairs of a number and its place, highest first.
-    let mine = k.times(me, most * 8, stage)
-    let last = k.add(mine, .Num((most - 1) * 8))
-    let at = k.words("mov.b32", [mine])
-    let none = k.words("mov.b32", [.Num(-1)])
-    let empty = k.reals("mov.f32", [.Float(LEAST_)])
-    let round = k.label()
-    k.store("st.shared.f32", at, 0, empty)
-    k.store("st.shared.b32", at, 4, none)
-    k.op("add.s32", at, [at, .Num(8)])
-    k.again(round, k.asks("setp.le.s32", [at, last]))
-    // The lowest of the list.
-    let (low, low_at) = (k.reals("mov.f32", [empty]), k.words("mov.b32", [none]))
-    let i = k.words("mov.b32", [k.times(if lists { .Num(0) } else { part }, BEST_PART.to_i64(), me)])
+    let start: Val = if lists { .Num(0) } else { k.times(part, BEST_PART.to_i64(), .Num(0)) }
     let end = if lists { k.words("mov.b32", [.Num((parts * best).to_i64())]) } else { k.words("min.s32", [k.times(part, BEST_PART.to_i64(), .Num(BEST_PART.to_i64())), .Num(width.to_i64())]) }
     let base = k.reach(src, v, (if lists { parts * best * 8 } else { width * 4 }).to_i64())
-    let done = k.leap(k.asks("setp.lt.s32", [i, end]), true)
-    let round = k.label()
-    // Several at a time, so that they are waited for together.
-    let found: Vec<(Val, Val, Val)> = []
-    for j: u64 in 0..8 {
-        let n = k.add(i, .Num((j * threads).to_i64()))
-        let there = k.asks("setp.lt.s32", [n, end])
-        let safe = k.words("selp.b32", [n, i, there])
-        let x = k.real()
+    let empty = k.reals("mov.f32", [.Float(LEAST_)])
+    let none = k.words("mov.b32", [.Num(-1)])
+    let list = if lists { v } else { k.times(v, out_parts.to_i64(), part) }
+    let out_base = k.reach(dst, list, most * 8)
+
+    if best == 1 {
+        let (top_v, top_q) = (k.reals("mov.f32", [empty]), k.words("mov.b32", [none]))
+        let idx = k.words("mov.b32", [k.add(start, me)])
+        let s_loop = k.label()
+        let over = k.leap(k.asks("setp.lt.s32", [idx, end]), true)
+        let (xv, xq) = (k.real(), k.word())
         if lists {
-            let q = k.word()
-            let one = k.words("mad.lo.s32", [k.words("div.u32", [safe, .Num(most)]), .Num(most), safe])
-            let from = k.reach(base, one, 4)
-            k.load("ld.global.b32", q, from, 0)
-            k.load("ld.global.f32", x, from, most * 4)
-            found.push((x, q, there))
+            let from = k.reach(base, k.times(idx, 2, .Num(0)), 4)
+            k.load("ld.global.b32", xq, from, 0)
+            k.load("ld.global.f32", xv, from, 4)
+            let valid = k.asks("setp.ne.s32", [xq, .Num(-1)])
+            k.op("selp.f32", xv, [xv, empty, valid])
         } else {
-            k.load("ld.global.f32", x, k.reach(base, safe, 4), 0)
-            found.push((x, n, there))
+            k.load("ld.global.f32", xv, k.reach(base, idx, 4), 0)
+            if offset > 0 { k.op("add.s32", xq, [idx, .Num(offset.to_i64())]) } else { k.op("mov.b32", xq, [idx]) }
         }
-    }
-    for (x, q, there) in found {
-        let better = k.asks("and.pred", [k.beats(x, q, low, low_at), there])
-        let skip = k.leap(better, true)
-        // Those it beats move down by one.
-        let to = k.words("mov.b32", [last])
-        let round = k.label()
-        let stop = k.leap(k.asks("setp.gt.s32", [to, mine]), true)
-        let (y, r) = (k.real(), k.word())
-        k.load("ld.shared.f32", y, to, -8)
-        k.load("ld.shared.b32", r, to, -4)
-        let beaten = k.leap(k.beats(x, q, y, r), true)
-        k.store("st.shared.f32", to, 0, y)
-        k.store("st.shared.b32", to, 4, r)
-        k.op("add.s32", to, [to, .Num(-8)])
-        k.line("bra again$round")
-        k.land(stop)
-        k.land(beaten)
-        k.store("st.shared.f32", to, 0, x)
-        k.store("st.shared.b32", to, 4, q)
-        k.load("ld.shared.f32", low, last, 0)
-        k.load("ld.shared.b32", low_at, last, 4)
-        k.land(skip)
-    }
-    k.op("add.s32", i, [i, .Num((8 * threads).to_i64())])
-    k.again(round, k.asks("setp.lt.s32", [i, end]))
-    k.land(done)
-    k.meet()
-    // The lists are merged in pairs until one is left. Those of every second round lie behind the first ones.
-    let size = most * 8
-    let (left, behind) = (threads, false)
-    while left > 1 {
-        let (here, there) = if behind { (threads.to_i64() * size, 0i64) } else { (0i64, threads.to_i64() * size) }
-        let idle = k.leap(k.asks("setp.lt.s32", [me, .Num((left / 2).to_i64())]), true)
-        let a = k.times(me, size * 2, k.add(stage, .Num(here)))
-        let b = k.add(a, .Num(size))
-        let to = k.times(me, size, k.add(stage, .Num(there)))
-        let stop = k.add(to, .Num(size))
-        let round = k.label()
-        let (x, q, y, r) = (k.real(), k.word(), k.real(), k.word())
-        k.load("ld.shared.f32", x, a, 0)
-        k.load("ld.shared.b32", q, a, 4)
-        k.load("ld.shared.f32", y, b, 0)
-        k.load("ld.shared.b32", r, b, 4)
-        let first = k.beats(x, q, y, r)
-        k.store("st.shared.f32", to, 0, k.reals("selp.f32", [x, y, first]))
-        k.store("st.shared.b32", to, 4, k.words("selp.b32", [q, r, first]))
-        k.only(first, "add.s32 ${a.text()}, ${a.text()}, 8")
-        k.line("@!${first.text()} add.s32 ${b.text()}, ${b.text()}, 8")
-        k.op("add.s32", to, [to, .Num(8)])
-        k.again(round, k.asks("setp.lt.s32", [to, stop]))
-        k.land(idle)
+        let better = k.beats(xv, xq, top_v, top_q)
+        k.op("selp.f32", top_v, [xv, top_v, better])
+        k.op("selp.b32", top_q, [xq, top_q, better])
+        k.op("add.s32", idx, [idx, .Num(256)])
+        k.line("bra again$s_loop")
+        k.land(over)
+        for by: i64 in [16i64, 8, 4, 2, 1] {
+            let (ov, oq) = (k.real(), k.word())
+            k.op("shfl.sync.bfly.b32", ov, [top_v, .Num(by), .Num(31), .Num(-1)])
+            k.op("shfl.sync.bfly.b32", oq, [top_q, .Num(by), .Num(31), .Num(-1)])
+            let b = k.beats(ov, oq, top_v, top_q)
+            k.op("selp.f32", top_v, [ov, top_v, b])
+            k.op("selp.b32", top_q, [oq, top_q, b])
+        }
+        let is_l0 = k.asks("setp.eq.u32", [lane, .Num(0)])
+        k.only(is_l0, "st.shared.f32 ${spot_text(k.times(warp, 8, stage), 0)}, ${top_v.text()}")
+        k.only(is_l0, "st.shared.b32 ${spot_text(k.times(warp, 8, stage), 4)}, ${top_q.text()}")
         k.meet()
-        left /= 2
-        behind = !behind
+        let is_t0 = k.leap(k.asks("setp.eq.u32", [me, .Num(0)]), true)
+        k.load("ld.shared.f32", top_v, stage, 0)
+        k.load("ld.shared.b32", top_q, stage, 4)
+        for w: i64 in 1..8 {
+            let (ov, oq) = (k.real(), k.word())
+            k.load("ld.shared.f32", ov, stage, w * 8)
+            k.load("ld.shared.b32", oq, stage, w * 8 + 4)
+            let b = k.beats(ov, oq, top_v, top_q)
+            k.op("selp.f32", top_v, [ov, top_v, b])
+            k.op("selp.b32", top_q, [oq, top_q, b])
+        }
+        k.store("st.global.b32", out_base, 0, top_q)
+        k.store("st.global.f32", out_base, 4, top_v)
+        k.land(is_t0)
+        return k.done("choosing", threads, 64, 2, 0)
     }
-    assert !behind && best <= threads
-    // One answer for each thread. Places nothing was found for aren't answers.
-    let list = if lists { v } else { k.times(v, parts.to_i64(), part) }
-    let to = k.reach(k.reach(dst, list, size), me, 4)
-    let (x, q) = (k.real(), k.word())
+
+    // Shared memory: 512 (val, idx) pairs at +0..4095, then 8 warp counts at +4096..4127.
+    let init_at = k.times(me, 8, stage)
+    k.store("st.shared.f32", init_at, 0, empty)
+    k.store("st.shared.b32", init_at, 4, none)
+    k.store("st.shared.f32", init_at, 2048, empty)
+    k.store("st.shared.b32", init_at, 2052, none)
+    k.meet()
+
+    let (low, low_at) = (k.reals("mov.f32", [empty]), k.words("mov.b32", [none]))
+    let cnt = k.words("mov.b32", [.Num(0)])
+    let limit: i64 = (512 - best - 256).to_i64()
+    let lane_mask = k.words("sub.s32", [k.words("shl.b32", [.Num(1), lane]), .Num(1)])
+    let is_l0 = k.asks("setp.eq.u32", [lane, .Num(0)])
+    let i = k.words("mov.b32", [start])
+    let scan_done = k.leap(k.asks("setp.lt.s32", [i, end]), true)
+    let scan = k.label()
+    let idx = k.add(i, me)
+    let there = k.asks("setp.lt.s32", [idx, end])
+    let safe = k.words("selp.b32", [idx, i, there])
+    let (xv, xq) = (k.real(), k.word())
+    if lists {
+        let one = k.words("mad.lo.s32", [k.words("div.u32", [safe, .Num(most)]), .Num(most), safe])
+        let from = k.reach(base, one, 4)
+        k.load("ld.global.b32", xq, from, 0)
+        k.load("ld.global.f32", xv, from, most * 4)
+        there = k.asks("and.pred", [there, k.asks("setp.ne.s32", [xq, .Num(-1)])])
+    } else {
+        k.load("ld.global.f32", xv, k.reach(base, safe, 4), 0)
+        if offset > 0 { k.op("add.s32", xq, [idx, .Num(offset.to_i64())]) } else { k.op("mov.b32", xq, [idx]) }
+    }
+    let pass = k.asks("and.pred", [there, k.beats(xv, xq, low, low_at)])
+    let bmask = k.word()
+    k.line("vote.sync.ballot.b32 ${bmask.text()}, ${pass.text()}, 0xffffffff")
+    let w_cnt = k.words("popc.b32", [bmask])
+    let in_warp = k.words("popc.b32", [k.words("and.b32", [bmask, lane_mask])])
+    k.only(is_l0, "st.shared.b32 ${spot_text(k.times(warp, 4, stage), 4096)}, ${w_cnt.text()}")
+    k.meet()
+    let (total, w_off) = (k.words("mov.b32", [.Num(0)]), k.words("mov.b32", [.Num(0)]))
+    for w: i64 in 0..8 {
+        let wc = k.word()
+        k.load("ld.shared.b32", wc, stage, 4096 + w * 4)
+        k.op("add.s32", total, [total, wc])
+        let before_me = k.asks("setp.lt.u32", [.Num(w), warp])
+        k.op("add.s32", w_off, [w_off, k.words("selp.b32", [wc, .Num(0), before_me])])
+    }
+    let skip_chunk = k.leap(k.asks("setp.eq.u32", [total, .Num(0)]), false)
+    let slot = k.add(k.add(cnt, w_off), k.add(in_warp, .Num(most)))
+    let slot_at = k.times(slot, 8, stage)
+    k.only(pass, "st.shared.f32 ${spot_text(slot_at, 0)}, ${xv.text()}")
+    k.only(pass, "st.shared.b32 ${spot_text(slot_at, 4)}, ${xq.text()}")
+    k.op("add.s32", cnt, [cnt, total])
+    k.meet()
+    let no_flush = k.leap(k.asks("setp.gt.s32", [cnt, .Num(limit)]), true)
+    let filled = k.add(cnt, .Num(most))
+    let p0 = k.asks("setp.ge.s32", [me, filled])
+    let p1 = k.asks("setp.ge.s32", [k.add(me, .Num(256)), filled])
+    k.only(p0, "st.shared.f32 ${spot_text(init_at, 0)}, ${empty.text()}")
+    k.only(p0, "st.shared.b32 ${spot_text(init_at, 4)}, ${none.text()}")
+    k.only(p1, "st.shared.f32 ${spot_text(init_at, 2048)}, ${empty.text()}")
+    k.only(p1, "st.shared.b32 ${spot_text(init_at, 2052)}, ${none.text()}")
+    k.meet()
+    k.bitonic_512(stage, me)
+    k.op("mov.b32", cnt, [.Num(0)])
+    k.load("ld.shared.f32", low, stage, (most - 1) * 8)
+    k.load("ld.shared.b32", low_at, stage, (most - 1) * 8 + 4)
+    k.meet()
+    k.land(no_flush)
+    k.land(skip_chunk)
+    k.op("add.s32", i, [i, .Num(256)])
+    k.again(scan, k.asks("setp.lt.s32", [i, end]))
+    k.land(scan_done)
+
+    let no_final = k.leap(k.asks("setp.gt.s32", [cnt, .Num(0)]), true)
+    let filled_end = k.add(cnt, .Num(most))
+    let e0 = k.asks("setp.ge.s32", [me, filled_end])
+    let e1 = k.asks("setp.ge.s32", [k.add(me, .Num(256)), filled_end])
+    k.only(e0, "st.shared.f32 ${spot_text(init_at, 0)}, ${empty.text()}")
+    k.only(e0, "st.shared.b32 ${spot_text(init_at, 4)}, ${none.text()}")
+    k.only(e1, "st.shared.f32 ${spot_text(init_at, 2048)}, ${empty.text()}")
+    k.only(e1, "st.shared.b32 ${spot_text(init_at, 2052)}, ${none.text()}")
+    k.meet()
+    k.bitonic_512(stage, me)
+    k.land(no_final)
+
     let over = k.leap(k.asks("setp.lt.s32", [me, .Num(most)]), true)
-    let from = k.times(me, 8, stage)
-    k.load("ld.shared.f32", x, from, 0)
-    k.load("ld.shared.b32", q, from, 4)
-    let blank = k.leap(k.asks("setp.eq.s32", [q, .Num(-1)]), false)
-    k.store("st.global.b32", to, 0, q)
-    k.store("st.global.f32", to, most * 4, x)
-    k.land(blank)
+    let (ov, oq) = (k.real(), k.word())
+    k.load("ld.shared.f32", ov, init_at, 0)
+    k.load("ld.shared.b32", oq, init_at, 4)
+    let to = k.reach(out_base, me, 4)
+    k.store("st.global.b32", to, 0, oq)
+    k.store("st.global.f32", to, most * 4, ov)
     k.land(over)
-    k.done("choosing", threads, threads * best * 12, 2, 0)
+    k.done("choosing", threads, 4128, 2, 0)
 }
 /// Numbers of a vector that one group of `best_program` looks through. gpu.blood's CHUNK.
 pub const BEST_PART: u64 = 4096
