@@ -4,6 +4,10 @@
 
 Speeds here were measured on one RTX 4090 with Muse Glimmer 1.5, each on the build named. They are comparisons of blama with an earlier blama, not with llama.cpp.
 
+## Not released yet
+
+- Building blama now takes Blood 0.0.29. Two lines in the server changed for it. It has not been run on a graphics card.
+
 ## 0.1.5, 30 December 2026
 
 Brings blama closer to llama.cpp's behaviour and builds with Blood 0.0.28. No speeds were measured. **The exact 0.1.5 files have not been run on a graphics card.**

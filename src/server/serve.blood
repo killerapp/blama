@@ -1115,9 +1115,9 @@ pub fn serve_chat(desk: std.sync.Shared<std.sync.Mutex<Desk>>, path: str, model:
     let listener = http.listen(port)?
     defer { std.sys.Net.close(move listener) ?? () }
     std.sys.Net.set_nonblocking(listener, true)?
-    let t = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    let t = http.SocketTransport { listener: listener.borrow() }
     // Long conversations make long requests, and pictures and videos come inside them.
-    let r = http.Reactor.open(http.Config { max_body: 268435456 }, t.listener, 256)?
+    let r = http.Reactor.open(http.Config { max_body: 268435456 }, t.listener.raw_fd(), 256)?
     defer r.close_sockets(t)
     std.sys.Stdio.eprintln("blama: chat API at http://127.0.0.1:$port/v1 (Ctrl-C to stop)")
     let dates = http.DateCache.new()
