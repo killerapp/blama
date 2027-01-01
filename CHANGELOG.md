@@ -6,7 +6,7 @@ Speeds here were measured on one RTX 4090 with Muse Glimmer 1.5, each on the bui
 
 ## Not released yet
 
-- Building blama now takes Blood 0.0.29. Two lines in the server changed for it. It has not been run on a graphics card.
+- Building blama now takes Blood 0.0.30. Two lines in the server changed since 0.0.28. It has not been run on a graphics card.
 
 ## 0.1.5, 30 December 2026
 

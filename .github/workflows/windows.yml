@@ -20,8 +20,8 @@ jobs:
       - name: Install Blood
         run: |
           $ErrorActionPreference = 'Stop'
-          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/v0.0.29/tools/install/install.ps1 -OutFile $env:RUNNER_TEMP\install.ps1
-          & $env:RUNNER_TEMP\install.ps1 -Version 0.0.29
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.ps1 -OutFile $env:RUNNER_TEMP\install.ps1
+          & $env:RUNNER_TEMP\install.ps1 -Version 0.0.30
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
           "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
       - name: Find the C++ build tools

@@ -15,7 +15,7 @@
 ## What makes it hard
 
 - **Models hardly know it.** Blood is newer than most of what they learned from. An agent that writes it from memory mixes in Rust.
-- **It changes.** There is no promise that older code keeps compiling before version 1.0. blama uses 0.0.29.
+- **It changes.** There is no promise that older code keeps compiling before version 1.0. blama uses 0.0.30.
 - **It has bugs.** Its ownership checker still accepts some programs that aren't safe.
 
 ## Before an agent changes blama
@@ -23,7 +23,7 @@
 Paste this:
 
 ```text
-Install Blood 0.0.29 from https://github.com/anomalyco/blood and read skills/blood/SKILL.md at the tag v0.0.29.
+Install Blood 0.0.30 from https://github.com/anomalyco/blood and read skills/blood/SKILL.md at the tag v0.0.30.
 Then read README.md, docs/reference.md, docs/testing.md and the files of blama you are going to change.
 Run `blood pkg fetch` once, and `blood test` after each change.
 Don't run anything on a graphics card without asking me.
@@ -31,7 +31,7 @@ Don't run anything on a graphics card without asking me.
 
 Some traps:
 
-- Read the skill at the tag `v0.0.29`. The newest one describes a newer language.
+- Read the skill at the tag `v0.0.30`. The newest one describes a newer language.
 - `blood test` in the same folder twice at once: the second stops the first. Copy the folder.
 - Some tests take longer than the usual 30 seconds. Use `--timeout 1500` for all of them.
 - A pass on the card made of Blood code doesn't cover the driver. Five of eight ways to do one step passed there and were wrong on a real RTX 4090. So blama checks its programs on the card at every start, and a new one needs a case there too.
