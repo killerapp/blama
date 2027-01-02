@@ -452,21 +452,19 @@ priv fn Ptx.round_block_sub32(mut k: Ptx, v: [Val; 8], is_sub_head: Val, bytes_t
     k.only(is_sub_head, "st.global.f32 ${spot_text(scale_to, 0)}, ${step.text()}")
 }
 
-/// First column of a lane in `Sub32` layout: `s * 32 + q * 4`.
+/// First column of a lane in contiguous `Sub32` layout: `lane * 8`.
 priv fn Ptx.sub32_col(mut k: Ptx, lane: Val) -> Val {
-    k.times(k.words("shr.u32", [lane, .Num(2)]), 32, k.words("shl.b32", [k.words("and.b32", [lane, .Num(3)]), .Num(2)]))
+    k.words("shl.b32", [lane, .Num(3)])
 }
 
-/// Byte offset inside a 256-byte `Sub32` vector block for lane `lane`: `(s/2)*64 + q*16 + (s%2)*8`.
+/// Byte offset inside a 256-byte contiguous `Sub32` vector block for lane `lane`: `lane * 8`.
 priv fn Ptx.sub32_byte(mut k: Ptx, lane: Val) -> Val {
-    let s = k.words("shr.u32", [lane, .Num(2)])
-    let q = k.words("and.b32", [lane, .Num(3)])
-    k.times(k.words("shr.u32", [s, .Num(1)]), 64, k.times(q, 16, k.words("shl.b32", [k.words("and.b32", [s, .Num(1)]), .Num(3)])))
+    k.words("shl.b32", [lane, .Num(3)])
 }
 
-/// Loads `s*32 + q*4..+3` and `s*32 + 16 + q*4..+3` from `at` (optional gate at `+gate` bytes).
+/// Loads 8 contiguous floats from `at` (optional gate at `+gate` bytes).
 priv fn Ptx.lane_of_sub32(mut k: Ptx, at: Val, gate: i64) -> [Val; 8] {
-    let (a, b) = (k.gated4(at, 0, gate), k.gated4(at, 64, gate))
+    let (a, b) = (k.gated4(at, 0, gate), k.gated4(at, 16, gate))
     [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
 }
 
@@ -555,7 +553,7 @@ pub fn Ptx.round_near_sub32(mut k: Ptx, cols: u64, near: Val, nth: Val, vectors:
     let v: [Val; 8] = [.Num(0), .Num(0), .Num(0), .Num(0), .Num(0), .Num(0), .Num(0), .Num(0)]
     for half: u64 in 0..2 {
         let some = [k.real(), k.real(), k.real(), k.real()]
-        k.line("ld.shared.v4.f32 ${braced(some)}, ${spot_text(at, half.to_i64() * 64)}")
+        k.line("ld.shared.v4.f32 ${braced(some)}, ${spot_text(at, half.to_i64() * 16)}")
         for e in 0..4 { v[half * 4 + e] = some[e] }
     }
     let on = k.times(nth, blocks, block)
@@ -613,21 +611,20 @@ pub fn split_q8_0_program(pair: Option<(u64, u64)> = .None) -> Program {
         k.store("st.global.b32", to_s, half * 8 + 4, sc_word)
     }
     let to_w = k.reach(weights, on, 256)
-    for chunk: i64 in 0..4 {
-        for q: i64 in 0..4 {
+    for s: i64 in 0..8 {
+        for part: i64 in 0..2 {
             let ws: [Val; 4] = [.Num(0), .Num(0), .Num(0), .Num(0)]
-            for h: u64 in 0..4 {
-                let s = chunk * 2 + (h / 2).to_i64()
-                let off = s * 34 + 2 + (h % 2).to_i64() * 16 + q * 4
+            for w: u64 in 0..4 {
+                let off = s * 34 + 2 + part * 16 + w.to_i64() * 4
                 let (lo, hi) = (k.half(), k.half())
                 k.load("ld.global.b16", lo, at, off)
                 k.load("ld.global.b16", hi, at, off + 2)
                 let (wlo, whi) = (k.word(), k.word())
                 k.op("cvt.u32.u16", wlo, [lo])
                 k.op("cvt.u32.u16", whi, [hi])
-                ws[h] = k.words("bfi.b32", [whi, wlo, .Num(16), .Num(16)])
+                ws[w] = k.words("bfi.b32", [whi, wlo, .Num(16), .Num(16)])
             }
-            k.line("st.global.v4.b32 ${spot_text(to_w, chunk * 64 + q * 16)}, ${braced(ws)}")
+            k.line("st.global.v4.b32 ${spot_text(to_w, s * 32 + part * 16)}, ${braced(ws)}")
         }
     }
     k.mark("done")

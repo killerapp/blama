@@ -47,8 +47,8 @@ pub fn Bytes8.wide(r: Bytes8) -> u64 { match r { .Blocks(_) => 8, .Token => 4, .
 pub fn place_of(c: u64) -> u64 { c / 128 * 128 + c / 64 % 2 * 64 + c % 32 / 16 * 32 + c % 16 / 4 * 8 + c / 32 % 2 * 4 + c % 4 }
 
 /// Where the byte for column `c` (0..255) of a block is in `vectors` under `Bytes8.Sub32`:
-/// lane-aligned so one `ld.v4.b32` at `chunk * 64 + q * 16` delivers four 16-col sub-blocks in MMA operand order.
-pub fn sub32_place(c: u64) -> u64 { c / 64 * 64 + c % 16 / 4 * 16 + c % 64 / 16 * 4 + c % 4 }
+/// identity contiguous row-major so `ldmatrix.m8n8.x4` can load both `A` and `B` directly from shared memory.
+pub fn sub32_place(c: u64) -> u64 { c }
 
 /// What a group makes: `down` times `across` warps, each 16 * `tall` rows by 8 * `wide` vectors.
 @derive(Copy, Eq)

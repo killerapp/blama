@@ -41,6 +41,26 @@ priv fn Ptx.ld_f16_f32(mut k: Ptx, base: Val, off: i64) -> Val {
     f
 }
 
+/// Transposes a 4×4 matrix of 32-bit words held across lanes `q = lane & 3` (each lane holds 4 contiguous words).
+/// Maps coalesced contiguous global `ld.v4.b32` loads into `mma.m16n8k32` / `mma.m16n8k16` operand order.
+priv fn Ptx.transpose4(mut k: Ptx, v: [Val; 4], odd: Val, hi: Val) -> [Val; 4] {
+    let x0 = k.words("selp.b32", [v[0], v[1], odd])
+    let x1 = k.words("selp.b32", [v[2], v[3], odd])
+    let (y0, y1) = (k.word(), k.word())
+    k.op("shfl.sync.bfly.b32", y0, [x0, .Num(1), .Num(31), .Num(-1)])
+    k.op("shfl.sync.bfly.b32", y1, [x1, .Num(1), .Num(31), .Num(-1)])
+    let t0 = k.words("selp.b32", [y0, v[0], odd])
+    let t1 = k.words("selp.b32", [v[1], y0, odd])
+    let t2 = k.words("selp.b32", [y1, v[2], odd])
+    let t3 = k.words("selp.b32", [v[3], y1, odd])
+    let c0 = k.words("selp.b32", [t0, t2, hi])
+    let c1 = k.words("selp.b32", [t1, t3, hi])
+    let (d0, d1) = (k.word(), k.word())
+    k.op("shfl.sync.bfly.b32", d0, [c0, .Num(2), .Num(31), .Num(-1)])
+    k.op("shfl.sync.bfly.b32", d1, [c1, .Num(2), .Num(31), .Num(-1)])
+    [k.words("selp.b32", [d0, t0, hi]), k.words("selp.b32", [d1, t1, hi]), k.words("selp.b32", [t2, d0, hi]), k.words("selp.b32", [t3, d1, hi])]
+}
+
 // ---- Few-vector (GEMV / DFlash2 verify) kernels ----
 
 priv struct HeldQ8 { a: [[[Val; 4]; 2]; 2], a_sc: [[Val; 2]; 2], b: Vec<[[Val; 4]; 2]>, b_sc: Vec<[Val; 2]> }
@@ -48,7 +68,7 @@ priv struct HeldQ8 { a: [[[Val; 4]; 2]; 2], a_sc: [[Val; 2]; 2], b: Vec<[[Val; 4
 priv struct FewQ8 {
     k: Ptx, s: Sheet, halves: i64
     a: Val, scales: Val, b: Val, about: Val
-    f: Vec<[Val; 4]>, first: Val
+    f: Vec<[Val; 4]>, first: Val, odd: Val, hi: Val, z0: Val
 }
 
 priv fn FewQ8.load(mut r: FewQ8, hb: Val) -> HeldQ8 {
@@ -88,22 +108,27 @@ priv fn FewQ8.load(mut r: FewQ8, hb: Val) -> HeldQ8 {
 priv fn FewQ8.sum(mut r: FewQ8, h: HeldQ8) {
     let acc: Vec<[Val; 4]> = []
     for _n in 0..r.s.wide { acc.push([r.k.word(), r.k.word(), r.k.word(), r.k.word()]) }
-    for sub: u64 in 0..4 {
-        let ch = sub / 2
-        let p = (sub % 2) * 2
-        let s0 = r.k.words("bfe.u32", [h.a_sc[0][1], .Num((sub * 8).to_i64()), .Num(8)])
-        let s1 = r.k.words("bfe.u32", [h.a_sc[1][1], .Num((sub * 8).to_i64()), .Num(8)])
-        let scs = [s0, s1]
-        let am = [h.a[0][ch][p], h.a[1][ch][p], h.a[0][ch][p + 1], h.a[1][ch][p + 1]]
-        for n in 0..r.s.wide {
-            let tmp = [r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)])]
-            let bm = [h.b[n][ch][p], h.b[n][ch][p + 1]]
-            r.k.tensor(tmp, am, bm, tmp)
-            for row: u64 in 0..2 { for v: u64 in 0..2 {
-                let idx = row * 2 + v
-                if sub == 0 { r.k.op("mul.lo.s32", acc[n][idx], [tmp[idx], scs[row]]) }
-                else { r.k.op("mad.lo.s32", acc[n][idx], [tmp[idx], scs[row], acc[n][idx]]) }
-            } }
+    for ch: u64 in 0..2 {
+        let a0 = r.k.transpose4(h.a[0][ch], r.odd, r.hi)
+        let a1 = r.k.transpose4(h.a[1][ch], r.odd, r.hi)
+        let bn: Vec<[Val; 4]> = []
+        for n in 0..r.s.wide { bn.push(r.k.transpose4(h.b[n][ch], r.odd, r.hi)) }
+        for p: u64 in 0..2 {
+            let sub = ch * 2 + p
+            let s0 = r.k.words("bfe.u32", [h.a_sc[0][1], .Num((sub * 8).to_i64()), .Num(8)])
+            let s1 = r.k.words("bfe.u32", [h.a_sc[1][1], .Num((sub * 8).to_i64()), .Num(8)])
+            let scs = [s0, s1]
+            let am = [a0[p * 2], a1[p * 2], a0[p * 2 + 1], a1[p * 2 + 1]]
+            for n in 0..r.s.wide {
+                let tmp = four(mut r.k)
+                let bm = [bn[n][p * 2], bn[n][p * 2 + 1]]
+                r.k.tensor(tmp, am, bm, [r.z0, r.z0, r.z0, r.z0])
+                for row: u64 in 0..2 { for v: u64 in 0..2 {
+                    let idx = row * 2 + v
+                    if sub == 0 { r.k.op("mul.lo.s32", acc[n][idx], [tmp[idx], scs[row]]) }
+                    else { r.k.op("mad.lo.s32", acc[n][idx], [tmp[idx], scs[row], acc[n][idx]]) }
+                } }
+            }
         }
     }
     let (d0, d1) = (r.k.real(), r.k.real())
@@ -155,7 +180,10 @@ pub fn few_q8_0_program(cols: u64, s: Sheet, pairs: Pairs = .None) -> Program {
     let at_bs = k.reach(about, nth, halves * 16)
     let f: Vec<[Val; 4]> = []
     for _n in 0..s.wide { f.push([k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)])]) }
-    let r = FewQ8 { s, halves, a, scales: at_s, b, about: at_bs, f, first: k.asks("setp.eq.u32", [g, .Num(0)]), k }
+    let odd = k.asks("setp.ne.u32", [k.words("and.b32", [q, .Num(1)]), .Num(0)])
+    let hi = k.asks("setp.ne.u32", [k.words("and.b32", [q, .Num(2)]), .Num(0)])
+    let z0 = k.words("mov.b32", [.Num(0)])
+    let r = FewQ8 { s, halves, a, scales: at_s, b, about: at_bs, f, first: k.asks("setp.eq.u32", [g, .Num(0)]), odd, hi, z0, k }
     let hb = r.k.words("mov.b32", [part])
     let past = r.k.asks("setp.ge.u32", [hb, .Num(halves)])
     if halves < parts { r.k.only(past, "bra summed") }
@@ -187,7 +215,7 @@ priv struct HeldQ6 { ql: [[Val; 4]; 2], qh: [[Val; 2]; 2], sc: [[Val; 2]; 2], d:
 priv struct FewQ6 {
     k: Ptx, s: Sheet, halves: i64
     ql: Val, qh: Val, sc: Val, d: Val, b: Val, about: Val
-    f: Vec<[Val; 4]>, first: Val
+    f: Vec<[Val; 4]>, first: Val, z0: Val
 }
 
 priv fn FewQ6.load(mut r: FewQ6, hb: Val) -> HeldQ6 {
@@ -211,12 +239,12 @@ priv fn FewQ6.load(mut r: FewQ6, hb: Val) -> HeldQ6 {
     let (b, b_sc): (Vec<[[Val; 4]; 2]>, Vec<[Val; 2]>) = ([], [])
     for n in 0..r.s.wide {
         let bn = [four(mut r.k), four(mut r.k)]
-        for ch: u64 in 0..2 {
-            let what = "ld.global.nc.v4.b32 ${braced(bn[ch])}, ${spot_text(at_b, n.to_i64() * 1024 * r.halves + ch.to_i64() * 64)}"
-            if !r.s.lone { r.k.line(what); continue }
-            for e in bn[ch] { r.k.op("mov.b32", e, [.Num(0)]) }
-            r.k.only(r.first, what)
-        }
+        for ch: u64 in 0..2 { for e: u64 in 0..4 {
+            let off = n.to_i64() * 1024 * r.halves + ch.to_i64() * 64 + e.to_i64() * 16
+            if !r.s.lone { r.k.load("ld.global.nc.b32", bn[ch][e], at_b, off); continue }
+            r.k.op("mov.b32", bn[ch][e], [.Num(0)])
+            r.k.only(r.first, "ld.global.nc.b32 ${bn[ch][e].text()}, ${spot_text(at_b, off)}")
+        } }
         b.push(bn)
         let bs = [r.k.real(), r.k.real()]
         for v: u64 in 0..2 {
@@ -241,8 +269,8 @@ priv fn FewQ6.sum(mut r: FewQ6, h: HeldQ6) {
                 let sc1 = r.k.words("bfe.s32", [h.sc[1][ch], .Num((hi * 8).to_i64()), .Num(8)])
                 let scs = [sc0, sc1]
                 for n in 0..r.s.wide {
-                    let tmp = [r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)])]
-                    r.k.tensor_k16(tmp, [a0, a1], h.b[n][ch][hi], tmp)
+                    let tmp = four(mut r.k)
+                    r.k.tensor_k16(tmp, [a0, a1], h.b[n][ch][hi], [r.z0, r.z0, r.z0, r.z0])
                     for row: u64 in 0..2 { for v: u64 in 0..2 {
                         let idx = row * 2 + v
                         if hh == 0 { r.k.op("mul.lo.s32", acc[n][idx], [tmp[idx], scs[row]]) }
@@ -302,11 +330,12 @@ pub fn few_q6_k_program(cols: u64, s: Sheet, pairs: Pairs = .None) -> Program {
     let d = k.reach(d_base, row, blocks * 2)
     let tile = k.times(gx, s.wide.to_i64() * 8, .Num(0))
     let nth = k.times(q, 2, tile)
-    let b = k.reach(k.reach(vectors, k.add(tile, g), halves * 128), q, 16)
+    let b = k.reach(k.reach(vectors, k.add(tile, g), halves * 128), q, 4)
     let at_bs = k.reach(about, nth, halves * 16)
     let f: Vec<[Val; 4]> = []
     for _n in 0..s.wide { f.push([k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)])]) }
-    let r = FewQ6 { s, halves, ql, qh, sc, d, b, about: at_bs, f, first: k.asks("setp.eq.u32", [g, .Num(0)]), k }
+    let z0 = k.words("mov.b32", [.Num(0)])
+    let r = FewQ6 { s, halves, ql, qh, sc, d, b, about: at_bs, f, first: k.asks("setp.eq.u32", [g, .Num(0)]), z0, k }
     let hb = r.k.words("mov.b32", [part])
     let past = r.k.asks("setp.ge.u32", [hb, .Num(halves)])
     if halves < parts { r.k.only(past, "bra summed") }
@@ -388,59 +417,106 @@ priv fn read_high_store(mut k: Ptx, t: Group, f: Vec<[Val; 4]>, out: Val, rows: 
 }
 
 priv struct ReadQ8 {
-    k: Ptx, t: Group, halves: i64, a_sz: i64, a_sc_sz: i64, b_sz: i64, b_sc_sz: i64, copies_a: i64, copies_b: i64, threads: i64
-    weights: Val, scales: Val, vectors: Val, about: Val
+    k: Ptx, t: Group, halves: i64, a_sz: i64, a_sc_sz: i64, b_sz: i64, copies_a: i64, copies_b: i64, threads: i64
+    weights: Val, scales: Val, vectors: Val, about: Val, stage: Val, z0: Val
     from_a: Val, to_a: Val, from_a_sc: Val, to_a_sc: Val, is_a_sc: Val
     from_b: Val, to_b: Val, from_b_sc: Val, to_b_sc: Val, is_b_sc: Val
-    row_a_near: Val, a_sc_near: Val, row_b_near: Val, b_sc_near: Val, q: Val, odd: Val
+    a_sc_near: Val, b_sc_near: Val, ldm_a_off: Val, ldm_b_off: Val
     f: Vec<[Val; 4]>
 }
-priv fn ReadQ8.fetch_stage(mut r: ReadQ8, hb_val: Val, half_off: i64) {
-    for i in 0..r.copies_a {
-        let on = r.k.add(r.k.times(hb_val, 128, r.from_a), .Num(i * (r.threads / 8) * r.halves * 128))
-        r.k.fetch16(r.to_a, half_off + i * (r.threads / 8) * 128, r.k.reach(r.weights, on, 1), 0)
+priv fn ReadQ8.emit_cp(mut r: ReadQ8, kind: u64, idx: i64, hb_val: Val, half_off: i64) {
+    if kind == 0 {
+        let on = r.k.add(r.k.times(hb_val, 128, r.from_a), .Num(idx * (r.threads / 8) * r.halves * 128))
+        r.k.fetch16(r.to_a, half_off + idx * (r.threads / 8) * 128, r.k.reach(r.weights, on, 1), 0)
+    } else if kind == 1 {
+        let on = r.k.add(r.k.times(hb_val, 128, r.from_b), .Num(idx * (r.threads / 8) * r.halves * 128))
+        r.k.fetch16(r.to_b, half_off + r.a_sz + r.a_sc_sz + idx * (r.threads / 8) * 128, r.k.reach(r.vectors, on, 1), 0)
+    } else {
+        let s_from = r.k.reach(r.scales, r.k.times(hb_val, 8, r.from_a_sc), 1)
+        r.k.only(r.is_a_sc, "cp.async.ca.shared.global ${spot_text(r.to_a_sc, half_off + r.a_sz)}, ${spot_text(s_from, 0)}, 8")
+        let bs_from = r.k.reach(r.about, r.k.times(hb_val, 16, r.from_b_sc), 1)
+        r.k.only(r.is_b_sc, "cp.async.ca.shared.global ${spot_text(r.to_b_sc, half_off + r.a_sz + r.a_sc_sz + r.b_sz)}, ${spot_text(bs_from, 0)}, 4")
     }
-    let s_from = r.k.reach(r.scales, r.k.times(hb_val, 8, r.from_a_sc), 1)
-    r.k.only(r.is_a_sc, "cp.async.ca.shared.global ${spot_text(r.to_a_sc, half_off + r.a_sz)}, ${spot_text(s_from, 0)}, 8")
-    for i in 0..r.copies_b {
-        let on = r.k.add(r.k.times(hb_val, 128, r.from_b), .Num(i * (r.threads / 8) * r.halves * 128))
-        r.k.fetch16(r.to_b, half_off + r.a_sz + r.a_sc_sz + i * (r.threads / 8) * 128, r.k.reach(r.vectors, on, 1), 0)
-    }
-    let bs_from = r.k.reach(r.about, r.k.times(hb_val, 16, r.from_b_sc), 1)
-    r.k.only(r.is_b_sc, "cp.async.ca.shared.global ${spot_text(r.to_b_sc, half_off + r.a_sz + r.a_sc_sz + r.b_sz)}, ${spot_text(bs_from, 0)}, 4")
+}
+priv fn ReadQ8.fetch_all(mut r: ReadQ8, hb_val: Val, half_off: i64) {
+    for i in 0..r.copies_a { r.emit_cp(0, i, hb_val, half_off) }
+    for i in 0..r.copies_b { r.emit_cp(1, i, hb_val, half_off) }
+    r.emit_cp(2, 0, hb_val, half_off)
     r.k.line("cp.async.commit_group")
 }
-priv fn ReadQ8.compute(mut r: ReadQ8, half_off: i64) {
+priv fn ReadQ8.load_ab(mut r: ReadQ8, half_off: i64, m: u64, a_addr: Val, b_addr: Val) -> ([Val; 4], Vec<[Val; 4]>) {
+    let am = four(mut r.k)
+    r.k.tiles(am, a_addr, half_off + m.to_i64() * 2048, false)
+    let bs: Vec<[Val; 4]> = []
+    for n2_i in 0..r.t.wide / 2 {
+        let bm = four(mut r.k)
+        r.k.tiles(bm, b_addr, half_off + r.a_sz + r.a_sc_sz + n2_i.to_i64() * 2048, false)
+        bs.push(bm)
+    }
+    (am, bs)
+}
+priv fn ReadQ8.compute(mut r: ReadQ8, half_off: i64, nxt: Option<(Val, i64)>) {
     let bs_base = half_off + r.a_sz + r.a_sc_sz + r.b_sz
+    let a_addrs: Vec<Val> = []
+    let b_addrs: Vec<Val> = []
+    for sub: u64 in 0..4 {
+        let ao = if sub == 0 { r.ldm_a_off } else { r.k.words("xor.b32", [r.ldm_a_off, .Num((sub * 32).to_i64())]) }
+        let bo = if sub == 0 { r.ldm_b_off } else { r.k.words("xor.b32", [r.ldm_b_off, .Num((sub * 32).to_i64())]) }
+        a_addrs.push(r.k.words("add.s32", [r.stage, ao]))
+        b_addrs.push(r.k.words("add.s32", [r.stage, bo]))
+    }
+    let cp_ops: Vec<(u64, i64)> = []
+    let (nxt_hb, nxt_off): (Val, i64) = (.Num(0), 0)
+    if nxt is .Some((nh, no)) {
+        nxt_hb = nh
+        nxt_off = no
+        for i in 0..r.copies_a { cp_ops.push((0, i)) }
+        for i in 0..r.copies_b { cp_ops.push((1, i)) }
+        cp_ops.push((2, 0))
+    }
+    let cp_slots = (r.t.tall * 2).to_i64()
+    let cp_len = cp_ops.len().to_i64()
+    let per_slot: i64 = if cp_len > 0 { (cp_len + cp_slots - 1) / cp_slots } else { 0 }
+    let cp_i: i64 = 0
     for m in 0..r.t.tall {
         let acc: Vec<[Val; 4]> = []
         for _n in 0..r.t.wide { acc.push([r.k.word(), r.k.word(), r.k.word(), r.k.word()]) }
         let (sc0, sc1) = (r.k.word(), r.k.word())
         r.k.load("ld.shared.b32", sc0, r.a_sc_near, half_off + r.a_sz + m.to_i64() * 128 + 4)
         r.k.load("ld.shared.b32", sc1, r.a_sc_near, half_off + r.a_sz + m.to_i64() * 128 + 68)
-        for ch: u64 in 0..2 {
-            let part_off = r.k.times(r.k.words("xor.b32", [r.k.add(r.q, .Num((ch * 4).to_i64())), r.odd]), 16, .Num(0))
-            let a_near = r.k.words("add.s32", [r.row_a_near, part_off])
-            let b_near = r.k.words("add.s32", [r.row_b_near, part_off])
-            let (a0, a1) = (four(mut r.k), four(mut r.k))
-            r.k.near16(a0, a_near, half_off + m.to_i64() * 2048)
-            r.k.near16(a1, a_near, half_off + m.to_i64() * 2048 + 1024)
-            for p: u64 in 0..2 {
-                let sub = ch * 2 + p
-                let scs = [r.k.words("bfe.u32", [sc0, .Num((sub * 8).to_i64()), .Num(8)]), r.k.words("bfe.u32", [sc1, .Num((sub * 8).to_i64()), .Num(8)])]
-                let am = [a0[p * 2], a1[p * 2], a0[p * 2 + 1], a1[p * 2 + 1]]
-                let first_k = ch == 0 && p == 0
-                for n in 0..r.t.wide {
-                    let bv = [r.k.word(), r.k.word()]
-                    r.k.line("ld.shared.v2.b32 ${braced(bv)}, ${spot_text(b_near, half_off + r.a_sz + r.a_sc_sz + n.to_i64() * 1024 + (p * 8).to_i64())}")
-                    let tmp = [r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)])]
-                    r.k.tensor(tmp, am, bv, tmp)
-                    for rr: u64 in 0..2 { for vv: u64 in 0..2 {
-                        let idx = rr * 2 + vv
-                        if first_k { r.k.op("mul.lo.s32", acc[n][idx], [tmp[idx], scs[rr]]) }
-                        else { r.k.op("mad.lo.s32", acc[n][idx], [tmp[idx], scs[rr], acc[n][idx]]) }
-                    } }
+        let (cur_a, cur_b) = r.load_ab(half_off, m, a_addrs[0], b_addrs[0])
+        for sub: u64 in 0..4 {
+            let (am, bs) = (cur_a, cur_b.clone())
+            if sub + 1 < 4 {
+                let nw = r.load_ab(half_off, m, a_addrs[sub + 1], b_addrs[sub + 1])
+                cur_a = nw.0
+                cur_b = nw.1
+            }
+            for _p in 0..per_slot {
+                if cp_i >= cp_len { break }
+                r.emit_cp(cp_ops[cp_i.to_u64()].0, cp_ops[cp_i.to_u64()].1, nxt_hb, nxt_off)
+                cp_i += 1
+            }
+            if cp_len > 0 && cp_i == cp_len {
+                r.k.line("cp.async.commit_group")
+                cp_i += 1
+            }
+            let scs = [r.k.words("bfe.u32", [sc0, .Num((sub * 8).to_i64()), .Num(8)]), r.k.words("bfe.u32", [sc1, .Num((sub * 8).to_i64()), .Num(8)])]
+            let tmps: Vec<[Val; 4]> = []
+            for n2_i in 0..r.t.wide / 2 {
+                let bm = bs[n2_i]
+                for j: u64 in 0..2 {
+                    let tmp = four(mut r.k)
+                    r.k.tensor(tmp, am, [bm[j * 2], bm[j * 2 + 1]], [r.z0, r.z0, r.z0, r.z0])
+                    tmps.push(tmp)
                 }
+            }
+            for nn in 0..r.t.wide {
+                for rr: u64 in 0..2 { for vv: u64 in 0..2 {
+                    let idx = rr * 2 + vv
+                    if sub == 0 { r.k.op("mul.lo.s32", acc[nn][idx], [tmps[nn][idx], scs[rr]]) }
+                    else { r.k.op("mad.lo.s32", acc[nn][idx], [tmps[nn][idx], scs[rr], acc[nn][idx]]) }
+                } }
             }
         }
         let (d0, d1) = (r.k.real(), r.k.real())
@@ -461,16 +537,23 @@ priv fn ReadQ8.compute(mut r: ReadQ8, half_off: i64) {
             } }
         }
     }
+    while cp_i < cp_len {
+        r.emit_cp(cp_ops[cp_i.to_u64()].0, cp_ops[cp_i.to_u64()].1, nxt_hb, nxt_off)
+        cp_i += 1
+    }
+    if cp_len > 0 && cp_i == cp_len { r.k.line("cp.async.commit_group") }
 }
 
-/// Native `Q8_0` many-vector weight step (`k = 128` double-buffered `cp.async`, `Bytes8.Sub32`).
+/// Native `Q8_0` many-vector weight step (`k = 128` 1-barrier double-buffered `cp.async`, `ldmatrix.m8n8.x4`,
+/// early-interleaved `cp.async`, `preload(sub+1)`, `splitMMA`, contiguous `Bytes8.Sub32`).
 /// Same launch signature as `read_program`.
 pub fn read_q8_0_program(cols: u64, t: Group, pairs: Pairs = .None) -> Program {
-    assert cols % 256 == 0 && cols > 0
-    let k = Ptx.new()
     let threads = t.threads().to_i64()
-    let halves = (cols / 128).to_i64()
     let (tall, wide) = (t.rows().to_i64(), t.vectors().to_i64())
+    assert cols % 256 == 0 && cols > 0 && t.wide % 2 == 0 && (pairs != .Gated || (t.tall >= 2 && t.tall % 2 == 0))
+    assert tall <= threads && wide <= threads && (tall * 8) % threads == 0 && (wide * 8) % threads == 0
+    let k = Ptx.new()
+    let halves = (cols / 128).to_i64()
     let a_sz = tall * 128
     let a_sc_sz = tall * 8
     let b_sz = wide * 128
@@ -479,19 +562,20 @@ pub fn read_q8_0_program(cols: u64, t: Group, pairs: Pairs = .None) -> Program {
     let (weights, scales, vectors, about, out) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(6))
     let (rows, from, to, count) = (k.count(7), k.count(8), k.count(9), k.count(10))
     let (me, gx, gy, stage) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"), k.stage())
+    let z0 = k.words("mov.b32", [.Num(0)])
     let row_want = k.times(gy, tall, from)
     let row = k.words("min.u32", [row_want, k.words("sub.s32", [to, .Num(tall)])])
     let vec_want = k.times(gx, wide, .Num(0))
     let vec = k.words("max.s32", [k.words("min.s32", [vec_want, k.words("sub.s32", [count, .Num(wide)])]), .Num(0)])
     let (row_a, part_a) = (k.words("shr.u32", [me, .Num(3)]), k.words("and.b32", [me, .Num(7)]))
     let from_a = k.times(k.add(row, row_a), halves * 128, k.words("shl.b32", [part_a, .Num(4)]))
-    let to_a = k.times(row_a, 128, k.times(k.words("xor.b32", [part_a, k.words("shl.b32", [k.words("and.b32", [row_a, .Num(1)]), .Num(2)])]), 16, stage))
+    let to_a = k.times(row_a, 128, k.times(k.words("xor.b32", [part_a, k.words("and.b32", [row_a, .Num(7)])]), 16, stage))
     let is_a_sc = k.asks("setp.lt.u32", [me, .Num(tall)])
     let from_a_sc = k.times(k.add(row, me), halves * 8, .Num(0))
     let to_a_sc = k.times(me, 8, stage)
     let (row_b, part_b) = (k.words("shr.u32", [me, .Num(3)]), k.words("and.b32", [me, .Num(7)]))
     let from_b = k.times(k.add(vec, row_b), halves * 128, k.words("shl.b32", [part_b, .Num(4)]))
-    let to_b = k.times(row_b, 128, k.times(k.words("xor.b32", [part_b, k.words("shl.b32", [k.words("and.b32", [row_b, .Num(1)]), .Num(2)])]), 16, stage))
+    let to_b = k.times(row_b, 128, k.times(k.words("xor.b32", [part_b, k.words("and.b32", [row_b, .Num(7)])]), 16, stage))
     let is_b_sc = k.asks("setp.lt.u32", [me, .Num(wide)])
     let from_b_sc = k.times(k.add(vec, me), halves * 16, .Num(0))
     let to_b_sc = k.times(me, 4, stage)
@@ -499,77 +583,85 @@ pub fn read_q8_0_program(cols: u64, t: Group, pairs: Pairs = .None) -> Program {
     let across = k.words("and.b32", [warp, .Num(t.across.to_i64() - 1)])
     let down = k.words("div.u32", [warp, .Num(t.across.to_i64())])
     let (g, q) = (k.words("shr.u32", [lane, .Num(2)]), k.words("and.b32", [lane, .Num(3)]))
-    let odd = k.words("shl.b32", [k.words("and.b32", [g, .Num(1)]), .Num(2)])
     let my_row = k.times(down, t.tall.to_i64() * 16, g)
     let my_vec = k.times(across, t.wide.to_i64() * 8, k.words("shl.b32", [q, .Num(1)]))
+    // Relative offsets (without `stage`) so XOR by `sub * 32` stays 128B-bank-conflict-free for any stage alignment.
+    let ldm_a_row = k.add(k.times(down, t.tall.to_i64() * 16, .Num(0)), k.words("and.b32", [lane, .Num(15)]))
+    let ldm_a_c16 = k.words("shr.u32", [lane, .Num(4)])
+    let ldm_a_off = k.times(ldm_a_row, 128, k.words("shl.b32", [k.words("xor.b32", [ldm_a_c16, k.words("and.b32", [ldm_a_row, .Num(7)])]), .Num(4)]))
+    let ldm_b_vec = k.add(k.times(across, t.wide.to_i64() * 8, .Num(0)), k.add(k.words("and.b32", [lane, .Num(7)]), k.words("and.b32", [k.words("shr.u32", [lane, .Num(1)]), .Num(8)])))
+    let ldm_b_c16 = k.words("and.b32", [k.words("shr.u32", [lane, .Num(3)]), .Num(1)])
+    let ldm_b_off = k.times(ldm_b_vec, 128, k.words("shl.b32", [k.words("xor.b32", [ldm_b_c16, k.words("and.b32", [ldm_b_vec, .Num(7)])]), .Num(4)]))
     let f: Vec<[Val; 4]> = []
     for _i in 0..t.tall * t.wide { f.push([k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)])]) }
-    let row_a_near = k.times(my_row, 128, stage)
     let a_sc_near = k.times(my_row, 8, stage)
-    let row_b_near = k.times(k.times(across, t.wide.to_i64() * 8, g), 128, stage)
     let b_sc_near = k.times(my_vec, 4, stage)
     let r = ReadQ8 {
-        k, t, halves, a_sz, a_sc_sz, b_sz, b_sc_sz, copies_a: tall * 8 / threads, copies_b: wide * 8 / threads, threads,
-        weights, scales, vectors, about, from_a, to_a, from_a_sc, to_a_sc, is_a_sc, from_b, to_b, from_b_sc, to_b_sc, is_b_sc,
-        row_a_near, a_sc_near, row_b_near, b_sc_near,
-        q, odd, f,
+        k, t, halves, a_sz, a_sc_sz, b_sz, copies_a: tall * 8 / threads, copies_b: wide * 8 / threads, threads,
+        weights, scales, vectors, about, stage, z0, from_a, to_a, from_a_sc, to_a_sc, is_a_sc, from_b, to_b, from_b_sc, to_b_sc, is_b_sc,
+        a_sc_near, b_sc_near, ldm_a_off, ldm_b_off, f,
     }
-    r.fetch_stage(.Num(0), 0)
-    r.fetch_stage(.Num(1), stage_sz)
-    let hb = r.k.words("mov.u32", [.Num(0)])
-    if halves > 2 {
-        let turn = r.k.label()
-        r.k.line("cp.async.wait_group 1")
-        r.k.meet()
-        r.compute(0)
-        r.k.meet()
-        let more = r.k.asks("setp.lt.u32", [r.k.add(hb, .Num(2)), .Num(halves)])
-        r.k.line("@!${more.text()} bra last_q8")
-        r.fetch_stage(r.k.add(hb, .Num(2)), 0)
-        r.k.line("cp.async.wait_group 1")
-        r.k.meet()
-        r.compute(stage_sz)
-        r.k.meet()
-        r.fetch_stage(r.k.add(hb, .Num(3)), stage_sz)
-        r.k.op("add.s32", hb, [hb, .Num(2)])
-        r.k.line("bra again$turn")
-        r.k.mark("last_q8")
-    } else {
-        r.k.line("cp.async.wait_group 1")
-        r.k.meet()
-        r.compute(0)
-    }
+    r.fetch_all(.Num(0), 0)
     r.k.line("cp.async.wait_group 0")
     r.k.meet()
-    r.compute(stage_sz)
+    let hb = r.k.words("mov.u32", [.Num(0)])
+    let turn = r.k.label()
+    r.compute(0, .Some((r.k.add(hb, .Num(1)), stage_sz)))
+    r.k.line("cp.async.wait_group 0")
+    r.k.meet()
+    let more = r.k.asks("setp.lt.u32", [r.k.add(hb, .Num(2)), .Num(halves)])
+    r.k.line("@!${more.text()} bra last_q8")
+    r.compute(stage_sz, .Some((r.k.add(hb, .Num(2)), 0)))
+    r.k.op("add.s32", hb, [hb, .Num(2)])
+    r.k.line("cp.async.wait_group 0")
+    r.k.meet()
+    r.k.line("bra again$turn")
+    r.k.mark("last_q8")
+    r.compute(stage_sz, .None)
     read_high_store(mut r.k, r.t, r.f, out, rows, count, row, row_want, my_row, vec, vec_want, my_vec, pairs)
     move r.k.done("reading Q8_0 $cols columns", t.threads(), (2 * stage_sz).to_u64(), 7, 4)
 }
 
 priv struct ReadQ6 {
     k: Ptx, t: Group, blocks: i64, halves: i64, ql_sz: i64, qh_sz: i64, sc_sz: i64, b_sz: i64, copies_ql: i64, copies_b: i64, threads: i64
-    weights: Val, qh_base: Val, scales: Val, d_row: Val, vectors: Val, about: Val
+    weights: Val, qh_base: Val, scales: Val, d_row: Val, vectors: Val, about: Val, stage: Val, z0: Val
     from_ql: Val, to_ql: Val, from_qh: Val, to_qh: Val, is_qh: Val, from_sc: Val, to_sc: Val, is_sc: Val
     from_b: Val, to_b: Val, from_b_sc: Val, to_b_sc: Val, is_b_sc: Val
-    ql_near: Val, qh_near: Val, sc_near: Val, row_b_near: Val, b_sc_near: Val, q: Val, odd: Val
+    ql_near: Val, qh_near: Val, sc_near: Val, ldm_b_off: Val, b_sc_near: Val
     f: Vec<[Val; 4]>
 }
-priv fn ReadQ6.fetch_stage(mut r: ReadQ6, hb_val: Val, half_off: i64) {
-    for i in 0..r.copies_ql {
-        let on = r.k.add(r.k.times(hb_val, 64, r.from_ql), .Num(i * (r.threads / 4) * r.halves * 64))
-        r.k.fetch16(r.to_ql, half_off + i * (r.threads / 4) * 64, r.k.reach(r.weights, on, 1), 0)
+priv fn ReadQ6.emit_cp(mut r: ReadQ6, kind: u64, idx: i64, hb_val: Val, half_off: i64) {
+    if kind == 0 {
+        let on = r.k.add(r.k.times(hb_val, 64, r.from_ql), .Num(idx * (r.threads / 4) * r.halves * 64))
+        r.k.fetch16(r.to_ql, half_off + idx * (r.threads / 4) * 64, r.k.reach(r.weights, on, 1), 0)
+    } else if kind == 1 {
+        let qh_from = r.k.reach(r.qh_base, r.k.times(hb_val, 32, r.from_qh), 1)
+        r.k.only(r.is_qh, "cp.async.cg.shared.global ${spot_text(r.to_qh, half_off + r.ql_sz)}, ${spot_text(qh_from, 0)}, 16")
+    } else if kind == 2 {
+        let on = r.k.add(r.k.times(hb_val, 128, r.from_b), .Num(idx * (r.threads / 8) * r.halves * 128))
+        r.k.fetch16(r.to_b, half_off + r.ql_sz + r.qh_sz + r.sc_sz + idx * (r.threads / 8) * 128, r.k.reach(r.vectors, on, 1), 0)
+    } else {
+        let sc_from = r.k.reach(r.scales, r.k.times(hb_val, 8, r.from_sc), 1)
+        r.k.only(r.is_sc, "cp.async.ca.shared.global ${spot_text(r.to_sc, half_off + r.ql_sz + r.qh_sz)}, ${spot_text(sc_from, 0)}, 8")
+        let bs_from = r.k.reach(r.about, r.k.times(hb_val, 16, r.from_b_sc), 1)
+        r.k.only(r.is_b_sc, "cp.async.ca.shared.global ${spot_text(r.to_b_sc, half_off + r.ql_sz + r.qh_sz + r.sc_sz + r.b_sz)}, ${spot_text(bs_from, 0)}, 4")
     }
-    let qh_from = r.k.reach(r.qh_base, r.k.times(hb_val, 32, r.from_qh), 1)
-    r.k.only(r.is_qh, "cp.async.cg.shared.global ${spot_text(r.to_qh, half_off + r.ql_sz)}, ${spot_text(qh_from, 0)}, 16")
-    let sc_from = r.k.reach(r.scales, r.k.times(hb_val, 8, r.from_sc), 1)
-    r.k.only(r.is_sc, "cp.async.ca.shared.global ${spot_text(r.to_sc, half_off + r.ql_sz + r.qh_sz)}, ${spot_text(sc_from, 0)}, 8")
-    for i in 0..r.copies_b {
-        let on = r.k.add(r.k.times(hb_val, 128, r.from_b), .Num(i * (r.threads / 8) * r.halves * 128))
-        r.k.fetch16(r.to_b, half_off + r.ql_sz + r.qh_sz + r.sc_sz + i * (r.threads / 8) * 128, r.k.reach(r.vectors, on, 1), 0)
-    }
-    let bs_from = r.k.reach(r.about, r.k.times(hb_val, 16, r.from_b_sc), 1)
-    r.k.only(r.is_b_sc, "cp.async.ca.shared.global ${spot_text(r.to_b_sc, half_off + r.ql_sz + r.qh_sz + r.sc_sz + r.b_sz)}, ${spot_text(bs_from, 0)}, 4")
+}
+priv fn ReadQ6.fetch_all(mut r: ReadQ6, hb_val: Val, half_off: i64) {
+    for i in 0..r.copies_ql { r.emit_cp(0, i, hb_val, half_off) }
+    r.emit_cp(1, 0, hb_val, half_off)
+    for i in 0..r.copies_b { r.emit_cp(2, i, hb_val, half_off) }
+    r.emit_cp(3, 0, hb_val, half_off)
     r.k.line("cp.async.commit_group")
+}
+priv fn ReadQ6.load_b(mut r: ReadQ6, half_off: i64, b_addr: Val) -> Vec<[Val; 4]> {
+    let bs: Vec<[Val; 4]> = []
+    for n2_i in 0..r.t.wide / 2 {
+        let bm = four(mut r.k)
+        r.k.tiles(bm, b_addr, half_off + r.ql_sz + r.qh_sz + r.sc_sz + n2_i.to_i64() * 2048, false)
+        bs.push(bm)
+    }
+    bs
 }
 priv fn ReadQ6.load_ds(mut r: ReadQ6, hb_val: Val) -> Vec<[Val; 2]> {
     let d_off = r.k.reach(r.d_row, r.k.words("shr.u32", [hb_val, .Num(1)]), 2)
@@ -580,61 +672,84 @@ priv fn ReadQ6.load_ds(mut r: ReadQ6, hb_val: Val) -> Vec<[Val; 2]> {
     }
     ds
 }
-priv fn ReadQ6.compute(mut r: ReadQ6, half_off: i64, ds: Vec<[Val; 2]>) {
-    assert r.t.wide % 2 == 0
+priv fn ReadQ6.compute(mut r: ReadQ6, half_off: i64, ds: Vec<[Val; 2]>, nxt: Option<(Val, i64)>) {
     let bs_base = half_off + r.ql_sz + r.qh_sz + r.sc_sz + r.b_sz
+    let b_addrs: Vec<Val> = []
+    for sub: u64 in 0..4 {
+        let bo = if sub == 0 { r.ldm_b_off } else { r.k.words("xor.b32", [r.ldm_b_off, .Num((sub * 32).to_i64())]) }
+        b_addrs.push(r.k.words("add.s32", [r.stage, bo]))
+    }
+    let cp_ops: Vec<(u64, i64)> = []
+    let (nxt_hb, nxt_off): (Val, i64) = (.Num(0), 0)
+    if nxt is .Some((nh, no)) {
+        nxt_hb = nh
+        nxt_off = no
+        for i in 0..r.copies_ql { cp_ops.push((0, i)) }
+        cp_ops.push((1, 0))
+        for i in 0..r.copies_b { cp_ops.push((2, i)) }
+        cp_ops.push((3, 0))
+    }
+    let cp_slots: i64 = if r.t.tall >= 4 { 8 } else { 2 }
+    let cp_len = cp_ops.len().to_i64()
+    let per_slot: i64 = if cp_len > 0 { (cp_len + cp_slots - 1) / cp_slots } else { 0 }
+    let cp_i: i64 = 0
     for m in 0..r.t.tall {
         let acc: Vec<[Val; 4]> = []
         for _n in 0..r.t.wide { acc.push([r.k.word(), r.k.word(), r.k.word(), r.k.word()]) }
-        for ch: u64 in 0..2 {
-            let part_off = r.k.times(r.k.words("xor.b32", [r.k.add(r.q, .Num((ch * 4).to_i64())), r.odd]), 16, .Num(0))
-            let b_near = r.k.words("add.s32", [r.row_b_near, part_off])
-            let (ql0, ql1) = ([r.k.word(), r.k.word()], [r.k.word(), r.k.word()])
-            r.k.line("ld.shared.v2.b32 ${braced(ql0)}, ${spot_text(r.ql_near, half_off + m.to_i64() * 1024 + (ch * 8).to_i64())}")
-            r.k.line("ld.shared.v2.b32 ${braced(ql1)}, ${spot_text(r.ql_near, half_off + m.to_i64() * 1024 + 512 + (ch * 8).to_i64())}")
-            let (qh0, qh1) = (r.k.word(), r.k.word())
-            r.k.load("ld.shared.b32", qh0, r.qh_near, half_off + r.ql_sz + m.to_i64() * 512 + (ch * 4).to_i64())
-            r.k.load("ld.shared.b32", qh1, r.qh_near, half_off + r.ql_sz + m.to_i64() * 512 + 256 + (ch * 4).to_i64())
-            let (sc0, sc1) = (r.k.word(), r.k.word())
-            r.k.load("ld.shared.b32", sc0, r.sc_near, half_off + r.ql_sz + r.qh_sz + m.to_i64() * 128 + (ch * 4).to_i64())
-            r.k.load("ld.shared.b32", sc1, r.sc_near, half_off + r.ql_sz + r.qh_sz + m.to_i64() * 128 + 64 + (ch * 4).to_i64())
-            for p: u64 in 0..2 {
-                let hi0 = p * 2
-                let hi1 = p * 2 + 1
-                let a0_0 = r.k.unpack_q6(ql0[p], qh0, hi0)
-                let a1_0 = r.k.unpack_q6(ql1[p], qh1, hi0)
-                let a0_1 = r.k.unpack_q6(ql0[p], qh0, hi1)
-                let a1_1 = r.k.unpack_q6(ql1[p], qh1, hi1)
-                let scs0 = [r.k.words("bfe.s32", [sc0, .Num((hi0 * 8).to_i64()), .Num(8)]), r.k.words("bfe.s32", [sc1, .Num((hi0 * 8).to_i64()), .Num(8)])]
-                let scs1 = [r.k.words("bfe.s32", [sc0, .Num((hi1 * 8).to_i64()), .Num(8)]), r.k.words("bfe.s32", [sc1, .Num((hi1 * 8).to_i64()), .Num(8)])]
-                let first_k = ch == 0 && p == 0
-                for n2_i in 0..r.t.wide / 2 {
-                    let n2 = n2_i * 2
-                    let (bv0, bv1) = ([r.k.word(), r.k.word()], [r.k.word(), r.k.word()])
-                    r.k.line("ld.shared.v2.b32 ${braced(bv0)}, ${spot_text(b_near, half_off + r.ql_sz + r.qh_sz + r.sc_sz + n2.to_i64() * 1024 + (p * 8).to_i64())}")
-                    r.k.line("ld.shared.v2.b32 ${braced(bv1)}, ${spot_text(b_near, half_off + r.ql_sz + r.qh_sz + r.sc_sz + (n2 + 1).to_i64() * 1024 + (p * 8).to_i64())}")
-                    let t0a = [r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)])]
-                    let t0b = [r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)])]
-                    let t1a = [r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)])]
-                    let t1b = [r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)]), r.k.words("mov.b32", [.Num(0)])]
-                    r.k.tensor_k16(t0a, [a0_0, a1_0], bv0[0], t0a)
-                    r.k.tensor_k16(t0b, [a0_0, a1_0], bv1[0], t0b)
-                    r.k.tensor_k16(t1a, [a0_1, a1_1], bv0[1], t1a)
-                    r.k.tensor_k16(t1b, [a0_1, a1_1], bv1[1], t1b)
-                    let ts0 = [t0a, t0b]
-                    let ts1 = [t1a, t1b]
-                    for j: u64 in 0..2 {
-                        let nn = n2 + j
-                        for rr: u64 in 0..2 { for vv: u64 in 0..2 {
-                            let idx = rr * 2 + vv
-                            if first_k {
-                                r.k.op("mul.lo.s32", acc[nn][idx], [ts0[j][idx], scs0[rr]])
-                            } else {
-                                r.k.op("mad.lo.s32", acc[nn][idx], [ts0[j][idx], scs0[rr], acc[nn][idx]])
-                            }
-                            r.k.op("mad.lo.s32", acc[nn][idx], [ts1[j][idx], scs1[rr], acc[nn][idx]])
-                        } }
-                    }
+        let (ql0, ql1) = (four(mut r.k), four(mut r.k))
+        r.k.near16(ql0, r.ql_near, half_off + m.to_i64() * 1024)
+        r.k.near16(ql1, r.ql_near, half_off + m.to_i64() * 1024 + 512)
+        let (qh0, qh1) = ([r.k.word(), r.k.word()], [r.k.word(), r.k.word()])
+        r.k.line("ld.shared.v2.b32 ${braced(qh0)}, ${spot_text(r.qh_near, half_off + r.ql_sz + m.to_i64() * 512)}")
+        r.k.line("ld.shared.v2.b32 ${braced(qh1)}, ${spot_text(r.qh_near, half_off + r.ql_sz + m.to_i64() * 512 + 256)}")
+        let (sc0, sc1) = ([r.k.word(), r.k.word()], [r.k.word(), r.k.word()])
+        r.k.line("ld.shared.v2.b32 ${braced(sc0)}, ${spot_text(r.sc_near, half_off + r.ql_sz + r.qh_sz + m.to_i64() * 128)}")
+        r.k.line("ld.shared.v2.b32 ${braced(sc1)}, ${spot_text(r.sc_near, half_off + r.ql_sz + r.qh_sz + m.to_i64() * 128 + 64)}")
+        let cur_b = r.load_b(half_off, b_addrs[0])
+        for sub: u64 in 0..4 {
+            let bs = cur_b.clone()
+            if sub + 1 < 4 { cur_b = r.load_b(half_off, b_addrs[sub + 1]) }
+            for _p in 0..per_slot {
+                if cp_i >= cp_len { break }
+                r.emit_cp(cp_ops[cp_i.to_u64()].0, cp_ops[cp_i.to_u64()].1, nxt_hb, nxt_off)
+                cp_i += 1
+            }
+            if cp_len > 0 && cp_i == cp_len {
+                r.k.line("cp.async.commit_group")
+                cp_i += 1
+            }
+            let ch = sub / 2
+            let p = sub % 2
+            let hi0 = p * 2
+            let hi1 = p * 2 + 1
+            let a0_0 = r.k.unpack_q6(ql0[sub], qh0[ch], hi0)
+            let a1_0 = r.k.unpack_q6(ql1[sub], qh1[ch], hi0)
+            let a0_1 = r.k.unpack_q6(ql0[sub], qh0[ch], hi1)
+            let a1_1 = r.k.unpack_q6(ql1[sub], qh1[ch], hi1)
+            let scs0 = [r.k.words("bfe.s32", [sc0[ch], .Num((hi0 * 8).to_i64()), .Num(8)]), r.k.words("bfe.s32", [sc1[ch], .Num((hi0 * 8).to_i64()), .Num(8)])]
+            let scs1 = [r.k.words("bfe.s32", [sc0[ch], .Num((hi1 * 8).to_i64()), .Num(8)]), r.k.words("bfe.s32", [sc1[ch], .Num((hi1 * 8).to_i64()), .Num(8)])]
+            let first_k = sub == 0
+            for n2_i in 0..r.t.wide / 2 {
+                let n2 = n2_i * 2
+                let bm = bs[n2_i]
+                let (t0a, t0b, t1a, t1b) = (four(mut r.k), four(mut r.k), four(mut r.k), four(mut r.k))
+                r.k.tensor_k16(t0a, [a0_0, a1_0], bm[0], [r.z0, r.z0, r.z0, r.z0])
+                r.k.tensor_k16(t0b, [a0_0, a1_0], bm[2], [r.z0, r.z0, r.z0, r.z0])
+                r.k.tensor_k16(t1a, [a0_1, a1_1], bm[1], [r.z0, r.z0, r.z0, r.z0])
+                r.k.tensor_k16(t1b, [a0_1, a1_1], bm[3], [r.z0, r.z0, r.z0, r.z0])
+                let ts0 = [t0a, t0b]
+                let ts1 = [t1a, t1b]
+                for j: u64 in 0..2 {
+                    let nn = n2 + j
+                    for rr: u64 in 0..2 { for vv: u64 in 0..2 {
+                        let idx = rr * 2 + vv
+                        if first_k {
+                            r.k.op("mul.lo.s32", acc[nn][idx], [ts0[j][idx], scs0[rr]])
+                        } else {
+                            r.k.op("mad.lo.s32", acc[nn][idx], [ts0[j][idx], scs0[rr], acc[nn][idx]])
+                        }
+                        r.k.op("mad.lo.s32", acc[nn][idx], [ts1[j][idx], scs1[rr], acc[nn][idx]])
+                    } }
                 }
             }
         }
@@ -652,18 +767,25 @@ priv fn ReadQ6.compute(mut r: ReadQ6, half_off: i64, ds: Vec<[Val; 2]>) {
             } }
         }
     }
+    while cp_i < cp_len {
+        r.emit_cp(cp_ops[cp_i.to_u64()].0, cp_ops[cp_i.to_u64()].1, nxt_hb, nxt_off)
+        cp_i += 1
+    }
+    if cp_len > 0 && cp_i == cp_len { r.k.line("cp.async.commit_group") }
 }
 
-/// Native `Q6_K` many-vector weight step (`k = 128` double-buffered `cp.async`, `mma.m16n8k16`, `Bytes8.Sub32`).
+/// Native `Q6_K` many-vector weight step (`k = 128` 1-barrier double-buffered `cp.async`, `ldmatrix.m8n8.x4` for `B`,
+/// early-interleaved `cp.async`, `preload(sub+1)`, `mma.m16n8k16`, contiguous `Bytes8.Sub32`).
 /// Derives `qh = weights + rows * blocks * 128` and `d = scales + rows * blocks * 16`.
 /// Same launch signature as `read_program`.
 pub fn read_q6_k_program(cols: u64, t: Group, pairs: Pairs = .None) -> Program {
-    assert cols % 256 == 0 && cols > 0
-    let k = Ptx.new()
     let threads = t.threads().to_i64()
+    let (tall, wide) = (t.rows().to_i64(), t.vectors().to_i64())
+    assert cols % 256 == 0 && cols > 0 && t.wide % 2 == 0 && (pairs != .Gated || (t.tall >= 2 && t.tall % 2 == 0))
+    assert tall * 2 <= threads && tall <= threads && wide <= threads && (tall * 4) % threads == 0 && (wide * 8) % threads == 0
+    let k = Ptx.new()
     let blocks = (cols / 256).to_i64()
     let halves = blocks * 2
-    let (tall, wide) = (t.rows().to_i64(), t.vectors().to_i64())
     let ql_sz = tall * 64
     let qh_sz = tall * 32
     let sc_sz = tall * 8
@@ -676,6 +798,7 @@ pub fn read_q6_k_program(cols: u64, t: Group, pairs: Pairs = .None) -> Program {
     let qh_base = k.reach(weights, total_blocks, 128)
     let d_base = k.reach(scales, total_blocks, 16)
     let (me, gx, gy, stage) = (k.given("%tid.x"), k.given("%ctaid.x"), k.given("%ctaid.y"), k.stage())
+    let z0 = k.words("mov.b32", [.Num(0)])
     let row_want = k.times(gy, tall, from)
     let row = k.words("min.u32", [row_want, k.words("sub.s32", [to, .Num(tall)])])
     let vec_want = k.times(gx, wide, .Num(0))
@@ -692,7 +815,7 @@ pub fn read_q6_k_program(cols: u64, t: Group, pairs: Pairs = .None) -> Program {
     let to_sc = k.times(me, 8, stage)
     let (row_b, part_b) = (k.words("shr.u32", [me, .Num(3)]), k.words("and.b32", [me, .Num(7)]))
     let from_b = k.times(k.add(vec, row_b), halves * 128, k.words("shl.b32", [part_b, .Num(4)]))
-    let to_b = k.times(row_b, 128, k.times(k.words("xor.b32", [part_b, k.words("shl.b32", [k.words("and.b32", [row_b, .Num(1)]), .Num(2)])]), 16, stage))
+    let to_b = k.times(row_b, 128, k.times(k.words("xor.b32", [part_b, k.words("and.b32", [row_b, .Num(7)])]), 16, stage))
     let is_b_sc = k.asks("setp.lt.u32", [me, .Num(wide)])
     let from_b_sc = k.times(k.add(vec, me), halves * 16, .Num(0))
     let to_b_sc = k.times(me, 4, stage)
@@ -700,54 +823,44 @@ pub fn read_q6_k_program(cols: u64, t: Group, pairs: Pairs = .None) -> Program {
     let across = k.words("and.b32", [warp, .Num(t.across.to_i64() - 1)])
     let down = k.words("div.u32", [warp, .Num(t.across.to_i64())])
     let (g, q) = (k.words("shr.u32", [lane, .Num(2)]), k.words("and.b32", [lane, .Num(3)]))
-    let odd = k.words("shl.b32", [k.words("and.b32", [g, .Num(1)]), .Num(2)])
     let my_row = k.times(down, t.tall.to_i64() * 16, g)
     let my_vec = k.times(across, t.wide.to_i64() * 8, k.words("shl.b32", [q, .Num(1)]))
+    let ldm_b_vec = k.add(k.times(across, t.wide.to_i64() * 8, .Num(0)), k.add(k.words("and.b32", [lane, .Num(7)]), k.words("and.b32", [k.words("shr.u32", [lane, .Num(1)]), .Num(8)])))
+    let ldm_b_c16 = k.words("and.b32", [k.words("shr.u32", [lane, .Num(3)]), .Num(1)])
+    let ldm_b_off = k.times(ldm_b_vec, 128, k.words("shl.b32", [k.words("xor.b32", [ldm_b_c16, k.words("and.b32", [ldm_b_vec, .Num(7)])]), .Num(4)]))
     let f: Vec<[Val; 4]> = []
     for _i in 0..t.tall * t.wide { f.push([k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)]), k.reals("mov.f32", [.Float(0.0)])]) }
     let d_row = k.reach(d_base, k.add(row, my_row), blocks * 2)
     let ql_near = k.times(my_row, 64, k.times(q, 16, stage))
     let qh_near = k.times(my_row, 32, k.times(q, 8, stage))
     let sc_near = k.times(my_row, 8, stage)
-    let row_b_near = k.times(k.times(across, t.wide.to_i64() * 8, g), 128, stage)
     let b_sc_near = k.times(my_vec, 4, stage)
     let r = ReadQ6 {
         k, t, blocks, halves, ql_sz, qh_sz, sc_sz, b_sz, copies_ql: tall * 4 / threads, copies_b: wide * 8 / threads, threads,
-        weights, qh_base, scales, d_row, vectors, about,
+        weights, qh_base, scales, d_row, vectors, about, stage, z0,
         from_ql, to_ql, from_qh, to_qh, is_qh, from_sc, to_sc, is_sc, from_b, to_b, from_b_sc, to_b_sc, is_b_sc,
-        ql_near, qh_near, sc_near, row_b_near, b_sc_near, q, odd, f,
+        ql_near, qh_near, sc_near, ldm_b_off, b_sc_near, f,
     }
-    r.fetch_stage(.Num(0), 0)
-    r.fetch_stage(.Num(1), stage_sz)
-    let hb = r.k.words("mov.u32", [.Num(0)])
-    let ds = r.load_ds(hb)
-    if halves > 2 {
-        let turn = r.k.label()
-        r.k.line("cp.async.wait_group 1")
-        r.k.meet()
-        r.compute(0, ds)
-        r.k.meet()
-        let more = r.k.asks("setp.lt.u32", [r.k.add(hb, .Num(2)), .Num(halves)])
-        r.k.line("@!${more.text()} bra last_q6")
-        r.fetch_stage(r.k.add(hb, .Num(2)), 0)
-        r.k.line("cp.async.wait_group 1")
-        r.k.meet()
-        r.compute(stage_sz, ds)
-        r.k.meet()
-        r.fetch_stage(r.k.add(hb, .Num(3)), stage_sz)
-        r.k.op("add.s32", hb, [hb, .Num(2)])
-        let nw_ds = r.load_ds(hb)
-        for m in 0..r.t.tall { for rr: u64 in 0..2 { r.k.op("mov.f32", ds[m][rr], [nw_ds[m][rr]]) } }
-        r.k.line("bra again$turn")
-        r.k.mark("last_q6")
-    } else {
-        r.k.line("cp.async.wait_group 1")
-        r.k.meet()
-        r.compute(0, ds)
-    }
+    r.fetch_all(.Num(0), 0)
+    let ds = r.load_ds(.Num(0))
     r.k.line("cp.async.wait_group 0")
     r.k.meet()
-    r.compute(stage_sz, ds)
+    let hb = r.k.words("mov.u32", [.Num(0)])
+    let turn = r.k.label()
+    r.compute(0, ds, .Some((r.k.add(hb, .Num(1)), stage_sz)))
+    r.k.line("cp.async.wait_group 0")
+    r.k.meet()
+    let more = r.k.asks("setp.lt.u32", [r.k.add(hb, .Num(2)), .Num(halves)])
+    r.k.line("@!${more.text()} bra last_q6")
+    let nw_ds = r.load_ds(r.k.add(hb, .Num(2)))
+    r.compute(stage_sz, ds, .Some((r.k.add(hb, .Num(2)), 0)))
+    for m in 0..r.t.tall { for rr: u64 in 0..2 { r.k.op("mov.f32", ds[m][rr], [nw_ds[m][rr]]) } }
+    r.k.op("add.s32", hb, [hb, .Num(2)])
+    r.k.line("cp.async.wait_group 0")
+    r.k.meet()
+    r.k.line("bra again$turn")
+    r.k.mark("last_q6")
+    r.compute(stage_sz, ds, .None)
     read_high_store(mut r.k, r.t, r.f, out, rows, count, row, row_want, my_row, vec, vec_want, my_vec, pairs)
     move r.k.done("reading Q6_K $cols columns", t.threads(), (2 * stage_sz).to_u64(), 7, 4)
 }

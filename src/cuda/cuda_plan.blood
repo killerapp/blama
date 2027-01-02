@@ -457,13 +457,15 @@ pub fn high_weigh_case(kind: ichor.Kind, rows: u64, cols: u64, count: u64, with:
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 104
+pub const WEIGH_TIMINGS: u64 = 119
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
     let one: ichor.Bytes8 = .Blocks(1)
     let tile_64x128 = ichor.Group { tall: 2, wide: 4, down: 2, across: 4 }
     let tile_64x64_128t = ichor.Group { tall: 2, wide: 4, down: 2, across: 2 }
+    let q6_64x64_1x8 = ichor.Group { tall: 1, wide: 8, down: 4, across: 1 }
+    let q6_64x128_1x8 = ichor.Group { tall: 1, wide: 8, down: 4, across: 2 }
     match nth {
         0 => weigh_case(rows, cols, 2048, one), 1 => weigh_case(rows, cols, 2048, .Token),
         2 => weigh_case(rows, cols, 512, one), 3 => weigh_case(rows, cols, 512, .Token),
@@ -555,6 +557,22 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         101 => high_weigh_case(.Q6_K, 19968, 6656, 64, .Some(.Read(tile_64x64_128t))),
         102 => high_weigh_case(.Q6_K, 19968, 6656, 64, .Some(.Read(tile_64x128))),
         103 => high_weigh_case(.Q6_K, 19968, 6656, 80, .Some(.Read(tile_64x64_128t))),
+        // Phase 7B/7C: ldmatrix tile sweep + n=40/96 crossover.
+        104 => high_weigh_case(.Q6_K, 19968, 6656, 1024, .Some(.Read(q6_64x64_1x8))),
+        105 => high_weigh_case(.Q6_K, 19968, 6656, 1024, .Some(.Read(q6_64x128_1x8))),
+        106 => high_weigh_case(.Q6_K, 19968, 6656, 1024, .Some(.Read(ichor.LARGE)), .Gated),
+        107 => high_weigh_case(.Q6_K, 6656, 9984, 1024, .Some(.Read(ichor.LARGE))),
+        108 => high_weigh_case(.Q6_K, 6656, 9984, 1024, .Some(.Read(q6_64x64_1x8))),
+        109 => high_weigh_case(.Q6_K, 6656, 9984, 1024, .Some(.Read(q6_64x128_1x8))),
+        110 => high_weigh_case(.Q8_0, 19968, 6656, 40, .Some(.Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }))),
+        111 => high_weigh_case(.Q8_0, 19968, 6656, 40, .Some(.Read(tile_64x64_128t))),
+        112 => high_weigh_case(.Q6_K, 19968, 6656, 40, .Some(.Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }))),
+        113 => high_weigh_case(.Q6_K, 19968, 6656, 40, .Some(.Read(q6_64x64_1x8))),
+        114 => high_weigh_case(.Q8_0, 6656, 9984, 1024, .Some(.Read(ichor.LARGE))),
+        115 => high_weigh_case(.Q8_0, 2304, 6656, 1024, .Some(.Read(ichor.LARGE))),
+        116 => high_weigh_case(.Q8_0, 6656, 2048, 1024, .Some(.Read(ichor.LARGE))),
+        117 => high_weigh_case(.Q6_K, 2048, 6656, 1024, .Some(.Read(ichor.LARGE))),
+        118 => high_weigh_case(.Q6_K, 6656, 2048, 1024, .Some(.Read(ichor.LARGE))),
         // One token in other shapes. Compare with case 9.
         _ => weigh_case(rows, cols, 1, one, .Some(.Few(one_token_sheets()[nth - 31]))),
     }
