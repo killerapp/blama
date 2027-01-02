@@ -8,6 +8,10 @@ Speeds here were measured on one RTX 4090 with Muse Glimmer 1.5, each on the bui
 
 - Building blama now takes Blood 0.0.30. Two lines in the server changed since 0.0.28. It has not been run on a graphics card.
 
+### Changed
+
+- **Copying from earlier text starts sooner and goes further.** With a drafter, blama copies what followed an earlier passage once 16 tokens match instead of 32, up to 31 tokens at a time instead of 15, and asks for a longer match after a copy that goes wrong. Meant for replies that repeat long passages, such as a file rewritten with a few changes. The idea and numbers are [Ember](https://github.com/Kryzern/ember-engine)'s. It has not been tested, timed or run on a graphics card.
+
 ### Added
 
 - **`--both`, experimental: each feed-forward step on two NVIDIA cards.** Brad Bouldin's idea and first code, moved to today's engine. The first card keeps only its half of those weights, `--judge` works with it, and every start with it checks the split step before using it. It has not been run on two real cards.

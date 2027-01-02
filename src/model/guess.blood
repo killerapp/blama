@@ -5,9 +5,12 @@ namespace blama
 priv const GUESSES: u64 = 15
 /// How many of the latest tokens must have come up before, in the same order, to guess from there.
 priv const ALIKE: u64 = 3
-/// With this many, what followed then is guessed again even if there is a drafter. It takes the drafter about
-/// a sixth of a round to guess, and it would have to get 12 of 15 right to be worth that here.
-priv const SURE: u64 = 32
+/// With this many, what followed then is copied even if there is a drafter, which saves the drafter's share of the round.
+pub const COPY: u64 = 16
+/// The most that is asked for after copies that went wrong.
+priv const WARY: u64 = 96
+/// Matches are told apart by their length up to here. Of longer ones, the latest wins.
+priv const TOLD: u64 = 32
 
 /// Guesses of what comes next, read together with the last sure token. A graphics card spends most of
 /// a token's time fetching weights, and fetching them once for several tokens costs little more. Only
@@ -25,6 +28,8 @@ pub struct Ahead {
     priv rows: Vec<f32>, priv each: u64, priv taken: Vec<u64>
     /// Where the batch begins among all tokens that were read with it.
     base: u64
+    /// How many tokens must have come up before for what followed to be copied, and whether the last batch was such a copy.
+    priv need: u64, priv copied: bool
     /// Whether guesses may branch.
     pub branch: bool = true
     pub tried: u64, pub right: u64
@@ -33,7 +38,7 @@ pub struct Ahead {
 /// What may come next: its likeliest tokens or, where those won't do, the score of every token.
 pub struct After { pub tops: Tops, pub all: Vec<f32> }
 
-pub fn Ahead.new(on: bool, count: u64) -> Ahead { Ahead { on, count, guess: [], before: [], rows: [], each: 0, taken: [], base: 0, tried: 0, right: 0 } }
+pub fn Ahead.new(on: bool, count: u64) -> Ahead { Ahead { on, count, guess: [], before: [], rows: [], each: 0, taken: [], base: 0, need: COPY, copied: false, tried: 0, right: 0 } }
 
 /// What follows `ids`. All but the last of them must have been read. `want` is how many of the
 /// likeliest tokens the choice is made from, or 0 if it takes every score.
@@ -75,6 +80,10 @@ pub fn Ahead.prepare(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<
     // They are always recent enough, since nothing is ever dropped after the last sure token.
     let left = mem.rewind(m, ids.len() - 1)
     assert left + 1 == ids.len()
+    if a.copied {
+        a.need = need_after(a.need, a.taken.len(), a.guess.len())
+        a.copied = false
+    }
     a.taken = []
     a.before = []
     a.guess = if !a.on || !mem.on_card() || most < 2 { [] }
@@ -85,7 +94,10 @@ pub fn Ahead.prepare(mut a: Ahead, m: Model, d: [u8], mut mem: Memory, ids: Vec<
                 // Every token gets guesses, so none is kept to be checked with the ones after it.
                 let _ = mem.guess(m, d, next, ids.len() - 1, count)?
                 []
-            } else if copy_of(ids, count) is .Some(same) { same }
+            } else if copy_of(ids, std.num.min(copies(a.count), most - 1), a.need) is .Some(same) {
+                a.copied = true
+                same
+            }
             else if a.branch && mem.can_branch() {
                 let (guess, before) = mem.branch(m, d, next, ids.len() - 1, count)?
                 a.before = before
@@ -145,7 +157,7 @@ pub fn Ahead.after(a: Ahead, m: Model, mut mem: Memory, want: u64) -> After need
 /// of equals. Gives `most` guesses at most, and more than 7 only after a longer match. The model never writes a picture, so guesses
 /// end before one.
 pub fn repeat_of(ids: Vec<u32>, most: u64) -> Vec<u32> {
-    let (best, from) = match_of(ids)
+    let (best, from) = match_of(ids, TOLD)
     if best < ALIKE { return [] }
     let count = std.num.min(most, if best < 8 { 7 } else { GUESSES })
     let out = std.slice.to_vec(ids[from..std.num.min(from + count, ids.len())])
@@ -153,27 +165,41 @@ pub fn repeat_of(ids: Vec<u32>, most: u64) -> Vec<u32> {
     out
 }
 
-/// The `count` tokens that followed then, if the text has gone the same way for so long that it is likely to
-/// go on so. A wrong guess ends the match, so the next round is the drafter's again.
-pub fn copy_of(ids: Vec<u32>, count: u64) -> Option<Vec<u32>> {
-    let (best, from) = match_of(ids)
-    if best < SURE || from + count > ids.len() { return .None }
-    for t in ids[from..from + count] { if t >= PICTURED { return .None } }
-    .Some(std.slice.to_vec(ids[from..from + count]))
+/// How many tokens a copy may be long where `count` guesses were asked for. Copied tokens follow one another and cost the drafter
+/// nothing, so a copy is as long as the card takes, unless fewer than the usual number of guesses were asked for.
+pub fn copies(count: u64) -> u64 { if count >= GUESSES { ichor.CUDA_ROUND - 1 } else { count } }
+
+/// How long a match must be for the next copy, after one of `long` tokens of which `came` came true. A copy that soon goes wrong
+/// was taken from a place the text doesn't follow, so twice as much is asked. One that mostly comes true sets it back.
+pub fn need_after(need: u64, came: u64, long: u64) -> u64 {
+    if came < std.num.min(long, 13) { std.num.min(need * 2, WARY) }
+    else if came >= std.num.min(long, 19) { COPY }
+    else { need }
 }
 
-/// How many of the latest tokens came up before in the same order, at most `SURE`, and where the token after
+/// The tokens that followed then, `count` at most, if the text has gone the same way for `need` tokens and so is likely to go on so.
+/// A source that has fewer than 15 tokens left, or than `count` if that is less, is too short. A wrong guess ends the match, so
+/// the next round is the drafter's again.
+pub fn copy_of(ids: Vec<u32>, count: u64, need: u64) -> Option<Vec<u32>> {
+    let (best, from) = match_of(ids, std.num.max(need, TOLD))
+    if best < need || from + std.num.min(count, GUESSES) > ids.len() { return .None }
+    let long = std.num.min(count, ids.len() - from)
+    for t in ids[from..from + long] { if t >= PICTURED { return .None } }
+    .Some(std.slice.to_vec(ids[from..from + long]))
+}
+
+/// How many of the latest tokens came up before in the same order, at most `most`, and where the token after
 /// them is.
-priv fn match_of(ids: Vec<u32>) -> (u64, u64) {
+priv fn match_of(ids: Vec<u32>, most: u64) -> (u64, u64) {
     let n = ids.len()
     if n <= ALIKE { return (0, 0) }
     let best: u64 = 0
     let from: u64 = 0
     let end = n - 1
     // `end` tokens come before the one that would be the first guess.
-    while end >= ALIKE && best < SURE {
+    while end >= ALIKE && best < most {
         let same: u64 = 0
-        while same < end && same < SURE && ids[end - 1 - same] == ids[n - 1 - same] { same += 1 }
+        while same < end && same < most && ids[end - 1 - same] == ids[n - 1 - same] { same += 1 }
         if same > best { best = same; from = end }
         end -= 1
     }

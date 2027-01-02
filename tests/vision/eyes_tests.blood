@@ -31,8 +31,8 @@ test "guesses stop before a picture" {
     let ids: Vec<u32> = [i.to_u32() for i in 0..60]
     ids[40] = PICTURED
     ids.append_copy([i.to_u32() for i in 0..32])
-    assert copy_of(ids, 8) == .Some([32, 33, 34, 35, 36, 37, 38, 39])
-    assert copy_of(ids, 9) is .None
+    assert copy_of(ids, 8, 32) == .Some([32, 33, 34, 35, 36, 37, 38, 39])
+    assert copy_of(ids, 9, 32) is .None
 }
 
 test "the album knows a picture again, and lets go of the oldest" {
