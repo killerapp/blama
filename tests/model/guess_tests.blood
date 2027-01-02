@@ -24,14 +24,37 @@ test "a long match gives no more guesses than asked for" {
 test "a long match is copied instead of asking the drafter" {
     let ids: Vec<u32> = []
     for i: u32 in 0..60 { ids.push(i) }
-    for i: u32 in 0..31 { ids.push(i) }
-    assert copy_of(ids, 15) is .None
-    ids.push(31)
-    assert copy_of(ids, 15) == .Some([32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46])
+    for i: u32 in 0..15 { ids.push(i) }
+    assert copy_of(ids, 31, COPY) is .None
+    ids.push(15)
+    assert copy_of(ids, 31, COPY) == .Some([t for t: u32 in 16..47])
+    assert copy_of(ids, 7, COPY) == .Some([16, 17, 18, 19, 20, 21, 22])
+    // After a copy that went wrong, that is too little.
+    assert copy_of(ids, 31, 32) is .None
     // One token that differs ends it.
     ids.push(99)
-    assert copy_of(ids, 15) is .None
+    assert copy_of(ids, 31, COPY) is .None
     // A match that ends right before the last tokens has too little to copy.
     let same: Vec<u32> = Vec.filled(80, 7)
-    assert copy_of(same, 15) is .None
+    assert copy_of(same, 31, COPY) is .None
+}
+
+test "a copy ends where its source does" {
+    let ids: Vec<u32> = []
+    for _i in 0..2 { for t: u32 in 0..20 { ids.push(t) } }
+    assert copy_of(ids, 31, COPY) == .Some([t for t: u32 in 0..20])
+}
+
+test "a copy is as long as the card takes, unless few guesses were asked for" {
+    assert copies(15) == 31 && copies(31) == 31
+    assert copies(7) == 7
+}
+
+test "copies that go wrong ask for a longer match" {
+    assert need_after(16, 3, 31) == 32
+    assert need_after(64, 0, 31) == 96
+    assert need_after(32, 15, 31) == 32
+    assert need_after(64, 25, 31) == 16
+    // A short copy that comes true all the way is a good one.
+    assert need_after(32, 7, 7) == 16
 }
