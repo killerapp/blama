@@ -69,6 +69,8 @@ pub struct Helper {
     priv draft_ffn_sent: Vec<u64>, priv draft_ffn_copied: Vec<u64>, priv draft_ffn_done: Vec<u64>
     /// Ensures Card 0's side stream doesn't overwrite `h.packed` before Card 0's main stream finishes the previous step.
     priv main_free: u64
+    /// Most recent Card 0 main-stream completion event across all TP=2 steps (`0` before first step).
+    priv last_done: u64 = 0
 }
 
 /// Whether this model's attention + KV cache can be split evenly across two cards in addition to FFN and `output.weight`.
@@ -323,6 +325,23 @@ priv fn weighers_for(mut c: ichor.Cuda, looks: Vec<ichor.Joined>, attn_gates: Ve
 /// Whether this model splits attention + KV cache across both cards.
 pub fn CudaModel.has_attn_split(g: CudaModel) -> bool { g.both.len() > 0 && g.both[0].attn }
 
+/// Waits on the host once for Card 0's most recent TP=2 step so reused event handles cannot collide across passes.
+pub fn CudaModel.wait_other(mut g: CudaModel) needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    if g.both.len() == 0 { return }
+    let h = g.both.pop() catch { NotFound { .. } => return }
+    let why = try {
+        if h.last_done != 0 {
+            h.c.use_here()?
+            h.c.hold(h.last_done)?
+            h.last_done = 0
+        }
+        ""
+    } catch { ichor.GpuFailure { what } => what }
+    g.both.push(move h)
+    g.c.use_here()?
+    if why != "" { fail ichor.GpuFailure { what: why } }
+}
+
 /// Address of the second card's output scratch buffer on the first card.
 pub fn Helper.scratch_at(h: Helper) -> u64 { h.scratch.at }
 
@@ -417,23 +436,20 @@ pub fn CudaModel.draft_blend_both(mut g: CudaModel, l: u64, is_ffn: u64, c1_halv
         let idx = l * 2 + is_ffn
         let (sent, copied, done) = (h.draft_blend_sent[idx], h.draft_blend_copied[idx], h.draft_blend_done[idx])
         let c0_blend = if is_ffn == 0 { h.draft_attn_blend[l].clone() } else { h.draft_ffn_blend[l].clone() }
-        h.c.use_here()?
-        h.c.hold(done)?
-        h.c.note_point(h.main_free)?
 
-        g.c.use_here()?
         g.c.round_half(c1_halvers, width, x_addr, width, a_packed, n)?
         g.c.note_point(sent)?
         g.c.times_half(c1_halvers, c1_blend, a_packed, to_blend, full_rows, n)?
 
         h.c.use_here()?
         h.c.side_after(sent)?
-        h.c.side_after(h.main_free)?
+        if h.last_done != 0 { h.c.side_after(h.last_done)? }
         h.c.copy_from(h.draft_half_x[0].at, g.c, a_packed, n * width * 2)?
         h.c.note_side(copied)?
         h.c.after(copied)?
         h.c.times_half(h.draft_halvers, c0_blend, h.draft_half_x[0].at, to_blend + (full_rows / 2) * 4, full_rows, n)?
         h.c.note_point(done)?
+        h.last_done = done
 
         g.c.use_here()?
         g.c.after(copied)?
@@ -453,18 +469,14 @@ pub fn CudaModel.draft_feed_both(mut g: CudaModel, l: u64, c1_w: ichor.Weighers,
     let h = g.both.pop() catch { NotFound { .. } => fail ichor.GpuFailure { what: "the second card is missing" } }
     let why = try {
         let (sent, copied, done) = (h.draft_ffn_sent[l], h.draft_ffn_copied[l], h.draft_ffn_done[l])
-        h.c.use_here()?
-        h.c.hold(done)?
-        h.c.note_point(h.main_free)?
 
-        g.c.use_here()?
         g.c.ready(c1_w, c1_feeds, b_addr, width, n, a_packed, false, 0)?
         g.c.note_point(sent)?
         g.c.multiply(c1_w, c1_feeds, a_fed, n, a_packed, false)?
 
         h.c.use_here()?
         h.c.side_after(sent)?
-        h.c.side_after(h.main_free)?
+        if h.last_done != 0 { h.c.side_after(h.last_done)? }
         copy_packed(mut h.c, h.packed, g.c, a_packed, width, n, .Blocks(0))?
         h.c.note_side(copied)?
         h.c.after(copied)?
@@ -472,6 +484,7 @@ pub fn CudaModel.draft_feed_both(mut g: CudaModel, l: u64, c1_w: ichor.Weighers,
         h.c.ready(h.draft_weighers[0], h.draft_down[l], h.fed, hidden, n, h.packed, true, 0)?
         h.c.multiply(h.draft_weighers[0], h.draft_down[l], h.scratch.at, n, h.packed, false)?
         h.c.note_point(done)?
+        h.last_done = done
 
         g.c.use_here()?
         g.c.after(copied)?
@@ -560,12 +573,7 @@ priv fn CudaModel.run_attn_both(mut g: CudaModel, mut h: Helper, l: u64, n: u64,
     let can_fuse = rounding && (n == 1 || (k.rounds == .Sub32 && g.benders.len() == 0 && parts.len() == 1 && !(last && !all)))
     let (a_sent, a_copied, a_done) = (h.attn_sent[l], h.attn_copied[l], h.attn_done[l])
 
-    h.c.use_here()?
-    h.c.hold(a_done)?
-    h.c.note_point(h.main_free)?
-
     // Round `a` once on Card 1 (and quantize to FP16 for Q5_K gate layers), then signal Card 0 before multiplying.
-    g.c.use_here()?
     if !readied { g.c.ready(g.weighers, on.looks, at + p.a * 4, s.width, n, packed, false, if l > 0 { g.asked_for(n, WHILE_JOINING) } else { 0 })? }
     if on.attn_gate is .Half(_) { g.c.round_half(g.halvers, s.width, at + p.a * 4, s.width, at + p.o * 4, n)? }
     g.c.note_point(a_sent)?
@@ -574,7 +582,7 @@ priv fn CudaModel.run_attn_both(mut g: CudaModel, mut h: Helper, l: u64, n: u64,
     // Launch Card 0's copy and full attention+o half while Card 1 runs its own half.
     h.c.use_here()?
     h.c.side_after(a_sent)?
-    h.c.side_after(h.main_free)?
+    if h.last_done != 0 { h.c.side_after(h.last_done)? }
     copy_packed(mut h.c, h.packed, g.c, packed, s.width, n, g.weighers.rounds())?
     if h.attn_gates[l] is .Half(_) { h.c.copy_from(h.half_a, g.c, at + p.o * 4, n * s.width * 2)? }
     h.c.note_side(a_copied)?
@@ -611,6 +619,7 @@ priv fn CudaModel.run_attn_both(mut g: CudaModel, mut h: Helper, l: u64, n: u64,
         h.c.weigh(h.weighers, h.o[l], h.mixed + skip * my_wide * 4, my_wide, h.scratch.at, many, h.packed, false, h_readied, false, if together { h_asked_for(h, n, WHILE_LOOKING) } else { 0 })?
     }
     h.c.note_point(a_done)?
+    h.last_done = a_done
 
     // Back on Card 1: finish gate, q/k, attention, and o, synchronizing before overwriting `packed`/`o` or reading `h.scratch`.
     g.c.use_here()?
@@ -670,7 +679,7 @@ pub fn CudaModel.feed_both(mut g: CudaModel, l: u64, a: u64, o: u64, many: u64, 
 
 /// Copies only the live `many` vectors of quantized activations to `dst` on `h` when `many < padded_vectors(many)`.
 priv fn copy_packed(mut h: ichor.Cuda, dst: u64, src_c: ichor.Cuda, src: u64, cols: u64, many: u64, rounds: ichor.Bytes8) needs { ichor.Cudas } fails { ichor.GpuFailure } {
-    let padded = ichor.padded_vectors(many)
+    let padded = if rounds == .Sub32 { ichor.sub32_padded(many) } else { ichor.padded_vectors(many) }
     let sp = ichor.Packed.at(src, cols, many, rounds)
     let dp = ichor.Packed.at(dst, cols, many, rounds)
     if many < padded && rounds == .Sub32 {
@@ -698,19 +707,14 @@ priv fn CudaModel.split_step(mut g: CudaModel, mut h: Helper, l: u64, a: u64, o:
     let through = g.merged && g.c.gates(g.weighers, mine, many)
     let their_through = g.merged && h.c.gates(h.weighers, theirs, many)
 
-    h.c.use_here()?
-    h.c.hold(done)?
-    h.c.note_point(h.main_free)?
-
     // Round the input once, and say so before multiplying, so that the second card can copy it meanwhile.
-    g.c.use_here()?
     if !readied { g.c.ready(g.weighers, mine, a, s.width, many, packed, false, asked)? }
     g.c.note_point(sent)?
     g.c.multiply(g.weighers, mine, fed, many, packed, through)?
 
     h.c.use_here()?
     h.c.side_after(sent)?
-    h.c.side_after(h.main_free)?
+    if h.last_done != 0 { h.c.side_after(h.last_done)? }
     copy_packed(mut h.c, h.packed, g.c, packed, s.width, many, g.weighers.rounds())?
     h.c.note_side(copied)?
     h.c.after(copied)?
@@ -718,6 +722,7 @@ priv fn CudaModel.split_step(mut g: CudaModel, mut h: Helper, l: u64, a: u64, o:
     h.c.ready(h.weighers, their_down, h.fed, s.hidden, many, h.packed, !their_through)?
     h.c.multiply(h.weighers, their_down, h.scratch.at, many, h.packed)?
     h.c.note_point(done)?
+    h.last_done = done
 
     // The rounded input is overwritten next, so the second card has to have its copy.
     g.c.use_here()?
@@ -755,11 +760,6 @@ priv fn CudaModel.run_score_both(mut g: CudaModel, mut h: Helper, a_addr: u64, c
     let h_scores = if is_draft { h.draft_scores.at } else { h.scores.at }
     if !is_draft { h.out_packed = brief > 0 }
 
-    h.c.use_here()?
-    h.c.hold(h.out_done)?
-    h.c.note_point(h.main_free)?
-
-    g.c.use_here()?
     g.c.ready(g.weighers, g.out, a_addr, s.width, count, packed, false, asked)?
     g.c.note_point(h.out_sent)?
     g.c.multiply(g.weighers, g.out, dst_scores, count, packed)?
@@ -774,7 +774,7 @@ priv fn CudaModel.run_score_both(mut g: CudaModel, mut h: Helper, a_addr: u64, c
 
     h.c.use_here()?
     h.c.side_after(h.out_sent)?
-    h.c.side_after(h.main_free)?
+    if h.last_done != 0 { h.c.side_after(h.last_done)? }
     copy_packed(mut h.c, h.packed, g.c, packed, s.width, count, g.weighers.rounds())?
     h.c.note_side(h.out_copied)?
     h.c.after(h.out_copied)?
@@ -787,6 +787,7 @@ priv fn CudaModel.run_score_both(mut g: CudaModel, mut h: Helper, a_addr: u64, c
         if k_list is .Some(kl) { h.c.run(kl, [h_scores, dst_lists + parts_0 * brief * 8], [], parts_1, count)? }
     }
     h.c.note_point(h.out_done)?
+    h.last_done = h.out_done
 
     g.c.use_here()?
     g.c.after(h.out_copied)?
@@ -885,6 +886,7 @@ pub fn CudaModel.check_other_attn(mut g: CudaModel, l: u64, d: [u8], y: Layer, n
 
 /// Checks split attention output projection `o` across both cards against the processor.
 pub fn CudaModel.check_attn_o_both(mut g: CudaModel, l: u64, d: [u8], o_t: ichor.Tensor, n: u64, mut seed: u64) needs { ichor.Cudas, std.tasks.Tasks } fails { ichor.GpuFailure } {
+    g.wait_other()?
     let (s, p, at) = (g.shape, g.spots, g.work.at)
     let hw = s.heads / 2 * s.head
     let wide = hw * 2
@@ -925,6 +927,7 @@ pub fn CudaModel.check_attn_o_both(mut g: CudaModel, l: u64, d: [u8], o_t: ichor
 /// Whether the feed-forward step on both cards gives what the processor gets, for the first and last of `n` made-up
 /// vectors. `up`, `gate` and `down` are layer `l`'s.
 pub fn CudaModel.check_both(mut g: CudaModel, l: u64, d: [u8], up: ichor.Tensor, gate: ichor.Tensor, down: ichor.Tensor, n: u64, mut seed: u64) needs { ichor.Cudas, std.tasks.Tasks } fails { ichor.GpuFailure } {
+    g.wait_other()?
     let (s, p, at) = (g.shape, g.spots, g.work.at)
     let some = mixed_up(mut seed, s.width * std.num.min(n, 8), 2.0)
     for v in 0..n { g.c.write_f32(g.work, (p.a + v * s.width) * 4, some[v % 8 * s.width..(v % 8 + 1) * s.width])? }

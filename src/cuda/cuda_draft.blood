@@ -557,6 +557,7 @@ pub fn consider(mut c: ichor.Cuda, mut a: CudaDraft, past: DraftPast, m: Model, 
 
 /// Same as `consider`, using split drafter backbone and/or split `output.weight` across both GPUs.
 priv fn CudaModel.consider_both(mut g: CudaModel, m: Model, whole: [u8], last: u32, start: u64, count: u64) -> u64 needs { ichor.Cudas } fails { ichor.GpuFailure } {
+    if g.both.len() > 0 { g.wait_other()? }
     let many = if g.draft[0].split && g.both.len() > 0 && g.both[0].draft_feeds.len() > 0 {
         g.draft_backbone_both(m, whole, last, start, count)?
     } else {

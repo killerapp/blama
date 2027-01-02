@@ -67,11 +67,11 @@ pub fn round_sub32_cpu(x: [f32], cols: u64) -> (Vec<u8>, Vec<f32>) {
                 let hbase = v * cols + b * 256 + half * 128
                 let top: f32 = 0.0
                 for i: u64 in 0..128 { top = std.num.max(top, x[hbase + i].abs()) }
-                let step = top / 127.0
-                let by: f32 = if step == 0.0 { 1.0 } else { step }
+                let step = top * 0.007874015748031496f32
+                let inv: f32 = if top == 0.0 { 0.0 } else { 127.0 / top }
                 for _s: u64 in 0..4 { scales.push(step) }
                 for i: u64 in 0..128 {
-                    let q = std.num.max(std.num.min((x[hbase + i] / by).round_ties_even(), 127.0), -127.0).to_i64()
+                    let q = std.num.max(std.num.min((x[hbase + i] * inv).round_ties_even(), 127.0), -127.0).to_i64()
                     vecs[v * cols + b * 256 + ichor.sub32_place(half * 128 + i)] = (q & 255).to_u8()
                 }
             }

@@ -457,7 +457,7 @@ pub fn high_weigh_case(kind: ichor.Kind, rows: u64, cols: u64, count: u64, with:
 
 /// How many weight steps in Glimmer's sizes there are to time, and the `nth` of them. Each takes some 200 MB, so they
 /// aren't made all at once.
-pub const WEIGH_TIMINGS: u64 = 84
+pub const WEIGH_TIMINGS: u64 = 104
 pub fn weigh_timing(nth: u64) -> CudaCase {
     // The first part of the feed-forward step, which has more than half of the weights.
     let (rows, cols): (u64, u64) = (39936, 6656)
@@ -534,6 +534,27 @@ pub fn weigh_timing(nth: u64) -> CudaCase {
         81 => high_weigh_case(.Q6_K, 19968, 6656, 1024, .Some(.Read(ichor.SMALL))),
         82 => high_weigh_case(.Q6_K, 19968, 6656, 1024, .Some(.Read(tile_64x128))),
         83 => high_weigh_case(.Q6_K, 19968, 6656, 1024, .Some(.Read(tile_64x64_128t))),
+        // Phase 7: TP=2 prefill shapes, Q6_K gated, and Few-vs-Read crossover (n=48, 64, 80).
+        84 => high_weigh_case(.Q8_0, 6656, 9984, 1024, .Some(.Read(tile_64x128))),
+        85 => high_weigh_case(.Q6_K, 6656, 9984, 1024, .Some(.Read(tile_64x64_128t))),
+        86 => high_weigh_case(.Q8_0, 2304, 6656, 1024, .Some(.Read(tile_64x128))),
+        87 => high_weigh_case(.Q6_K, 2048, 6656, 1024, .Some(.Read(tile_64x64_128t))),
+        88 => high_weigh_case(.Q8_0, 6656, 2048, 1024, .Some(.Read(tile_64x128))),
+        89 => high_weigh_case(.Q6_K, 6656, 2048, 1024, .Some(.Read(tile_64x64_128t))),
+        90 => high_weigh_case(.Q6_K, 19968, 6656, 1024, .Some(.Read(tile_64x64_128t)), .Gated),
+        91 => high_weigh_case(.Q6_K, 19968, 6656, 1024, .Some(.Read(tile_64x128)), .Gated),
+        92 => high_weigh_case(.Q8_0, 19968, 6656, 48, .Some(.Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }))),
+        93 => high_weigh_case(.Q8_0, 19968, 6656, 48, .Some(.Read(tile_64x64_128t))),
+        94 => high_weigh_case(.Q8_0, 19968, 6656, 64, .Some(.Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }))),
+        95 => high_weigh_case(.Q8_0, 19968, 6656, 64, .Some(.Read(tile_64x64_128t))),
+        96 => high_weigh_case(.Q8_0, 19968, 6656, 64, .Some(.Read(tile_64x128))),
+        97 => high_weigh_case(.Q8_0, 19968, 6656, 80, .Some(.Read(tile_64x64_128t))),
+        98 => high_weigh_case(.Q6_K, 19968, 6656, 48, .Some(.Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }))),
+        99 => high_weigh_case(.Q6_K, 19968, 6656, 48, .Some(.Read(tile_64x64_128t))),
+        100 => high_weigh_case(.Q6_K, 19968, 6656, 64, .Some(.Few(ichor.Sheet { wide: 4, down: 8, parts: 1 }))),
+        101 => high_weigh_case(.Q6_K, 19968, 6656, 64, .Some(.Read(tile_64x64_128t))),
+        102 => high_weigh_case(.Q6_K, 19968, 6656, 64, .Some(.Read(tile_64x128))),
+        103 => high_weigh_case(.Q6_K, 19968, 6656, 80, .Some(.Read(tile_64x64_128t))),
         // One token in other shapes. Compare with case 9.
         _ => weigh_case(rows, cols, 1, one, .Some(.Few(one_token_sheets()[nth - 31]))),
     }

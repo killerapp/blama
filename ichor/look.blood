@@ -67,7 +67,7 @@ pub fn Ptx.exp(mut k: Ptx, x: Val) -> Val { k.reals("ex2.approx.f32", [k.reals("
 /// 1 / (1 + e to the power of -`x`).
 pub fn Ptx.sigmoid(mut k: Ptx, x: Val) -> Val {
     let less = k.reals("min.f32", [k.reals("neg.f32", [x]), .Float(80.0)])
-    k.reals("div.rn.f32", [.Float(1.0), k.reals("add.rn.f32", [k.exp(less), .Float(1.0)])])
+    k.reals("rcp.approx.f32", [k.reals("add.rn.f32", [k.exp(less), .Float(1.0)])])
 }
 /// `x` in 16 bits. 65504 is the most they hold.
 pub fn Ptx.small(mut k: Ptx, x: Val) -> Val {

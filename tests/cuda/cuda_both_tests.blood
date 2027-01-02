@@ -87,6 +87,7 @@ test "the check of two cards at the start agrees with what two paper cards make"
         for n in [1u64, 16, 40, 64, 128] {
             let some = mixed_up(mut seed, s.width * std.num.min(n, 8), 2.0)
             for v in 0..n { p.g.c.write_f32(p.g.work, (at.a + v * s.width) * 4, some[v % 8 * s.width..(v % 8 + 1) * s.width])? }
+            p.g.wait_other()?
             p.g.feed_both(0, p.g.work.at + at.a * 4, p.g.work.at + at.o * 4, n, false)?
             p.f.catch_up(mut p.g)?
             for v in [0u64, n - 1] {

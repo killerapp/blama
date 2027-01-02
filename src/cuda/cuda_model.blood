@@ -286,18 +286,71 @@ pub fn cuda_size(m: Model, batch: u64, room: u64, most: u64) -> u64 {
 /// Whether the two halves of the feed-forward step's first part, of `hidden` rows each, can take turns.
 pub fn pairs_up(hidden: u64) -> bool { hidden % 32 == 0 && hidden >= 64 }
 
+/// Converts a `Q5_K` tensor (rows × cols, cols % 256 == 0) into raw GGUF `Q8_0` bytes on CPU.
+pub fn q5_k_to_q8_0(d: [u8], t: ichor.Tensor) -> Vec<u8> needs { std.tasks.Tasks } {
+    let bpr = t.cols / 32
+    let out: Vec<u8> = Vec.filled(t.rows * bpr * 34, 0)
+    let row: Vec<f32> = Vec.with_capacity(t.cols)
+    for r in 0..t.rows {
+        row.clear()
+        read_row(d, t, r, mut row)
+        for b in 0..bpr {
+            let base = b * 32
+            let top: f32 = 0.0
+            for i: u64 in 0..32 { top = std.num.max(top, row[base + i].abs()) }
+            let scale = top * 0.007874015748031496f32
+            let inv: f32 = if top == 0.0 { 0.0 } else { 127.0 / top }
+            let sb = scale.to_f16().to_bits()
+            let dst = (r * bpr + b) * 34
+            out[dst] = (sb & 255).to_u8()
+            out[dst + 1] = (sb >> 8).to_u8()
+            for i: u64 in 0..32 {
+                let q = std.num.max(std.num.min((row[base + i] * inv).round_ties_even(), 127.0), -127.0).to_i64()
+                out[dst + 2 + i] = (q & 255).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// Joins `q/k/v` from `d` and an already-converted `Q8_0` gate buffer `g_d` into a single `Joined` tensor.
+priv fn join_qkv_and_gate(mut c: ichor.Cuda, s: Splitter, d: [u8], parts: [ichor.Tensor; 3], g_d: [u8], g_t: ichor.Tensor) -> ichor.Joined needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
+    let (cols, rows, first): (u64, u64, Vec<u64>) = (parts[0].cols, 0, [])
+    for t in parts { first.push(rows); rows += t.rows }
+    first.push(rows)
+    rows += g_t.rows
+    let blocks = cols / 256
+    let max_blocks = s.room.size / 272
+    let j = ichor.Joined { span: c.span(rows * blocks * 272)?, cols, rows, first, plane: .Floats, least: 0, paired: false, kind: .Q8_0 }
+    for i: u64 in 0..4 {
+        let (src, t) = if i < 3 { (d, parts[i]) } else { (g_d, g_t) }
+        let done: u64 = 0
+        while done < t.rows * blocks {
+            let n = std.num.min(t.rows * blocks - done, max_blocks)
+            c.write(s.room, 0, src[t.at + done * 272..t.at + (done + n) * 272])?
+            c.run(s.q8, [s.room.at, j.weights(), j.scales()], [(j.first[i] * blocks + done).to_u32(), n.to_u32()], (n + 255) / 256, 1)?
+            done += n
+        }
+    }
+    move j
+}
+
 /// Puts layer `y` on the card. With `half`, which is 0 or 1, its feed-forward step is that half of it only (see
 /// cuda_both.blood). With `split_attn`, its attention matrices (`q/k/v/gate` rows and `o` cols) are split the same way.
 pub fn store(mut c: ichor.Cuda, by: Splitter, d: [u8], y: Layer, half: Option<u64> = .None, split_attn: bool = false) -> Stored needs { std.tasks.Tasks, ichor.Cudas } fails { ichor.GpuFailure } {
     let .Some(gate) = y.attn_gate else { fail ichor.GpuFailure { what: "a layer without an attention gate" } }
     let same_gate = gate.kind == y.q.kind && gate.kind != .Q5_K
+    let fuse_q5_gate = gate.kind == .Q5_K && y.q.kind == .Q8_0 && gate.cols % 256 == 0
     let (q_t, k_t, v_t, g_t) = if split_attn {
         let which = half ?? 0
         let (hw, hkv) = (y.q.rows / 2, y.k.rows / 2)
         (slice_of(y.q, which * hw, hw), slice_of(y.k, which * hkv, hkv), slice_of(y.v, which * hkv, hkv), slice_of(gate, which * hw, hw))
     } else { (y.q, y.k, y.v, gate) }
-    let looks = if same_gate { join(mut c, by, d, [q_t, k_t, v_t, g_t])? } else { join(mut c, by, d, [q_t, k_t, v_t])? }
-    let attn_gate: ExtraGate = if same_gate { .None } else if g_t.kind == .Q5_K { .Half(c.halve_all(d, [g_t])?) } else { .Joined(join(mut c, by, d, [g_t])?) }
+    let looks = if same_gate { join(mut c, by, d, [q_t, k_t, v_t, g_t])? } else if fuse_q5_gate {
+        let q8_bytes = q5_k_to_q8_0(d, g_t)
+        join_qkv_and_gate(mut c, by, d, [q_t, k_t, v_t], q8_bytes, ichor.Tensor { kind: .Q8_0, at: 0, cols: g_t.cols, rows: g_t.rows })?
+    } else { join(mut c, by, d, [q_t, k_t, v_t])? }
+    let attn_gate: ExtraGate = if same_gate || fuse_q5_gate { .None } else if g_t.kind == .Q5_K { .Half(c.halve_all(d, [g_t])?) } else { .Joined(join(mut c, by, d, [g_t])?) }
     let o = if split_attn {
         let which = half ?? 0
         let hw = y.o.cols / 2

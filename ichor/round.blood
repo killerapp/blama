@@ -440,11 +440,11 @@ priv fn Ptx.round_block_sub32(mut k: Ptx, v: [Val; 8], is_sub_head: Val, bytes_t
         k.op("shfl.sync.bfly.b32", other, [top, .Num(by), .Num(31), .Num(-1)])
         top = k.reals("max.f32", [top, other])
     }
-    let step = k.reals("div.rn.f32", [top, .Float(127.0)])
-    let by = k.reals("selp.f32", [.Float(1.0), step, k.asks("setp.eq.f32", [step, .Float(0.0)])])
+    let step = k.reals("mul.rn.f32", [top, .Float(0.007874015748031496f32)])
+    let inv = k.reals("selp.f32", [.Float(0.0), k.reals("div.rn.f32", [.Float(127.0), top]), k.asks("setp.eq.f32", [top, .Float(0.0)])])
     let bytes = [k.words("mov.b32", [.Num(0)]), k.words("mov.b32", [.Num(0)])]
     for e: u64 in 0..8 {
-        let n = k.words("cvt.rni.s32.f32", [k.reals("div.rn.f32", [v[e], by])])
+        let n = k.words("cvt.rni.s32.f32", [k.reals("mul.rn.f32", [v[e], inv])])
         n = k.words("max.s32", [k.words("min.s32", [n, .Num(127)]), .Num(-127)])
         k.op("bfi.b32", bytes[e / 4], [n, bytes[e / 4], .Num((e % 4 * 8).to_i64()), .Num(8)])
     }

@@ -11,8 +11,8 @@ priv struct Fixed { attn: u64, ffn: u64, attn_post: u64, ffn_post: u64, q: u64, 
 @derive(Copy)
 priv struct Steady {
     rows: ichor.Kernel, norm: ichor.Kernel, join: ichor.Kernel, queries: [ichor.Kernel; 2], keys: [ichor.Kernel; 2], gate: ichor.Kernel, finals: ichor.Kernel, finals_half: ichor.Kernel, one: [ichor.Kernel; 2], many: [ichor.Kernel; 2], draft_half: Option<ichor.Kernel>,
-    join_ready: Option<ichor.Kernel>, join_many: Option<[ichor.Kernel; 3]>, join_sub32: Option<ichor.Kernel>,
-    join_plus: Option<ichor.Kernel>, join_ready_plus: Option<ichor.Kernel>, join_many_plus: Option<[ichor.Kernel; 3]>, join_sub32_plus: Option<ichor.Kernel>,
+    join_ready: Option<ichor.Kernel>, join_many: Option<[ichor.Kernel; 3]>, join_sub32: Option<ichor.Kernel>, join_sub32_wide: Option<ichor.Kernel>,
+    join_plus: Option<ichor.Kernel>, join_ready_plus: Option<ichor.Kernel>, join_many_plus: Option<[ichor.Kernel; 3]>, join_sub32_plus: Option<ichor.Kernel>, join_sub32_wide_plus: Option<ichor.Kernel>,
     both: [ichor.Kernel; 2], rounds: ichor.Bytes8,
 }
 
@@ -133,11 +133,16 @@ priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, w
     let join_many: Option<[ichor.Kernel; 3]> = .None
     if rounds.kept() > 0 { join_many = .Some([c.load(ichor.join_some_program(s.width, 1e-8, s.eps))?, c.load(ichor.vote_program(s.width, rounds, false))?, c.load(ichor.join_round_program(s.width, 1e-8, s.eps, rounds))?]) }
     let join_sub32: Option<ichor.Kernel> = .None
-    if rounds == .Sub32 { join_sub32 = .Some(c.load(ichor.join_round_program(s.width, 1e-8, s.eps, .Sub32, true))?) }
+    let join_sub32_wide: Option<ichor.Kernel> = .None
+    if rounds == .Sub32 {
+        join_sub32 = .Some(c.load(ichor.join_round_program(s.width, 1e-8, s.eps, .Sub32, true, false, false))?)
+        join_sub32_wide = .Some(c.load(ichor.join_round_program(s.width, 1e-8, s.eps, .Sub32, true, false, true))?)
+    }
     let join_plus: Option<ichor.Kernel> = if split { .Some(c.load(ichor.join_program(s.width, true, 1e-8, s.eps, true, true))?) } else { .None }
     let join_ready_plus: Option<ichor.Kernel> = if split && rounds != .Token { .Some(c.load(ichor.join_ready_program(s.width, 1e-8, s.eps, rounds, true, true))?) } else { .None }
     let join_many_plus: Option<[ichor.Kernel; 3]> = if split && rounds.kept() > 0 { .Some([c.load(ichor.join_some_program(s.width, 1e-8, s.eps, true))?, c.load(ichor.vote_program(s.width, rounds, false))?, c.load(ichor.join_round_program(s.width, 1e-8, s.eps, rounds, false, true))?]) } else { .None }
-    let join_sub32_plus: Option<ichor.Kernel> = if split && rounds == .Sub32 { .Some(c.load(ichor.join_round_program(s.width, 1e-8, s.eps, .Sub32, true, true))?) } else { .None }
+    let join_sub32_plus: Option<ichor.Kernel> = if split && rounds == .Sub32 { .Some(c.load(ichor.join_round_program(s.width, 1e-8, s.eps, .Sub32, true, true, false))?) } else { .None }
+    let join_sub32_wide_plus: Option<ichor.Kernel> = if split && rounds == .Sub32 { .Some(c.load(ichor.join_round_program(s.width, 1e-8, s.eps, .Sub32, true, true, true))?) } else { .None }
     let rows_k = if m.embed.kind == .Q8_0 { c.load(ichor.rows_q8_0_program(s.width, s.eps))? } else { c.load(ichor.rows_program(s.width, s.eps))? }
     let both = [c.load(ichor.both_heads_program(h, true))?, c.load(ichor.both_heads_program(ichor.Heading { turned: true, ..h }, true))?]
     let total_parts = (s.words + ichor.BEST_PART - 1) / ichor.BEST_PART
@@ -151,7 +156,7 @@ priv fn settle_in(mut c: ichor.Cuda, m: Model, d: [u8], batch: u64, room: u64, w
         queries: [c.load(ichor.heads_program(h))?, c.load(ichor.heads_program(ichor.Heading { turned: true, ..h }))?],
         keys: [c.load(ichor.heads_program(ichor.Heading { keep: true, ..h }))?, c.load(ichor.heads_program(ichor.Heading { keep: true, turned: true, ..h }))?],
         gate: c.load(ichor.swish_program(s.hidden))?, finals: finals_k, finals_half, one, many, draft_half,
-        join_ready, join_many, join_sub32, join_plus, join_ready_plus, join_many_plus, join_sub32_plus, both, rounds,
+        join_ready, join_many, join_sub32, join_sub32_wide, join_plus, join_ready_plus, join_many_plus, join_sub32_plus, join_sub32_wide_plus, both, rounds,
     }
     let stages: Vec<(ichor.Near_, ichor.Moment_)> = []
     for _i: u64 in 0..2 { stages.push((c.near(batch * (s.width + s.head) * 4)?, c.moment()?)) }
@@ -272,6 +277,7 @@ priv fn CudaModel.pass(mut g: CudaModel, m: Model, x: Vec<f32>, d: [u8], tokens:
     std.mem.swap(mut ends, mut g.ends)
     // A server's threads take turns.
     g.c.use_here()?
+    if g.both.len() > 0 { g.wait_other()? }
     let p = g.spots
     let at = g.work.at
     let (wide, kv, both) = (s.heads * s.head, s.kv_heads * s.head, s.hidden * 2)
@@ -511,6 +517,7 @@ priv fn CudaModel.score(mut g: CudaModel, from: u64, count: u64, asked: u64 = 0)
 pub fn CudaModel.scores_of(mut g: CudaModel, from: u64, count: u64) -> Vec<f32> needs { ichor.Cudas } fails { ichor.GpuFailure } {
     g.c.use_here()?
     if g.both.len() > 0 && g.both[0].out_rows > 0 {
+        g.wait_other()?
         let at = g.work.at
         g.score_both(at + (g.spots.a + from * g.shape.width) * 4, count, 0, true, 0, g.work, at + g.spots.scores * 4, at + g.spots.lists * 4, .None)?
     } else {
@@ -533,7 +540,8 @@ priv fn CudaModel.join(mut g: CudaModel, made: u64, x: u64, to: u64, after: u64,
             return true
         }
         if ready && n > 1 && g.steady.join_sub32_plus is .Some(k) {
-            g.c.run(k, [made, x, after, before, r.vectors, r.about, r.apart, r.columns, extra, there[0], there[1]], next.counts(n), n + next.groups(threads, 1), 1)?
+            let (use_k, use_t) = if n <= 64 { (g.steady.join_sub32_wide_plus ?? k, ichor.join_ready_threads(g.shape.width)) } else { (k, threads) }
+            g.c.run(use_k, [made, x, after, before, r.vectors, r.about, r.apart, r.columns, extra, there[0], there[1]], next.counts(n), n + next.groups(use_t, 1), 1)?
             return true
         }
         if ready && n > 1 && g.steady.join_many_plus is .Some(three) {
@@ -553,7 +561,8 @@ priv fn CudaModel.join(mut g: CudaModel, made: u64, x: u64, to: u64, after: u64,
         return true
     }
     if ready && n > 1 && g.steady.join_sub32 is .Some(k) {
-        g.c.run(k, [made, x, after, before, r.vectors, r.about, r.apart, r.columns, there[0], there[1]], next.counts(n), n + next.groups(threads, 1), 1)?
+        let (use_k, use_t) = if n <= 64 { (g.steady.join_sub32_wide ?? k, ichor.join_ready_threads(g.shape.width)) } else { (k, threads) }
+        g.c.run(use_k, [made, x, after, before, r.vectors, r.about, r.apart, r.columns, there[0], there[1]], next.counts(n), n + next.groups(use_t, 1), 1)?
         return true
     }
     if ready && n > 1 && g.steady.join_many is .Some(three) {

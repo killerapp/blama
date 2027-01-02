@@ -157,11 +157,15 @@ pub fn rows_q8_0_program(width: u64, eps: f32) -> Program {
         let in_b = k.words("and.b32", [c, .Num(31)])
         let bp = k.reach(at, in_b, 1)
         let v: [Val; 4] = [.Num(0), .Num(0), .Num(0), .Num(0)]
-        for e: u64 in 0..4 {
-            let b = k.word()
-            k.load("ld.global.u8", b, bp, 2 + e.to_i64())
-            let s = k.words("bfe.s32", [b, .Num(0), .Num(8)])
-            v[e] = k.reals("mul.rn.f32", [scale, k.reals("cvt.rn.f32.s32", [s])])
+        for pair: u64 in 0..2 {
+            let hw = k.half()
+            k.load("ld.global.b16", hw, bp, 2 + (pair * 2).to_i64())
+            let w = k.word()
+            k.op("cvt.u32.u16", w, [hw])
+            for sub: u64 in 0..2 {
+                let s = k.words("bfe.s32", [w, .Num((sub * 8).to_i64()), .Num(8)])
+                v[pair * 2 + sub] = k.reals("mul.rn.f32", [scale, k.reals("cvt.rn.f32.s32", [s])])
+            }
         }
         k.squares(sum, v)
         all.push(v)
@@ -247,22 +251,25 @@ pub fn join_some_program(width: u64, after_eps: f32, before_eps: f32, plus: bool
 /// `join_program` with `scaled`, whose new vectors go only to the group's shared memory and are rounded from there. So the card's
 /// memory never sees them in full size. `columns` has the columns to keep apart. x is the token. Takes what was made, the running
 /// vectors, the two lots of fixed numbers, and then where `vectors`, `about`, `apart` and `columns` are.
-pub fn join_round_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8, ahead: bool = false, plus: bool = false) -> Program {
+pub fn join_round_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8, ahead: bool = false, plus: bool = false, wide: bool = false) -> Program {
     assert width % 256 == 0 && rounds != .Token
     let threads = even_threads(width / 4)
+    let total_threads = if wide && rounds == .Sub32 { join_ready_threads(width) } else { threads }
     let k = Ptx.new()
     let p_off: u64 = if plus { 1 } else { 0 }
-    if ahead { k.ask_ahead(8 + p_off, 10 + p_off, threads) }
+    if ahead { k.ask_ahead(8 + p_off, 10 + p_off, total_threads) }
     let (made, x, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3))
     let (vectors, about, apart, columns) = (k.address(4), k.address(5), k.address(6), k.address(7))
     let other: Option<Val> = if plus { .Some(k.address(8)) } else { .None }
     let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
     let near = k.words("add.s32", [k.stage(), .Num(64)])
+    if wide && rounds == .Sub32 && total_threads > threads { k.set_aside(k.asks("setp.ge.u32", [me, .Num(threads.to_i64())])) }
     k.join_up(width, true, after_eps, before_eps, [made, x, near, after, before], me, t, .None, true, other)
+    if wide && rounds == .Sub32 && total_threads > threads { k.all_back() }
     k.meet()
-    if rounds == .Sub32 { k.round_near_sub32(width, near, t, vectors, about, me, threads / 32) }
+    if rounds == .Sub32 { k.round_near_sub32(width, near, t, vectors, about, me, total_threads / 32) }
     else { k.round_near(width, rounds, near, t, vectors, about, apart, columns, me, threads / 32) }
-    k.done("adding, norms and rounding of many", threads, 64 + width * 4, 8 + p_off + (if ahead { 2 } else { 0 }), if ahead { 3 } else { 0 })
+    k.done("adding, norms and rounding of many", total_threads, 64 + width * 4, 8 + p_off + (if ahead { 2 } else { 0 }), if ahead { 3 } else { 0 })
 }
 
 /// With `some`, the running vectors aren't changed, and the new one goes to that place among the others. With `near`, it goes to

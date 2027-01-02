@@ -59,7 +59,7 @@ pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64, Plane)>, gated: u64, round
     } }
     for (kind, cols, weigh) in hp_seen {
         w.high.push((kind, cols, .Apart, weigh, c.load(weigh.program_for(kind, cols, w.rounds, .Apart))?))
-        if weigh is .Read(_) && kind != .Q6_K { w.high.push((kind, cols, .Gated, weigh, c.load(weigh.program_for(kind, cols, w.rounds, .Gated))?)) }
+        if weigh is .Read(_) { w.high.push((kind, cols, .Gated, weigh, c.load(weigh.program_for(kind, cols, w.rounds, .Gated))?)) }
     }
     let seen: Vec<(u64, bool)> = []
     let all_cols: Vec<u64> = []
@@ -83,13 +83,21 @@ pub fn Cuda.weighers(mut c: Cuda, all: Vec<(u64, u64, Plane)>, gated: u64, round
 @derive(Copy)
 pub struct Packed { pub vectors: u64, pub about: u64, pub apart: u64, pub columns: u64, pub end: u64 }
 
+/// Tighter vector padding for `Bytes8.Sub32` decode/verify batches so `copy_packed` fits in a single DMA.
+pub fn sub32_padded(n: u64) -> u64 {
+    if n <= 16 { 16 } else if n <= 32 { 32 } else if n <= 64 { 64 } else if n <= 96 { 96 } else { padded_vectors(n) }
+}
+
 pub fn Packed.at(from: u64, cols: u64, n: u64, rounds: Bytes8) -> Packed {
-    let (padded, blocks) = (padded_vectors(n), cols / 256)
-    let about = from + padded * cols
+    let blocks = cols / 256
     if rounds == .Sub32 {
+        let padded = sub32_padded(n)
+        let about = from + padded * cols
         let end = about + padded * blocks * 32
         return Packed { vectors: from, about, apart: end, columns: end, end }
     }
+    let padded = padded_vectors(n)
+    let about = from + padded * cols
     let apart = about + padded * blocks * rounds.wide()
     let columns = apart + padded * 4 * if rounds == .Token { 1 } else { blocks }
     Packed { vectors: from, about, apart, columns, end: columns + blocks * 4 * rounds.kept() }
@@ -117,7 +125,7 @@ pub fn Weighers.places(w: Weighers, cols: u64, packed: u64, n: u64 = 1) -> Place
 
 /// Whether `weigh` can gate the results of `j` for `n` vectors by itself.
 pub fn Cuda.gates(c: Cuda, w: Weighers, j: Joined, n: u64) -> bool {
-    if !j.paired || j.kind == .Q6_K { return false }
+    if !j.paired { return false }
     for p in weigh_plan_for(j.kind, j.rows, n, c.cores, c.shared, w.rounds) { if p.weigh is .Few(_) { return false } }
     true
 }
