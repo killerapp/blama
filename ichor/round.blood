@@ -434,8 +434,8 @@ pub fn split_program(pair: Option<(u64, u64)> = .None, plane: Plane = .Floats) -
 priv fn Ptx.round_block_sub32(mut k: Ptx, v: [Val; 8], is_sub_head: Val, bytes_to: Val, scale_to: Val) {
     let top = k.reals("mov.f32", [.Float(0.0)])
     for e: u64 in 0..8 { top = k.reals("max.f32", [top, k.reals("abs.f32", [v[e]])]) }
-    // Reduce across the 4 lanes (q = 0..3) of each 32-weight sub-block only.
-    for by: i64 in [1i64, 2] {
+    // Reduce across the 16 lanes of each 128-weight half.
+    for by: i64 in [1i64, 2, 4, 8] {
         let other = k.real()
         k.op("shfl.sync.bfly.b32", other, [top, .Num(by), .Num(31), .Num(-1)])
         top = k.reals("max.f32", [top, other])
@@ -588,10 +588,29 @@ pub fn split_q8_0_program(pair: Option<(u64, u64)> = .None) -> Program {
     let at = k.reach(from, nth, 272)
     let on = k.paired_block(k.add(nth, first), pair)
     let to_s = k.reach(scales, on, 16)
-    for s: i64 in 0..8 {
-        let h = k.half()
-        k.load("ld.global.b16", h, at, s * 34)
-        k.store("st.global.b16", to_s, s * 2, h)
+    for half: i64 in 0..2 {
+        let ds: Vec<Val> = []
+        for e: i64 in 0..4 {
+            let h = k.half()
+            k.load("ld.global.b16", h, at, (half * 4 + e) * 34)
+            let df = k.real()
+            k.op("cvt.f32.f16", df, [h])
+            ds.push(df)
+        }
+        let m0 = k.reals("max.f32", [k.reals("abs.f32", [ds[0]]), k.reals("abs.f32", [ds[1]])])
+        let m1 = k.reals("max.f32", [k.reals("abs.f32", [ds[2]]), k.reals("abs.f32", [ds[3]])])
+        let top = k.reals("max.f32", [m0, m1])
+        let is_zero = k.asks("setp.eq.f32", [top, .Float(0.0)])
+        let inv = k.reals("selp.f32", [.Float(0.0), k.reals("div.rn.f32", [.Float(255.0), top]), is_zero])
+        let d_div_255 = k.reals("mul.rn.f32", [top, .Float(0.00392156862745098)])
+        k.store("st.global.f32", to_s, half * 8, d_div_255)
+        let sc_word = k.words("mov.b32", [.Num(0)])
+        for e: u64 in 0..4 {
+            let q = k.words("cvt.rni.s32.f32", [k.reals("mul.rn.f32", [ds[e], inv])])
+            q = k.words("max.s32", [k.words("min.s32", [q, .Num(255)]), .Num(0)])
+            k.op("bfi.b32", sc_word, [q, sc_word, .Num((e * 8).to_i64()), .Num(8)])
+        }
+        k.store("st.global.b32", to_s, half * 8 + 4, sc_word)
     }
     let to_w = k.reach(weights, on, 256)
     for chunk: i64 in 0..4 {

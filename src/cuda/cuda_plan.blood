@@ -283,16 +283,16 @@ priv fn round_sub32_plan(x: [f32], cols: u64) -> (Vec<u8>, Vec<f32>) {
     let (count, blocks) = (x.len() / cols, cols / 256)
     let vecs: Vec<u8> = Vec.filled(count * cols, 0)
     let scales: Vec<f32> = []
-    for v in 0..count { for b in 0..blocks { for s: u64 in 0..8 {
-        let base = v * cols + b * 256 + s * 32
+    for v in 0..count { for b in 0..blocks { for half: u64 in 0..2 {
+        let hbase = v * cols + b * 256 + half * 128
         let top: f32 = 0.0
-        for i: u64 in 0..32 { top = std.num.max(top, x[base + i].abs()) }
+        for i: u64 in 0..128 { top = std.num.max(top, x[hbase + i].abs()) }
         let step = top / 127.0
         let by: f32 = if step == 0.0 { 1.0 } else { step }
-        scales.push(step)
-        for i: u64 in 0..32 {
-            let q = std.num.max(std.num.min((x[base + i] / by).round_ties_even(), 127.0), -127.0).to_i64()
-            vecs[v * cols + b * 256 + ichor.sub32_place(s * 32 + i)] = (q & 255).to_u8()
+        for _s: u64 in 0..4 { scales.push(step) }
+        for i: u64 in 0..128 {
+            let q = std.num.max(std.num.min((x[hbase + i] / by).round_ties_even(), 127.0), -127.0).to_i64()
+            vecs[v * cols + b * 256 + ichor.sub32_place(half * 128 + i)] = (q & 255).to_u8()
         }
     } } }
     (vecs, scales)
@@ -332,11 +332,25 @@ pub fn high_weigh_case(kind: ichor.Kind, rows: u64, cols: u64, count: u64, with:
         let w_one: Vec<u8> = Vec.filled(n_few * 256, 0)
         let s_one: Vec<u8> = Vec.filled(n_few * 16, 0)
         for blk in 0..n_few {
-            for sb: u64 in 0..8 {
-                let src = blk * 272 + sb * 34
-                s_one[blk * 16 + sb * 2] = file[src]
-                s_one[blk * 16 + sb * 2 + 1] = file[src + 1]
-                for i: u64 in 0..32 { w_one[blk * 256 + ichor.sub32_place(sb * 32 + i)] = file[src + 2 + i] }
+            for half: u64 in 0..2 {
+                let ds: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                let top: f32 = 0.0
+                for e: u64 in 0..4 {
+                    let sb = half * 4 + e
+                    let src = blk * 272 + sb * 34
+                    let d = std.f16.from_bits(file[src].to_u16() | (file[src + 1].to_u16() << 8)).to_f32()
+                    ds[e] = d
+                    top = std.num.max(top, d.abs())
+                    for i: u64 in 0..32 { w_one[blk * 256 + ichor.sub32_place(sb * 32 + i)] = file[src + 2 + i] }
+                }
+                let inv: f32 = if top == 0.0 { 0.0 } else { 255.0 / top }
+                let d_div_255 = (top * 0.00392156862745098f32).to_bits()
+                let base_s = blk * 16 + half * 8
+                for b_i: u64 in 0..4 { s_one[base_s + b_i] = ((d_div_255 >> (b_i * 8).to_u32()) & 255).to_u8() }
+                for e: u64 in 0..4 {
+                    let q = std.num.max(std.num.min((ds[e] * inv).round_ties_even(), 255.0), 0.0).to_u8()
+                    s_one[base_s + 4 + e] = q
+                }
             }
         }
         let ww = repeated(words_in(w_one), down); ww.truncate(rows * blocks * 64)
@@ -384,14 +398,27 @@ pub fn high_weigh_case(kind: ichor.Kind, rows: u64, cols: u64, count: u64, with:
     let (right, row): (Vec<f64>, Vec<f32>) = (Vec.filled(few_rows * few, 0.0), [])
     for r in 0..few_rows {
         row.clear()
-        read_row(file, t, r, mut row)
+        if kind != .Q8_0 { read_row(file, t, r, mut row) }
         for v in 0..few {
             let sum: f64 = 0.0
             for c in 0..cols {
                 let (b, cc) = (c / 256, c % 256)
+                let w_val: f64 = if kind == .Q8_0 {
+                    let blk = r * blocks + b
+                    let half = cc / 128
+                    let sub = (cc % 128) / 32
+                    let base_s = blk * 16 + half * 8
+                    let d_bits = scales[base_s / 4]
+                    let d_f = f32.from_bits(d_bits).to_f64()
+                    let sc_w = scales[base_s / 4 + 1]
+                    let sc_u8 = ((sc_w >> (sub * 8).to_u32()) & 255).to_f64()
+                    let ww_raw = file[blk * 272 + (cc / 32) * 34 + 2 + cc % 32].to_i64()
+                    let ww = if ww_raw > 127 { ww_raw - 256 } else { ww_raw }
+                    ww.to_f64() * (d_f * sc_u8)
+                } else { row[c].to_f64() }
                 let raw = vecs[v * cols + b * 256 + ichor.sub32_place(cc)].to_i64()
                 let q = if raw > 127 { raw - 256 } else { raw }
-                sum += row[c].to_f64() * (q.to_f64() * vscales[(v * blocks + b) * 8 + cc / 32].to_f64())
+                sum += w_val * (q.to_f64() * vscales[(v * blocks + b) * 8 + cc / 32].to_f64())
             }
             right[v * few_rows + r] = sum
         }

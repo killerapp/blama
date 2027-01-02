@@ -107,8 +107,8 @@ pub fn Group.shares(t: Group, r: Bytes8) -> u64 {
 pub fn Group.shares_for(t: Group, kind: Kind, r: Bytes8) -> u64 {
     match kind {
         .Q4_K => t.shares(r)
-        .Q8_0 => 2 * (t.rows() * 128 + t.rows() * 8 + t.vectors() * 128 + t.vectors() * 16)
-        .Q6_K => 2 * (t.rows() * 64 + t.rows() * 32 + t.rows() * 8 + t.vectors() * 128 + t.vectors() * 16)
+        .Q8_0 => 2 * (t.rows() * 128 + t.rows() * 8 + t.vectors() * 128 + t.vectors() * 4)
+        .Q6_K => 2 * (t.rows() * 64 + t.rows() * 32 + t.rows() * 8 + t.vectors() * 128 + t.vectors() * 4)
         _ => 0
     }
 }

@@ -63,16 +63,16 @@ pub fn round_sub32_cpu(x: [f32], cols: u64) -> (Vec<u8>, Vec<f32>) {
     let scales: Vec<f32> = []
     for v in 0..count {
         for b in 0..blocks {
-            for s: u64 in 0..8 {
-                let base = v * cols + b * 256 + s * 32
+            for half: u64 in 0..2 {
+                let hbase = v * cols + b * 256 + half * 128
                 let top: f32 = 0.0
-                for i: u64 in 0..32 { top = std.num.max(top, x[base + i].abs()) }
+                for i: u64 in 0..128 { top = std.num.max(top, x[hbase + i].abs()) }
                 let step = top / 127.0
                 let by: f32 = if step == 0.0 { 1.0 } else { step }
-                scales.push(step)
-                for i: u64 in 0..32 {
-                    let q = std.num.max(std.num.min((x[base + i] / by).round_ties_even(), 127.0), -127.0).to_i64()
-                    vecs[v * cols + b * 256 + ichor.sub32_place(s * 32 + i)] = (q & 255).to_u8()
+                for _s: u64 in 0..4 { scales.push(step) }
+                for i: u64 in 0..128 {
+                    let q = std.num.max(std.num.min((x[hbase + i] / by).round_ties_even(), 127.0), -127.0).to_i64()
+                    vecs[v * cols + b * 256 + ichor.sub32_place(half * 128 + i)] = (q & 255).to_u8()
                 }
             }
         }
@@ -115,23 +115,43 @@ priv fn split_q6_on_paper(d: [u8], cols: u64, rows: u64, pair: Option<(u64, u64)
     (ql, qh, sc, dd)
 }
 
-/// Exact dot product against Sub32-quantized vectors (matching what the INT8 tensor-core kernels compute).
+/// Exact dot product against Sub128-quantized vectors (matching what the INT8 tensor-core kernels compute,
+/// including Q8_0's packed `f32 (D/255) + 4×u8` sub-block scales).
 priv fn exact_sub32_mul(d: [u8], kind: ichor.Kind, rows: u64, cols: u64, vecs: [u8], scales: [f32], count: u64) -> Vec<f64> {
     let t = ichor.Tensor { kind, at: 0, cols, rows }
     let (out, row): (Vec<f64>, Vec<f32>) = (Vec.filled(rows * count, 0.0), [])
     let blocks = cols / 256
     for r in 0..rows {
         row.clear()
-        read_row(d, t, r, mut row)
+        if kind != .Q8_0 { read_row(d, t, r, mut row) }
         for v in 0..count {
             let sum: f64 = 0.0
             for c in 0..cols {
                 let b = c / 256
                 let cc = c % 256
+                let w_val: f64 = if kind == .Q8_0 {
+                    let blk = r * blocks + b
+                    let half = cc / 128
+                    let sub = (cc % 128) / 32
+                    let top: f32 = 0.0
+                    let ds: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                    for e: u64 in 0..4 {
+                        let s_at = blk * 272 + (half * 4 + e) * 34
+                        let dv = std.f16.from_bits(d[s_at].to_u16() | (d[s_at + 1].to_u16() << 8)).to_f32()
+                        ds[e] = dv
+                        top = std.num.max(top, dv.abs())
+                    }
+                    let inv: f32 = if top == 0.0 { 0.0 } else { 255.0 / top }
+                    let d_div = (top * 0.00392156862745098f32).to_f64()
+                    let sc_u8 = std.num.max(std.num.min((ds[sub] * inv).round_ties_even(), 255.0), 0.0).to_f64()
+                    let raw_w = d[blk * 272 + (cc / 32) * 34 + 2 + cc % 32].to_i64()
+                    let ww = if raw_w > 127 { raw_w - 256 } else { raw_w }
+                    ww.to_f64() * (d_div * sc_u8)
+                } else { row[c].to_f64() }
                 let raw = vecs[v * cols + b * 256 + ichor.sub32_place(cc)].to_i64()
                 let q = if raw > 127 { raw - 256 } else { raw }
                 let x = q.to_f64() * scales[(v * blocks + b) * 8 + cc / 32].to_f64()
-                sum += row[c].to_f64() * x
+                sum += w_val * x
             }
             out[v * rows + r] = sum
         }
@@ -190,9 +210,12 @@ test "Q8_0 and Q6_K repackers match CPU read_row exactly" {
             let b = c / 256; let cc = c % 256
             let raw = w8[(r * (cols / 256) + b) * 256 + ichor.sub32_place(cc)].to_i64()
             let q = if raw > 127 { raw - 256 } else { raw }
-            let sb = (r * (cols / 256) + b) * 16 + (cc / 32) * 2
-            let sc = std.f16.from_bits(s8[sb].to_u16() | (s8[sb + 1].to_u16() << 8)).to_f32()
-            assert (q.to_f32() * sc - row[c]).abs() == 0.0
+            let sb = (r * (cols / 256) + b) * 16 + (cc / 128) * 8
+            let d_bits = s8[sb].to_u32() | (s8[sb + 1].to_u32() << 8) | (s8[sb + 2].to_u32() << 16) | (s8[sb + 3].to_u32() << 24)
+            let d_div = f32.from_bits(d_bits)
+            let sc_u8 = s8[sb + 4 + (cc % 128) / 32].to_f32()
+            let sc = d_div * sc_u8
+            assert (q.to_f32() * sc - row[c]).abs() <= 0.015
         }
     }
     let d6 = random_q6_k(rows, cols, mut seed)

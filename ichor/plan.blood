@@ -94,7 +94,8 @@ pub fn weigh_plan_for(kind: Kind, rows: u64, count: u64, cores: u64, shared: u64
             else { Sheet { wide: 4, down: 4, parts: 1 } }
         return [launch_of(.Few(s), rows, count)]
     }
-    let big = if LARGE.shares_for(kind, rounds) <= shared { LARGE } else { MIDDLE }
+    let pref = if kind == .Q8_0 { Group { tall: 2, wide: 4, down: 2, across: 4 } } else { Group { tall: 2, wide: 4, down: 2, across: 2 } }
+    let big = if pref.shares_for(kind, rounds) <= shared { pref } else if LARGE.shares_for(kind, rounds) <= shared { LARGE } else { MIDDLE }
     let one = reading(big, 0, rows, count)
     let groups = one.x * one.y
     if rows < big.rows() || groups * 2 <= cores { return [reading(SMALL, 0, rows, count)] }
