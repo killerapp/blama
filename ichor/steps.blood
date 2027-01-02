@@ -179,11 +179,36 @@ pub fn rows_q8_0_program(width: u64, eps: f32) -> Program {
     k.done("Q8_0 tokens to vectors", threads, 32, 2, 0)
 }
 
+/// Converts `total` floats (multiple of 8) at `src` to `bf16` and writes coalesced 16-byte words to `dst`.
+pub fn cast_bf16_peer_program() -> Program {
+    let k = Ptx.new()
+    let (src, dst) = (k.address(0), k.address(1))
+    let total = k.count(2)
+    let idx = k.times(k.times(k.given("%ctaid.x"), 128, k.given("%tid.x")), 8, .Num(0))
+    let past = k.leap(k.asks("setp.ge.u32", [idx, total]), false)
+    let from = k.reach(src, idx, 4)
+    let (v0, v1) = (k.load4(from, 0), k.load4(from, 16))
+    let v = [v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3]]
+    let words: [Val; 4] = [.Num(0), .Num(0), .Num(0), .Num(0)]
+    for i: u64 in 0..4 {
+        let (h0, h1) = (k.half(), k.half())
+        k.op("cvt.rn.bf16.f32", h0, [v[i * 2]])
+        k.op("cvt.rn.bf16.f32", h1, [v[i * 2 + 1]])
+        let (lo, hi) = (k.word(), k.word())
+        k.op("cvt.u32.u16", lo, [h0])
+        k.op("cvt.u32.u16", hi, [h1])
+        words[i] = k.words("bfi.b32", [hi, lo, .Num(16), .Num(16)])
+    }
+    k.line("st.global.v4.b32 ${spot_text(k.reach(dst, idx, 2), 0)}, ${braced(words)}")
+    k.land(past)
+    k.done("casting to peer bf16", 128, 0, 2, 1)
+}
+
 /// join.comp: adds what a step made to the running vectors, `scaled` first if so, and writes the new ones, scaled for the
 /// next step. x is the vector. Takes what was made, the running vectors, where the scaled ones go, the fixed numbers
 /// for what is added (not used unless `scaled`) and those for the next step. With `ahead`, then what `Ahead` has,
 /// whose groups come after the vectors'.
-pub fn join_program(width: u64, scaled: bool, after_eps: f32, before_eps: f32, ahead: bool = false, plus: bool = false) -> Program {
+pub fn join_program(width: u64, scaled: bool, after_eps: f32, before_eps: f32, ahead: bool = false, plus: bool = false, other_bf16: bool = false) -> Program {
     assert width % 4 == 0
     let threads = even_threads(width / 4)
     let k = Ptx.new()
@@ -192,7 +217,7 @@ pub fn join_program(width: u64, scaled: bool, after_eps: f32, before_eps: f32, a
     let (made, x, dst, after, before) = (k.address(0), k.address(1), k.address(2), k.address(3), k.address(4))
     let other: Option<Val> = if plus { .Some(k.address(5)) } else { .None }
     let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
-    k.join_up(width, scaled, after_eps, before_eps, [made, x, dst, after, before], me, t, .None, false, other)
+    k.join_up(width, scaled, after_eps, before_eps, [made, x, dst, after, before], me, t, .None, false, other, other_bf16)
     k.done("adding and norms", threads, 64, 5 + p_off + (if ahead { 2 } else { 0 }), if ahead { 3 } else { 0 })
 }
 
@@ -207,7 +232,7 @@ pub fn join_ready_threads(width: u64) -> u64 { std.num.max(even_threads(width / 
 /// `columns` go. One group. Its first threads add up just as `join_program` does, to the last digit, and the others wait for them.
 /// Then all share the rounding, a warp for one or two blocks: four warps alone had seven each, one after the other. `ahead` is as for `join_program`,
 /// with groups of `join_ready_threads`.
-pub fn join_ready_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8, ahead: bool = false, plus: bool = false) -> Program {
+pub fn join_ready_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8, ahead: bool = false, plus: bool = false, other_bf16: bool = false) -> Program {
     assert width % 256 == 0
     let threads = even_threads(width / 4)
     let k = Ptx.new()
@@ -219,7 +244,7 @@ pub fn join_ready_program(width: u64, after_eps: f32, before_eps: f32, rounds: B
     let other: Option<Val> = if plus { .Some(k.address(9)) } else { .None }
     let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
     k.set_aside(k.asks("setp.ge.u32", [me, .Num(threads.to_i64())]))
-    k.join_up(width, true, after_eps, before_eps, [made, x, dst, after, before], me, t, .None, false, other)
+    k.join_up(width, true, after_eps, before_eps, [made, x, dst, after, before], me, t, .None, false, other, other_bf16)
     k.all_back()
     // Every warp is about to read what others wrote.
     k.meet()
@@ -234,7 +259,7 @@ pub const VOTERS: u64 = 64
 /// The new vectors that `vote_program` would look at, side by side, before `join_round_program` makes all of them: up to `VOTERS`
 /// tokens, evenly spread. Takes what `join_program` takes, and how many tokens there are. x is one of those looked at. The running
 /// vectors stay as they are.
-pub fn join_some_program(width: u64, after_eps: f32, before_eps: f32, plus: bool = false) -> Program {
+pub fn join_some_program(width: u64, after_eps: f32, before_eps: f32, plus: bool = false, other_bf16: bool = false) -> Program {
     let threads = even_threads(width / 4)
     let k = Ptx.new()
     let p_off: u64 = if plus { 1 } else { 0 }
@@ -244,14 +269,14 @@ pub fn join_some_program(width: u64, after_eps: f32, before_eps: f32, plus: bool
     let (me, i) = (k.given("%tid.x"), k.given("%ctaid.x"))
     let spread = k.words("shr.u32", [k.words("mul.lo.u32", [i, count]), .Num(6)])
     let t = k.words("selp.b32", [i, spread, k.asks("setp.le.u32", [count, .Num(VOTERS.to_i64())])])
-    k.join_up(width, true, after_eps, before_eps, [made, x, dst, after, before], me, t, .Some(i), false, other)
+    k.join_up(width, true, after_eps, before_eps, [made, x, dst, after, before], me, t, .Some(i), false, other, other_bf16)
     k.done("adding and norms of some", threads, 64, 5 + p_off, 1)
 }
 
 /// `join_program` with `scaled`, whose new vectors go only to the group's shared memory and are rounded from there. So the card's
 /// memory never sees them in full size. `columns` has the columns to keep apart. x is the token. Takes what was made, the running
 /// vectors, the two lots of fixed numbers, and then where `vectors`, `about`, `apart` and `columns` are.
-pub fn join_round_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8, ahead: bool = false, plus: bool = false, wide: bool = false) -> Program {
+pub fn join_round_program(width: u64, after_eps: f32, before_eps: f32, rounds: Bytes8, ahead: bool = false, plus: bool = false, wide: bool = false, other_bf16: bool = false) -> Program {
     assert width % 256 == 0 && rounds != .Token
     let threads = even_threads(width / 4)
     let total_threads = if wide && rounds == .Sub32 { join_ready_threads(width) } else { threads }
@@ -264,7 +289,7 @@ pub fn join_round_program(width: u64, after_eps: f32, before_eps: f32, rounds: B
     let (me, t) = (k.given("%tid.x"), k.given("%ctaid.x"))
     let near = k.words("add.s32", [k.stage(), .Num(64)])
     if wide && rounds == .Sub32 && total_threads > threads { k.set_aside(k.asks("setp.ge.u32", [me, .Num(threads.to_i64())])) }
-    k.join_up(width, true, after_eps, before_eps, [made, x, near, after, before], me, t, .None, true, other)
+    k.join_up(width, true, after_eps, before_eps, [made, x, near, after, before], me, t, .None, true, other, other_bf16)
     if wide && rounds == .Sub32 && total_threads > threads { k.all_back() }
     k.meet()
     if rounds == .Sub32 { k.round_near_sub32(width, near, t, vectors, about, me, total_threads / 32) }
@@ -274,13 +299,13 @@ pub fn join_round_program(width: u64, after_eps: f32, before_eps: f32, rounds: B
 
 /// With `some`, the running vectors aren't changed, and the new one goes to that place among the others. With `near`, it goes to
 /// shared memory, where `at_[2]` is. With `other`, that vector is added to `made` before scaling.
-priv fn Ptx.join_up(mut k: Ptx, width: u64, scaled: bool, after_eps: f32, before_eps: f32, at_: [Val; 5], me: Val, t: Val, some: Option<Val> = .None, near: bool = false, other: Option<Val> = .None) {
+priv fn Ptx.join_up(mut k: Ptx, width: u64, scaled: bool, after_eps: f32, before_eps: f32, at_: [Val; 5], me: Val, t: Val, some: Option<Val> = .None, near: bool = false, other: Option<Val> = .None, other_bf16: bool = false) {
     let threads = even_threads(width / 4)
     let (made, x, dst, after, before) = (at_[0], at_[1], at_[2], at_[3], at_[4])
     let stage = k.stage()
     let at = k.times(t, width.to_i64(), k.times(me, 4, .Num(0)))
     let (from, running) = (k.reach(made, at, 4), k.reach(x, at, 4))
-    let extra_from: Option<Val> = if other is .Some(extra) { .Some(k.reach(extra, at, 4)) } else { .None }
+    let extra_from: Option<Val> = if other is .Some(extra) { .Some(k.reach(extra, at, if other_bf16 { 2 } else { 4 })) } else { .None }
     let to = if near { k.times(me, 16, dst) } else if some is .Some(i) { k.reach(dst, k.times(i, width.to_i64(), k.times(me, 4, .Num(0))), 4) } else { k.reach(dst, at, 4) }
     let count = width / 4 / threads
     let (adds, sums): (Vec<[Val; 4]>, Vec<[Val; 4]>) = ([], [])
@@ -288,8 +313,26 @@ priv fn Ptx.join_up(mut k: Ptx, width: u64, scaled: bool, after_eps: f32, before
         let off = (i * threads * 16).to_i64()
         let v = k.load4(from, off)
         if extra_from is .Some(ef) {
-            let ev = k.load4(ef, off)
-            for e in 0..4 { v[e] = k.reals("add.rn.f32", [v[e], ev[e]]) }
+            if other_bf16 {
+                let pk = [k.word(), k.word()]
+                k.line("ld.global.v2.b32 ${braced(pk)}, ${spot_text(ef, (i * threads * 8).to_i64())}")
+                for e: u64 in 0..4 {
+                    let bits = if e % 2 == 0 { k.words("shl.b32", [pk[e / 2], .Num(16)]) }
+                               else { k.words("and.b32", [pk[e / 2], .Num(0xffff0000)]) }
+                    let rv = k.real()
+                    k.op("mov.b32", rv, [bits])
+                    let lh = k.half()
+                    k.op("cvt.rn.bf16.f32", lh, [v[e]])
+                    let lw = k.word()
+                    k.op("cvt.u32.u16", lw, [lh])
+                    let lv = k.real()
+                    k.op("mov.b32", lv, [k.words("shl.b32", [lw, .Num(16)])])
+                    v[e] = k.reals("add.rn.f32", [lv, rv])
+                }
+            } else {
+                let ev = k.load4(ef, off)
+                for e in 0..4 { v[e] = k.reals("add.rn.f32", [v[e], ev[e]]) }
+            }
         }
         adds.push(v)
         sums.push(k.load4(running, off))

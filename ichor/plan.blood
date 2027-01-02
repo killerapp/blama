@@ -84,8 +84,8 @@ pub fn weigh_plan(rows: u64, count: u64, cores: u64, shared: u64, rounds: Bytes8
 pub fn weigh_plan_for(kind: Kind, rows: u64, count: u64, cores: u64, shared: u64, rounds: Bytes8) -> Vec<Launch> {
     if kind == .Q4_K { return weigh_plan(rows, count, cores, shared, rounds) }
     assert rows >= 16 && count > 0
-    let few = count < 97 || (count > 128 && count < 161)
-    if few || rows < 64 {
+    let min_read: u64 = if kind == .Q8_0 { 40 } else { 48 }
+    if count < min_read || rows < 64 {
         let s = if count == 1 { Sheet { wide: 1, down: 1, parts: 16, lone: true } }
             else if count <= 8 { Sheet { wide: 1, down: 1, parts: 8 } }
             else if count <= 16 { Sheet { wide: 2, down: 1, parts: 8 } }
@@ -94,7 +94,11 @@ pub fn weigh_plan_for(kind: Kind, rows: u64, count: u64, cores: u64, shared: u64
             else { Sheet { wide: 4, down: 4, parts: 1 } }
         return [launch_of(.Few(s), rows, count)]
     }
-    let pref = if kind == .Q8_0 || rows >= 4096 { LARGE } else { Group { tall: 2, wide: 4, down: 2, across: 2 } }
+    let tile_64 = Group { tall: 2, wide: 4, down: 2, across: 2 }
+    // For 40..96 and 129..160 vectors, 64x64 fits inside `sub32_padded(count)` and beats `Few` by 10-32%.
+    let pref = if count <= 96 || (count > 128 && count < 161) { tile_64 }
+        else if kind == .Q8_0 || rows >= 4096 { LARGE }
+        else { tile_64 }
     let big = if pref.shares_for(kind, rounds) <= shared { pref } else if LARGE.shares_for(kind, rounds) <= shared { LARGE } else { MIDDLE }
     let one = reading(big, 0, rows, count)
     let groups = one.x * one.y
